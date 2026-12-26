@@ -28,7 +28,8 @@ def test_incremental_draft_features_match_full_prefix(monkeypatch):
 
 @pytest.mark.parametrize("route", ["dense", "gdn_qsa", "kda_dsa"])
 @pytest.mark.parametrize("cached", [False, True])
-def test_verified_cache_continuation(route, cached, monkeypatch):
+@pytest.mark.parametrize("limit", [10, 11])
+def test_verified_cache_continuation(route, cached, limit, monkeypatch):
     torch.manual_seed(59)
     tok = make_tokenizer()
     options = {"dense": {}, "gdn_qsa": dict(qsa_budget=8,text_profile="qwen4",ngram_buckets=37),
@@ -43,7 +44,7 @@ def test_verified_cache_continuation(route, cached, monkeypatch):
         torch.nn.init.normal_(block.attn.c_proj.weight,std=.04)
     engine = Engine(model,tok)
     prompt = [10,21,32,43]
-    args = dict(max_tokens=10,temperature=0,enable_tools=False,stop_on_terminal=False)
+    args = dict(max_tokens=limit,temperature=0,enable_tools=False,stop_on_terminal=False)
     expected = list(engine.generate_steps(prompt,**args))
     speculative = dict(speculative=True, mtp_draft_cache=cached)
     draft_function = "cached_draft_token" if cached else "draft_token"
@@ -58,8 +59,31 @@ def test_verified_cache_continuation(route, cached, monkeypatch):
             return ids.new_tensor([[token if accept else (token+1)%config.vocab_size]])
         monkeypatch.setattr(mtp_decode,draft_function,controlled)
         assert list(engine.generate_steps(prompt,**speculative,**args))==expected
-        assert len(calls)==5
+        # Draft only when the verified pair will feed another prediction.
+        assert len(calls) == (limit - 1) // 2
     monkeypatch.setattr(tok,"get_bos_token_id",lambda: expected[1].token_ids[0])
     args["stop_on_terminal"] = True
     monkeypatch.setattr(mtp_decode,draft_function,lambda model,h,ids,*cache: ids.new_tensor([[7]]))
     assert list(engine.generate_steps(prompt,**speculative,**args))==list(engine.generate_steps(prompt,**args))
+
+
+@pytest.mark.parametrize("limit", [1, 2, 10])
+@pytest.mark.parametrize("cached", [False, True])
+def test_mtp_at_last_rotary_position(limit, cached):
+    from nanochat.context_policy import resolve_context_policy
+    from test_engine import ByteTokenizer
+
+    torch.manual_seed(59)
+    config = GPTConfig(n_layer=1, n_head=2, n_kv_head=2, n_embd=32, sequence_len=2,
+                       long_window=20, vocab_size=300, compute_dtype="float32", mtp_attention=True)
+    model = GPT(config).eval()
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    policy = resolve_context_policy(config, validation_mode=True, candidate_max_len=21)
+    engine = Engine(model, ByteTokenizer(), policy)
+    prompt = list(range(1, 22 - limit))
+    assert len(prompt) + limit - 1 == model.rotary_seq_len
+    args = dict(max_tokens=limit, temperature=0, enable_tools=False, stop_on_terminal=False)
+    expected = list(engine.generate_steps(prompt, **args))
+    assert len(expected) == limit
+    assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_cache=cached, **args)) == expected

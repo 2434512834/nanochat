@@ -2,7 +2,10 @@ from collections import defaultdict
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
+from queue import Empty
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -62,6 +65,8 @@ def test_continuous_batch_matches_separate_requests_and_releases_slots(route):
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @pytest.mark.parametrize("route", [{}, {"attention_variant": "gdn"}, {"use_mla": True},
+                                   {"attention_variant": "csa2", "sparse_budget": 4},
+                                   {"attention_variant": "gdp+sparse-mqa", "sparse_budget": 4},
                                    {"qsa_budget": 8, "text_profile": "qwen4", "ngram_buckets": 37}])
 def test_chunked_prefill_matches_individual_generation(route, device):
     engine = _engine(route, device)
@@ -82,6 +87,8 @@ def test_chunked_prefill_matches_individual_generation(route, device):
                 assert len(request.cache.hybrid) == engine.model.config.n_layer
             if route.get("use_mla"):
                 assert request.cache.latent
+            if route.get("attention_variant") in ("csa2", "gdp+sparse-mqa"):
+                assert request.cache.single_kv_head and request.cache.k_cache.size(-2) == 1
         ready = defaultdict(list)
         # On tick two, two partial chunks and a final chunk share the same span.
         for tick in range(2, 8):
@@ -120,6 +127,23 @@ def test_cancel_during_prefill_releases_slot_for_pending_request():
     assert not queue.active and not queue.pending
 
 
+def test_idle_worker_blocks_on_queue_without_ticking_scheduler(monkeypatch):
+    scheduler = SimpleNamespace(max_pending=2, tick=Mock())
+    worker = _Worker(scheduler, batch_wait=0)
+
+    def wait_for_request(block=True, timeout=None):
+        assert block and timeout > 0
+        worker.stop.set()
+        raise Empty
+
+    wait = Mock(side_effect=wait_for_request)
+    monkeypatch.setattr(worker.incoming, "get", wait)
+    worker.run()
+
+    wait.assert_called_once()
+    scheduler.tick.assert_not_called()
+
+
 @pytest.mark.parametrize("chunk_size", [None, 2])
 def test_streaming_http_entry_point(chunk_size):
     tokenizer = make_tokenizer()
@@ -140,6 +164,12 @@ def test_streaming_http_entry_point(chunk_size):
             rejected = connection.getresponse()
             assert rejected.status == 400
             rejected.read()
+            for invalid_limit in (float("nan"), float("inf"), -float("inf")):
+                request = json.dumps({"prompt": "hello", "max_new_tokens": invalid_limit})
+                connection.request("POST", "/generate", request)
+                rejected = connection.getresponse()
+                assert rejected.status == 400
+                rejected.read()
             connection.request("POST", "/generate", json.dumps({"prompt": "hello", "max_new_tokens": 1}))
             reply = connection.getresponse()
             assert reply.status == 200

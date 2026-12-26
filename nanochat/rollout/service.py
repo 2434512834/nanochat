@@ -60,14 +60,19 @@ def snapshot(model, tok, args, update):
     if not args.rollout_queue:
         yield None
         return
+    from nanochat.training_routes.parallel import rollout_weights
+    # Complete all EP gathers before rank-local filesystem operations. No
+    # decoding model or rotary caches are needed on the publishing side.
+    weights = rollout_weights(model, host_experts=True)
     queue = Path(args.rollout_queue)
     queue.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory(dir=queue, prefix="policy-") as folder:
         root = Path(folder)
         version = f"{update}-{uuid.uuid4().hex}"
-        torch.save(dict(version=version, config=bind_model_config(model.config), weights=model.state_dict(),
+        torch.save(dict(version=version, config=bind_model_config(model.config), weights=weights,
                         backend=model.attention_backend, special=[tok.encode_special(s) for s in tok.get_special_tokens()]),
                    root/"weights.pt")
+        del weights
         yield RemotePolicy(root, version, model.config.vocab_size, args.rollout_timeout, getattr(args, "rollout_retries", 0))
 
 

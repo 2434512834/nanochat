@@ -24,7 +24,7 @@
 
 [TrainingManager](https://github.com/KellerJordan/modded-nanogpt/blob/master/track_1_short/training.py#L24-L78) 将 QK、VO、MLP 矩阵组交给 ANVIL，标量等使用 Adam，ngram 与 value embedding 有单独更新节奏。[核心算法](https://github.com/KellerJordan/modded-nanogpt/blob/master/track_1_short/optim/anvil.py#L32-L99)（`8e835a31caf5`）保留两路 FP32 速度状态，快路和慢路用不同指数平滑，按阶段融合后做 Nesterov 前瞻及 BF16 白化迭代。高矩阵优先计算较小的 XᵀX，复用迹进行归一化。还存在 [分阶段 MTP、窗口与批量](https://github.com/KellerJordan/modded-nanogpt/blob/master/track_1_short/schedule.py#L11-L77) 与 [图捕获预热](https://github.com/KellerJordan/modded-nanogpt/blob/master/train_gpt.py#L194-L246)，包括 FP8 刷新、预取以及通信时序。为编译预热保留的初始状态，不能直接作为跨进程恢复完整性的证据。
 
-**移植判断。** [本地 Muon](../nanochat/optim.py#L142) 已有高宽矩阵分支、行均衡、极分解近似、因子化二阶矩和可选分块。单独增加一路 FP32 速度的理论增量为每个矩阵元素 4 字节，另计临时张量和检查点；多卡所有权和状态迁移必须同时处理。上游两路混合的关键切换点为第 514 步，本轮 224 步基准根本覆盖不到该区间。[本地 A/B](BENCHMARK_RESULTS.md) 仅验证单卡当前混合算法与全 AdamW，不能作为 ANVIL、延迟收集或图捕获的性能证据。建议先做单矩阵独立数值和跨切换点恢复试验，确认受益再考虑多卡。当前八卡布局及定制 Triton/FP8 依赖不进入 4060 Ti、3090 默认配置。
+**移植判断。** [本地 Muon](../nanochat/optim.py#L142) 已有高宽矩阵分支、行均衡、极分解近似、因子化二阶矩和可选分块。单独增加一路 FP32 速度的理论增量为每个矩阵元素 4 字节，另计临时张量和检查点；多卡所有权和状态迁移必须同时处理。上游两路混合的关键切换点为第 514 步，本轮 224 步基准根本覆盖不到该区间。[本地 A/B](../实验报告/研究对照/BENCHMARK_RESULTS.md) 仅验证单卡当前混合算法与全 AdamW，不能作为 ANVIL、延迟收集或图捕获的性能证据。建议先做单矩阵独立数值和跨切换点恢复试验，确认受益再考虑多卡。当前八卡布局及定制 Triton/FP8 依赖不进入 4060 Ti、3090 默认配置。
 
 ## 109 · Direct Preference Optimization
 
@@ -56,4 +56,4 @@
 ## 本地证据与边界
 
 - 在 WSL 隐藏 GPU、单 CPU 线程运行 `python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_training_routes.py -k 'distill or preference or policies'`，10 项通过，23 项未选，3.22 秒。覆盖现有蒸馏、空监督、偏好梯度方向与本地调度端点。数值探针先以 torch.manual_seed(73) 顺序生成 2×64 策略与参考双精度正态分数，再生成两份 2×3×7 单精度蒸馏分数，目标取 [[1,2,−100],[2,3,5]]。未运行外部训练器。
-- [统一基准](BENCHMARK_RESULTS.md) 记录现有实现的速度、峰值显存、验证结果及恢复差异。未实测的上游技术均未声称性能收益。以上五项只增加研究证据，未在这份复核中改写默认配置或导入外部实现。
+- [统一基准](../实验报告/研究对照/BENCHMARK_RESULTS.md) 记录现有实现的速度、峰值显存、验证结果及恢复差异。未实测的上游技术均未声称性能收益。以上五项只增加研究证据，未在这份复核中改写默认配置或导入外部实现。

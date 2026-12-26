@@ -18,7 +18,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
                        inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
                        verify_rl_holdout=False, sampling_recipe=None, fresh_sft=False,
-                       expert_parallel=False):
+                       expert_parallel=False, recipe_snapshot=None):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -56,8 +56,15 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
 
                 if source == "sft" and not fresh_sft:
                     state = metadata.get("sft_resume") or {}
-                    reasoning_corpus = reasoning_corpus or state.get("config", {}).get("reasoning_corpus")
-                    sampling_recipe = sampling_recipe or state.get("config", {}).get("sft_sampling_recipe")
+                    config = state.get("config", {})
+                    dataset_path = dataset_path or config.get("sft_dataset_path")
+                    verifiable_task_dir = verifiable_task_dir or config.get("verifiable_task_dir")
+                    reasoning_corpus = reasoning_corpus or config.get("reasoning_corpus")
+                    sampling_recipe = sampling_recipe or config.get("sft_sampling_recipe")
+                    if "chatcore_every" in config:
+                        chatcore_enabled = config["chatcore_every"] > 0
+                    if (config.get("validation_partition") or {}).get("local_overlap_check"):
+                        verify_rl_holdout = True
                     # An explicit SFT resume needs every rank's optimizer and
                     # data state, even though the initial model load is model-only.
                     try:
@@ -86,13 +93,12 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
         elif dataset_path:
             dataset_paths.append(dataset_path)
         elif verifiable_task_dir:
-            from data.verifiable_tasks import load_split
+            from data.verifiable_tasks import load_sft_splits
             try:
-                for split in (("train", "dev", "test") if need_test_split else ("train", "dev")):
-                    load_split(verifiable_task_dir, split, for_training=split == "train")
+                load_sft_splits(verifiable_task_dir, include_test=need_test_split)
             except (OSError, ValueError, KeyError) as error:
                 issues.append(f"verifiable task corpus: {error}")
-        elif not _local_recipe(sampling_recipe, issues):
+        elif _local_recipe(sampling_recipe, issues, recipe_snapshot) is False:
             task_caches.update({
                 ("HuggingFaceTB/smol-smoltalk", "default", "train"),
                 ("cais/mmlu", "all", "validation"),
@@ -120,15 +126,15 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
     return issues
 
 
-def _local_recipe(path, issues):
+def _local_recipe(path, issues, snapshot=None):
     if not path:
         return False
     from nanochat.local_recipe import FORMAT, read_recipe
     try:
-        return read_recipe(path).get("format") == FORMAT
+        return read_recipe(path, snapshot=snapshot).get("format") == FORMAT
     except (OSError, ValueError) as error:
         issues.append(f"SFT recipe: {error}")
-        return False
+        return None
 
 
 def require_sft_offline_resources(*, rank, world_size, ddp, **kwargs):

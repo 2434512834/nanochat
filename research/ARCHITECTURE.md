@@ -10,7 +10,7 @@
 |---|---|---|
 |[4060_full](../runs/4060_full.sh)|4060、4060 Ti、4090、5090 共用 RTX 路径。d2、GQA、2048、20 步|4060 Ti 实测，其他型号只检计划|
 |[3090](../runs/3090.sh)|专用 d6、宽 768、12 Q 头、GQA-2、2048、单步 2048 输入槽，86,900,774 参数|计划、离线检查、错卡拒绝、同尺寸 4060 Ti 上两套 PyTorch 实训。3090 真卡待验|
-|[A100](../runs/A100.sh) 与 [A800](../runs/A800.sh)|分别单卡。正式 d32 Dense、DSA、含 indexer，BASE 总批 262144，2048 上累积 128，第 1 步起同一门禁|离线检查和参数估算。显存、时长和收敛未验|
+|[ampere.sh a100](../runs/ampere.sh) 与 [ampere.sh a800](../runs/ampere.sh)|分别单卡。正式 d32 Dense、DSA、含 indexer，BASE 总批 262144，2048 上累积 128，第 1 步起同一门禁|离线检查和参数估算。显存、时长和收敛未验|
 
 ```bash
 export NANOCHAT_TRAIN_PYTHON="$(command -v python)"
@@ -34,7 +34,7 @@ bash runs/3090.sh --run --exact-view --run-dir outputs/experiment-3090-v2
 |模型、嵌入、残差与归一化|[model_config](../nanochat/model_config.py) GPTConfig → [gpt](../nanochat/gpt.py) GPT.init_weights / forward → Block、norm、MLP；[residual](../nanochat/residual.py) DepthMixer、StreamGate|主线 Dense，输入与输出表分开。原生 RMSNorm 与可选残差扩展按配置分流，FFN 的 ReLU² 和 SwiGLU 不互换权重|
 |注意力与位置|[attention_common](../nanochat/attention_common.py) apply_rotary_emb → [flash_attention](../nanochat/flash_attention.py) resolve_attention_backend、packed_document_attention_masks；[rotary](../nanochat/training_routes/rotary.py) scale_frequencies|普通 d6 用原生 RoPE，基数 100000，整头旋转。Partial 来自特定 QSA 配置。高基数 Qwen4 路径与普通 GQA 分开。线性与 NTK 需显式配置|
 |损失、反传、累积与裁剪|[base_train](../scripts/base_train.py) → GPT.forward、[supervised_loss](../nanochat/supervised_loss.py) → backward → [optim](../nanochat/optim.py) MuonAdamW.step|忽略无监督位置，SFT 按窗口统计，有限性和全局范数先于更新。按 mask 检验，不能只看平均 loss|
-|优化器与调度|GPT.setup_optimizer → base_batch_lr_scale、get_lr_multiplier → Muon 与 AdamW 更新，细节见 [原审计](../OPTIMIZER_AUDIT.md) 和 [本次基准](BENCHMARK_RESULTS.md)|词表等与矩阵独立分组。修复 CUDA eager 标量重载，不改变 beta、衰减、动量与正交化公式|
+|优化器与调度|GPT.setup_optimizer → base_batch_lr_scale、get_lr_multiplier → Muon 与 AdamW 更新，细节见 [原审计](../docs/审计/OPTIMIZER_AUDIT.md) 和 [本次基准](../实验报告/研究对照/BENCHMARK_RESULTS.md)|词表等与矩阵独立分组。修复 CUDA eager 标量重载，不改变 beta、衰减、动量与正交化公式|
 |混合精度|[precision](../nanochat/gpu_profiles/precision.py)、[training_stats](../nanochat/training_stats.py) CompileTimer、[fp8](../nanochat/fp8.py)、[mx_quant](../nanochat/mx_quant.py)|d6 使用 BF16 计算与 C 档。前反向激活、参数、梯度、矩、归约和序列化需分别核对。未降级所有 FP32 状态|
 |日志、快照、恢复|[run_identity](../nanochat/run_identity.py) RunRecorder.log → [checkpoint_manager](../nanochat/checkpoint_manager.py) save_checkpoint、load_checkpoint、build_model|模型、优化器、随机状态、数据游标、训练计划、分词器及文件清单。目录提交后再可见，恢复拒绝身份错配|
 |BASE、MID、SFT|[training_cycle](../scripts/training_cycle.py) run_cycle → train_direct → base_train / [chat_sft](../scripts/chat_sft.py)；[mid_train](../scripts/mid_train.py) compile_plan → [stage_pipeline](../scripts/stage_pipeline.py) run_pipeline|[正式计划](../runs/formal_cycle.json) 及 [七段 MID](../runs/mid_training.json) 经开发门禁。失败即停止。小型链验证不构成正式训练完成|
@@ -42,7 +42,7 @@ bash runs/3090.sh --run --exact-view --run-dir outputs/experiment-3090-v2
 |偏好、DPO、RL|[preference](../nanochat/training_routes/preference.py) preference_loss、[stage_objectives](../nanochat/stage_objectives.py) dpo_loss、[advantages](../nanochat/training_routes/advantages.py)、[joint](../nanochat/training_routes/joint.py)|提供 --dpo TRAIN VALIDATION STEPS 才插入真实偏好对。联合阶段含可验证奖励。不宣称完成人类反馈采集、安全对齐、通用 RLHF 或真实线上奖励校准|
 |推理、缓存与批处理|[engine](../nanochat/engine.py) Engine → KVCache、sample_next_token；[continuous_batch](../nanochat/continuous_batch.py) submit / tick / cancel|1,024 和 1,025 分块的 12K 机制测试，与通过长文本质量门禁分开|
 |评估与发布|[loss_eval](../eval/loss_eval.py) evaluate_bpb、[promotion](../eval/promotion.py) evaluate_dev / assess → [strict](../eval/strict.py) select / final|开发评分与封存发布分离，不能把封存题回用于训练。此次没有发布模型|
-|测试|[BASE 恢复](../tests/test_base_four_step_resume.py)、[离线链](../tests/test_text_curriculum_smoke.py)、[双版本兼容](../tests/test_torch25_training.py)、[数据](../tests/test_prepare_exact_view.py)、[启动](../tests/test_launch_3090.py)|命令与未覆盖路径见 [回归](REGRESSION_RESULTS.md)|
+|测试|[BASE 恢复](../tests/test_base_four_step_resume.py)、[离线链](../tests/test_text_curriculum_smoke.py)、[双版本兼容](../tests/test_torch25_training.py)、[数据](../tests/test_prepare_exact_view.py)、[启动](../tests/test_launch_3090.py)|命令与未覆盖路径见 [回归](../实验报告/研究对照/REGRESSION_RESULTS.md)|
 
 ## 当前验收边界
 

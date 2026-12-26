@@ -6,7 +6,7 @@ from pathlib import Path
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, SM80_DEVICES
 from nanochat.local_recipe import digest
 from nanochat.training_ops import admission
-from nanochat.training_ops.formal_window import STAGES, TRAIN, candidate, read
+from nanochat.training_ops.formal_window import TRAIN, candidate, read
 from nanochat.training_ops.window_budget import ledger_limits
 from nanochat.training_routes import session_audit
 from nanochat.training_routes.budgets import _replace, integer, positive, compile_budgets

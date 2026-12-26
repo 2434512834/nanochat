@@ -1,0 +1,4 @@
+backend: fused
+enabled: true
+method: rtn
+weight_dtype: int4

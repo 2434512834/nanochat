@@ -3,13 +3,15 @@ from collections import deque
 from threading import Condition, Event, Thread, current_thread
 from contextlib import nullcontext
 import os
+from time import perf_counter
+from concurrent.futures import Future
 
 import numpy as np
 import torch
 from torch.utils._pytree import tree_map_only
 
 from .prefetch import DEFAULT_BATCHES, SUPPORTED, low_watermark
-from .prefetch_worker import Matrix, Supervised, arrays
+from .prefetch_worker import Matrix, Supervised as Supervised, arrays
 
 
 def depth(device):
@@ -50,6 +52,18 @@ def _ordered(source, slots, device):
         from .stage_ring import ordered
         yield from ordered(source, slots)
         return
+    def prepared():
+        try:
+            for metadata, plan in source:
+                yield metadata, tree_map_only(np.ndarray, torch.from_numpy, arrays(plan))
+        finally:
+            if hasattr(source, "close"):
+                source.close()
+
+    yield from _threaded(prepared(), slots, device)
+
+
+def _threaded(source, slots, device):
     # A full deque must never silently evict a batch. Exactly one writer
     # checks for a free slot before advancing the dataset.
     pending = deque(maxlen=slots)
@@ -89,47 +103,96 @@ def _ordered(source, slots, device):
             worker.join()
 
 
+def flag(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def prepare_candidate(prepare, pair):
+    """One finite CPU-only job. No persistent executor or live dataset cursor."""
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(prepare(pair))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    Thread(target=run, name="replay-input").start()
+    return result
+
+
 class Transfer:
     """One CUDA stream per consumer. Model work remains on the caller's stream."""
     def __init__(self, device):
         self.device = torch.device(device)
+        enabled = flag("NANOCHAT_PREFETCH_H2D", bool(depth(device)))
         self.stream = (torch.cuda.Stream(device=self.device)
-                       if self.device.type == "cuda" and depth(device) else None)
+                       if self.device.type == "cuda" and enabled else None)
 
     def stage(self, tensors):
         """Stage data that depends on the current policy or replay decision."""
         return self(tensors)
 
     def __call__(self, tensors):
+        return self.deliver(*self.submit(tensors))
+
+    def submit(self, tensors):
         if tensors is None or self.device.type == "cpu":
-            return tensors
+            return tensors, None
         if self.stream is None:
-            return tree_map_only(torch.Tensor, lambda t: t.to(self.device), tensors)
-        consumer = torch.cuda.current_stream(self.device)
-        with torch.cuda.stream(self.stream):
+            return tree_map_only(torch.Tensor, lambda t: t.to(self.device), tensors), None
+        with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             tensors = tree_map_only(torch.Tensor, lambda t: t.pin_memory().to(self.device, non_blocking=True), tensors)
-        consumer.wait_stream(self.stream)
-        tree_map_only(torch.Tensor, lambda t: t.record_stream(consumer), tensors)
+            ready = self.stream.record_event()
+        return tensors, ready
+
+    def deliver(self, tensors, ready):
+        if ready is not None:
+            consumer = torch.cuda.current_stream(self.device)
+            consumer.wait_event(ready)
+            tree_map_only(torch.Tensor, lambda t: t.record_stream(consumer), tensors)
         return tensors
 
 
-def batches(source, device, *, region=nullcontext):
-    """Yield host metadata and device tensors. Packing time here measures consumer wait."""
+def batches(source, device, *, region=nullcontext, stats=None):
+    """Consume in order. Optional stats measure host waits without GPU barriers."""
     device = torch.device(device)
     transfer = Transfer(device)
     slots = depth(device)
-    iterator = _ordered(source, slots, device)
+    overlap = transfer.stream is not None and slots and flag("NANOCHAT_PREFETCH_H2D")
+
+    def uploaded():
+        iterator = _ordered(source, slots, device)
+        try:
+            for metadata, tensors in iterator:
+                if not slots:
+                    tensors = tree_map_only(np.ndarray, torch.from_numpy, arrays(tensors))
+                if overlap:
+                    tensors = transfer.submit(tensors)
+                yield metadata, tensors
+        finally:
+            iterator.close()
+
+    iterator = _threaded(uploaded(), 1, device) if overlap else uploaded()
     try:
         while True:
+            if stats is not None:
+                start = perf_counter()
             with region("nanochat.data.packing"):
                 item = next(iterator, None)
             if item is None:
                 return
             metadata, tensors = item
+            if stats is not None:
+                stats["consumer_wait_s"] = stats.get("consumer_wait_s", 0.) + perf_counter() - start
+                stats["batches"] = stats.get("batches", 0) + 1
             with region("nanochat.data.h2d"):
-                if not (slots and SUPPORTED):
-                    tensors = tree_map_only(np.ndarray, torch.from_numpy, arrays(tensors))
-                result = transfer(tensors)
+                result = transfer.deliver(*tensors) if overlap else transfer(tensors)
             yield metadata, result
     finally:
         iterator.close()

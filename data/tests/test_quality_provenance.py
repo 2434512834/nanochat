@@ -1,6 +1,7 @@
 import json
 from itertools import combinations
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -9,7 +10,7 @@ from data.parquet.convert_to_parquet import convert_datasets
 from data.parquet.quality import (
     _shingle_prefix,
     audit_split_contamination, near_duplicate_full_scan, near_duplicate_review,
-    sample_quality_review, summarize_quality,
+    sample_quality_review, sha256_file, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
 
@@ -96,6 +97,31 @@ def test_quality_rules_are_explicit_and_validated(tmp_path):
         convert_datasets({"datasets": [{**entry, "quality_rules": {"min_chars": -1}}]}, tmp_path, tmp_path / "out")
 
 
+def test_null_rules_inherit_domain_but_an_empty_mapping_overrides_it(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    values = ["合法文本", "含\ufffd替代符", "带\x00控制符"]
+    _write_jsonl(source / "train.jsonl", values)
+    _write_jsonl(source / "val.jsonl", ["验证"])
+    _write_jsonl(source / "test.jsonl", ["测试"])
+    rules = {"max_replacement_ratio": 0, "max_control_ratio": 0}
+    base = {"path": "source", "domain": "zh_web", "split_files": {
+        split: f"{split}.jsonl" for split in ("train", "val", "test")
+    }}
+    config = {"domain_quality_rules": {"zh_web": rules}, "datasets": [
+        dict(base, name="inherited"), dict(base, name="null", quality_rules=None),
+        dict(base, name="empty", quality_rules={}),
+    ]}
+    output = tmp_path / "output"
+    inherited, null, empty = convert_datasets(config, tmp_path, output)
+    for manifest, expected in ((inherited, values[:1]), (null, values[:1]), (empty, values)):
+        root = output / manifest["name"]
+        texts = pq.read_table(root / "train", columns=["text"])["text"].to_pylist()
+        assert texts == expected
+    assert null["quality_report"]["rejection_counts"] == {"max_control_ratio": 1, "max_replacement_ratio": 1}
+    assert inherited["cleaning_fingerprint"] == null["cleaning_fingerprint"] != empty["cleaning_fingerprint"]
+
+
 def test_near_duplicate_review_is_opt_in_bounded_and_does_not_remove_rows(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -140,7 +166,8 @@ def test_split_audit_requires_complete_near_review_and_binds_manifest(tmp_path):
     report_path = directory / "near_duplicate_report.json"
     original_report = report_path.read_text(encoding="utf-8")
     for changed in ({"compared_documents": 2}, {"method": "unknown"},
-                    {"max_docs": 0}, {"threshold": 1.0}):
+                    {"max_docs": 0}, {"threshold": 1.0}, {"review_truncated": 0},
+                    {"skipped_short": False}, {"skipped_long": 0.0}):
         report_path.write_text(json.dumps({**json.loads(original_report), **changed}), encoding="utf-8")
         assert audit_split_contamination(directory)["near_scope_complete"] is False
     report_path.write_text(original_report, encoding="utf-8")
@@ -152,6 +179,10 @@ def test_split_audit_requires_complete_near_review_and_binds_manifest(tmp_path):
     assert passed["status"] == "pass"
     assert passed["review_sha256"]
     assert main(["split-audit", "--dataset-dir", str(directory), "--review-file", str(review_file)]) == 0
+    conflicting = '{"decision":"leakage",' + review_file.read_text(encoding="utf-8")[1:]
+    review_file.write_text(conflicting, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        audit_split_contamination(directory, review_file=review_file)
     decisions[0]["decision"] = "leakage"
     review_file.write_text("".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
     assert audit_split_contamination(directory, review_file=review_file)["status"] == "fail"
@@ -161,11 +192,36 @@ def test_split_audit_requires_complete_near_review_and_binds_manifest(tmp_path):
         audit_split_contamination(directory)
 
 
-def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path):
+@pytest.mark.parametrize("cross_split", [False, 0, None, "false", 1])
+def test_split_audit_rejects_invalid_candidate_split_flag(tmp_path, cross_split):
+    source = tmp_path / "source"
+    source.mkdir()
+    files = {split: f"{split}.jsonl" for split in ("train", "val", "test")}
+    for split, path in files.items():
+        text = "江边的冬天到了，爷爷收起门前的竹椅，准备给小猫搭一个暖和的窝。" + split
+        (source / path).write_text(json.dumps({"text": text, "family": split}) + "\n", encoding="utf-8")
+    config = {"datasets": [{"name": "sample", "path": "source", "group_field": "family", "split_files": files}]}
+    convert_datasets(config, tmp_path, tmp_path / "output")
+    root = tmp_path / "output/sample"
+    report = near_duplicate_review(root, threshold=0.5)
+    assert audit_split_contamination(root)["near_pending_review"] == 3
+    path = root / report["review_file"]
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    for row in rows:
+        row["cross_split"] = cross_split
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    report["review_candidates_sha256"] = sha256_file(path)
+    (root / "near_duplicate_report.json").write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="candidate split"):
+        audit_split_contamination(root)
+
+
+@pytest.mark.parametrize("shared_id", ["shared-document", 0, False, 1.25])
+def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path, shared_id):
     source = tmp_path / "source"
     source.mkdir()
     for split in ("train", "val", "test"):
-        family = "shared-document" if split != "test" else "independent-document"
+        family = shared_id if split != "test" else "independent-document"
         (source / f"{split}.jsonl").write_text(json.dumps({"text": f"{split} distinct text", "family": family}) + "\n")
     config = {"datasets": [{"name": "sample", "path": "source", "group_field": "family",
                             "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")}}]}
@@ -174,6 +230,32 @@ def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path
     assert report["group_audit_available"]
     assert report["group_cross_split_count"] == 1
     assert report["status"] == "fail"
+
+
+@pytest.mark.parametrize("extension,train_group,val_group", [
+    ("jsonl", {"book": 1, "part": 5}, {"part": 5, "book": 1}),
+    ("jsonl", ["book", 5], ["book", 5]),
+    ("jsonl", [], []),
+    ("parquet", float("nan"), 1.0),
+    ("parquet", float("inf"), 1.0),
+    ("parquet", -float("inf"), 1.0),
+])
+def test_invalid_group_cannot_bypass_split_checks(tmp_path, extension, train_group, val_group):
+    source = tmp_path / "raw"
+    source.mkdir()
+    files = {}
+    for split, group in (("train", train_group), ("val", val_group), ("test", "other")):
+        files[split] = f"{split}.{extension}"
+        row = {"text": f"{split} distinct text", "family": group}
+        path = source / files[split]
+        if extension == "parquet":
+            pq.write_table(pa.Table.from_pylist([row]), path)
+        else:
+            path.write_text(json.dumps(row), encoding="utf-8")
+    config = {"datasets": [{"name": "sample", "path": "raw", "split_files": files, "group_field": "family"}]}
+    with pytest.raises(ValueError, match="invalid group_field"):
+        convert_datasets(config, tmp_path, tmp_path / "out")
+    assert not (tmp_path / "out/sample").exists()
 
 
 def test_full_near_scan_covers_cross_split_pairs_and_closes_on_limits(tmp_path):

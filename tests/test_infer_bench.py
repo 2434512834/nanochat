@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import infer_bench
+from eval import infer_bench
 
 
 @pytest.mark.parametrize("num_tokens", [1, *range(2, 10), 10, 2048])

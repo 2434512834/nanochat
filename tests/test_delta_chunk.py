@@ -36,6 +36,57 @@ def test_chunk_vs_scan(layer, packed, device):
         torch.testing.assert_close(a, r, atol=2e-5, rtol=1e-4)
 
 
+@pytest.mark.parametrize("layer", [GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention])
+@pytest.mark.parametrize("batch,length", [(1, 69), (2, 256), (3, 69)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+def test_inference_blocks_preserve_ordered_matmul(layer, batch, length, device):
+    """Packing across rows and heads must preserve both readout and recurrent state."""
+    torch.manual_seed(157)
+    h, d = 8, 64
+    net = layer(GPTConfig(n_head=h, n_kv_head=h, n_embd=h*d), 0).to(device)
+    taps = torch.empty_like(net.taps).uniform_(-0.5, 0.5)
+    args = (torch.randn(batch, length, taps.size(0), device=device),
+            -torch.rand(batch, length, h, d if net.channel_decay else 1, device=device),
+            torch.rand(batch, length, net.updates, h, device=device),
+            torch.randn(batch, h, d, d, device=device),
+            torch.randn(batch, 3, taps.size(0), device=device), None, taps, net.grouped_values)
+    with torch.enable_grad():
+        expected = chunk_delta(*args)
+    with torch.inference_mode():
+        actual = chunk_delta(*args)
+        stored = chunk_delta(*args, state_only=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert stored[0] is None
+    torch.testing.assert_close(stored[1:], expected[1:], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+def test_product_decay_broadcast_with_packed_documents(device, dtype):
+    torch.manual_seed(83)
+    b, t, h, d = 2, 65, 4, 16
+    net = GatedDeltaProduct(GPTConfig(n_head=h, n_kv_head=h, n_embd=h*d), 0).to(device)
+    taps = torch.empty_like(net.taps).uniform_(-0.5, 0.5)
+    keep = torch.ones(b, t, device=device, dtype=torch.bool)
+    keep[0, [0, 15, 16, 63]] = False
+    keep[1, [2, 17, 32, 64]] = False
+    args = (torch.randn(b, t, taps.size(0), dtype=dtype, device=device),
+            -torch.rand(b, t, h, 1, device=device),
+            torch.rand(b, t, net.updates, h, device=device),
+            torch.randn(b, h, d, d, device=device),
+            torch.randn(b, 3, taps.size(0), dtype=dtype, device=device), keep, taps)
+    with torch.enable_grad():
+        expected = chunk_delta(*args)
+    with torch.inference_mode():
+        actual = chunk_delta(*args)
+        stored = chunk_delta(*args, state_only=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert stored[0] is None
+    torch.testing.assert_close(stored[1:], expected[1:], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("layer", [GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention])
 @torch.no_grad()

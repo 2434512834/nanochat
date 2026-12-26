@@ -21,7 +21,7 @@ from data.reasoning_corpus import load_manifest, load_split, normalize_prompt
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
 from nanochat.ffn import resolve_ffn_width
-from nanochat.fixed_eval import compare_reports, sha256_file
+from eval.fixed_scoring import compare_reports, sha256_file
 from nanochat.run_identity import _write_json_atomic
 from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
 from scripts.training_result import _completed_checkpoint
@@ -165,7 +165,7 @@ def exposure_sha256(metadata):
 
 def evaluate(run_dir, corpus_dir, split, step, output, log, *, config, checkpoint_id, manifest_sha, rows):
     if not output.exists():
-        run_module(run_dir, log, "scripts.reasoning_eval", "--corpus-dir", corpus_dir, "--split", split,
+        run_module(run_dir, log, "eval.reasoning_eval", "--corpus-dir", corpus_dir, "--split", split,
                    "--source", "sft", "--model-tag", MODEL_TAG, "--step", step, "--output", output,
                    "--max-new-tokens", config["max_new_tokens"], "--device-type", config["device"],
                    "--compute-dtype", config["compute_dtype"], "--attention-backend", "sdpa",

@@ -16,18 +16,20 @@ def _require_finite_scored_losses(losses, label):
         raise ValueError(f"{label} has NaN or Inf at a scored target position")
 
 
-def _synchronize_eval_error(error, context, *, steps=None, active=None):
+def _synchronize_eval_error(error, context, *, steps=None, active=None, expert_forward=None):
     """Collect local failures before another rank enters a model or reduction."""
     if dist.is_initialized() and dist.get_world_size() > 1:
         statuses = [None] * dist.get_world_size()
         message = None if error is None else f"{type(error).__name__}: {error}"
-        status = (steps, message) if active is None else (steps, message, active)
+        status = (steps, message, active, expert_forward)
         dist.all_gather_object(statuses, status)
         if steps is not None and any(item[0] != steps for item in statuses):
             raise ValueError(f"{context}: evaluation ranks disagree on the step budget")
         failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(statuses) if item[1] is not None]
         if failures:
             raise ValueError(f"{context}: {'; '.join(failures)}")
+        if any(item[3] != expert_forward for item in statuses):
+            raise ValueError(f"{context}: expert-parallel ranks must enter the same evaluation forwards")
         return active is not None and any(item[2] for item in statuses)
     elif error is not None:
         raise error
@@ -173,11 +175,46 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
     return bpb
 
 
+def _sft_scores(model, x, y, kwargs, positions, chunk_size, need_predictions, stop, stop_id):
+    """Return aligned losses, optional token hits and the number of correct stops."""
+    if not chunk_size:
+        logits = model(x, **kwargs)
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
+        losses = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                                 ignore_index=-1, reduction="none").reshape_as(y)
+        if not need_predictions:
+            return losses, None, logits[stop].argmax(dim=-1).eq(stop_id).sum()
+        hits = logits.argmax(dim=-1).eq(y)
+        return losses, hits, (hits & stop).sum()
+
+    # The caller has established that at least one target is scored. Run the
+    # causal trunk once, including masked context and packed document boundaries.
+    states = model(x, logits_mode="hidden", **kwargs).flatten(0, 1)
+    labels = y.reshape(-1)
+    hits = torch.zeros_like(labels, dtype=torch.bool)
+    losses = None
+    for rows in positions.split(chunk_size):
+        targets = labels.index_select(0, rows)
+        logits = model._project_logits(states.index_select(0, rows))
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
+        chunk = F.cross_entropy(logits, targets, reduction="none")
+        if losses is None:
+            losses = chunk.new_zeros(labels.shape)
+        losses.index_copy_(0, rows, chunk)
+        # Avoid a data-dependent CUDA selection of EOS rows in every chunk.
+        hits.index_copy_(0, rows, logits.argmax(dim=-1).eq(targets))
+        del logits
+    hits = hits.view_as(y)
+    return losses.view_as(y), hits, (hits & stop).sum()
+
+
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
                          reset_document_positions=False, task_for_index=None, should_stop=None,
                          region_weights=None, content_accuracy=False, control_codes=None,
-                         task_diagnostics=False, short_answer_tokens=16):
+                         task_diagnostics=False, short_answer_tokens=16, eval_chunk_size=0):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
@@ -190,12 +227,18 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     try:
         if steps <= 0:
             raise ValueError("SFT evaluation requires at least one batch.")
+        if type(eval_chunk_size) is not int or eval_chunk_size < 0:
+            raise ValueError("SFT evaluation chunk size must be a nonnegative integer")
+        if eval_chunk_size and not callable(getattr(model, "_project_logits", None)):
+            raise ValueError("Chunked SFT evaluation requires the native vocabulary projection")
         device = model.get_device()
         batch_iter = iter(batches)
     except Exception as error:
         setup_error = error
+    expert_parallel = bool(getattr(model, "expert_parallel", False))
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed",
-                            steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None))
+                            steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None,
+                                   eval_chunk_size, content_accuracy, region_weights is not None, expert_parallel))
     task_stats = defaultdict(Counter) if task_diagnostics else None
     nats = torch.zeros(3, dtype=torch.float64, device=device)
     counts = torch.zeros(9 if content_accuracy else 5, dtype=torch.int64, device=device)
@@ -211,6 +254,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             return None
         batch_error = None
         exhausted = False
+        forward = False
         try:
             batch = next(batch_iter, end_of_batches)
             exhausted = batch is end_of_batches
@@ -257,23 +301,19 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                         local_example_ids.add(exposure[1])
                 if document_ids is None and reset_document_positions:
                     raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
-        except Exception as error:
-            batch_error = error
-        if not _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed",
-                                       active=not exhausted):
-            break
-        batch_error = None
-        try:
-            if not exhausted and bool((y < -1).any().item()):
-                raise ValueError("SFT targets may only use -1 as the ignore index")
-            valid = None if exhausted else y >= 0
-            if not exhausted and exposures is not None:
-                declared_targets = sum(exposure[2] for exposure in exposures
-                                       if isinstance(exposure, (tuple, list)) and len(exposure) == 3
-                                       and type(exposure[2]) is int and exposure[2] > 0)
-                if declared_targets != int(valid.sum().item()):
-                    local_exposure_verified = False
-            if valid is not None and bool(valid.any().item()):
+                if bool((y < -1).any().item()):
+                    raise ValueError("SFT targets may only use -1 as the ignore index")
+                valid = y >= 0
+                positions = valid.reshape(-1).nonzero(as_tuple=True)[0] if eval_chunk_size else None
+                target_count = positions.numel() if positions is not None else int(valid.sum().item())
+                forward = target_count > 0
+                if exposures is not None:
+                    declared_targets = sum(exposure[2] for exposure in exposures
+                                           if isinstance(exposure, (tuple, list)) and len(exposure) == 3
+                                           and type(exposure[2]) is int and exposure[2] > 0)
+                    if declared_targets != target_count:
+                        local_exposure_verified = False
+            if forward:
                 kwargs = {}
                 if document_ids is not None:
                     kwargs["document_ids"] = document_ids
@@ -282,28 +322,34 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 if control_codes is not None:
                     from nanochat.control import packed_control_levels
                     kwargs["control_level"] = packed_control_levels(control_codes, exposures, document_ids)
-                logits = model(x, **kwargs)
-                if logits.dtype in (torch.float16, torch.bfloat16):
-                    logits = logits.float()
-                losses = F.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)), y.reshape(-1),
-                    ignore_index=-1, reduction="none",
-                ).reshape_as(y)
+        except Exception as error:
+            batch_error = error
+        # EP dispatch uses all-to-all in the trunk. A rank with an exhausted
+        # loader or no targets must not skip it while another rank enters it.
+        if not _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed",
+                                       active=not exhausted, expert_forward=forward if expert_parallel else None):
+            break
+        batch_error = None
+        try:
+            if forward:
+                stop_targets = y == assistant_end_id
+                losses, correct, stop_hits = _sft_scores(
+                    model, x, y, kwargs, positions, eval_chunk_size,
+                    content_accuracy or task_diagnostics, stop_targets, assistant_end_id,
+                )
                 safe_targets = torch.where(valid, y, torch.zeros_like(y))
                 byte_lengths = torch.where(valid, token_bytes[safe_targets], 0)
                 text_targets = byte_lengths > 0
-                stop_targets = y == assistant_end_id
                 _require_finite_scored_losses(losses[valid], "SFT evaluation")
                 nats[0] += losses[text_targets].sum(dtype=torch.float64)
                 nats[1] += losses[valid].sum(dtype=torch.float64)
                 if answer_mask is not None:
                     nats[2] += losses[answer_mask].sum(dtype=torch.float64)
                 counts[0] += byte_lengths.sum()
-                counts[1] += valid.sum()
+                counts[1] += target_count
                 counts[2] += stop_targets.sum()
+                counts[3] += stop_hits
                 if content_accuracy or task_diagnostics:
-                    # Reuse the same predictions for EOS without copying selected vocabulary rows.
-                    correct = logits.argmax(dim=-1).eq(y)
                     content = text_targets & ~stop_targets
                 if task_diagnostics:
                     from eval.task_supervision import collect
@@ -314,15 +360,10 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                     first[:, 1:] &= ~content[:, :-1]
                     if document_ids is not None:
                         first[:, 1:] |= content[:, 1:] & document_ids[:, 1:].ne(document_ids[:, :-1])
-                    counts[3] += (correct & stop_targets).sum()
                     counts[5] += content.sum()
                     counts[6] += (correct & content).sum()
                     counts[7] += first.sum()
                     counts[8] += (correct & first).sum()
-                elif task_diagnostics:
-                    counts[3] += (correct & stop_targets).sum()
-                else:
-                    counts[3] += (logits[stop_targets].argmax(dim=-1) == assistant_end_id).sum()
                 if answer_mask is not None:
                     counts[4] += answer_mask.sum(dtype=torch.int64)
                 if region_weights is not None:

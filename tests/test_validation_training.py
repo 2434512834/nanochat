@@ -2,12 +2,32 @@
 
 from argparse import Namespace
 from copy import deepcopy
+import json
+from pathlib import Path
 
 import pytest
 import torch
 
 from scripts.validation import training
 from scripts.validation.training_evidence import _read, _regrade, _stages
+
+
+def test_lifecycle_has_enough_independent_dpo_pairs(tmp_path):
+    from eval.promotion import preference_gates
+    from scripts.lifecycle_smoke import fixture
+
+    stage, = (s for s in fixture(tmp_path)["stages"] if s["mode"] == "dpo")
+    args = stage["args"]
+    def prompts(flag):
+        path = Path(args[args.index(flag) + 1])
+        pairs = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+        assert pairs and all(p["chosen"] != p["rejected"] for p in pairs)
+        return {p["prompt"] for p in pairs}
+
+    held_out = prompts("--validation")
+    assert held_out.isdisjoint(prompts("--train"))
+    assert len(held_out) >= max(g["value"] for g in preference_gates(stage["gates"])
+                                if g["metric"] == "preference_decisive_count")
 
 
 @pytest.mark.parametrize("a,b", [

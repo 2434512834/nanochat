@@ -2,7 +2,7 @@ data:
   source_dir: /hy-tmp/datasets/LCCC-Base/source
   parquet_output_dir: /hy-tmp/datasets/LCCC-Base/parquet
 tokenizer:
-  vocab_size: 32768
+  vocab_size: 13000
   max_chars: 2000000
 model:
   depth: 2
@@ -10,10 +10,10 @@ model:
   head_dim: 64
   attention: gqa-2
   attention_backend: auto
-  ffn_activation: relu2
+  ffn_activation: swiglu
   # Optional ffn_align (128), and either ffn_expansion (e.g. "8/3")
   # or ffn_hidden_dim. Omit both for the activation's default.
-  context: 512
+  context: 1024
   independent_documents: true
   reset_document_positions: true
 sft:

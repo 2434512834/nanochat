@@ -1,11 +1,13 @@
 """Regression checks for the isolated LCCC classification and quarantine view."""
 import json
 
+import pyarrow.parquet as pq
 import pytest
 
 from data.corpus_tags import classify
 from data.parquet.convert_to_parquet import convert_datasets
 from data.parquet.quality import normalized_hash, verify_manifest
+from nanochat.tokenizer import SPECIAL_TOKEN_IDS_V1
 from scripts.check_clean_dialogues import check
 from scripts.clean_dialogues import _assess, publish
 from scripts.pretraining_audit import reconcile
@@ -63,6 +65,10 @@ def test_dialogue_boundaries_case_and_indentation_survive_dedup():
     (["问题"], "no_complete_pair"),
     (["x", " "], "empty_message"),
     (["x", "y", None], "invalid_tail"),
+    (["\u200b", "回答"], "empty_message"),
+    (["问题", "\ufeff"], "empty_message"),
+    (["问题", "回答", "第二问", "\u200c\t\u200d"], "empty_message"),
+    (["问题", "回答", "\u200b \ufeff"], "invalid_tail"),
     (["问题", "<|assistant_end|>"], "chat_marker"),
     (["问题", "答\ufffd"], "invalid_character"),
     (["问题", "答\x00"], "invalid_character"),
@@ -70,6 +76,28 @@ def test_dialogue_boundaries_case_and_indentation_survive_dedup():
 def test_invalid_rows_are_isolated(parts, reason):
     text = "\n".join(p for p in parts if p is not None)
     assert _assess(text, parts, "", normalized_hash(text), {}, {})["reason"] == reason
+
+
+@pytest.mark.parametrize("turns,reason", [
+    (["把下面的词翻译为英文：加群", "join_a_group"], ""),
+    (["请联系微信：ａｂｃ１２３４５６", "广告"], "contact_spam"),
+    (["你好", "加 ＱＱ ：１２３ ４５６"], "contact_spam"),
+    (["你好", "微信群号只有五位，加群:12345"], ""),
+    (["表情\u200b符号", "👩\u200d💻"], ""),
+])
+def test_training_filters_respect_turn_boundaries_and_visible_text(turns, reason):
+    held = {split: {"flat": {}, "turns": {}, "sft": {}, "prompt": {}} for split in ("test", "val")}
+    text = "\n".join(turns)
+    assert _assess(text, turns, "", normalized_hash(text), held, {})["reason"] == reason
+    # Contact heuristics must not select easier validation examples.
+    assert _assess(text, turns, "", normalized_hash(text), {}, {})["reason"] == ""
+
+
+@pytest.mark.parametrize("marker", [*SPECIAL_TOKEN_IDS_V1, "<|system_start|>", "<|system_end|>"])
+def test_reserved_markers_inside_replies_are_isolated(marker):
+    parts = ["问题", f"答复{marker}结尾"]
+    text = "\n".join(parts)
+    assert _assess(text, parts, "", normalized_hash(text), {}, {})["reason"] == "chat_marker"
 
 
 def corpus(tmp_path):
@@ -92,6 +120,33 @@ def corpus(tmp_path):
     return tmp_path / "input/lccc"
 
 
+def _check_published_rows(raw, out):
+    rejected = {
+        ("train", 2): "duplicate_dialogue",
+        ("train", 6): "heldout_overlap",
+        ("train", 7): "heldout_overlap",
+        ("train", 10): "symbols_only",
+        ("train", 11): "contact_spam",
+        ("val", 2): "heldout_overlap",
+    }
+    expected = {
+        (path.stem, position): turns
+        for path in raw.glob("*.json")
+        for position, turns in enumerate(json.loads(path.read_bytes()), 1)
+    }
+    for path in out.rglob("*.parquet"):
+        partition, split, *_ = path.relative_to(out).parts
+        for row in pq.read_table(path).to_pylist():
+            key = split, row["source_position"]
+            turns = expected.pop(key)
+            assert row["source_file"] == f"{split}.json"
+            assert row["turns"] == turns
+            assert row["text"] == "\n".join(turns)
+            assert row["reason"] == rejected.get(key, "")
+            assert partition == ("quarantine" if key in rejected else "accepted")
+    assert not expected
+
+
 def test_full_pipeline_conservation_and_real_loader(tmp_path):
     source = corpus(tmp_path)
     out = tmp_path / "result"
@@ -101,6 +156,7 @@ def test_full_pipeline_conservation_and_real_loader(tmp_path):
     assert summary["kept"] == 6 and summary["form"] == {"single_turn": 5, "multi_turn": 1}
     assert summary["odd_tail"][True] == 1
     assert stats["splits"]["val"]["isolated"] == 1
+    _check_published_rows(tmp_path / "raw", out)
     assert check(out)["status"] == "PASS"
     assert verify_manifest(out / "accepted", reject_cross_split=True)["status"] == "ok"
     report = json.loads((out / "accepted/manifest.json").read_text())
@@ -127,3 +183,11 @@ def test_source_mutation_never_publishes_a_view(tmp_path):
     with pytest.raises(ValueError, match="integrity"):
         publish(source, tmp_path / "result")
     assert not (tmp_path / "result").exists()
+
+
+def test_check_detects_unlisted_well_formed_shard(tmp_path):
+    out = tmp_path / "result"
+    publish(corpus(tmp_path), out)
+    path = next((out / "accepted/train").rglob("*.parquet"))
+    path.with_name("unlisted.parquet").write_bytes(path.read_bytes())
+    assert check(out)["errors"]["manifest"] == 1

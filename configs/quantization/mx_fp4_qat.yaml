@@ -1,0 +1,7 @@
+activation_dtype: mx_fp8
+enabled: true
+granularity: block
+method: rtn
+target_modules:
+- transformer.h.*.mlp.c_*
+weight_dtype: mx_fp4

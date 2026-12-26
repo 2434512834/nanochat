@@ -39,7 +39,7 @@ from nanochat.chat_protocol import (
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.checkpoint_manager import optimizer_restore_guard
-from nanochat.loss_eval import evaluate_sft_metrics
+from eval.loss_eval import evaluate_sft_metrics
 from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import (
     coefficients_for_window, count_target_regions, regional_metrics, resolve_region_weights, sum_region_losses,
@@ -53,7 +53,7 @@ from nanochat.update_diagnostics import capture_update_probe, summarize_update_p
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
-from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.recompute import configure_memory, effective_projection_chunk
 from scripts.training_cli import cli_supplied, sft_parser
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
@@ -61,16 +61,16 @@ from nanochat.engine import Engine
 from nanochat.training_generation import training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
-from nanochat.training_stats import CompileTimer, TrainingStepWindow, training_snapshot
-from scripts.chat_eval import run_chat_eval
+from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
+from eval.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
-from tasks.gsm8k import GSM8K, extract_answer
+from eval.gsm8k import GSM8K, extract_answer
 from tasks.lccc import LCCC
-from tasks.mmlu import MMLU
+from eval.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from data.capability_tasks import VERSION as CAPABILITY_TASK_VERSION
-from data.verifiable_tasks import load_split as load_verifiable_split
+from data.verifiable_tasks import load_sft_splits
 from nanochat.mix_calibration import frozen_task_map, normalized_content_hash, summarize_content_exposures
 from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, advance_early_stopping,
@@ -85,7 +85,7 @@ from scripts.chat_sft_offline import require_sft_offline_resources
 from nanochat import local_recipe
 from scripts.sft_admission import (
     ADMITTED_LR_POLICY, STEP_LR_POLICY,
-    combine_admission_plans, prepare_examples,
+    combine_admission_plans, prepare_examples, validate_lr_progress_policy,
 )
 from contextlib import nullcontext
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
@@ -94,6 +94,8 @@ from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 # CLI arguments
 parser = sft_parser()
 args = parser.parse_args()
+if args.run_id is not None and not args.resume:
+    parser.error("--run-id requires --resume")
 from nanochat.training_ops.runtime import Controls, operations, activation_sampling
 ops_config = operations()
 if args.train_profile_steps < 1:
@@ -102,14 +104,16 @@ if args.timing_warmup_steps < 0:
     parser.error("--timing-warmup-steps must be nonnegative")
 
 
-def validate_data_policy():
+def validate_data_policy(*, awaiting_resume=False):
     local_sources = (args.sft_dataset_path, args.verifiable_task_dir, args.reasoning_corpus)
     if sum(bool(path) for path in local_sources) > 1:
         parser.error("--sft-dataset-path, --verifiable-task-dir and --reasoning-corpus are mutually exclusive")
     if args.sft_sampling_recipe and any(local_sources):
         parser.error("--sft-sampling-recipe is a standalone input and cannot be combined with source paths")
-    if args.sft_test_tokens < 0 or (args.sft_test_tokens and not any(local_sources[:2])):
+    if args.sft_test_tokens < 0 or (not awaiting_resume and args.sft_test_tokens and not any(local_sources[:2])):
         parser.error("--sft-test-tokens requires legacy LCCC or verifiable data; sealed reasoning test is separate")
+    if not awaiting_resume and args.reject_cross_split_duplicates and not args.sft_dataset_path:
+        parser.error("--reject-cross-split-duplicates requires --sft-dataset-path")
     if args.verifiable_task_dir or args.reasoning_corpus:
         args.mmlu_epochs = 0
         args.gsm8k_epochs = 0
@@ -117,10 +121,10 @@ def validate_data_policy():
         parser.error("--reasoning-corpus uses dev only during SFT. Run public and sealed evaluations separately.")
 
 
-validate_data_policy()
-if args.init_model_tag is not None and (not args.init_model_tag.strip() or args.resume_step is not None):
+validate_data_policy(awaiting_resume=args.resume or args.resume_step is not None)
+if args.init_model_tag is not None and (not args.init_model_tag.strip() or args.resume or args.resume_step is not None):
     parser.error("--init-model-tag is only for a fresh SFT stage")
-if args.init_source == "sft" and (not args.init_model_tag or not args.model_tag
+if not args.resume and args.init_source == "sft" and (not args.init_model_tag or not args.model_tag
                                   or args.init_model_tag == args.model_tag or args.load_optimizer):
     parser.error("Fresh SFT from SFT requires distinct parent and output tags and --load-optimizer=0")
 input_tag = args.init_model_tag or args.model_tag
@@ -142,6 +146,8 @@ if (args.early_stop_patience < 0 or not math.isfinite(args.early_stop_min_delta)
     parser.error("SFT early-stopping thresholds must be finite and nonnegative; validation counts must be positive")
 if args.sparse_lm_head_capacity is not None and args.sparse_lm_head_capacity < 0:
     parser.error("--sparse-lm-head-capacity must be nonnegative")
+if args.sft_eval_chunk_size < 0:
+    parser.error("--sft-eval-chunk-size must be nonnegative")
 if (args.adamw_weight_decay is not None
         and (not math.isfinite(args.adamw_weight_decay) or args.adamw_weight_decay < 0)):
     parser.error("--adamw-weight-decay must be nonnegative and finite")
@@ -155,8 +161,6 @@ if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
     parser.error("SFT task repeat counts must be nonnegative")
 if args.max_sft_chars < 1:
     parser.error("--max-sft-chars must be positive")
-if args.reject_cross_split_duplicates and not args.sft_dataset_path:
-    parser.error("--reject-cross-split-duplicates requires --sft-dataset-path")
 if args.reset_conversation_positions and not args.isolate_conversations:
     parser.error("--reset-conversation-positions=1 requires --isolate-conversations=1")
 if args.conditional_embedding and args.resume_step is None and args.init_source == "base":
@@ -195,6 +199,19 @@ if requested_backend not in ATTENTION_BACKENDS:
 if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
+from nanochat.run_manager import prepare_training_run, record_lock_owner, validate_selected_checkpoint
+sft_root = Path(get_base_dir()) / "chatsft_checkpoints"
+selected_run = None
+training_lock = None
+if args.resume:
+    selected_run, selection_error, training_lock = prepare_training_run(
+        sft_root, "sft", rank=ddp_rank, distributed=ddp, resume=True,
+        run_id=args.run_id, step=args.resume_step, model_tag=args.model_tag,
+    )
+    if selection_error:
+        parser.error(selection_error)
+    args.model_tag = input_tag = selected_run["model_tag"]
+    args.resume_step = selected_run["checkpoint_step"]
 from nanochat.gpu_profiles import detect, attention as gpu_attention
 gpu_profile = detect.select(args, device, parser)
 try:
@@ -210,7 +227,9 @@ if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
     parser.error("attention backend fa3 requires BF16 compute dtype")
 master_process = ddp_rank == 0
 offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".cache" / "nanochat")
+recipe_snapshot = {}
 require_sft_offline_resources(
+    recipe_snapshot=recipe_snapshot,
     rank=ddp_rank, world_size=ddp_world_size, ddp=ddp,
     base_dir=offline_base_dir,
     source="sft" if args.resume_step is not None else args.init_source,
@@ -267,11 +286,21 @@ model, tokenizer, meta = load_model(
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
 )
+if selected_run:
+    with optimizer_restore_guard("SFT checkpoint selection"):
+        validate_selected_checkpoint(selected_run, meta)
 sft_origin = meta["sft_parent_id"] if resuming else meta["checkpoint_id"]
 # Preserve an automatically selected tag, including nonstandard names such as
 # d12-experiment. An explicit output tag can still differ from the parent tag.
 if args.model_tag is None:
     args.model_tag = Path(meta["checkpoint_dir"]).name
+if selected_run is None:
+    _, lock_error, training_lock = prepare_training_run(
+        sft_root, "sft", rank=ddp_rank, distributed=ddp, resume=False,
+        run_id=None, step=args.resume_step, model_tag=args.model_tag,
+    )
+    if lock_error:
+        parser.error(lock_error)
 if args.conditional_embedding is None:
     args.conditional_embedding = model.config.conditional_embedding
 if args.conditional_embedding != model.config.conditional_embedding:
@@ -341,7 +370,6 @@ user_config.update(vars(args))
 mark_startup_phase("model_and_checkpoint")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
-pretrain_total_batch_size = meta.get("training_schedule", {}).get("total_batch_size")
 saved_sft_state = meta.get("sft_resume") if resuming else None
 if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
@@ -361,6 +389,12 @@ if args.sft_packing_policy is None:
         else "epoch_first" if args.num_iterations > 0 else "best_fit"
     )
 if resuming:
+    saved_chunk = saved_sft_config.get("sft_eval_chunk_size", 0)
+    if type(saved_chunk) is not int or saved_chunk < 0:
+        parser.error("Invalid SFT evaluation chunk size in checkpoint")
+    if cli_supplied("sft_eval_chunk_size") and args.sft_eval_chunk_size != saved_chunk:
+        parser.error("--sft-eval-chunk-size conflicts with the SFT checkpoint")
+    args.sft_eval_chunk_size = saved_chunk
     for key in ("recompute", "loss_chunk_size"):
         saved = meta["user_config"][key]
         if cli_supplied(key) and getattr(args, key) != saved:
@@ -370,7 +404,7 @@ if resuming:
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
         parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
     args.chatcore_every = saved_chatcore_every
-    for name in ("verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe"):
+    for name in ("sft_dataset_path", "verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe"):
         saved_value = saved_sft_config[name]
         if cli_supplied(name) and getattr(args, name) != saved_value:
             parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint")
@@ -410,7 +444,8 @@ loss_policy = {
 }
 if resuming and loss_policy != saved_loss_policy:
     parser.error("The effective SFT loss policy differs from the checkpoint")
-recipe = local_recipe.read_recipe(args.sft_sampling_recipe)
+recipe = local_recipe.read_recipe(args.sft_sampling_recipe, snapshot=recipe_snapshot)
+del recipe_snapshot
 local_mix = recipe.get("format") == local_recipe.FORMAT
 if local_mix:
     if args.num_iterations != -1 or args.chatcore_every > 0 or args.verify_rl_holdout:
@@ -418,15 +453,26 @@ if local_mix:
     args.mmlu_epochs = args.gsm8k_epochs = 0
 track_regions = bool(args.reasoning_corpus or local_mix or args.loss_mode == "token_weighted")
 user_config["loss_policy"] = loss_policy
+saved_trim = saved_sft_config.get("sft_eval_trim_padding", False)
+if args.sft_eval_trim_padding is None:
+    args.sft_eval_trim_padding = saved_trim
+trim_supported = not (args.expert_parallel or model.config.experts or model.config.dsa_top_k is not None
+                      or model.config.qsa_budget is not None or model.config.attention_variant is not None)
 if ddp:
     loss_policies = [None] * ddp_world_size
-    dist.all_gather_object(loss_policies, (loss_policy, args.reasoning_corpus))
+    dist.all_gather_object(loss_policies, (loss_policy, args.reasoning_corpus, args.sft_eval_trim_padding,
+                                          trim_supported, saved_trim))
     if any(policy != loss_policies[0] for policy in loss_policies):
-        raise ValueError("SFT ranks disagree on the loss policy or reasoning source")
+        raise ValueError("SFT ranks disagree on the loss policy, reasoning source or evaluation padding")
+if type(saved_trim) is not bool:
+    parser.error("Invalid SFT evaluation padding policy in checkpoint")
+if resuming and args.sft_eval_trim_padding != saved_trim:
+    parser.error("--sft-eval-trim-padding conflicts with the SFT checkpoint")
+if args.sft_eval_trim_padding and not trim_supported:
+    parser.error("--sft-eval-trim-padding requires dense attention and FFNs without expert parallelism")
 for name, fallback, source in [
     ("max_seq_len",       2048,  {"max_seq_len": meta.get("model_config", {}).get("sequence_len")}),
     ("device_batch_size", 32,    pretrain_user_config),
-    ("total_batch_size",  524288, {"total_batch_size": pretrain_total_batch_size}),
     ("embedding_lr",      0.3,   pretrain_user_config),
     ("unembedding_lr",    0.004, pretrain_user_config),
     ("matrix_lr",         0.02,  pretrain_user_config),
@@ -444,6 +490,12 @@ for name, fallback, source in [
         print0(f"NOTE: --{name.replace('_', '-')}={arg_val} overrides pretrained value of {pretrain_val}")
     else:
         print0(f"Using {name}={arg_val}")
+
+# A new SFT run starts with one global microbatch regardless of its source schedule.
+args.total_batch_size = resolve_sft_value(
+    args.total_batch_size, args.device_batch_size * args.max_seq_len * ddp_world_size,
+    None, saved_sft_config if resuming else None, "total_batch_size",
+)
 
 try:
     validate_sft_context_length(args.max_seq_len, model.config.sequence_len)
@@ -486,6 +538,11 @@ orig_model = model
 if model.config.position is not None:
     model.grow_rotary_cache(args.max_seq_len)
 configure_memory(model, args)
+sparse_chunk = effective_projection_chunk(
+    args.loss_chunk_size if args.sparse_lm_head_capacity else 0,
+    saved_sft_config if resuming else None, "sparse_loss_chunk_size",
+)
+model.sparse_loss_chunk_size = sparse_chunk
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
@@ -496,6 +553,8 @@ if graph_enabled(args, device, ddp_world_size):
     enable_training_graphs(model)
 elif not args.expert_parallel and not activation_sampling(ops_config):
     model = torch.compile(model, dynamic=False)
+# Variable validation shapes need not create new specializations of the training graph.
+sft_eval_model = orig_model if args.sft_eval_trim_padding else model
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
@@ -556,23 +615,16 @@ if not resuming and args.load_optimizer and args.init_source == "base":
     else:
         sft_group_settings = [{key: value for key, value in group.items() if key != "params"}
                               for group in optimizer.param_groups]
-        optimizer_data = None
-        warm_start_error = None
-        try:
+        with optimizer_restore_guard("SFT warm start", checkpoint_id=meta["checkpoint_id"]):
             optimizer_data = load_optimizer_checkpoint(
                 meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=False,
+                expected_checkpoint_id=meta["checkpoint_id"],
             )
             if optimizer_data is None:
                 raise ValueError("expected Base optimizer shard is missing")
-            optimizer.load_state_dict(optimizer_data, allow_muon_precision_change=True)
-        except Exception as error:
-            warm_start_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
-        del optimizer_data
-        warm_start_errors = [warm_start_error] if not ddp else [None] * ddp_world_size
-        if ddp:
-            dist.all_gather_object(warm_start_errors, warm_start_error)
-        if any(warm_start_errors):
-            raise ValueError("SFT optimizer warm start failed: " + "; ".join(filter(None, warm_start_errors)))
+        with optimizer_restore_guard("SFT warm start"):
+            optimizer.load_state_dict(optimizer_data, allow_muon_precision_change=True, synchronize=ddp)
+            del optimizer_data
         for group, settings in zip(optimizer.param_groups, sft_group_settings):
             group.update(settings)
         print0("Loaded Base optimizer buffers and applied SFT group settings")
@@ -602,8 +654,8 @@ elif args.reasoning_corpus:
     val_dataset = load_reasoning_split(args.reasoning_corpus, "dev")
     print0(f"Reasoning SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} dev rows")
 elif args.verifiable_task_dir:
-    train_dataset = load_verifiable_split(args.verifiable_task_dir, "train", for_training=True)
-    val_dataset = load_verifiable_split(args.verifiable_task_dir, "dev")
+    verified = load_sft_splits(args.verifiable_task_dir, include_test=bool(test_eval_steps))
+    train_dataset, val_dataset = verified["train"], verified["dev"]
     print0(f"Verifiable SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} dev rows")
 elif args.sft_dataset_path:
     train_dataset = LCCC(args.sft_dataset_path, "train")
@@ -674,7 +726,7 @@ else:
         return (val_dataset[index]["task"] if local_mix or args.verifiable_task_dir or args.reasoning_corpus
                 else type(val_dataset).__name__)
 if test_eval_steps:
-    datasets["test"] = (load_verifiable_split(args.verifiable_task_dir, "test")
+    datasets["test"] = (verified["test"]
                         if args.verifiable_task_dir else LCCC(args.sft_dataset_path, "test"))
 
 validation_rows = val_eval_steps * args.device_batch_size * ddp_world_size
@@ -838,6 +890,12 @@ resume_config = {
     )
 }
 resume_config["world_size"] = ddp_world_size
+if args.sft_eval_chunk_size:
+    resume_config["sft_eval_chunk_size"] = args.sft_eval_chunk_size
+if args.sft_eval_trim_padding:
+    resume_config["sft_eval_trim_padding"] = True
+if sparse_chunk:
+    resume_config["sparse_loss_chunk_size"] = sparse_chunk
 if ops_config:
     resume_config["training_ops_sha256"] = local_recipe.digest(ops_config)
 control_by_split = {}
@@ -872,10 +930,7 @@ lr_progress_policy = (
     saved_sft_config.get("lr_progress_policy")
     if resuming else STEP_LR_POLICY if args.num_iterations > 0 else ADMITTED_LR_POLICY
 )
-if lr_progress_policy not in (STEP_LR_POLICY, ADMITTED_LR_POLICY):
-    raise ValueError("Unsupported SFT learning-rate progress policy")
-if (lr_progress_policy == STEP_LR_POLICY) != (args.num_iterations > 0):
-    raise ValueError("SFT learning-rate progress policy differs from its training horizon")
+validate_lr_progress_policy(lr_progress_policy, args.num_iterations)
 resume_config["lr_progress_policy"] = lr_progress_policy
 resume_config["lr_warmup_policy"] = "bounded-epsilon-v2"
 if validation_partition is not None:
@@ -1055,6 +1110,19 @@ def packed_answer_mask(split, packed):
 
 
 train_packer = build_packer("train")
+if args.sft_dataset_path or local_mix:
+    from scripts.sft_admission import reject_rendered_overlap
+    overlap_error = None
+    try:
+        reject_rendered_overlap(train_packer, build_packer("val"), ddp_rank, ddp_world_size,
+                                test=build_packer("test") if "test" in datasets else None)
+    except Exception as error:
+        overlap_error = f"rank {ddp_rank}: {error}"
+    overlap_errors = [overlap_error] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(overlap_errors, overlap_error)
+    if any(overlap_errors):
+        raise ValueError("SFT split check failed: " + "; ".join(filter(None, overlap_errors)))
 admission_store = None
 admission_plan = None
 lr_epoch_examples = len(train_dataset)
@@ -1119,11 +1187,13 @@ if resuming:
         dist.all_gather_object(packer_errors, packer_error)
     if any(packer_errors):
         raise ValueError("SFT resume packing state is invalid: " + "; ".join(filter(None, packer_errors)))
-    with optimizer_restore_guard("SFT"):
+    with optimizer_restore_guard("SFT", checkpoint_id=meta["checkpoint_id"]):
         optimizer_data = load_optimizer_checkpoint(
             meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=True,
+            expected_checkpoint_id=meta["checkpoint_id"],
         )
-        optimizer.load_state_dict(optimizer_data, require_initialized=meta["step"] > 0)
+    with optimizer_restore_guard("SFT"):
+        optimizer.load_state_dict(optimizer_data, require_initialized=meta["step"] > 0, synchronize=ddp)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("SFT resume optimizer is missing its initial learning rates")
@@ -1198,6 +1268,8 @@ def empty_batch():
 
 def evaluation_batches(split):
     for packed in build_packer(split, repeat=False):
+        if args.sft_eval_trim_padding:
+            packed = packed.trim_eval_padding()
         x, y, exposures, docs, regions = packed_to_tensors(packed)
         if args.sft_task_diagnostics:
             from eval.task_supervision import describe
@@ -1328,7 +1400,7 @@ run_identity_status = [None]
 if master_process:
     try:
         prior_identity = meta.get("run_identity")
-        prior_run_id = prior_identity.get("run_id") if isinstance(prior_identity, dict) else None
+        prior_run_id = prior_identity.get("run_id") if resuming and isinstance(prior_identity, dict) else None
         run_recorder = RunRecorder(
             checkpoint_dir, "sft", source_root=Path(__file__).resolve().parents[1],
             run_id=prior_run_id,
@@ -1358,10 +1430,11 @@ if master_process:
         if resuming:
             run_recorder.log(
                 "resumed", step=step, source_checkpoint=meta.get("checkpoint_id"),
-                rng_lineage_verified=True,
+                rng_lineage_verified=True, run_identity_verified=selected_run is not None,
             )
         run_identity_status[0] = ({"run_id": run_recorder.run_id,
                                    "attempt_id": run_recorder.attempt_id}, None)
+        record_lock_owner(checkpoint_dir, run_identity_status[0][0])
     except Exception as error:
         if run_recorder is not None:
             try:
@@ -1384,14 +1457,9 @@ max_across_ranks = partial(rank_max, distributed=ddp, device=device)
 
 
 def report_sft_timings(step, phases):
-    timings = dict(zip(phases, max_across_ranks(list(phases.values()))))
-    print0(f"Timing ({'resume' if resuming else 'fresh'}, step {step}): "
-           + " | ".join(f"{name}: {seconds:.3f}s" for name, seconds in timings.items()))
-    wandb_run.log({"step": step, **{
-        f"timing/{'resume' if resuming else 'fresh'}/{name}_s": seconds
-        for name, seconds in timings.items()
-    }})
-    record_run_event("timing", step=step, phases_s=timings)
+    report_phase_timings(step, phases, mode="resume" if resuming else "fresh",
+                         reduce_max=max_across_ranks, print0=print0, run=wandb_run,
+                         record=record_run_event)
 
 
 mark_startup_phase("data_and_run_ready")
@@ -1671,6 +1739,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "sft_eval_protocol": {
                 "val_steps": val_eval_steps,
                 "test_steps": test_eval_steps,
+                **({"trim_padding": True} if args.sft_eval_trim_padding else {}),
                 "assistant_end_id": assistant_end_id,
                 "reset_conversation_positions": bool(args.reset_conversation_positions),
                 "finite_once": True,
@@ -1803,7 +1872,8 @@ def run_final_test():
     model.eval()
     test_loader = build_test_loader()
     test_sft_metrics = evaluate_sft_metrics(
-        model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
+        sft_eval_model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
+        eval_chunk_size=args.sft_eval_chunk_size,
         control_codes=control_by_split.get("test"),
         task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
         region_weights=region_weights if track_regions else None,
@@ -1892,7 +1962,8 @@ while True:
         model.eval()
         val_loader = build_val_loader()
         val_metrics = evaluate_sft_metrics(
-            model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
+            sft_eval_model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
+            eval_chunk_size=args.sft_eval_chunk_size,
             control_codes=control_by_split.get("val"),
             task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
             content_accuracy=args.sft_content_accuracy,
@@ -2185,11 +2256,13 @@ while True:
         if health:
             health.begin(step + 1)
         model.zero_grad(set_to_none=True)
-        local_loss_sum = torch.zeros((), device=device)
+        # Logging totals can exceed FP32 even when every microbatch is finite.
+        # Accumulate before both the local sum and the cross-rank reduction.
+        stats_dtype = torch.float64 if device_type != "mps" else torch.float32
+        local_loss_sum = torch.zeros((), dtype=stats_dtype, device=device)
         if track_regions:
-            local_region_ce = torch.zeros(len(REGION_NAMES), dtype=torch.float32, device=device)
-            local_text_ce_and_bytes = torch.zeros(2, dtype=torch.float64 if device_type != "mps" else torch.float32,
-                                                 device=device)
+            local_region_ce = local_loss_sum.new_zeros(len(REGION_NAMES))
+            local_text_ce_and_bytes = local_loss_sum.new_zeros(2)
         compute_error = None
         for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
             try:
@@ -2206,7 +2279,7 @@ while True:
                     )
                 if track_regions:
                     per_token = loss_sum.view_as(y)
-                    detached = per_token.detach()
+                    detached = per_token.detach().to(stats_dtype)
                     local_loss_sum += detached.sum()
                     local_region_ce += sum_region_losses(detached, regions)
                     byte_lengths = torch.where(y.ne(-1), token_bytes[y.clamp_min(0)], 0)
@@ -2280,8 +2353,7 @@ while True:
     loss_total = local_loss_sum.clone()
     region_log = {}
     if track_regions:
-        aggregates = torch.cat((loss_total.reshape(1).to(local_text_ce_and_bytes.dtype),
-                                local_text_ce_and_bytes, local_region_ce.to(local_text_ce_and_bytes.dtype)))
+        aggregates = torch.cat((loss_total.reshape(1), local_text_ce_and_bytes, local_region_ce))
         if ddp:
             dist.all_reduce(aggregates, op=dist.ReduceOp.SUM)
         total, text_ce, byte_count, *region_sums = aggregates.tolist()
@@ -2527,5 +2599,7 @@ if admission_store is not None:
 stop_signals.restore()
 wandb_run.finish() # wandb run finish
 compute_cleanup()
+if training_lock is not None:
+    training_lock.close()
 if ops_config and stop_status:
     raise SystemExit(130)

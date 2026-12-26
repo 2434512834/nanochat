@@ -46,7 +46,7 @@ echo "Checking FP8 forward, dInput and dWeight on all eight H100s"
     --require-h100 --report-dir="$NANOCHAT_BASE_DIR/fp8_preflight"
 
 # evaluate the tokenizer (report compression ratio etc.)
-"$python" -m scripts.tok_eval
+"$python" -m eval.tok_eval
 
 # -----------------------------------------------------------------------------
 # Base model (pretraining)
@@ -56,7 +56,7 @@ echo "Checking FP8 forward, dInput and dWeight on all eight H100s"
     --eval-final-only --eval-tokens=$((80 * 524288))
 base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
 # evaluate the model: CORE metric, BPB on train/val, and draw samples
-"${torchrun[@]}" -m scripts.base_eval --device-batch-size=16 --model-tag="$model_tag" --step="$base_step"
+"${torchrun[@]}" -m eval.base_eval --device-batch-size=16 --model-tag="$model_tag" --step="$base_step"
 
 # -----------------------------------------------------------------------------
 # SFT (teach the model conversation special tokens, tool use, multiple choice)
@@ -64,7 +64,7 @@ base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR"
 # run SFT and eval the model
 "${torchrun[@]}" -m scripts.chat_sft --run="$WANDB_RUN" --model-tag="$model_tag" --model-step="$base_step"
 sft_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" sft)
-"${torchrun[@]}" -m scripts.chat_eval -i sft --model-tag="$model_tag" --step="$sft_step"
+"${torchrun[@]}" -m eval.chat_eval -i sft --model-tag="$model_tag" --step="$sft_step"
 
 # chat with the model over CLI! Leave out the -p to chat interactively
 # python -m scripts.chat_cli -p "Why is the sky blue?"

@@ -2,6 +2,7 @@
 import json
 import os
 import runpy
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,25 +10,17 @@ from pathlib import Path
 import torch
 import nanochat.checkpoint_manager as ckpt
 import nanochat.dataloader as dl
-import nanochat.loss_eval as loss_eval
-from nanochat.gpt import GPT
+import eval.loss_eval as loss_eval
+from scripts.training_cli import base_parser
 
 
 def main():
     mode = os.getenv("TRANSFER", "default")
-    ns = int(os.getenv("MUON_STEPS", "5"))
-    assert mode in ("default", "async", "prefetch") and ns in (3, 5)
+    ns = base_parser().parse_args(sys.argv[1:]).muon_ns_steps
+    assert mode in ("default", "async", "prefetch")
     assert torch.cuda.device_count() == 1 and int(os.getenv("WORLD_SIZE", "1")) == 1
     stats = dict(mode=mode, ns=ns, validation=[], checkpoint=[], fetch=[])
     original = dl.tokenizing_distributed_data_loader_with_state_bos_bestfit
-    setup = GPT.setup_optimizer
-
-    def optimizer(*args, **kwargs):
-        opt = setup(*args, **kwargs)
-        for group in opt.param_groups:
-            if group["kind"] == "muon":
-                group["ns_steps"] = ns
-        return opt
 
     def timed(module, name, key):
         func = getattr(module, name)
@@ -79,7 +72,6 @@ def main():
 
     timed(ckpt, "save_checkpoint", "checkpoint")
     timed(loss_eval, "evaluate_bpb", "validation")
-    GPT.setup_optimizer = optimizer
     dl.tokenizing_distributed_data_loader_with_state_bos_bestfit = loader
     runpy.run_module("scripts.base_train", run_name="__main__")
     stats["peak_mib"] = torch.cuda.max_memory_allocated() / 2**20

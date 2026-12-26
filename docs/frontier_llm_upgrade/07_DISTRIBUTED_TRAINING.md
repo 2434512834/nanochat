@@ -2,7 +2,7 @@
 
 ## 修改前记录
 
-基线为 main 与 origin/main 的 ce3656fa8eedbbd4c56006c91279eadbd35d64ea。现有工作区包含 docs/d32_a800_acceptance.md、docs/facts_review_20261225.md、nanochat/attention/dsa.py、nanochat/optim.py、scripts/indexer_train.py、tests/test_group_advantages.py、tests/test_indexer_observer.py 的修改和未跟踪的审计、数据及实验文件。本项不覆盖这些修改。此前报告的 Linux、Torch 2.9.1+cu128、A800 是历史环境，本次未启动 Python，未检查多卡运行环境。按本轮指令只开发，所有验证留待授权。
+基线为 main 与 origin/main 的 ce3656fa8eedbbd4c56006c91279eadbd35d64ea。现有工作区包含 实验报告/训练性能与显存/d32_a800_acceptance.md、docs/审计/facts_review_20261225.md、nanochat/attention/dsa.py、nanochat/optim.py、scripts/indexer_train.py、tests/test_group_advantages.py、tests/test_indexer_observer.py 的修改和未跟踪的审计、数据及实验文件。本项不覆盖这些修改。此前报告的 Linux、Torch 2.9.1+cu128、A800 是历史环境，本次未启动 Python，未检查多卡运行环境。按本轮指令只开发，所有验证留待授权。
 
 已有路径从 torchrun 进入 scripts.base_train，经过 training_config.validate_distributed_launch、common.compute_init、GPT 的 meta 建模与初始化或 checkpoint_manager.load_checkpoint_with_tokenizer、training_routes.parallel 的专家切分、training_routes.recompute.configure_memory、GPT.setup_optimizer，再经 dataloader 的分布式 best-fit 装包、全局监督分母、累积前反向、溢出处理、MuonAdamW.step 的归约、范数与裁剪、分片更新和参数收集，最后由 save_checkpoint、finalize_base_checkpoint 发布模型与各 rank 状态。恢复还会读每个 rank 的优化器、数据与 RNG 状态。现有 DP 在优化器中通信，直接叠加 DDP 会重复归约。Muon 的分片边界必须落在矩阵之间。
 

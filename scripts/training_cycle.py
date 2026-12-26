@@ -11,8 +11,10 @@ from contextlib import contextmanager
 
 from filelock import FileLock
 
-from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _verify_candidate_checkpoint, find_last_step
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _read_metadata, _sync_directory, _verify_candidate_checkpoint, find_last_step
+from nanochat.cycle_manifest import CycleManifest, digest as cycle_digest
 from nanochat.model_eligibility import EXCLUDED_IDS, require_eligible
+from nanochat.run_identity import _write_json_atomic
 from eval.promotion import assess, assess_stage, track_domains, validate_stage_promotion
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
@@ -26,9 +28,8 @@ NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "
 
 
 def publish(path, obj):
-    tmp = path.with_suffix(".pending")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
-    tmp.replace(path)
+    _write_json_atomic(path, obj)
+    _sync_directory(path.parent)
 
 
 def validate(spec):
@@ -81,7 +82,8 @@ def validate(spec):
             from scripts.sft_cycle import check_inputs
             check_inputs(args)
         if options & {"--model-tag", "--num-iterations", "--model-step", "--init-source", "--output-dir",
-                      "--resume-step", "--resume-from-step", "--load-optimizer", "--init-model-tag"}:
+                      "--resume", "--run-id", "--resume-step", "--resume-from-step",
+                      "--load-optimizer", "--init-model-tag"}:
             raise ValueError("The cycle manages checkpoint selection and steps")
         if "local_recipe" in s:
             from scripts import sft_cycle
@@ -225,6 +227,10 @@ def train_direct(stage, output, previous):
                 return
         if not local and step > stage["steps"]:
             raise ValueError("Unexpected checkpoint past planned step")
+        if not local and step < stage["steps"]:
+            run_id = (_read_metadata(output, step).get("run_identity") or {}).get("run_id")
+            if run_id:
+                args.extend(["--resume", "--run-id", run_id])
         args.extend(["--resume-from-step" if mode == "base" else "--resume-step", str(step)])
     elif mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
@@ -330,18 +336,22 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         if (root/"selection.json").exists() or (root/"final.json").exists():
             raise ValueError("Selection frozen. This run cannot resume training")
         plan = root / "plan.json"
-        if not plan.exists():
+        existing_plan = plan.exists()
+        if not existing_plan:
             if "strict_policy" in spec and "mid_training" in spec:
                 from scripts.mid_train import require_budget
                 if window is None:
                     require_budget(spec)
                 else:
                     require_budget(dict(spec, stages=[spec["formal_window"]["base_template"]]))
-            if any(p.name != ".cycle.lock" for p in root.iterdir()):
+            if any(p.name not in {".cycle.lock", "plan.json.tmp", "plan.pending"} for p in root.iterdir()):
                 raise ValueError("New curriculum requires a fresh run_dir")
             publish(plan, spec)
         if parse_training_row(plan.read_bytes()) != spec:
             raise ValueError("Plan changed. Use a fresh run_dir")
+        journal = CycleManifest(root, plan, publish)
+        journal.verify_outputs()
+        lifecycle.enter_context(journal.attempt(existing_plan=existing_plan))
         if "training_ops" in spec:
             from nanochat.training_ops.admission import install_tokenizer
             from nanochat.training_ops.experiments import experiment
@@ -350,6 +360,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             lifecycle.enter_context(experiment(root, spec, admission, launch_args))
             install_tokenizer(root, spec["training_ops"]["tokenizer"])
         if "strict_policy" in spec and (root/"training_candidates.json").exists():
+            journal.verify_outputs(include_stages=True)
             from eval.strict import read, check_inventory
             pool = read(root / "training_candidates.json")
             entries = pool["candidates"]
@@ -367,19 +378,25 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     or check_inventory(root / "training.sha256") != pool.get("inventory_digest")):
                 raise ValueError("Completed cycle inventory changed")
             for entry in entries:
-                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
+                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model",
+                                                    verify_all_shards=True)
                 if meta["checkpoint_id"] != entry["checkpoint_id"]:
                     raise ValueError("Completed cycle checkpoint changed")
+            journal.finish([root / name for name in ("best.json", "promoted.json", "training_candidates.json",
+                                                      "training.sha256") if (root / name).is_file()])
             return best
         if "strict_policy" not in spec and "self_improve" in spec and (root / "improvement.json").exists():
+            journal.verify_outputs(include_stages=True)
             # Never reopen the sealed test set on a completed cycle restart.
             best = json.loads((root / "best.json").read_bytes())
             latest = json.loads((root / "promoted.json").read_bytes())
             for entry in (best, latest):
                 require_eligible(entry)
-                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model")
+                meta = _verify_candidate_checkpoint(Path(entry["dir"]), entry["step"], purpose="model",
+                                                    verify_all_shards=True)
                 if meta["checkpoint_id"] != entry["checkpoint_id"]:
                     raise ValueError("Completed cycle checkpoint changed")
+            journal.finish([root / name for name in ("best.json", "promoted.json", "improvement.json")])
             return best
         expanded = list(spec["stages"])
         if "mid_training" in spec:
@@ -399,6 +416,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                                   if s["mode"] not in ("tokenizer", "base", "indexer", "cpt")), len(expanded))
             expanded[insertion:insertion] = mid
         stages = validate(dict(spec, stages=expanded))
+        journal.register(stages)
         gates = spec["evaluations"]
         cases = [c for g in gates for c in load_suite(g["suite"], expected_sha256=g["sha256"])[0]]
         matrix = spec.get("capabilities")
@@ -501,7 +519,11 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         # Managed cycles installed the pinned tokenizer before resolving the stages.
         # The legacy zh bootstrap expects a single-source curriculum. A mixed
         # recipe still has its source manifests checked and is replayed below.
-        if "training_ops" not in spec and local:
+        tokenizer_inputs = {"stage": stages[0], "view": view}
+        saved_tokenizer = journal.committed(0, tokenizer_inputs)
+        if saved_tokenizer is None:
+            journal.start(0, "tokenizer", tokenizer_inputs)
+        if "training_ops" not in spec and local and saved_tokenizer is None:
             sft_cycle.prepare_zh_tokenizer(local, stages[0], root)
         if not (root / "tokenizer").exists():
             if "training_ops" in spec:
@@ -512,6 +534,12 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         sample = "中文 test 123\n"
         if tok.decode(tok.encode(sample)) != sample:
             raise ValueError("Tokenizer roundtrip failed")
+        tokenizer_digest = hashlib.sha256(tok.to_snapshot_bytes()).hexdigest()
+        if saved_tokenizer is None:
+            journal.commit(0, artifacts=sorted(path for path in (root / "tokenizer").glob("*.json")
+                                               if path.is_file()), tokenizer_sha256=tokenizer_digest)
+        elif saved_tokenizer["tokenizer_sha256"] != tokenizer_digest:
+            raise ValueError("Committed cycle tokenizer changed")
         if local:
             from nanochat.local_recipe import replay
             for item in local_stages:
@@ -534,23 +562,67 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 if stages[1]["mode"] == "sft":
                     previous = bind_sft_parent(root, previous)
 
+        def advance_context(report):
+            for key, level in report["levels"].items():
+                old = baseline.get(key, {}).get("scores", {})
+                baseline[key] = dict(level, scores={k: max(v, old.get(k, 0))
+                                                   for k, v in level["scores"].items()})
+
+        def write_promotion():
+            if accepted:
+                publish(root / "best.json", _best_candidate(accepted))
+                publish(root / "promoted.json", previous)
+
+        def checkpoint_record(output, step, checked):
+            data = (checked.get("training_data_identity") or (checked.get("stage_training") or {}).get("inputs")
+                    or (checked.get("sft_resume") or {}).get("data_fingerprint"))
+            return dict(dir=str(output), step=step, checkpoint_id=checked["checkpoint_id"],
+                        manifest_sha256=cycle_digest(checked.get("checkpoint_manifest")),
+                        run_identity=checked.get("run_identity"), data_sha256=cycle_digest(data))
+
+        def verify_base_inputs(checked):
+            identity = checked.get("training_data_identity")
+            if not identity:
+                return
+            from nanochat.dataset_isolation import _audit_inventory, checked_sha256, split_inventory
+            config = checked.get("user_config") or {}
+            dataset = config.get("dataset_path") or os.environ.get("NANOCHAT_DATASET_DIR")
+            shards = identity["shards"]
+            if dataset:
+                expected = {split: [(row["source"], row["path"]) for row in shards if row["split"] == split]
+                            for split in identity["splits"]}
+                inventory, _ = _audit_inventory(dataset, split_inventory, config.get("continual_config"))
+                if inventory != expected:
+                    raise ValueError("Committed BASE dataset inventory changed")
+            for entry in [*shards, *identity["manifests"]]:
+                path = Path(entry["path"])
+                actual = checked_sha256(path)[0] if path.is_file() else None
+                if actual != entry["sha256"]:
+                    raise ValueError(f"Committed BASE dataset input changed: {path}")
+
         def promote(i, stage, output, step, family, expected_id=None):
             nonlocal previous, anchor
             mode = stage["mode"]
-            checked = _verify_candidate_checkpoint(output, step, purpose="model")
+            checked = _verify_candidate_checkpoint(output, step, purpose="model", verify_all_shards=True)
             require_eligible(checked)
             uid = checked["checkpoint_id"]
             if "continual_config" in spec and not checked.get("continual"):
                 raise ValueError(f"{mode} checkpoint missing continual validation")
             if expected_id and uid != expected_id:
                 raise ValueError("Candidate changed during promotion")
+            checkpoint = checkpoint_record(output, step, checked)
+            artifacts = []
+            if isinstance(i, int):
+                journal.evaluating(i, checkpoint)
             scores = []
             domains = []
             for j, gate in enumerate(gates):
                 with TemporaryDirectory(dir=root) as temp:
                     report = evaluate(gate, output, step, uid, Path(temp))
                     result = json.loads(report.read_bytes())
-                    publish(root / f"eval-{i}-{j}.json", result)
+                    path = root / f"eval-{i}-{j}.json"
+                    publish(path, result)
+                    artifacts.append(path)
                     scores.append(result["scoring"]["normalized"]["overall"]["accuracy"])
                     domains.append(result["scoring"]["normalized"].get("by_domain"))
             record = dict(mode=mode, family=family, dir=str(output), step=step,
@@ -587,21 +659,36 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 result_path = root / f"capabilities-{i}.json"
                 candidate = capabilities.evaluate(matrix, output, step, uid, result_path, anchor)
                 record["capability_report"] = str(result_path)
+                artifacts.append(result_path)
+                artifacts.extend(output_file for output_file in root.glob(f"capabilities-{i}-*")
+                                 if output_file.is_file() and output_file.suffix == ".json")
                 record["capability_failures"] = candidate["failures"]
                 passed = passed and candidate["passed"]
             if "context_checks" in spec and mode in ("base", "indexer", "cpt", "context"):
                 from eval.context_curriculum import evaluate_checkpoint
                 report = evaluate_checkpoint(output, step, uid, spec["context_checks"], baseline)
-                publish(root / f"context-{i}.json", report)
+                path = root / f"context-{i}.json"
+                publish(path, report)
+                artifacts.append(path)
                 record["context_failures"] = report["failures"]
                 passed = passed and not report["failures"]
                 if passed:
                     # Compare to the best score so far per task, preventing cumulative drift.
-                    for key, level in report["levels"].items():
-                        old = baseline.get(key, {}).get("scores", {})
-                        baseline[key] = dict(level, scores={k:max(v, old.get(k, 0))
-                                                           for k, v in level["scores"].items()})
-            publish(root / f"decision-{i}.json", dict(candidate=record, passed=passed, parent=previous))
+                    advance_context(report)
+            decision = root / f"decision-{i}.json"
+            publish(decision, dict(candidate=record, passed=passed, parent=previous))
+            if isinstance(i, int) and (passed or (stage.get("optional") and
+                                                  not record.get("regression_guard", {}).get("stop"))):
+                metadata_path = output / f"meta_{step:06d}.json"
+                if metadata_path.is_file() and checkpoint_record(output, step, _read_metadata(output, step)) != checkpoint:
+                    raise ValueError("Candidate changed before the cycle committed its promotion")
+                for path in (metadata_path, output / f"sft_eval_{step:06d}.json",
+                             root / f"stage-{i}.json", root / f"reward-{i}.pt", root / f"teacher-{i}.jsonl"):
+                    if path.is_file():
+                        artifacts.append(path)
+                journal.commit(i, status="completed" if passed else "skipped",
+                               artifacts=[decision, *artifacts], checkpoint=checkpoint,
+                               evaluation={"status": "completed", "passed": passed})
             if not passed:
                 if stage.get("optional") and not record.get("regression_guard", {}).get("stop"):
                     return False
@@ -622,30 +709,89 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 anchor = candidate
             previous = record
             accepted.append(record)
-            publish(root / "best.json", _best_candidate(accepted))
-            publish(root / "promoted.json", previous)
+            write_promotion()
             return True
+
+        def restore_promotion(index, entry, output, checked=None):
+            nonlocal previous, anchor
+            decision = parse_training_row((root / f"decision-{index}.json").read_bytes())
+            if decision["parent"] != previous or decision["passed"] != (entry["status"] == "completed"):
+                raise ValueError(f"Committed stage {index} promotion or parent changed")
+            checkpoint = entry.get("checkpoint")
+            if decision["passed"] and checkpoint is None:
+                raise ValueError(f"Committed stage {index} has no checkpoint binding")
+            if checkpoint is not None:
+                if Path(checkpoint["dir"]) != output:
+                    raise ValueError(f"Committed stage {index} output directory changed")
+                if checked is None:
+                    checked = _verify_candidate_checkpoint(output, checkpoint["step"], purpose="model",
+                                                           verify_all_shards=True)
+                require_eligible(checked)
+                if checkpoint_record(output, checkpoint["step"], checked) != checkpoint:
+                    raise ValueError(f"Committed stage {index} checkpoint changed")
+                if entry["mode"] == "base":
+                    verify_base_inputs(checked)
+                candidate = decision.get("candidate")
+                if candidate is None or any(candidate[key] != checkpoint[key]
+                                            for key in ("dir", "step", "checkpoint_id")):
+                    raise ValueError(f"Committed stage {index} decision references a different checkpoint")
+            if decision["passed"]:
+                previous = decision["candidate"]
+                accepted.append(previous)
+                if matrix:
+                    anchor = parse_training_row((root / f"capabilities-{index}.json").read_bytes())
+                context_name = f"context-{index}.json"
+                if any(artifact["path"] == context_name for artifact in entry["artifacts"]):
+                    advance_context(parse_training_row((root / context_name).read_bytes()))
 
         for i, stage in enumerate(stages[1:], 1):
             mode = stage["mode"]
             if "training_ops" in spec:
                 from nanochat.training_ops.admission import check_stage_identity
                 check_stage_identity(spec, stage)
-            if window is not None:
-                restored = window.completed(stage["window_slot"])
-                if restored is not None:
-                    decision = parse_training_row((root / f"decision-{i}.json").read_bytes())
-                    if decision != dict(candidate=restored, passed=True, parent=previous):
-                        raise ValueError("Formal promotion record or parent changed")
-                    candidate(restored)
-                    previous = restored
-                    accepted.append(restored)
-                    continue
-                window.begin(stage["window_slot"], stage["window_stage"])
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
             tag = (Path(previous["dir"]).name if mode == "sft" and "post_training_loop" not in spec
                    else f"stage{i}")
             output = root / CHECKPOINT_FAMILIES[family] / tag
+            inputs = dict(stage=stage, parent=previous, tokenizer_sha256=tokenizer_digest,
+                          data=(bindings or {}).get(str(i)),
+                          parquet_inventory=(view or {}).get("inventory_digest"))
+            entry = journal.committed(i, inputs)
+            restored = window.completed(stage["window_slot"]) if window is not None else None
+            if entry is not None:
+                restore_promotion(i, entry, output)
+                if window is not None:
+                    if restored is None:
+                        window.begin(stage["window_slot"], stage["window_stage"])
+                        window.finish(previous)
+                    elif restored != previous:
+                        raise ValueError("Formal window and cycle stage disagree")
+                continue
+            if window is not None:
+                if restored is not None:
+                    decision = parse_training_row((root / f"decision-{i}.json").read_bytes())
+                    if decision != dict(candidate=restored, passed=True, parent=previous):
+                        raise ValueError("Formal promotion record or parent changed")
+                    if restored["family"] != family or Path(restored["dir"]) != output:
+                        raise ValueError("Formal promotion output changed")
+                    checked = _verify_candidate_checkpoint(output, restored["step"], purpose="model",
+                                                           verify_all_shards=True)
+                    require_eligible(restored)
+                    require_eligible(checked)
+                    checkpoint = checkpoint_record(output, restored["step"], checked)
+                    if checkpoint["checkpoint_id"] != restored["checkpoint_id"]:
+                        raise ValueError("Formal promotion checkpoint changed")
+                    paths = [root / f"decision-{i}.json", *(root / f"eval-{i}-{j}.json" for j in range(len(gates)))]
+                    paths.extend(path for path in (root / f"capabilities-{i}.json", root / f"context-{i}.json")
+                                 if path.is_file())
+                    journal.start(i, mode, inputs)
+                    journal.commit(i, checkpoint=checkpoint, artifacts=paths,
+                                   evaluation={"status": "completed", "passed": True})
+                    restore_promotion(i, journal.committed(i, inputs), output, checked)
+                    continue
+                window.begin(stage["window_slot"], stage["window_stage"])
+            write_promotion()
+            journal.start(i, mode, inputs)
             step = stage["steps"]
             if mode == "indexer":
                 if not any(output.glob("meta_*.json")):
@@ -694,6 +840,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     if not args:
                         publish(root / f"decision-{i}.json", dict(passed=False, reason="empty_mining", parent=previous))
                         if stage.get("optional"):
+                            journal.commit(i, status="skipped", artifacts=[root / f"decision-{i}.json"])
+                            if window is not None:
+                                window.finish(previous)
                             continue
                         raise gate_rejected("No verified training candidates. Previous promotion retained.")
                 reward_digest = imported[i][0] if i in imported else None
@@ -711,6 +860,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     if not metrics["accuracy"] >= stage["reward"]["min_accuracy"]:
                         publish(root / f"decision-{i}.json", dict(passed=False, reason="reward", parent=previous))
                         if stage.get("optional"):
+                            journal.commit(i, status="skipped", artifacts=[root / f"decision-{i}.json", head])
+                            if window is not None:
+                                window.finish(previous)
                             continue
                         raise ValueError("Reward validation failed")
                     args.extend(["--online-reward", str(head)])
@@ -727,6 +879,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 except gate_rejected as error:
                     publish(root / f"decision-{i}.json", dict(passed=False, reason=str(error), parent=previous))
                     if stage.get("optional"):
+                        journal.commit(i, status="skipped", artifacts=[root / f"decision-{i}.json", manifest])
+                        if window is not None:
+                            window.finish(previous)
                         continue
                     raise
             else:
@@ -737,6 +892,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             if window is not None:
                 window.finish(previous)
 
+        write_promotion()
         if "self_improve" in spec:
             from scripts.self_improve import run
             if "training_ops" in spec:
@@ -761,7 +917,9 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 audit_stage_splits([*native, repair], cases, **extra)
                 extra.pop("sft_rows", None)
 
+            journal.start("self_improve", "self_improve", {"stage": spec["self_improve"], "parent": previous})
             publish(root / "improvement.json", run(config, promotion_check=check, audit_stage=audit, **repair_options))
+            journal.commit("self_improve", artifacts=[root / "improvement.json"])
         best = _best_candidate(accepted)
         publish(root / "best.json", best)
         if "strict_policy" in spec:
@@ -796,5 +954,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     raise ValueError("Training inventory changed")
                 pool["inventory_digest"] = expected_digest
             publish(root/"training_candidates.json", pool)
+        journal.finish([root / name for name in ("best.json", "promoted.json", "training_candidates.json",
+                                                  "training.sha256", "improvement.json")
+                        if (root / name).is_file()])
         print(json.dumps(best))
         return best

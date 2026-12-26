@@ -3,6 +3,17 @@
 import math
 import time
 
+
+def report_phase_timings(step, phases, *, mode, reduce_max, print0, run, record):
+    """Report the slowest rank for each phase in a single collective."""
+    timings = dict(zip(phases, reduce_max(list(phases.values())), strict=True))
+    details = " | ".join(f"{name}: {seconds:.3f}s" for name, seconds in timings.items())
+    print0(f"Timing ({mode}, step {step}): {details}")
+    metrics = {f"timing/{mode}/{name}_s": seconds for name, seconds in timings.items()}
+    run.log({"step": step, **metrics})
+    record("timing", step=step, phases_s=timings)
+
+
 class CompileTimer:
     """Measure PyTorch's outer compile and graph capture events."""
 

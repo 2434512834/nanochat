@@ -2,10 +2,10 @@ import pytest
 import torch
 
 from nanochat.engine import KVCache
-from nanochat.gdn import GatedDeltaNet
+from nanochat.attention.gdn import GatedDeltaNet
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config, parse_model_config
-from nanochat.qsa import QwenSparseAttention
+from nanochat.attention.qsa import QwenSparseAttention
 from scripts.training_cli import base_parser
 
 

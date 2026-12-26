@@ -7,12 +7,12 @@ unpublished Qwen4-35B-A3B training objective. It writes an explicit red gate.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 import torch
 
+from data.parquet.quality import sha256_file as sha256
 from nanochat.attention.qsa import QwenSparseAttention
 from nanochat.model_config import GPTConfig
 
@@ -21,14 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPORT = ROOT / "outputs/qwen4_official_parity/qsa_training_report.json"
 FP32_ATOL = 1e-5
 FP32_RTOL = 1e-4
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def local_mode_probe() -> dict:

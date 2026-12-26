@@ -8,6 +8,19 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config, parse_model_config
 
 
+@pytest.fixture
+def strict_cache_matmul():
+    # Checkpoint loads can enable TF32. This FP32 cache comparison must not
+    # depend on which profile a previous test loaded.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+@pytest.mark.usefixtures("strict_cache_matmul")
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize(("profile", "gated_streams"), [
     ("kimi-pro", False), ("qwen4", False), ("qwen4", True),

@@ -134,6 +134,39 @@ def test_source_groups_survive_and_are_exclusive_across_splits(tmp_path, field):
     assert [r["group_id"] for r in _read(tmp_path / "out/lccc_base", "train")] == [normalized_hash("C")] * 2
 
 
+def test_multiline_boundaries_survive_and_duplicates_reference_the_right_session(tmp_path):
+    def record(group, *turns):
+        return {"group_id": group, "text": list(turns)}
+
+    rows = {
+        "val": [record("v1", "甲\n乙", "丙丁"), record("v2", "甲", "乙\n丙丁")],
+        "test": [record("test", "测试", "回答")],
+        "train": [
+            record("t1", "一\n二", "三"), record("t2", "一", "二\n三"),
+            record("t3", "一", "二\n三"), record("v2", "另一问题", "另一个回答"),
+            record("t4", "甲", "乙 丙丁", "未答"), record("t5", "甲乙丙", "丁"),
+            record("t6", "甲", "乙\n丙丁"),
+        ],
+    }
+    entry = _source(tmp_path, rows)
+    [manifest] = conversion.convert_datasets({"datasets": [entry]}, tmp_path, tmp_path / "out", preserve_turns=True)
+    directory = tmp_path / "out/lccc_base"
+    verify_manifest(directory, reject_cross_split=True)
+    val, train = _read(directory, "val"), _read(directory, "train")
+    assert [r["turns"] for r in val] == [r["text"] for r in rows["val"]]
+    assert [r["turns"] for r in train] == [r["text"] for r in rows["train"][:2]]
+    assert train[0]["text"] == train[1]["text"] == "一\n二\n三"
+    dropped = [json.loads(line) for line in (directory / "exact_duplicates.jsonl").read_bytes().splitlines()]
+    assert [(r["source_position"], r["match"], r["first_sample_id"]) for r in dropped] == [
+        (3, "normalized_exact_duplicate", train[1]["sample_id"]),
+        (4, "source_group_overlap", val[1]["sample_id"]),
+        (5, "complete_session_duplicate", val[1]["sample_id"]),
+        (6, "compact_text_overlap", val[0]["sample_id"]),
+        (7, "normalized_exact_duplicate", val[1]["sample_id"]),
+    ]
+    assert manifest["quality_report"]["exact_duplicates"]["session_isolation"]["within_split"] == ["complete_pairs"]
+
+
 def test_dropped_test_row_cannot_become_a_representative(tmp_path):
     entry = _source(tmp_path, {
         "val": [["甲", "乙"]],
@@ -146,7 +179,20 @@ def test_dropped_test_row_cannot_become_a_representative(tmp_path):
     assert [row["turns"] for row in _read(root, "train")] == [["甲乙", "丙"]]
 
 
+def test_heldout_group_takes_priority_over_a_within_split_session_match(tmp_path):
+    entry = _source(tmp_path, {
+        "val": [{"group_id": "held", "text": ["留出", "答案"]}],
+        "test": [["测", "试"]],
+        "train": [{"group_id": group, "text": ["问题", "回答"]} for group in ("train", "held")],
+    })
+    [manifest] = conversion.convert_datasets({"datasets": [entry]}, tmp_path, tmp_path / "out", preserve_turns=True)
+    exact = manifest["quality_report"]["exact_duplicates"]
+    assert exact["by_match"] == {"source_group_overlap": 1}
+    assert (exact["cross_split"], exact["within_split"]) == (1, 0)
+
+
 @pytest.mark.parametrize("bad", [["单轮"], ["问", " "], ["问", "答", ""], ["问", 42],
+                                 ["问", "\u200b"], {"text": ["问", "答"], "group_id": "\ufeff"},
                                  ["问", "\ud800"], {"text": ["问", "答"], "group_id": None}])
 def test_unusable_session_blocks_publication(tmp_path, bad):
     rows = _rows()

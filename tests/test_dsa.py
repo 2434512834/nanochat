@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from nanochat.dsa import DeepSeekSparseAttention
+from nanochat.attention.dsa import DeepSeekSparseAttention
 from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig, CausalSelfAttention
 from nanochat.mla import MultiHeadLatentAttention

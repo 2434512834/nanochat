@@ -168,7 +168,6 @@ def comprehension(ctx, gen, length, item):
 
 
 def probe(ctx, length, item):
-    import torch
     from nanochat.checkpoint_manager import model_config_from_checkpoint
     from nanochat.context_policy import resolve_context_policy
     directory, step = selection(ctx.checkpoint)

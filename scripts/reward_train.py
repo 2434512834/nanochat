@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import build_model
-from nanochat.readout import pooled_features
+from nanochat.readout import pooled_features, process_runs
 from nanochat.training_routes.admission import SplitGuard, preference_prompt, prompt_key, questions, required_text
 from scripts.post_train import read_rows
 
@@ -87,13 +87,20 @@ def _serial_pairs(model, source):
 
 
 @torch.no_grad()
-def features(model, tok, rows, kind, *, batch_size=1):
-    source = _feature_inputs(tok, rows, kind, model.config.sequence_len)
+def features(model, tok, rows, kind, *, batch_size=1, share_process_prefixes=False, process_stats=None):
+    if type(share_process_prefixes) is not bool or (share_process_prefixes and kind != "process"):
+        raise ValueError("Prefix sharing requires a process reward head")
+    length = model.config.sequence_len
     serial_pair = kind == "pair" and type(batch_size) is int and batch_size == 1
-    if serial_pair:
-        x, labels = _serial_pairs(model, source)
+    if share_process_prefixes:
+        runs = (run for row in rows for run in process_runs(_feature_inputs(tok, [row], kind, length)))
+        x, labels = pooled_features(model, runs, batch_size=batch_size, pooling="process", stats=process_stats)
     else:
-        x, labels = pooled_features(model, source, batch_size=batch_size)
+        source = _feature_inputs(tok, rows, kind, length)
+        if serial_pair:
+            x, labels = _serial_pairs(model, source)
+        else:
+            x, labels = pooled_features(model, source, batch_size=batch_size)
     if kind == "pair" and not serial_pair:
         # Pair only after concatenation. Odd batch sizes may split a pair.
         x = x[::2] - x[1::2]
@@ -157,6 +164,9 @@ def load_head(path, source_id, device, kinds=("pair", "outcome"), *, width=None)
     if (not source_id or not isinstance(state, dict) or state.get("source") != source_id
             or state.get("kind") not in kinds):
         raise ValueError("Expected matching reward head and checkpoint")
+    share = state.get("share_process_prefixes", False)
+    if type(share) is not bool or (share and state["kind"] != "process"):
+        raise ValueError("Invalid process prefix policy in reward readout")
     weight, bias = state.get("weight"), state.get("bias")
     if (not isinstance(weight, torch.Tensor) or weight.layout != torch.strided
             or weight.ndim != 1 or not weight.numel() or (width is not None and weight.numel() != width)
@@ -185,8 +195,12 @@ def main():
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--feature-batch-size", type=int, default=1,
                    help="Maximum number of independent sequences per frozen model forward")
+    p.add_argument("--share-process-prefixes", action="store_true",
+                   help="Reuse aligned, cumulative process steps in a dense causal GPT. Rounding may differ.")
     p.add_argument("--device", default="cpu")
     a = p.parse_args()
+    if a.share_process_prefixes and a.kind != "process":
+        p.error("--share-process-prefixes requires --kind process")
     hashes = {}
     validation = read_rows(a.validation, hashes)
     train = read_rows(a.train, hashes)
@@ -197,9 +211,16 @@ def main():
     model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device), "eval")
     if not meta.get("checkpoint_id"):
         raise ValueError("Expected versioned source")
-    result = fit(features(model, tok, train, a.kind, batch_size=a.feature_batch_size),
-                 features(model, tok, validation, a.kind, batch_size=a.feature_batch_size), a.kind, a.epochs)
+    process_stats = {"train": {}, "validation": {}}
+
+    def extract(rows, split):
+        return features(model, tok, rows, a.kind, batch_size=a.feature_batch_size,
+                        share_process_prefixes=a.share_process_prefixes, process_stats=process_stats[split])
+
+    result = fit(extract(train, "train"), extract(validation, "validation"), a.kind, a.epochs)
     result["feature_batch_size"] = a.feature_batch_size
+    if a.share_process_prefixes:
+        result.update(share_process_prefixes=True, process_readout=process_stats)
     print(json.dumps({k: v for k, v in result.items() if k != "weight"}))
     from data.session_identity import SESSION_VERSION, compact_hash
     prompts = [text for r in train + validation

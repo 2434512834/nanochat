@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from data.session_identity import SESSION_FIELDS, SESSION_VERSION
-from .admission import SplitGuard
+from .admission import DOCUMENT_FIELDS, SplitGuard
 
 
 def enabled(spec):
@@ -40,7 +40,7 @@ def scan_view(view, held_out, validation, inventory=None):
             continue
         guard = SplitGuard("cpt" if name == "base" else "distill", held_out=held_out,
                            include_documents=True, session_isolation=True)
-        identifiers = (*SESSION_FIELDS, "group_id", "document_id", "source_document_id",
+        identifiers = (*SESSION_FIELDS, "group_id", *DOCUMENT_FIELDS,
                        "parent_id", "sample_id", "semantic_cluster")
         with pq.ParquetFile(path) as shard:
             columns = [COLUMNS[name], *(k for k in identifiers if k in shard.schema_arrow.names)]

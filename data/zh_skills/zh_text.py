@@ -211,7 +211,7 @@ def style(c):
         prompt = (f"精简等级 {i}，{labels[i]}。{instruction}。"
                   f"保留人物、时间、地点、原因、行动及其结果和数量比较，原样保留“{item}”。\n{targets[0]}")
         rows.append(c.row(skill, prompt, targets[i], "review", holdout=["entity"], subject=person,
-                          control_level=i, numbers=[str(n), str(m)],
+                          control_level=i, max_chars=len(targets[0]) - i, numbers=[str(n), str(m)],
                           negations=[negative] if negative else [],
                           protected=[person, time, cause, site, verb, quantity, tail]))
     time = c.rng.choice(("周四", "周六", "明天", "下周三"))

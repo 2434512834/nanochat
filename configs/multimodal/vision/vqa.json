@@ -1,0 +1,6 @@
+{
+  "task": "vqa",
+  "width": 32,
+  "size": 32,
+  "patch_size": 8
+}

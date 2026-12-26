@@ -70,6 +70,19 @@ class RoundingTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA integration")
 class OptimizerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # This experiment compares a fresh model across arms. Unrelated
+        # projection shapes in the shared pytest process can exhaust the
+        # static reduction specializations before the first arm even runs.
+        from inspect import unwrap
+        from nanochat import optim
+        for fn in (optim._prepare_fp32, optim._scale_fp32):
+            code = unwrap(fn).__code__
+            torch._dynamo.reset_code(code)
+            cls.addClassCleanup(torch._dynamo.reset_code, code)
+
     def test_native_a_and_pure_state(self):
         for arm in ("A", "P", "B", "F1", "F2", "F3", "B+F1", "B+F2", "B+F3"):
             with self.subTest(arm=arm):

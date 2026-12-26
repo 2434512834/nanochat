@@ -1,5 +1,6 @@
 """Explicit local prerequisites. This never starts training or downloads data."""
 import importlib.metadata
+from importlib import import_module
 import os
 import platform
 import shutil
@@ -105,6 +106,13 @@ def run(ctx):
                 issues.append(f"{spec} required, installed {version}")
         except importlib.metadata.PackageNotFoundError:
             issues.append(f"Missing {spec}")
+            continue
+        # Installed metadata can survive a partial or --no-deps installation.
+        # Probe imports in the isolated validation worker before starting BASE.
+        try:
+            import_module(req.name.replace("-", "_"))
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as error:
+            issues.append(f"Cannot import {req.name} {version}: {type(error).__name__}: {error}")
     result = {"dependencies": checks, "issues": issues, "metrics": {}}
 
     def inspect_item(label, fn):

@@ -44,6 +44,10 @@ def configuration(args):
     if config.get("format") != "formal-window-v1" or config.keys() - expected:
         raise ValueError("Unsupported training window format or fields")
     selected = select(config["enabled"], start=args.start, end=args.end, only=args.only, skip=args.skip)
+    if "infer" in selected:
+        infer = config["actions"]["infer"]
+        if "max_new_tokens" in infer:
+            positive(infer["max_new_tokens"], "infer.max_new_tokens")
     if "evaluate" in selected:
         job = config["actions"]["evaluate"]
         # Pin the local suite before opening the window. The full plan is immutable on resume.
@@ -145,10 +149,30 @@ def sft_view(config, key, action, folder):
                 path=str(target), sha256=sha256_file(target))
 
 
+def _directory_binding(directory):
+    # Bind every regular file, including files outside the published manifest.
+    from nanochat.local_recipe import digest
+    entries = {}
+
+    def fail(error):
+        raise error
+
+    for root, dirs, files in os.walk(directory, onerror=fail):
+        for name in dirs + files:
+            item = Path(root) / name
+            if item.is_symlink() or not (item.is_file() or item.is_dir()):
+                raise ValueError(f"Unexpected stage output: {item}")
+            entries[item.relative_to(directory).as_posix()] = None if item.is_dir() else sha256_file(item)
+    if not any(entries.values()):
+        raise ValueError("Empty stage output")
+    return digest(entries)
+
+
 def data_action(window, key):
     config = window.config
     action = config.get("actions", {}).get(key, {})
     result = window.completed(key)
+    resuming = result is not None
     if result is None:
         folder = window.begin(key, key)
         if key in ACTIONS:
@@ -171,15 +195,21 @@ def data_action(window, key):
             result = dict(path=str(output))
             if output.is_file():
                 result["sha256"] = sha256_file(output)
-            elif (output / "manifest.json").is_file():
-                result["manifest_sha256"] = sha256_file(output / "manifest.json")
+            elif output.is_dir():
+                result["directory_sha256"] = _directory_binding(output)
+                if (output / "manifest.json").is_file():
+                    result["manifest_sha256"] = sha256_file(output / "manifest.json")
+            else:
+                raise ValueError("Invalid stage artifact type")
         else:
             result = sft_view(config, key, action, folder)
         window.finish(result)
     if "path" in result:
         path = Path(result["path"])
         if (not path.exists() or path.is_symlink() or
-                "sha256" in result and result["sha256"] != sha256_file(path) or
+                (path.is_dir() and resuming and result.get("directory_sha256") != _directory_binding(path)) or
+                (path.is_file() and result.get("sha256") != sha256_file(path)) or
+                not (path.is_dir() or path.is_file()) or
                 "manifest_sha256" in result and result["manifest_sha256"] != sha256_file(path / "manifest.json")):
             raise ValueError(f"Stage {key} artifacts changed")
         if key == "split":
@@ -241,8 +271,9 @@ def model_action(window, key, record, trained):
                     "--device", device, "--output", str(output)], timeout=remaining)
         else:
             output = folder / "stdout.txt"
+            budget = ["--max-new-tokens", str(job["max_new_tokens"])] if "max_new_tokens" in job else []
             invoke(folder, "chat_cli", ["--source", record["family"], "--step", str(record["step"]),
-                   "--model-tag", path.name, "--prompt", job["prompt"], "--device-type", device, "--json"],
+                   "--model-tag", path.name, "--prompt", job["prompt"], "--device-type", device, "--json", *budget],
                    env=dict(os.environ, NANOCHAT_BASE_DIR=str(path.parents[1])), timeout=remaining)
         details.update(path=str(output), sha256=sha256_file(output), evaluation_latency=time.monotonic() - start)
     candidate(record)
@@ -250,6 +281,8 @@ def model_action(window, key, record, trained):
 
 
 def run(config, resume, argv):
+    from scripts.dense_budget import check_a800_window
+    check_a800_window(config)
     from eval.promotion import GateRejected, evaluate_dev
     from scripts import training_cycle
     from scripts.stage_pipeline import run_pipeline

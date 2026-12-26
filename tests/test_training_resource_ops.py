@@ -153,12 +153,15 @@ def test_shared_mount_reservations_do_not_pool_space(monkeypatch):
 def test_cpu_resource_projection_matches_real_tensor_layout(tmp_path):
     tok = make_tokenizer()
     config = small_config(tok)
+    # A CUDA-visible host may otherwise initialize the CPU model with BF16 embeddings.
+    config.compute_dtype = "float32"
     report = resource_preflight(config, tmp_path, device="cpu", dtype="float32", micro_batch=2,
                                 global_batch_tokens=48, sequence_len=8,
                                 checkpoint=dict(persistent=False, reserve_bytes=0))
     assert report["status"] == "READY_WITH_WARNINGS", report
     model = resources.GPT(config)
     model.init_weights()
+    assert model.compute_dtype == torch.float32
     optimizer = model.setup_optimizer()
     for param in model.parameters():
         if param.requires_grad:
@@ -192,6 +195,8 @@ def _save(path, step, *, kind="latest", bad=None):
     weights = {"weight": torch.tensor(float("nan") if bad == "model" else 1.)}
     state = optimizer_fixture()
     state["state"][0]["exp_avg"] = torch.tensor(float("inf") if bad == "optimizer" else 1.)
+    # Match both AdamW moments to the scalar parameter in this fixture.
+    state["state"][0]["exp_avg_sq"] = torch.ones_like(weights["weight"])
     save_checkpoint(path, step, weights, state, metadata, tokenizer=tok)
 
 

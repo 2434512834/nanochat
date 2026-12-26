@@ -58,6 +58,14 @@ def test_task_specific_split_keys_and_no_positional_id_collision():
     assert not other["leakage"] and other["status"] != "BLOCKED"
 
 
+def test_short_labels_still_respect_paragraph_blocks_and_qa_identity():
+    result = audit_rows([source("train", qa("one", "yes")), source("dev", qa("two", "yes"))],
+                        options={"block_cross": ["paragraph"]})
+    assert result["leakage"]["paragraph"] == 1 and result["status"] == "BLOCKED"
+    repeated = audit_rows([source("train", qa("one", "yes")), source("dev", qa("one", "yes"))])
+    assert repeated["leakage"]["qa"] == 1 and repeated["status"] == "BLOCKED"
+
+
 def test_report_scope_and_exact_copy_distinctions():
     variants = ["Y=a + 1", "Y=a+1", "y=a + 1", "Ｙ=a + 1", "Y=a + 2"]
     report = audit_rows([source("train", *(dict(text=s) for s in variants))])

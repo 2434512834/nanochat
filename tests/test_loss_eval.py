@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from nanochat.loss_eval import evaluate_bpb, evaluate_sft_metrics
+from eval.loss_eval import evaluate_bpb, evaluate_sft_metrics
 
 
 class _ConstantLossModel:
@@ -50,10 +50,10 @@ def test_bpb_keeps_rank_with_zero_local_bytes_in_global_evaluation():
     def gather_success(output, status):
         output[:] = [status, status]
 
-    with patch("nanochat.loss_eval.dist.is_initialized", return_value=True), \
-         patch("nanochat.loss_eval.dist.get_world_size", return_value=2), \
-         patch("nanochat.loss_eval.dist.all_gather_object", side_effect=gather_success), \
-         patch("nanochat.loss_eval.dist.all_reduce", side_effect=add_other_rank):
+    with patch("eval.loss_eval.dist.is_initialized", return_value=True), \
+         patch("eval.loss_eval.dist.get_world_size", return_value=2), \
+         patch("eval.loss_eval.dist.all_gather_object", side_effect=gather_success), \
+         patch("eval.loss_eval.dist.all_reduce", side_effect=add_other_rank):
         result = evaluate_bpb(model, batch, 1, torch.tensor([0, 1]))
     assert result == pytest.approx(2 / (10 * math.log(2)))
 
@@ -108,11 +108,23 @@ def test_bpb_fails_all_ranks_for_remote_nonfinite_loss():
         if calls == 3:
             output[1] = (status[0], "ValueError: BPB evaluation has NaN or Inf at a scored target position")
 
-    with patch("nanochat.loss_eval.dist.is_initialized", return_value=True), \
-         patch("nanochat.loss_eval.dist.get_world_size", return_value=2), \
-         patch("nanochat.loss_eval.dist.all_gather_object", side_effect=remote_failure):
+    with patch("eval.loss_eval.dist.is_initialized", return_value=True), \
+         patch("eval.loss_eval.dist.get_world_size", return_value=2), \
+         patch("eval.loss_eval.dist.all_gather_object", side_effect=remote_failure):
         with pytest.raises(ValueError, match="NaN or Inf at a scored target"):
             evaluate_bpb(model, batch, 1, torch.tensor([0, 1]))
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_bpb_accumulates_finite_losses_above_fp32_range(rows):
+    class Model(_ConstantLossModel):
+        def __call__(self, x, y, **kwargs):
+            return torch.full_like(y, 3e38, dtype=torch.float32)
+
+    inputs = torch.ones((1, 3 // rows), dtype=torch.long)
+    bpb = evaluate_bpb(Model(), [(inputs, inputs)] * rows, rows, torch.tensor([0, 1]))
+    assert bpb > torch.finfo(torch.float32).max
+    assert bpb == pytest.approx(torch.tensor(3e38).item() / math.log(2), rel=1e-12)
 
 
 class _FixedLogitsModel:

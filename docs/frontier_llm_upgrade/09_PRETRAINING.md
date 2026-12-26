@@ -3,7 +3,7 @@
 ## 范围与基线
 
 **PASS WITH LIMITATIONS**。本页按 ce3656f 及本轮实际代码核对入口。单卡微型验证见
-[MID](10_MID_TRAINING.md)、[SFT](11_SFT.md) 和 [回归记录](23_REGRESSION_RESULTS.md)。
+[MID](10_MID_TRAINING.md)、[SFT](11_SFT.md) 和 [回归记录](../../实验报告/专项测试/23_REGRESSION_RESULTS.md)。
 其余条目仅指明已有入口与缺口。没有执行正式训练、100～500 步试训练、分布式验证、盲测或发布。
 原正式 BASE 为 32 层、窗口 2048、全局 262144 个输入位置、131072 次计划更新，
 总计 34,359,738,368 个计划输入位置。扣除掩码、填充、无效监督与重试后才可统计实际有效监督。
@@ -96,7 +96,7 @@ fit_reward() {
     --kind pair --train "$PAIR_TRAIN" --validation "$PAIR_VALID" --output "$HEAD"
 }
 probe() {
-  python -m scripts.fixed_eval --checkpoint-dir "$PARENT_DIR" --step "$PARENT_STEP" \
+  python -m eval.fixed_eval --checkpoint-dir "$PARENT_DIR" --step "$PARENT_STEP" \
     --suite "$SUITE" --suite-sha256 "$PINNED_SHA" --output "$PROBE_OUTPUT"
 }
 select_candidate() { python -m eval.strict "$RUN" select "$DEV_REPORTS" "$RUN/training.sha256"; }

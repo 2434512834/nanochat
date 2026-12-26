@@ -4,7 +4,7 @@
 
 可以继续开发和使用原版做受控小样本更新。没有证据支持启动正式长训、对外宣称能力提升或将分块 DSA 作为默认。A800 开发验证覆盖时段 27 分 36 秒，已结束。未进行分布式验证、100 步试训及正式训练。并行工作树在变化，见 [版本与修改清单](22_IMPLEMENTATION_LOG.md)。
 
-[最终判定](24_FINAL_ACCEPTANCE.md) · [逐项能力矩阵](03_CAPABILITY_MATRIX.md) · [Excel](capability_matrix.xlsx) · [证据分级](04_TRAINING_GAP_ANALYSIS.md) · [测试结果](23_REGRESSION_RESULTS.md) · [统计数据](benchmark_results.json)
+[最终判定](24_FINAL_ACCEPTANCE.md) · [逐项能力矩阵](03_CAPABILITY_MATRIX.md) · [Excel](capability_matrix.xlsx) · [证据分级](04_TRAINING_GAP_ANALYSIS.md) · [测试结果](../../实验报告/专项测试/23_REGRESSION_RESULTS.md) · [统计数据](benchmark_results.json)
 
 ## 十四项交付答复
 
@@ -29,4 +29,4 @@
 
 保留可选的事实样本生成、MID 主源与重复门禁、混合 SFT 一轮接线、严格评测回执、容量预检和回放工具。正式启用前仍要复核已冻结的最终快照。保留原模型、原词表、Muon 完整矩阵和注意力安全上限。分布式、视觉、学习型奖励和未验候选不自动启用。
 
-[架构](06_MODEL_ARCHITECTURE.md) · [并行](07_DISTRIBUTED_TRAINING.md) · [规模](08_SCALING_LAWS.md) · [生命周期](09_PRETRAINING.md) · [MID](10_MID_TRAINING.md) · [SFT](11_SFT.md) · [推理](12_REASONING.md) · [奖励](13_REWARD_MODEL.md) · [策略](14_REINFORCEMENT_LEARNING.md) · [工具](15_AGENT_TRAINING.md) · [长上下文](16_LONG_CONTEXT.md) · [视觉](17_MULTIMODAL.md) · [对齐](18_ALIGNMENT.md) · [评测](19_EVALUATION.md) · [恢复](20_CHECKPOINT_RECOVERY.md) · [性能](21_PERFORMANCE_BENCHMARK.md)
+[架构](06_MODEL_ARCHITECTURE.md) · [并行](07_DISTRIBUTED_TRAINING.md) · [规模](08_SCALING_LAWS.md) · [生命周期](09_PRETRAINING.md) · [MID](10_MID_TRAINING.md) · [SFT](11_SFT.md) · [推理](12_REASONING.md) · [奖励](13_REWARD_MODEL.md) · [策略](14_REINFORCEMENT_LEARNING.md) · [工具](15_AGENT_TRAINING.md) · [长上下文](16_LONG_CONTEXT.md) · [视觉](17_MULTIMODAL.md) · [对齐](18_ALIGNMENT.md) · [评测](19_EVALUATION.md) · [恢复](20_CHECKPOINT_RECOVERY.md) · [性能](../../实验报告/专项测试/21_PERFORMANCE_BENCHMARK.md)

@@ -14,6 +14,24 @@ from experiments.arithmetic.sum_sweep import ROOT, expand
 from experiments.arithmetic.window_sum import pair, predict
 
 
+def _fresh_rows(lengths, seed, held):
+    """Reserve every accepted step in held, including holdout steps before the final split."""
+    rng = random.Random(seed)
+    rows = []
+    for n in lengths:
+        while True:
+            terms = [str(rng.randrange(100, 10**10))] + [
+                str(rng.randrange(10 ** rng.randint(1, 10))) for _ in range(n - 1)
+            ]
+            row = {"terms": terms, "answer": str(sum(map(int, terms)))}
+            keys = {pair(a, b) for a, b in expand([row])}
+            if keys.isdisjoint(held):
+                held.update(keys)
+                rows.append(row)
+                break
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("path", type=Path)
@@ -33,40 +51,17 @@ def main():
     model.load_state_dict(state["model"])
     val = read(args.data_dir / "val.jsonl")
     held = {pair(a, b) for a, b in expand(val)}
-    train = read(path.with_suffix(".jsonl"))
-    if not (not held & {pair(*row["terms"]) for row in train}):
+    training_pairs = {pair(*row["terms"]) for row in read(path.with_suffix(".jsonl"))}
+    if not held.isdisjoint(training_pairs):
         raise ValueError("Training and validation operands overlap")
-    held.update(pair(*row["terms"]) for row in train)
+    held.update(training_pairs)
     held.update(pair(*r["terms"]) for r in read(args.data_dir / "train.jsonl"))
-    rng = random.Random(20261216)
-    test = []
-    for n in (2, 4, 8, 16):
-        for i in range(64):
-            while True:
-                terms = [str(rng.randrange(100, 10**10))] + [
-                    str(rng.randrange(10 ** rng.randint(1, 10))) for _ in range(n - 1)
-                ]
-                row = {"terms": terms, "answer": str(sum(map(int, terms)))}
-                keys = {pair(a, b) for a, b in expand([row])}
-                if not keys & held:
-                    held.update(keys)
-                    test.append(row)
-                    break
-    sets = [("validation", val), ("holdout", test)]
+    lengths = (2, 4, 8, 16)
+    test = _fresh_rows((n for n in lengths for _ in range(64)), 20261216, held)
     if args.final:
-        final = []
-        rng = random.Random(839921)
-        while len(final) < 512:
-            terms = [str(rng.randrange(100, 10**10))] + [
-                str(rng.randrange(10 ** rng.randint(1, 10)))
-                for _ in range((2, 4, 8, 16)[len(final) % 4] - 1)
-            ]
-            row = {"terms": terms, "answer": str(sum(map(int, terms)))}
-            keys = {pair(a, b) for a, b in expand([row])}
-            if not keys & held:
-                held.update(keys)
-                final.append(row)
-        sets = [("final", final)]
+        sets = [("final", _fresh_rows(lengths * 128, 839921, held))]
+    else:
+        sets = [("validation", val), ("holdout", test)]
     for name, rows in sets:
         out = ROOT / (path.parent.name + "-" + path.stem + "-" + name)
         out.mkdir()

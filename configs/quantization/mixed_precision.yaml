@@ -1,0 +1,7 @@
+enabled: true
+excluded_modules:
+- '*.attn.c_k'
+method: rtn
+overrides:
+  transformer.h.0.attn.c_q: int8
+weight_dtype: int4

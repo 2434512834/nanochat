@@ -5,7 +5,7 @@
 下面是单独启动的示例。预先准备已完成通用与动作冷启动的模型，设置 [首页](README.md) 的环境变量。正式训练前应先查看独立回放和自由生成证据。
 
 ```bash
-job=(python -m scripts.agent_train --source-dir "$MODEL" --source-step "$STEP"
+job=(python -m nanochat.agent.train --source-dir "$MODEL" --source-step "$STEP"
   --train "$DATA/agent/train.jsonl" --validation "$DATA/agent/dev.jsonl"
   --output-dir out/agent-rlvr --steps 64 --save-every 8
   --device cuda --compute-dtype bfloat16 --attention-backend sdpa --cuda-graph off

@@ -150,10 +150,8 @@ def base_optimizer_layout(source, groups, *, expert_parallel):
             or any(type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0 for lr in rates)):
         raise ValueError("Base checkpoint has invalid optimizer-group peak learning rates")
 
-    # Legacy CPT metadata omitted the BASE ownership flag. Keep exact positional
-    # rates when counts agree, otherwise require the exact unsplit bucket count.
     if base_ep is None:
-        base_ep = expert_parallel and len(rates) == len(groups)
+        raise ValueError("Base checkpoint with optimizer-group peak learning rates must declare expert_parallel")
     if expert_parallel and not base_ep:
         # GPT.setup_optimizer splits a single Muon (shape, block_rows) bucket
         # into shared and rank-local groups. AdamW roles always stay distinct.
@@ -395,6 +393,29 @@ class PackedBatch:
     item_target_counts: tuple[int, ...]
     document_ids: list[list[int]]
     region_ids: list[list[int]]
+
+    def trim_eval_padding(self):
+        """Remove only the shared padded suffix and trailing empty rows of a finite batch."""
+        # In the packer, -1 occurs only after the last document of a row.
+        # Neither BOS values nor masked labels distinguish context from padding.
+        height = width = 0
+        for i, docs in enumerate(self.document_ids):
+            if docs[0] == -1:
+                continue
+            height = i + 1
+            width = max(width, len(docs) if docs[-1] != -1 else docs.index(-1))
+        if not height or (height == len(self.rows) and width == len(self.rows[0])):
+            return self
+
+        def trim(rows):
+            if width == len(rows[0]):
+                return rows[:height]
+            return [row[:width] for row in rows[:height]]
+
+        # Keep the final real token for the right-shifted labels. The caller
+        # derives answer spans, task offsets and control levels from this view.
+        return PackedBatch(trim(self.rows), trim(self.masks), self.item_ids, self.epoch_ids,
+                           self.item_target_counts, trim(self.document_ids), trim(self.region_ids))
 
 
 def training_batches(packer, device, *, isolate, track_regions, region=nullcontext):

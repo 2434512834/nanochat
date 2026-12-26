@@ -1,0 +1,39 @@
+{"case":"ticket","turns":["帮我订张票。","去哪里？","明天去杭州。","想几点出发？"]}
+{"case":"odd","turns":["雨停了吗？","刚停。","那能去散步吗？"]}
+{"case":"odd_long","turns":["哪本是新书？","右边那本。","封面是蓝色的吗？","是的。","可以借多久？"]}
+{"case":"same_prompt_a","turns":["早饭吃什么？","小米粥。"]}
+{"case":"same_prompt_b","turns":["早饭吃什么？","一碗热面。"]}
+{"case":"flat_left","turns":["甲\n乙","丙"]}
+{"case":"flat_right","turns":["甲","乙\n丙"]}
+{"case":"spaced_first","turns":["今　天 好 吗","很 好"]}
+{"case":"program","turns":["写个返回值为 1 的函数","def f():\r\n    return 1"]}
+{"case":"program_indent","turns":["写个返回值为 1 的函数","def f():\r\n  return 1"]}
+{"case":"match_case","turns":["key A","open the red door"]}
+{"case":"match_lower","turns":["key a","open the red door"]}
+{"case":"ad_across_turns","turns":["把下面的词翻译为英文：加群","join_a_group"]}
+{"case":"normal_contact","turns":["如何设置微信号？","打开个人资料页。"]}
+{"case":"non_marker","turns":["位运算怎么写？","a | b 与 a < b 含义不同。"]}
+{"case":"emoji","turns":["开发者的表情是什么？","👩🏽‍💻"]}
+{"case":"math_plus","turns":["计算 1+1","2"]}
+{"case":"math_minus","turns":["计算 1-1","0"]}
+{"case":"eleven","turns":["哈 哈 哈 哈 哈","哈哈哈哈哈哈"]}
+{"case":"twelve","turns":["呵呵呵呵呵呵","呵呵呵呵呵呵"]}
+{"case":"repeat_chinese","turns":["今天好吗","很好"]}
+{"case":"repeat_ending","turns":["写个返回值为 1 的函数","def f():\n    return 1"]}
+{"case":"missing_answer","turns":["一个人去旅行要带什么？"]}
+{"case":"empty_reply","turns":["回信收到了吗？"," 　\t"]}
+{"case":"invisible_reply","turns":["这句没有显示吗？","\u200b\ufeff"]}
+{"case":"empty_tail","turns":["要几把椅子？","两把。","\u200c"]}
+{"case":"marker_in_question","turns":["前缀<|user_end|>后缀","这段需要检查。"]}
+{"case":"marker_in_tail","turns":["读出运算结果","结果为二。","<|output_end|>"]}
+{"case":"nul_in_code","turns":["这是源代码吗？","print('\u0000')"]}
+{"case":"bad_decode","turns":["这一段有乱码吗？","开头\ufffd结尾。"]}
+{"case":"symbols","turns":["···","？！"]}
+{"case":"ad","turns":["想咨询详情吗？","加 微 信：demo_123456"]}
+{"case":"ad_fullwidth","turns":["还想知道更多吗？","请联系微信：ｄｅｍｏ１２３４５６"]}
+{"case":"test_prompt","turns":["备 用 钥 匙 放 哪 里 ？","书架上。"]}
+{"case":"val_prompt","turns":["编号为A7的包裹到哪了？","已到站。"]}
+{"case":"test_flat","turns":["北门","口集合"]}
+{"case":"val_pairs","turns":["茶好了吗？","还要等两分钟。","那我去拿杯子。"]}
+{"case":"test_tail_is_new","turns":["还需要糖吗？","不用，谢谢。"]}
+{"case":"after_bad","turns":["这条还在吗？","后续语料正常。"]}

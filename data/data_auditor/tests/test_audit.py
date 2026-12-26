@@ -93,6 +93,50 @@ def test_cli_keeps_processing_after_source_and_record_errors(tmp_path):
     assert (output / "findings.jsonl").read_bytes() == b""
 
 
+def test_json_array_trailing_comma_is_reported_without_a_phantom_sample(tmp_path):
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text('[{"text":"valid"},]', encoding="utf-8")
+    config = write_config(tmp_path / "sources.yaml", [
+        {"source_id": "demo", "path": str(corpus), "format": "json"},
+    ])
+    output = tmp_path / "audit"
+
+    result = audit.run_audit(config, output, project_root=tmp_path, rules=())
+
+    assert result["records"] == {"total": 2, "processed": 1, "failed": 1}
+    findings = [json.loads(line) for line in (output / "findings.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(findings) == 1
+    assert findings[0]["stage"] == "read"
+
+
+@pytest.mark.parametrize("invalid_role", [[], {}])
+def test_non_string_role_does_not_stop_following_records(tmp_path, monkeypatch, invalid_role):
+    corpus = tmp_path / "corpus.jsonl"
+    rows = [
+        {"messages": [{"role": invalid_role, "content": "unknown role"}]},
+        {"messages": [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]},
+    ]
+    corpus.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+    config = write_config(tmp_path / "sources.yaml", [
+        {"source_id": "demo", "path": str(corpus), "format": "jsonl"},
+    ])
+    seen = []
+    normalize = audit.normalize_record
+
+    def observe(record, source):
+        normalized = normalize(record, source)
+        seen.append((record.source_record, normalized.success))
+        return normalized
+
+    monkeypatch.setattr(audit, "normalize_record", observe)
+    result = audit.run_audit(config, tmp_path / "audit", project_root=tmp_path, rules=())
+
+    assert result["records"]["total"] == 2
+    assert result["records"]["processed"] >= 1
+    assert [index for index, _ in seen] == [1, 2]
+    assert seen[-1] == (2, True)
+
+
 @pytest.mark.parametrize("source_path", ["outputs/findings.jsonl", "outputs"])
 def test_rejects_output_that_could_replace_source(tmp_path, source_path):
     output = tmp_path / "outputs"

@@ -1,9 +1,21 @@
 """Stream JSON objects or array records with ijson."""
 
+import re
+from collections.abc import Iterator, Mapping
 from decimal import InvalidOperation
-from typing import Any, Iterator, Mapping, TextIO
+from typing import Any, TextIO
 
-from . import ReaderItem
+from . import JSON_RECORD_TOO_DEEP, MAX_JSON_RECORD_DEPTH, ReaderItem
+from .jsonl_reader import read_jsonl
+
+# The ijson Python backend accepts extra whitespace and some non-JSON
+# numbers. Guard just these gaps, outside quoted strings. Examples include
+# non-ASCII digits, a leading plus, a missing integer or fractional part.
+# Skip entire strings, allowing a chunk to end mid-string or mid-escape.
+_LEXICAL_CHECK = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*(?P<end>"|\\?\Z)'
+    r'|[^\S \t\r\n]|[^\D0-9]|(?<![eE])\+|(?<=-)\.|(?<=\.)[eE]', re.DOTALL,
+)
 
 
 def read_json(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
@@ -18,10 +30,13 @@ def read_json(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]
     ):
         raise ValueError('records_path must be a dotted path or a list of object keys')
     layout = source.get('json_layout', 'auto')
-    if layout not in ('auto', 'object', 'array'):
-        raise ValueError('json_layout must be auto, object, or array')
-    if records_path and layout == 'object':
-        raise ValueError('records_path selects an array and cannot be used with json_layout: object')
+    if layout not in ('auto', 'object', 'array', 'lines'):
+        raise ValueError('json_layout must be auto, object, array, or lines')
+    if records_path and layout in ('object', 'lines'):
+        raise ValueError(f'records_path selects an array and cannot be used with json_layout: {layout}')
+    if layout == 'lines':
+        yield from read_jsonl(stream)
+        return
 
     next_position = None
     utf8_stream = _UTF8Stream(stream)
@@ -61,14 +76,14 @@ class _InvalidLayout(Exception):
     pass
 
 
-class _DuplicateKey(Exception):
+class _InvalidRecord(Exception):
     pass
 
 
 class _UniqueFields(dict):
     def __setitem__(self, key, value):
         if key in self:
-            raise _DuplicateKey
+            raise _InvalidRecord('JSON record contains a duplicate object key')
         super().__setitem__(key, value)
 
 
@@ -78,6 +93,7 @@ class _UTF8Stream:
     def __init__(self, stream: TextIO):
         self.stream = stream
         self.error: str | None = None
+        self.prefix = ''
 
     def read(self, size: int = -1) -> bytes:
         if self.error is not None:
@@ -90,6 +106,19 @@ class _UTF8Stream:
         except UnicodeError:
             self.error = 'Invalid text encoding in JSON document'
             return b''
+        # Carry only lexical context, never change the input given to ijson.
+        # Outside a string, e/E, minus and dot can affect the next number check.
+        prefix = self.prefix
+        self.prefix = text[-1:] if text and text[-1] in 'eE-.' else ''
+        for match in _LEXICAL_CHECK.finditer(prefix + text):
+            end = match['end']
+            if end is None:
+                self.error = 'Invalid JSON document'
+                text = text[:match.start() - len(prefix)]
+                break
+            if end != '"':
+                self.prefix = '"' + end
+                break
         try:
             return text.encode('utf-8')
         except UnicodeEncodeError as error:
@@ -102,13 +131,21 @@ def _build_item(parts, position: int) -> ReaderItem:
     from ijson.common import ObjectBuilder
 
     builder = ObjectBuilder(map_type=_UniqueFields)
+    depth = 0
     try:
         for event, value in parts:
+            if event in ('start_map', 'start_array'):
+                depth += 1
+                if depth > MAX_JSON_RECORD_DEPTH:
+                    raise _InvalidRecord(JSON_RECORD_TOO_DEEP)
+            elif event in ('end_map', 'end_array'):
+                depth -= 1
             builder.event(event, value)
-    except _DuplicateKey:
+    except _InvalidRecord as exc:
+        # Consume the rest of this record. Syntax errors must still escape.
         for _ in parts:
             pass
-        return ReaderItem(position, error='JSON record contains a duplicate object key')
+        return ReaderItem(position, error=str(exc))
     return ReaderItem(position, builder.value)
 
 
@@ -128,6 +165,26 @@ def _value_events(events, first):
                 return
 
 
+def _remember_key(keys, key, path_key=None):
+    if key in keys:
+        if key == path_key:
+            raise _InvalidLayout('JSON records_path matched a duplicate object key')
+        raise _InvalidLayout('JSON document contains a duplicate object key outside the selected records')
+    keys.add(key)
+
+
+def _skip_value(events, first):
+    # Check unselected metadata without materializing it. Only open objects need key sets.
+    objects = []
+    for event, value in _value_events(events, first):
+        if event == 'start_map':
+            objects.append(set())
+        elif event == 'map_key':
+            _remember_key(objects[-1], value)
+        elif event == 'end_map':
+            objects.pop()
+
+
 def _array_values(events, first, path):
     if not path:
         if first[0] != 'start_array':
@@ -140,18 +197,15 @@ def _array_values(events, first, path):
 
     if first[0] != 'start_map':
         raise _InvalidLayout('JSON records_path must traverse object keys')
-    found = False
+    keys = set()
     for event, key in events:
         if event == 'end_map':
             break
+        _remember_key(keys, key, path[0])
         item = next(events)
         if key == path[0]:
-            if found:
-                raise _InvalidLayout('JSON records_path matched a duplicate object key')
             yield from _array_values(events, item, path[1:])
-            found = True
         else:
-            for _ in _value_events(events, item):
-                pass
-    if not found:
+            _skip_value(events, item)
+    if path[0] not in keys:
         raise _InvalidLayout('JSON records_path is missing')

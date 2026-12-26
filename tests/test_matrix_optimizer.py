@@ -144,7 +144,7 @@ def test_adamw_resume_trajectory_and_sft_inheritance(tmp_path):
     for split in ("train", "val"):
         folder = dataset / split
         folder.mkdir(parents=True)
-        rows = [{"text": f"{split} text {i}", "turns": [f"question {i}", f"answer {i}"]}
+        rows = [{"text": f"{split} text {i}", "turns": [f"{split} question {i}", f"answer {i}"]}
                 for i in range(16)]
         pq.write_table(pa.Table.from_pylist(rows), folder / "tiny.parquet", row_group_size=4)
     sft = _run([

@@ -1,6 +1,6 @@
 # 训练升级缺陷回归索引
 
-2026-12-25 · 单进程 CPU，训练轨迹至多四次更新。覆盖范围依据[训练升级缺陷清单](../docs/frontier_llm_upgrade/05_BUG_AUDIT.md)、[首批受控实验](../audit/controlled_experiments/README.md)和 [A800 续验记录](../docs/d32_a800_disk_rehearsal.md)。下表的数字按 pytest 展开参数计算，不能用来推断独立缺陷数。
+2026-12-25 · 单进程 CPU，训练轨迹至多四次更新。覆盖范围依据[训练升级缺陷清单](../docs/frontier_llm_upgrade/05_BUG_AUDIT.md)、[首批受控实验](../audit/controlled_experiments/README.md)和 [A800 续验记录](../实验报告/训练性能与显存/d32_a800_disk_rehearsal.md)。下表的数字按 pytest 展开参数计算，不能用来推断独立缺陷数。
 
 ## 如何运行
 

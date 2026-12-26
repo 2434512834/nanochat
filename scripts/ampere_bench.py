@@ -16,6 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from data.parquet.quality import sha256_file as digest
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, DSA_BACKENDS, SM80_DEVICES
 
 ROOT = Path("outputs/a800_optimization")
@@ -33,14 +34,6 @@ CASES = ("baseline", "compile", "ce", "graph", "projection", "norm", "whole", "d
 
 def write(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def switches(case, backbone):

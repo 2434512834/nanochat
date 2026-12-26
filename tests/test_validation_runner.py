@@ -83,6 +83,21 @@ def test_render_excludes_target_and_never_truncates():
         gen.render([*messages, {"role": "assistant", "content": "答案"}])
 
 
+@pytest.mark.parametrize("name", ["runs/d32_formal.json", "runs/rewards.example.jsonl",
+                                  "configs/experiments/recipe.yaml", "experiments/dsa/candidate.patch",
+                                  "tests/regression.sh", "data/knowledge_zh.json"])
+def test_source_id_binds_validation_dependencies(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(reports, "ROOT", tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}")
+    previous = reports.source_id()
+    path.write_bytes(b"[]")
+    assert reports.source_id() != previous
+    path.write_bytes(b"{}")
+    assert reports.source_id() == previous
+
+
 def test_journal_resume_and_invalidation(tmp_path, monkeypatch):
     commands, source = [], ["v1"]
     out = tmp_path / "run"

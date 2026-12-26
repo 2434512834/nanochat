@@ -167,7 +167,7 @@ def test_lccc_decisions_trace_tail_trim_and_rejections(tmp_path):
     ("print = None\ndef add(a, b): return a + b", True),
 ])
 def test_humaneval_requires_tests_to_finish(completion, expected):
-    from tasks.humaneval import HumanEval
+    from eval.humaneval import HumanEval
 
     # Avoid downloading a dataset: exercise its real subprocess scoring path.
     task = object.__new__(HumanEval)

@@ -38,6 +38,8 @@ def assert_muon_trace(full, part):
         return [json.loads(line) for line in (folder/"stages.jsonl").read_text().splitlines()]
 
     expected, actual = read(full), read(part)
+    config = json.loads((full/"base_checkpoints/trajectory/meta_000001.json").read_bytes())["model_config"]
+    projection = [1, config["n_embd"], config["ffn_hidden_dim"]]
     assert len(expected) == len(actual) and len(expected) % 4 == 0
     per_step = len(expected)//4
     names = ["_prepare_fp32", "_polar_batched", "_scale_fp32", "_apply_fp32"]
@@ -47,7 +49,7 @@ def assert_muon_trace(full, part):
         group = expected[start:start+per_step]
         assert [r["name"] for r in group] == names*(per_step//len(names))
         # The wide projection was the first failure after restarting at step 2.
-        assert any(r["name"] == "_prepare_fp32" and r["shape"] == [1, 64, 256] for r in group)
+        assert any(r["name"] == "_prepare_fp32" and r["shape"] == projection for r in group)
         for i, row in enumerate(group):
             observed = actual[start+i]
             for key in ("name", "shape", "inputs", "outputs"):
@@ -55,7 +57,7 @@ def assert_muon_trace(full, part):
 
 
 @pytest.mark.skipif(os.getenv("NANOCHAT_TEST_GPU_FOUR") != "1", reason="explicit GPU trajectory opt-in")
-@pytest.mark.parametrize("attention", ["mha", "dsa"])
+@pytest.mark.parametrize("attention", ["mha", "dsa", "gqa-2"])
 def test_gpu_four(tmp_path, monkeypatch, attention):
     _run_four(tmp_path, monkeypatch, attention, trace=os.getenv("NANOCHAT_TRACE_MUON") == "1")
 
@@ -78,6 +80,10 @@ def _run_four(tmp_path, monkeypatch, attention, *, trace):
     full, part, args = trajectory._prepare(tmp_path, monkeypatch, hook)
     args[args.index("--device-type=cpu")] = "--device-type=cuda"
     args.extend(["--cuda-graph=off", "--compute-dtype=float32"])
+    if attention == "gqa-2":
+        args.remove("--attention=mha")
+        args.remove("--aspect-ratio=64")
+        args.extend(["--aspect-ratio=256", "--attention=gqa-2", "--ffn-activation=swiglu"])
     if attention == "dsa":
         args.remove("--attention=mha")
         args.remove("--attention-dropout=.2")

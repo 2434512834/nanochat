@@ -34,7 +34,8 @@ class KVCache:
     after the final layer.
     """
 
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *, latent=False, kv_layers=None):
+    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *,
+                 latent=False, kv_layers=None, single_kv_head=False):
         self.batch_size = batch_size
         self.max_seq_len = seq_len
         self.n_layers = num_layers
@@ -42,6 +43,11 @@ class KVCache:
         self.head_dim = head_dim
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
         self.latent = latent
+        # CSA2 and SparseMQA share one physical head across all query heads.
+        # Keep n_heads as the logical model dimension for compatibility checks.
+        if type(single_kv_head) is not bool or (latent and single_kv_head):
+            raise ValueError("Single-head KV storage requires a non-latent cache")
+        self.single_kv_head = single_kv_head
         self.kv_layers = tuple(range(num_layers) if kv_layers is None else kv_layers)
         if tuple(sorted(set(self.kv_layers))) != self.kv_layers or any(
                 i < 0 or i >= num_layers for i in self.kv_layers):
@@ -78,7 +84,7 @@ class KVCache:
         base = (len(self.kv_layers), self.batch_size, self.max_seq_len)
         if self.latent:
             return (*base, 1, self.n_heads * self.head_dim // 4), (*base, 1, 2 * max(1, self.head_dim // 4))
-        return (base + (self.n_heads, self.head_dim),) * 2
+        return (base + (1 if self.single_kv_head else self.n_heads, self.head_dim),) * 2
 
     def validate_layout(self):
         """Validate the cache tensors and return their shared valid length."""
@@ -92,9 +98,16 @@ class KVCache:
                 or self.cache_seqlens.dtype != torch.int32
                 or self.cache_seqlens.device != self.k_cache.device):
             raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
-        pos = int(self.cache_seqlens[0].item())
-        if ((self.batch_size > 1 and not bool(torch.all(self.cache_seqlens == pos)))
-                or not 0 <= pos <= self.max_seq_len):
+        # Read the positions once. Comparing on CUDA after reading row 0
+        # would require a second host wait for every batched forward.
+        if self.batch_size == 1:
+            pos = self.cache_seqlens.item()
+        else:
+            positions = self.cache_seqlens.tolist()
+            pos = positions[0]
+            if positions.count(pos) != self.batch_size:
+                raise ValueError("KV cache positions must be equal and within capacity")
+        if not 0 <= pos <= self.max_seq_len:
             raise ValueError("KV cache positions must be equal and within capacity")
         return pos
 
@@ -137,34 +150,53 @@ class KVCache:
         if self.validate_layout() != 0 or self.prev_embedding is not None:
             raise ValueError("Cannot prefill a non-empty KV cache")
         other_pos = other.validate_layout()
-        if (self.kv_layers != other.kv_layers or self.latent != other.latent or self.n_layers != other.n_layers or self.n_heads != other.n_heads
+        if (self.kv_layers != other.kv_layers or self.latent != other.latent or self.single_kv_head != other.single_kv_head
+                or self.n_layers != other.n_layers or self.n_heads != other.n_heads
                 or self.head_dim != other.head_dim or self.max_seq_len < other_pos):
             raise ValueError("Incompatible KV cache dimensions for prefill")
         if other.batch_size not in (1, self.batch_size):
             raise ValueError("Source batch must be one row or match destination batch")
         if (self.k_cache.device != other.k_cache.device or self.k_cache.dtype != other.k_cache.dtype):
             raise ValueError("Source and destination cache device/dtype must match")
-        if other.prev_embedding is not None:
-            prev = other.prev_embedding
-            if (prev.ndim != 3 or prev.shape[:2] != (other.batch_size, 1)
-                    or prev.device != self.k_cache.device or prev.dtype != self.k_cache.dtype):
-                raise ValueError("Invalid source prev_embedding for prefill")
+        state = self._copy_prefix_state(other)
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
         self.state_owner = other.state_owner
         self.control_level = other.control_level
-        self.hybrid = {
-            layer: tuple(item.expand(self.batch_size, *item.shape[1:]).clone() for item in state)
-            for layer, state in other.hybrid.items()
-        }
-        if other.prev_token is not None:
-            self.prev_token = other.prev_token.expand(self.batch_size, -1).clone()
-        # Copy smear state: expand batch=1 prev_embedding to num_samples
+        self.hybrid, self.prev_token, self.prev_embedding = state
+
+    def _copy_prefix_state(self, other):
+        """Stage auxiliary tensors before touching the destination so OOM is retryable."""
         if other.prev_embedding is not None:
-            self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
+            prev = other.prev_embedding
+            dtype = getattr(self, "compute_dtype", self.k_cache.dtype)
+            if (prev.ndim != 3 or prev.shape[:2] != (other.batch_size, 1)
+                    or prev.device != self.k_cache.device or prev.dtype != dtype):
+                raise ValueError("Invalid source prev_embedding for prefill")
+        if other.prev_token is not None and (other.prev_token.shape != (other.batch_size, 1)
+                                             or other.prev_token.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Invalid source prev_token for prefill")
+
+        def copy_rows(item):
+            # Only a single-row source can be broadcast to multiple requests.
+            if not item.ndim or item.size(0) != other.batch_size or item.device != self.k_cache.device:
+                raise ValueError("Invalid source state batch or device for prefill")
+            return item.expand(self.batch_size, *item.shape[1:]).clone()
+
+        hybrid = {layer: tuple(copy_rows(item) for item in state) for layer, state in other.hybrid.items()}
+        prev_token = None if other.prev_token is None else copy_rows(other.prev_token)
+        prev_embedding = None if other.prev_embedding is None else copy_rows(other.prev_embedding)
+        return hybrid, prev_token, prev_embedding
 
 # -----------------------------------------------------------------------------
+def validate_repetition_penalty(repetition_penalty):
+    if (type(repetition_penalty) not in (float, int) or not 0 < repetition_penalty <= torch.finfo(torch.float32).max
+            or repetition_penalty < torch.finfo(torch.float32).tiny):
+        raise ValueError("repetition_penalty must be a positive, finite normal FP32 value")
+    return float(repetition_penalty)
+
+
 def validate_top_p(top_p):
     if type(top_p) not in (float, int) or not 0 < top_p <= 1:
         raise ValueError("top_p must be in (0, 1]")
@@ -178,7 +210,7 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None, *, top_p=1.0):
     return _sample_next_token(logits, rng, temperature, top_k, top_p=validate_top_p(top_p))
 
 
-def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=None, rows=None):
+def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=None, rows=None, min_p=0., distribution=None):
     """Sample with settings already checked at the generation boundary."""
     if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
         raise ValueError("logits must be a non-empty floating BxV tensor")
@@ -190,6 +222,8 @@ def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=N
         rows = invalid.nonzero().flatten().tolist()
         raise ValueError(f"NaN, positive infinity or fully masked logits in rows {rows}")
     if temperature == 0:
+        if distribution is not None:
+            distribution(torch.zeros_like(work).scatter_(1, greedy, 1.))
         return greedy
     if top_k and top_k < work.size(1):
         # Keep cutoff ties in vocabulary order so sampled indices are token IDs.
@@ -200,6 +234,9 @@ def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=N
     if temperature > 1e35:
         work, peak, temperature = work * 0.5, peak * 0.5, temperature * 0.5
     probs = F.softmax((work - peak) / temperature, dim=-1)
+    if min_p:
+        probs.masked_fill_(probs < min_p * probs.amax(-1, keepdim=True), 0.)
+        probs.div_(probs.sum(-1, keepdim=True))
     if top_p < 1:
         # Smallest prefix reaching the threshold. Stable order breaks exact
         # probability ties by token ID. Restore vocabulary order before sampling.
@@ -209,6 +246,8 @@ def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=N
         ordered[:, 1:].masked_fill_(discard, 0.)
         probs = torch.zeros_like(probs).scatter_(1, indices, ordered)
         probs.div_(probs.sum(dim=-1, keepdim=True))
+    if distribution is not None:
+        distribution(probs)
     samples = torch.multinomial(probs, num_samples=1, generator=rng)
     if observer is not None:
         observer(tuple(rows), probs.gather(1, samples).squeeze(1).log())
@@ -219,7 +258,8 @@ def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=N
 class RowState:
     # Per-row state tracking during generation
     def __init__(self, current_tokens=None):
-        self.current_tokens = current_tokens or [] # Current token sequence for this row
+        self._prompt = tuple(current_tokens or ())
+        self._generated = []
         self.forced_tokens = deque() # Queue of tokens to force inject
         self.in_python_block = False # Whether we are inside a python block
         self.python_expr_tokens = []
@@ -228,6 +268,11 @@ class RowState:
         self.pending_tool_result = None
         self.completed = False # Whether this row has completed generation
         self.generated_count = 0
+
+    @property
+    def current_tokens(self):
+        """Materialize a history snapshot only when requested for diagnostics."""
+        return [*self._prompt, *self._generated]
 
     def tool_event(self, status, complete, *, result_tokens=(), reason=None):
         return ToolEvent(self.tool_call_id, self.generated_count - 1, status, complete,
@@ -331,7 +376,8 @@ class _PrefixCache:
                 # Inference tensors have no mutation counter.
                 self.clear()
                 return None
-            revision = (id(model), repr(model.config), tuple((id(t), t._version) for t in tensors))
+            revision = (id(model), getattr(model, "_cache_owner", None), repr(model.config),
+                        tuple((id(t), t._version) for t in tensors))
             if self.revision != revision:
                 self.clear()
                 self.revision = revision
@@ -364,7 +410,8 @@ class _PrefixCache:
                 _, (_, removed) = self.entries.popitem(last=False)
                 self.used -= removed
             snapshot = KVCache(1, source.n_heads, length, source.head_dim, source.n_layers,
-                               source.k_cache.device, source.k_cache.dtype, latent=source.latent, kv_layers=source.kv_layers)
+                               source.k_cache.device, source.k_cache.dtype, latent=source.latent,
+                               kv_layers=source.kv_layers, single_kv_head=source.single_kv_head)
             snapshot.prefill(source)
             self.entries[key] = (snapshot, size)
             self.used += size
@@ -390,7 +437,7 @@ class Engine:
                        top_k=None, seed=42, *, top_p=1.0, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
-                       images=None, mtp_draft_cache=False, control_level=None):
+                       images=None, mtp_draft_cache=False, control_level=None, repetition_penalty=1.0):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -417,6 +464,9 @@ class Engine:
             raise ValueError("max_tokens must be a non-negative integer or None")
         temperature, top_k = validate_sampling_config(temperature, top_k)
         top_p = validate_top_p(top_p)
+        repetition_penalty = validate_repetition_penalty(repetition_penalty)
+        if repetition_penalty != 1 and (speculative or action_logp_observer is not None):
+            raise ValueError("repetition_penalty is incompatible with speculative decoding or action logp audit")
         if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
             raise ValueError("prefill_chunk_size must be a positive integer or None")
         if prefill_observer is not None and not callable(prefill_observer):
@@ -480,7 +530,7 @@ class Engine:
                                                        action_logp_observer, cache_scope, prefix_length))):
                 raise ValueError("Speculative decoding requires one greedy tool-free request, an MTP layer, and ordinary prefill")
             from nanochat.mtp_decode import verified_tokens
-            cache = KVCache(batch_size=1, seq_len=len(tokens)+max_tokens, device=device, dtype=dtype,
+            cache = KVCache(batch_size=1, seq_len=len(tokens) + max_tokens - 1, device=device, dtype=dtype,
                             **kv_model_kwargs)
             output = verified_tokens(self.model, tokens, cache, max_tokens, cache_draft=mtp_draft_cache)
             for count, token in enumerate(output, 1):
@@ -544,7 +594,12 @@ class Engine:
 
         # One row state per candidate. The cache can still have fixed B while
         # completed rows are logically frozen; batch compaction is separate.
-        row_states = [RowState(tokens.copy()) for _ in range(num_samples)]
+        prompt = tuple(tokens)
+        row_states = [RowState(prompt) for _ in range(num_samples)]
+        seen = None
+        if repetition_penalty != 1:
+            seen = torch.zeros_like(logits, dtype=torch.bool)
+            seen[:, tokens] = True
         first_iteration = True
         while any(not state.completed for state in row_states):
             active_mask = [not state.completed for state in row_states]
@@ -554,6 +609,11 @@ class Engine:
             samples = None
             if sample_rows:
                 sample_logits = logits if len(sample_rows) == num_samples else logits[sample_rows]
+                if seen is not None:
+                    used = seen if len(sample_rows) == num_samples else seen[sample_rows]
+                    scores = sample_logits.float()
+                    adjusted = torch.where(scores < 0, scores * repetition_penalty, scores / repetition_penalty)
+                    sample_logits = torch.where(used, adjusted, scores)
                 def sample():
                     if top_p < 1.0:
                         return _sample_next_token(sample_logits, rng, temperature, top_k, top_p=top_p)
@@ -577,7 +637,7 @@ class Engine:
                 next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
                 token_column[i] = next_token
                 token_masks[i] = 0 if is_forced else 1
-                state.current_tokens.append(next_token)
+                state._generated.append(next_token)
                 state.generated_count += 1
 
                 if stop_on_terminal and next_token == assistant_end:
@@ -625,6 +685,8 @@ class Engine:
             # token tensor on-device instead of uploading its Python copy.
             ids = (samples if len(sample_rows) == num_samples else
                    torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1))
+            if seen is not None:
+                seen.scatter_(1, ids, True)
             logits = self.model.forward(ids, kv_cache=kv_cache_decode, logits_mode="last", **control)[:, -1, :]
 
     def generate_batch(self, tokens, num_samples=1, *, return_metadata=False, **kwargs):
@@ -681,6 +743,7 @@ if __name__ == "__main__":
     # load the model and tokenizer
     model, tokenizer, meta = load_inference_model(
         "base", device, resident_weights=args.resident_weights,
+        prepack_qkv=args.prepack_qkv,
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
     )

@@ -33,7 +33,22 @@ def _scaler(state, fp16):
         raise ValueError("missing or invalid FP16 GradScaler state")
 
 
+def validate_base_lr_schedule(config, schedule):
+    """Both copies must describe the same trajectory before restoring options."""
+    for key in ("warmup_steps", "warmdown_ratio", "final_lr_frac"):
+        for source in (config, schedule):
+            value = source.get(key)
+            if key == "warmup_steps":
+                _count(value, key)
+            elif _number(value, key) < 0 or (key == "warmdown_ratio" and value > 1):
+                raise ValueError(f"invalid {key}")
+        if config[key] != schedule[key]:
+            raise ValueError(f"inconsistent BASE training schedule: {key}")
+
+
 def _base(meta, step, world, fp16):
+    from nanochat.dataloader import validate_buffer_references, validate_read_epoch_progress
+
     schedule = meta["training_schedule"]
     config = meta["user_config"]
     if (not isinstance(config, dict) or not isinstance(schedule, dict)
@@ -44,8 +59,8 @@ def _base(meta, step, world, fp16):
         raise ValueError("missing or inconsistent BASE training schedule")
     _count(schedule["total_batch_size"], "batch size", 1)
     _count(schedule["grad_accum_steps"], "gradient accumulation", 1)
-    _count(schedule["warmup_steps"], "warmup steps")
-    for key in ("warmdown_ratio", "final_lr_frac", "weight_decay_scaled",
+    validate_base_lr_schedule(config, schedule)
+    for key in ("weight_decay_scaled",
                 f"effective_{schedule['matrix_optimizer']}_decay"):
         _number(schedule[key], key)
     loop = meta["loop_state"]
@@ -59,16 +74,18 @@ def _base(meta, step, world, fp16):
     for rank, row in enumerate(meta["dataloader"]["states"]):
         layout = row["config"]
         cursor = row["cursor"]
+        validate_buffer_references(row["buffer"])
+        validate_read_epoch_progress(row.get("read_epoch_progress"))
         if (type(row["version"]) is not int or row["version"] != 2
                 or _count(layout["rank"], "loader rank") != rank
                 or _count(layout["world_size"], "loader world size") != world
                 or type(layout["shuffle_seed"]) is not int or layout["shuffle_seed"] != schedule["data_shuffle_seed"]
                 or not layout["dataset_signature"] or layout["split"] != "train"
                 or _count(cursor["group_pos"], "cursor group") % world != rank
-                or not isinstance(row["buffer"], list) or not isinstance(row["buffer_offsets"], list)
+                or not isinstance(row["buffer_offsets"], list)
                 or len(row["buffer_offsets"]) != len(row["buffer"])
-                or type(row["empty_rank"]) is not bool or not isinstance(row["bad_sample_stats"], dict)
-                or row["read_epoch_progress"]["complete_from_start"] is not True):
+                or any(type(offset) is not int or offset < 1 for offset in row["buffer_offsets"])
+                or type(row["empty_rank"]) is not bool or not isinstance(row["bad_sample_stats"], dict)):
             raise ValueError(f"invalid BASE loader state for rank {rank}")
         _count(cursor["epoch"], "cursor epoch", 1)
         _count(cursor["row_pos"], "cursor row")
@@ -78,10 +95,15 @@ def _base(meta, step, world, fp16):
 
 
 def _sft(state, world, fp16):
+    from scripts.sft_admission import ADMITTED_LR_POLICY, validate_lr_progress_policy
+
     config = state["config"]
+    validate_lr_progress_policy(config.get("lr_progress_policy"), config.get("num_iterations"))
+    if config["lr_progress_policy"] == ADMITTED_LR_POLICY and not state.get("admission_plan"):
+        raise ValueError("Missing SFT admission plan for finite-epoch training")
     if (state.get("rng_lineage_verified") is not True
             or not isinstance(state["optimizer_groups"], list) or not state["optimizer_groups"]
-            or not config["lr_progress_policy"] or type(state["epoch_exhausted"]) is not bool):
+            or type(state["epoch_exhausted"]) is not bool):
         raise ValueError("incomplete SFT RNG, optimizer or schedule")
     _scaler(state.get("scaler_state"), fp16)
     for key in ("committed_examples", "committed_targets", "processed_input_tokens", "skipped_empty_windows"):
@@ -190,7 +212,12 @@ def validate_optimizer_shard(meta, shard):
     updates = meta.get("rl_resume", {}).get("successful_update_step", meta["step"])
     if updates and not state and any(group["params"] for group in groups):
         raise ValueError("empty optimizer state after successful updates")
-    if "stage_resume" in meta:
+    if "stage_resume" not in meta:
+        from nanochat.optimizer_state import validate_slot_layout
+        validate_slot_layout(groups, state, require_initialized=bool(updates))
+    else:
+        from nanochat.training_routes.stage_optimizer import validate_stage_adamw_layout
+        validate_stage_adamw_layout(shard, require_initialized=bool(updates))
         rng = shard["stage_rng"]
         random.Random(0).setstate(rng["sampler"])
         torch.Generator(device="cpu").set_state(rng["cpu"])

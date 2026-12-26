@@ -1,6 +1,5 @@
 """DDP owns reduction. MuonAdamW still owns clipping, state and parameter gathers."""
 
-import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 

@@ -1,7 +1,7 @@
 """Measure a checkpoint's retrieval accuracy at actual, recorded input lengths.
 
 Example:
-    python -m scripts.context_eval --source sft --model-tag d12 \
+    python -m eval.context_eval --source sft --model-tag d12 \
         --target-lengths 256,512,1024 --output eval/context_d12.json
 """
 

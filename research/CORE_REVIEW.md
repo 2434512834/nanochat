@@ -19,7 +19,7 @@ Karpathy 在 [README](https://github.com/karpathy/nanoGPT) 中已引导读者转
 
 [上游项目](https://github.com/karpathy/nanochat) 与本地工作区分别识别。查询时未归档，记录的默认分支最近活动为 2026-07-03。[训练入口](https://github.com/karpathy/nanochat/blob/master/scripts/base_train.py#L330-L541) 用 get_tokenizer、token 字节表和 BASE 参数初始化，有限验证预算计算 BPB，另有 CORE 与采样。循环在每个微步执行反传，按累积数归一化，最后记录的 train_loss 取自末个微步。保存的平滑损失属于日志 EMA，不能据此当成 EMA 模型权重。
 
-- [GPT 实现](https://github.com/karpathy/nanochat/blob/master/nanochat/gpt.py#L28-L151) 中可查注意力头与 KV 头整除校验、RoPE、RMSNorm、QK 归一化及非绑定输出。分组注意力减少 KV 容量的前提是后端没有实体化重复 KV。以真实 [GQA 结果](BENCHMARK_RESULTS.md) 判定路径支持情况。
+- [GPT 实现](https://github.com/karpathy/nanochat/blob/master/nanochat/gpt.py#L28-L151) 中可查注意力头与 KV 头整除校验、RoPE、RMSNorm、QK 归一化及非绑定输出。分组注意力减少 KV 容量的前提是后端没有实体化重复 KV。以真实 [GQA 结果](../实验报告/研究对照/BENCHMARK_RESULTS.md) 判定路径支持情况。
 - [数据加载器](https://github.com/karpathy/nanochat/blob/master/nanochat/dataloader.py#L25-L124) 按 Parquet 行组取文档，采用 BOS 与 best-fit 打包。其文档标注近似恢复。上游用最后文件作验证集的约定不适合本地显式 train/val 与多文件去污染。
 - [优化器](https://github.com/karpathy/nanochat/blob/master/nanochat/optim.py) 对词表等参数用 AdamW，对矩阵做动量和正交化。精度需区分低精度激活、矩状态和写回。上游没有为本地 Torch 2.5.1 环境提供兼容保证。本地在保留编译图的同时修复 eager CUDA 的标量类型。
 - 处置 A 限于按字节评估与混合优化器，E 限于本地显式语料身份和目标计数。未将上游学习率、硬件预算或成绩带入本地。实测单卡全 AdamW 吞吐较高，但固定预算下验证更差，保留原基线。

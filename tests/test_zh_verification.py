@@ -5,7 +5,6 @@ import pytest
 
 from data.zh_skills.curriculum import SPLITS, generate_group
 from data.zh_skills.specialists import generate_specialists
-from eval.zh_generation import _public_check
 from nanochat.reasoning.scaling import Policy, Verdict, search
 from nanochat.reasoning.zh_verification import public_check
 
@@ -60,12 +59,12 @@ def test_subject_time_object_and_implicit_time():
     assert public_check(PROMPT.replace("3 本", "13 本"))(_reply("3", "A")).status == "failed"
 
 
-def test_legacy_diagnostics_preserve_the_callers_success_contract():
-    check = _public_check(PROMPT)
-    assert check(_reply("3", "A")) is None
-    assert check(_reply("7", "B"))
-    assert _public_check("只返回JSON对象。")("{}")
-    assert _public_check("2+2") is None
+def test_public_diagnostics_report_verdict_and_issue():
+    check = public_check(PROMPT)
+    assert check(_reply("3", "A")).status == "passed"
+    assert check(_reply("7", "B")).issue
+    assert public_check("只返回JSON对象。")("{}").issue
+    assert public_check("2+2")("4").status == "uncertain"
 
 
 def test_must_consider_uncited_conflicts_and_unreadable_sources():

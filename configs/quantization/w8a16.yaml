@@ -1,0 +1,4 @@
+enabled: true
+method: rtn
+weight_dtype: int8
+compute_dtype: bfloat16

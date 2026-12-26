@@ -1,13 +1,14 @@
 """Bounded on-policy rollouts with token, sequence and actor-critic updates."""
 import math
 from bisect import bisect_right
+from contextlib import closing
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
 from nanochat.rewards import NAMES
 from .advantages import group_advantages
-from .episodes import sample_group, stream_groups
+from nanochat.rollout import sample_group, stream_groups
 from .agent_examples import task_key
 
 DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
@@ -87,19 +88,60 @@ def choose_difficulty(dataset, rng, tasks, update, args, cache):
     return dataset[ordered[rng.randrange(count)][1]]
 
 
-def token_logps(model, example, device, *, actor_critic=None, temperature=1.):
-    ids, labels = example
+def action_rows(seq):
+    """Keep the entire input and compact only the already shifted action labels."""
+    from nanochat.rollout import InvalidReward
+    ids, labels = seq
+    positions = [i for i, target in enumerate(labels) if target != -100]
+    if len(ids) != len(labels) or not positions:
+        raise InvalidReward("Expected aligned policy inputs with at least one action")
+    return ids, [labels[i] for i in positions], positions
+
+
+def trajectory_plan(rows):
+    # Both two-row dense and three-row compact records travel through the same
+    # prefetch stream. The third row contains indices, never vocabulary ids.
+    from nanochat.stage_prefetch import Matrix
+    return tuple(Matrix([row]) for row in rows)
+
+
+def token_logps(model, example, device, *, actor_critic=None, temperature=1., chunk_size=0, entropy=None):
+    ids, labels, *indices = example
+    positions = None
+    if indices:
+        positions, = indices
+        positions = (positions.squeeze(0) if torch.is_tensor(positions)
+                     else torch.tensor(positions, dtype=torch.long, device=device))
     if torch.is_tensor(ids):
         inputs, targets = ids, labels.squeeze(0)
     else:
         inputs, targets = torch.tensor([ids], device=device), torch.tensor(labels, device=device)
+    if chunk_size and positions is None:
+        raise ValueError("Chunked RLVR requires explicit action positions")
     if actor_critic is not None:
-        return actor_critic(inputs, targets, temperature)
-    mask = targets != -100
-    logits = model(inputs)[0][mask].float()
+        return actor_critic(inputs, targets, temperature, positions=positions, chunk_size=chunk_size)
+    if chunk_size:
+        from .chunked_loss import chunked_action_logps
+        from .teachers import selected_states
+        states = selected_states(model, inputs, positions)
+        return chunked_action_logps(model._project_logits, states, targets, chunk_size, temperature)
+    if positions is None:
+        mask = targets != -100
+        logits = model(inputs)[0][mask].float()
+        targets = targets[mask]
+    else:
+        from .teachers import project_positions
+        logits = project_positions(model, inputs, positions).float()
     if temperature != 1.:
         logits = logits / temperature
-    return -F.cross_entropy(logits, targets[mask], reduction="none")
+    if entropy is not None:
+        with torch.no_grad():
+            # Bound diagnostic scratch space, including for long episodes.
+            for block in logits.detach().split(64):
+                logp = block.log_softmax(-1)
+                entropy[0].sub_((logp.exp() * logp).sum(dtype=torch.float64))
+                entropy[1].add_(len(block))
+    return -F.cross_entropy(logits, targets, reduction="none")
 
 
 def bounded_delta(delta):
@@ -142,9 +184,26 @@ def scales(groups, group, device):
     return dict(zip(NAMES, (square/count-(total/count).square()).clamp_min(1e-8).sqrt().tolist()))
 
 
+def _stage_trajectories(groups, device):
+    """Cache only this update's immutable inputs, within the payload budget."""
+    import os
+    from nanochat.stage_prefetch import batches
+
+    limit = int(os.getenv("NANOCHAT_RLVR_REUSE_MIB", "0")) * 2**20
+    if limit < 0:
+        raise ValueError("NANOCHAT_RLVR_REUSE_MIB must be nonnegative")
+    if not limit:
+        return None
+    sequences = [seq for _, seqs, *_ in groups for seq in seqs]
+    if sum(len(row) * 8 for seq in sequences for row in seq) > limit:
+        return None
+    plans = ((None, trajectory_plan(seq)) for seq in sequences)
+    return [inputs for _, inputs in batches(plans, device)]
+
+
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
                   reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None,
-                  evidence=None, actor_critic=None):
+                  evidence=None, actor_critic=None, chunk_size=0):
     from .joint import InvalidReward, credit
     ppo = args.advantage == "ppo"
     gspo = args.advantage == "gspo"
@@ -155,7 +214,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         from .actor_critic import value_loss
     trainable = actor_critic if ppo else model
     temperature = getattr(args, "temperature", 1.) if gspo or ppo or args.advantage == "dapo" else 1.
+    audit_tasks = joint is not None and getattr(args, "joint_rollout_audit", False)
     if joint:
+        if audit_tasks:
+            sampling_weights = {name: joint.weight(name) for name in joint.names}
         joint.begin()
 
     def collect(item, generator):
@@ -178,51 +240,77 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     groups = []
     invalid_rewards = False
     attempts = 0
-    for attempt in range(args.dynamic_retries+1):
-        retry = []
-        for item, samples in zip(pending, stream_groups(pending, collect, rng, args.prefetch_groups)):
-            attempts += 1
-            if samples is None:
-                invalid_rewards = True
-                continue
-            name, ex = item
-            task = tasks[task_key(ex)]
-            if joint:
-                try:
-                    rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
-                except InvalidReward:
-                    invalid_rewards = True
-                    continue
-                domain, seqs, lengths = name, [s[0] for s in samples], [s[2] for s in samples]
-            else:
-                seqs, raw = zip(*samples)
-                rewards = torch.tensor(raw, dtype=torch.float32)
-                domain, lengths, verified = task[0], [(1,)]*len(seqs), int((rewards >= 1).sum())
-            if observed is not None and attempt == 0:
-                observed.append((rewards >= 1).float().mean().item())
-            # Preserve the verification and scheduling counters before shaping.
-            flat_scores = False
-            if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
-                # Unequal lengths alone must not turn a group of equally wrong
-                # completions into a positive reinforcement signal.
-                flat_scores = rewards.max() == rewards.min()
-                rewards = rewards - rewards.new_tensor([
-                    overlong_penalty(labels, args.reply_budget, args.overlong_buffer, args.overlong_penalty)
-                    for _, labels in seqs
-                ])
-            if not torch.isfinite(rewards).all():
-                invalid_rewards = True
-                continue
-            if evidence is not None:
-                tokens = sum(t != -100 for _, labels in seqs for t in labels)
-                evidence.group(rewards, verified, tokens, slots[id(item)])
-            if not ppo and (flat_scores or rewards.max() == rewards.min()):
-                retry.append(item)
-            else:
-                groups.append((domain, seqs, rewards, lengths, verified))
-        pending = retry
-        if not pending:
-            break
+    ep = getattr(model, "expert_parallel", False)
+    if ep and sampler is None:
+        from .parallel import rollout_model
+        sampler = rollout_model(model)
+    try:
+        for attempt in range(args.dynamic_retries+1):
+            if not pending:
+                break
+            retry = []
+            with closing(stream_groups(
+                    pending, collect, rng, args.prefetch_groups,
+                    group_size=args.group_size, legacy_rng=getattr(args, "legacy_group_rng", False))) as stream:
+                for item, samples in zip(pending, stream, strict=True):
+                    attempts += 1
+                    if samples is None:
+                        invalid_rewards = True
+                        continue
+                    name, ex = item
+                    task = tasks[task_key(ex)]
+                    if joint:
+                        # Reject misaligned credit through the shared rank error
+                        # reduction, before any rank starts policy scoring.
+                        if any(not turns or any(type(n) is not int or n < 1 for n in turns)
+                               or sum(turns) != sum(t != -100 for t in seq[1])
+                               for seq, _, turns, _, _ in samples):
+                            invalid_rewards = True
+                            continue
+                        try:
+                            rewards, verified = joint.shape(name, samples, args.reply_budget, task[4])
+                        except InvalidReward:
+                            invalid_rewards = True
+                            continue
+                        domain, seqs, lengths = name, [s[0] for s in samples], [s[2] for s in samples]
+                    else:
+                        seqs, raw = zip(*samples)
+                        rewards = torch.tensor(raw, dtype=torch.float32)
+                        domain, lengths, verified = task[0], [(1,)]*len(seqs), int((rewards >= 1).sum())
+                    if observed is not None and attempt == 0:
+                        observed.append((rewards >= 1).float().mean().item())
+                    # Preserve the verification and scheduling counters before shaping.
+                    flat_scores = False
+                    if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
+                        # Unequal lengths alone must not turn a group of equally wrong
+                        # completions into a positive reinforcement signal.
+                        flat_scores = rewards.max() == rewards.min()
+                        rewards = rewards - rewards.new_tensor([
+                            overlong_penalty(labels, args.reply_budget, args.overlong_buffer, args.overlong_penalty)
+                            for _, labels in seqs
+                        ])
+                    if not torch.isfinite(rewards).all():
+                        invalid_rewards = True
+                        continue
+                    if evidence is not None:
+                        tokens = sum(t != -100 for _, labels in seqs for t in labels)
+                        evidence.group(rewards, verified, tokens, slots[id(item)])
+                    if chunk_size or getattr(args, "rlvr_active_only", False):
+                        try:
+                            seqs = [action_rows(seq) for seq in seqs]
+                        except InvalidReward:
+                            # Use the shared failure reduction before any model collective.
+                            invalid_rewards = True
+                            continue
+                    if not ppo and (flat_scores or rewards.max() == rewards.min()):
+                        retry.append(item)
+                    else:
+                        groups.append((domain, seqs, rewards, lengths, verified))
+            pending = retry
+    finally:
+        # All workers, including prefetched retries, have stopped using this
+        # read-only policy. Never carry gathered experts into scoring/backward.
+        sampler = None
 
     active, sampled, invalid = group.totals((len(groups), attempts, invalid_rewards))
     if invalid:
@@ -245,13 +333,13 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 local[name][2] += sum(sum(token != -100 for token in sequence[1]) for sequence in sequences)
             reduced = reduce_rows([local[name] for name in joint.names], group, device)
             for name, (domain_groups, domain_hits, domain_tokens) in zip(joint.names, reduced, strict=True):
-                summary.setdefault(name, {}).update(active_groups=int(domain_groups),
+                summary.setdefault(name, {}).update(sampling_multiplier=sampling_weights[name],
+                                                    active_groups=int(domain_groups),
                                                     active_verified=int(domain_hits),
                                                     answer_tokens=int(domain_tokens))
     else:
         norms = scales([g[:3] for g in groups], group, device) if args.normalize_tasks else {}
     records = []
-    ep = getattr(model, "expert_parallel", False)
     padding = 0
     if ep:
         # Every rank must participate in the same number of expert exchanges
@@ -261,6 +349,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         dist.all_reduce(peak, op=dist.ReduceOp.MAX)
         padding = int(peak.item()) - local
     hits = 0
+    # Old policy, reference and current actor must use the same action order,
+    # temperature and projection shapes. EP placeholders remain single-token.
+    scoring = dict(temperature=temperature, chunk_size=chunk_size)
+    prepared = _stage_trajectories(groups, device) if args.policy_epochs > 1 or beta or ppo else None
     for task, seqs, rewards, lengths, verified in groups:
         hits += verified
         if ppo:
@@ -277,14 +369,15 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             if joint and not gspo:
                 adv = credit(turns, adv, args.turn_discount, device)
             targets = None
+            inputs = seq if prepared is None else prepared[len(records)]
             with torch.no_grad():
                 if ppo:
-                    old, values = token_logps(model, seq, device, actor_critic=actor_critic, temperature=temperature)
+                    old, values = token_logps(model, inputs, device, actor_critic=actor_critic, **scoring)
                     adv, returns = terminal_gae(values, adv, args.gamma, args.gae_lambda)
                     targets = (values, returns)
                 else:
-                    old = token_logps(model, seq, device, temperature=temperature) if args.policy_epochs > 1 else None
-                ref = token_logps(reference, seq, device, temperature=temperature) if beta else None
+                    old = token_logps(model, inputs, device, **scoring) if args.policy_epochs > 1 else None
+                ref = token_logps(reference, inputs, device, **scoring) if beta else None
             records.append((seq, adv, old, ref, task, targets))
     if ppo:
         signal = bool(records) and bool(torch.stack([adv.ne(0).any() for _, adv, *_ in records]).any())
@@ -311,17 +404,29 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             loss_sum = torch.zeros_like(kl_sum)
         if joint and beta:
             by_task = {n:[torch.zeros_like(kl_sum),0] for n in joint.names}
-        from nanochat.stage_prefetch import batches, pair_plan
+        if audit_tasks:
+            # Entropy is unavailable for projections that do not materialize logits.
+            task_stats = torch.zeros((len(joint.names), 4), device=device, dtype=torch.float64)
+            per_task = dict(zip(joint.names, task_stats.unbind()))
+        from nanochat.stage_prefetch import batches
         # Only stage the current policy's sampled trajectories. Old and reference
         # log probabilities already live on the device and stay outside the queue.
-        source = ((index, pair_plan([record[0]])[0]) for index, record in enumerate(records))
-        for index, seq in batches(source, device):
+        source = ((index, trajectory_plan(record[0])) for index, record in enumerate(records))
+        staged = batches(source, device) if prepared is None else enumerate(prepared)
+        for index, seq in staged:
             _, adv, old, ref, task, targets = records[index]
-            output = token_logps(model, seq, device, actor_critic=actor_critic, temperature=temperature)
+            if audit_tasks:
+                stats = per_task[task]
+                scoring["entropy"] = stats[:2]
+            output = token_logps(model, seq, device, actor_critic=actor_critic, **scoring)
             if ppo:
                 logps, prediction = output
             else:
                 logps = output
+            if audit_tasks:
+                stats[2].add_(torch.as_tensor(adv, device=device).abs().double().sum() *
+                              (1 if torch.is_tensor(adv) and adv.ndim else logps.numel()))
+                stats[3].add_(logps.numel())
             objective = clipped(logps, old if old is not None else logps.detach(), adv,
                                 args.clip_low, args.clip_high, sequence=gspo)
             if ppo:
@@ -363,6 +468,13 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             for p in trainable.parameters():
                 if p.requires_grad and p.grad is None:
                     p.grad = torch.zeros_like(p)
+        if audit_tasks:
+            if group.size > 1:
+                dist.all_reduce(task_stats)
+            for name, (entropy_sum, count, magnitude, length) in zip(joint.names, task_stats.tolist()):
+                summary[name].update(entropy=entropy_sum/count if count else None,
+                                     mean_abs_advantage=magnitude/length if length else None)
+                summary[name].setdefault("kl", None)
         observed = kl_sum.item()/tokens
         if evidence is not None:
             evidence.report["loss"] = loss_sum.item() / denominator
@@ -387,6 +499,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                 continual.step(optimizer)
             else:
                 optimizer.step()
+                # The outer stage only commits routing for the last epoch.
+                if model.config.experts:
+                    from .experts import finish_routing
+                    finish_routing(model)
     return beta, dict(active_groups=active, sampled_groups=sampled,
                       active_verified_fraction=verified_hits/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,

@@ -5,11 +5,13 @@ import json
 import os
 import secrets
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+from nanochat.distributed.resources import adamw_sharded, estimate_memory
 
 
 def _gather(value):
@@ -28,11 +30,10 @@ def _agree(value, name):
 def _probe_directory(directory):
     # Different nodes may mount private disks at the same path. Prove both
     # directions of visibility with a distinct, short-lived marker per rank.
-    marker = None
-    try:
+    with ExitStack() as cleanup:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            marker = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".rank-probe-")
+            marker = cleanup.enter_context(tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".rank-probe-"))
             token = secrets.token_hex(16)
             marker.write(token)
             marker.flush()
@@ -53,9 +54,6 @@ def _probe_directory(directory):
         errors = _gather(problem)
         if any(errors):
             raise RuntimeError(f"all ranks require the same writable checkpoint directory: {errors}")
-    finally:
-        if marker is not None:
-            marker.close()
 
 
 def admit_workers(config, args, device, checkpoint_dir):
@@ -91,26 +89,9 @@ def preflight(config, args, model, dtype, device, checkpoint_id=None):
     inventory = snapshot(device)
     if device.type != "cuda":
         return {"ranks": inventory, "memory_estimate": None}
-    # Budget the pre-EP full replica, FP32 masters, persistent gradients and
-    # two full FP32 moments. This intentionally does not assume 1/world savings.
-    elements = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    matrices = {}
-    for p in model.parameters():
-        if p.requires_grad and p.ndim == 2:
-            matrices[tuple(p.shape)] = matrices.get(tuple(p.shape), 0) + 1
-    world = config.data_parallel
-    padded = sum(((n + world - 1) // world) * world * a * b for (a, b), n in matrices.items())
-    polar = max((((n + world - 1) // world) * (3 * a * b + 4 * min(a, b) ** 2)
-                 for (a, b), n in matrices.items()), default=0)
-    components = {
-        "parameters": 4 * elements, "gradients": 4 * trainable, "moments": 8 * trainable,
-        "buffers": sum(p.numel() * p.element_size() for p in model.buffers()),
-        "ddp_buckets": 4 * trainable if config.reducer == "ddp" else 0,
-        "gather_and_scatter": 4 * (padded + 2 * padded // world),
-        "polar_workspace": 4 * polar if args.matrix_optimizer == "muon" else 0,
-        "activations_and_workspace": config.activation_mib << 20, "reserve": config.reserve_mib << 20,
-    }
+    components = estimate_memory(config, ((p.shape, 1, p.requires_grad) for p in model.parameters()),
+                                 sum(p.numel() * p.element_size() for p in model.buffers()),
+                                 args.matrix_optimizer)
     required = sum(components.values())
     if min(rank["free_bytes"] for rank in inventory) < required:
         raise MemoryError(f"parallel preflight requires {required} bytes per rank: {components}, ranks={inventory}")
@@ -122,8 +103,7 @@ def prepare_optimizer(config, model, optimizer, device):
     for group in optimizer.param_groups:
         if group["kind"] == "adamw":
             for p in group["params"]:
-                if p.numel() >= 1024 and p.shape[0] % world:
-                    raise ValueError(f"AdamW shape {tuple(p.shape)} cannot be row-sharded over {world} ranks")
+                adamw_sharded(p.shape, world)
     if config.fsdp:
         from nanochat.distributed.fsdp import make_optimizer
         return model, make_optimizer(optimizer)

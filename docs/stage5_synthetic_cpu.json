@@ -1,0 +1,68 @@
+{
+  "workload": "synthetic; no real tokenizer, corpus, model, compile or full training",
+  "device": "cpu",
+  "torch_version": "2.9.1+cu128",
+  "cuda_name": null,
+  "loader": {
+    "measured_batches": 20,
+    "batch_size": 2,
+    "sequence_len": 256,
+    "buffer_size": 256,
+    "loader_wall_ms_mean": 0.43424929998536754,
+    "loader_wall_ms_stdev": 0.5568663734815245,
+    "valid_targets_per_second": 1168222.9539969184,
+    "phase_ms_mean": {
+      "read_wait_s": 0.01580780000267623,
+      "tokenize_s": 0.004370149997612316,
+      "pack_s": 0.3341860000091401,
+      "cpu_build_s": 0.07156564998922477,
+      "h2d_s": 0.004563199991025613
+    },
+    "pack_fraction_of_loader_wall": 0.7695717644689373,
+    "h2d_fraction_of_loader_wall": 0.010508249503636217,
+    "peak_allocated_delta_mib": null,
+    "peak_allocated_mib": null,
+    "peak_reserved_mib": null
+  },
+  "packing_operation_microbench": {
+    "measured_batches": 20,
+    "documents_packed": 137,
+    "candidate_choices": 137,
+    "packing_loop_ms_per_batch": 0.15170345000115049,
+    "scan_ms_per_batch": 0.08875905004970264,
+    "list_pop_ms_per_batch": 0.0008364000905203284,
+    "tensor_build_and_write_ms_per_batch": 0.056787599930885335,
+    "scan_fraction_of_packing_loop": 0.5850826072118301,
+    "tensor_fraction_of_packing_loop": 0.3743329497810015
+  },
+  "segmented_sdpa_microbench": {
+    "batch_size": 2,
+    "sequence_len": 256,
+    "head_count": 4,
+    "head_dim": 64,
+    "dtype": "torch.float32",
+    "left_window": 63,
+    "mask_shape": [
+      2,
+      1,
+      256,
+      256
+    ],
+    "mask_logical_mib": 0.125,
+    "mask_only": {
+      "ms_per_call": 0.20921339998949406,
+      "peak_allocated_delta_mib": null,
+      "peak_allocated_mib": null,
+      "peak_reserved_mib": null
+    },
+    "sdpa_forward_backward_including_mask": {
+      "ms_per_call": 6.556249300001582,
+      "peak_allocated_delta_mib": null,
+      "peak_allocated_mib": null,
+      "peak_reserved_mib": null
+    },
+    "isolated_mask_time_over_full_call": 0.03191053152744567,
+    "ratio_note": "isolated timings are diagnostic; their ratio is not an additive training-step share"
+  },
+  "decision": "insufficient_for_training_merge; compare real unprofiled end-to-end runs"
+}

@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 
-from nanochat.context_eval import (
+from eval.context_probes import (
     KINDS, POSITIONS, build_probe, probe_suite_sha256, score_probe, summarize_probes,
 )
 
@@ -70,7 +70,7 @@ def test_scoring_and_effective_length_are_limited_to_tested_positions():
 
 
 def test_context_cli_report_records_actual_lengths_and_run_identity(tmp_path, monkeypatch):
-    from scripts import context_eval as cli
+    from eval import context_eval as cli
 
     class Tokenizer:
         def get_bos_token_id(self):

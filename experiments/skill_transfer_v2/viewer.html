@@ -1,0 +1,76 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>23 项能力 · 迁移实验室</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f5f7;color:#152e41;margin:auto;max-width:1220px;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;padding:24px}
+header,section{border:1px solid #dfe7ec;border-radius:16px;padding:20px;background:white;margin-bottom:16px}
+header{background:#102d42;color:white;padding:22px 28px}small{letter-spacing:1.5px;color:#89d5ca}h1,h2,p{margin:6px 0}h2{font-size:19px}
+.flex{display:flex;align-items:center;flex-wrap:wrap;gap:12px}button,select,input{font:inherit;padding:6px 9px;border-radius:8px;border:1px solid #b5c9d1;background:white;color:inherit;max-width:100%}button{cursor:pointer;background:#e9f7f4}button:hover{border-color:#0c8072}button:disabled{opacity:.5}
+table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}td,th{padding:7px;border-bottom:1px solid #e5ebee}th{white-space:nowrap;background:#f6f9fb}
+.ok{color:#087564}.bad{color:#b04627}.note{color:#486271;font-size:14px}b{font-weight:650}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.scroll{overflow:auto;max-height:475px}
+#answers{table-layout:fixed}#answers td{word-break:break-all;white-space:pre-wrap;vertical-align:top}#answers th:first-child{width:35%}
+#answers td:first-child{max-height:150px}details div{max-height:150px;overflow:auto}td i{display:inline-block;height:9px;background:#2c988b;border-radius:3px;margin-right:6px}
+@media(max-width:850px){.grid{display:block}body{padding:8px}section{padding:12px}#answers{min-width:700px}}
+</style>
+<header><small>NANOCHAT &nbsp; / &nbsp; TRANSFER 02 &nbsp; / &nbsp; RTX 4060 Ti</small><h1>一个模型，23 项基础能力</h1>
+<p>24 次主训练 · 3 个种子 · 自由生成 · 研究验收未通过</p></header>
+<div class="grid"><section><h2>主实验均值</h2><p class="note">点击方案，查看同一种子下的逐题差异。柱长表示正确率。</p><div class="scroll" id="overview"></div></section>
+<section><h2>选择两个检查点</h2><div class="flex">甲<select id="a"></select>乙<select id="b"></select></div>
+<p id="status" class="note"></p><div class="scroll" id="detail"></div></section></div>
+<section><h2>逐题核对</h2>
+<div class="flex"><select id="group"></select><select id="skill"></select><input id="search" placeholder="搜索题面，如 ADC"><label><input type="checkbox" id="errors">只看错误</label><label><input type="checkbox" id="different">只看结果不同</label></div>
+<p class="note">按甲的题库筛选，缺失表示乙没有这道题。数学题按对应训练目标严格判分，展开可见完整目标。未正常结束一律计错。</p>
+<div class="flex"><button id="prev">上一页</button><span id="count"></span><button id="next">下一页</button></div>
+<div style="overflow:auto"><table id="answers"><thead><tr><th>题面</th><th>参考答案</th><th>甲的生成</th><th>乙的生成</th></tr></thead><tbody id="body"></tbody></table></div></section>
+<footer>离线页面 · 合成题只覆盖受控操作 · 逐题原始数据和停止标记保存在各实验目录</footer>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const $=id=>document.getElementById(id),{Q,R,T,S}=JSON.parse($('data').textContent);
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const option=(k,s)=>'<option value="'+k+'">'+esc(s)+'</option>';
+const tab=(titles,x)=>'<table><tr>'+titles.map(z=>'<th>'+esc(z)+'</th>').join('')+'</tr>'+x.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</table>';
+const p=x=>x==null?'—':x.toFixed(1)+'%';
+const bar=x=>'<i style="width:'+0.62*x+'px"></i>'+p(x);
+$('overview').innerHTML=tab(['方案','新内容','改写','复制改写','两位加法'],Object.entries(S).map(([k,v])=>['<button data-arm="'+k+'">'+k+'</button>',bar(v[0]),bar(v[1]),p(v[2]),p(v[3])]));
+for(let id of ['a','b'])$(id).innerHTML=Object.keys(R).map(k=>option(k,k)).join('');
+$('a').value='A5-s127';$('b').value='A7-s127';
+$('skill').innerHTML=option(0,'全部能力')+T.map((v,i)=>option(i+1,(i+1)+' '+v)).join('');
+const labels={blind:'新增挑战',user:'用户示例',same:'新内容',rewrite:'未见改写',switch:'十项切换',noise:'干扰',seen:'训练抽样',reword:'切换改写',dev:'开发集'};
+let page=0,keys=[],A,B;
+function update(){
+ A=R[$('a').value];B=R[$('b').value];
+ const prior=$('group').value;
+ const groups=[...new Set(Object.keys(A.o).map(k=>Q[k][0]))];
+ $('group').innerHTML=option('*','全部题组')+groups.map(k=>option(k,labels[k]||k)).join('');
+ $('group').value=groups.includes(prior)||prior=='*'?prior:groups.includes('user')?'user':groups[0];
+ $('status').textContent=[A,B].map(m=>m.steps+' 步 / '+m.tokens.toLocaleString()+' 监督 token').join('　对比　');
+ const rate=(m,k)=>m.s[k]?100*m.s[k][0]/m.s[k][1]:null;
+ const scores=(k,l)=>[l,p(rate(A,k)),p(rate(B,k))];
+ $('detail').innerHTML=tab(['指标','甲','乙'],[['same','新内容'],['rewrite','改写'],['switch/all4','四项全对'],['switch/all10','十项全对'],['add3','三位加法'],['copy64','64 字符复制'],['rewrite/exposed','改写疑似暴露率 ↓']].map(v=>scores(...v)).concat(T.map((v,i)=>scores('rewrite/'+(i+1),v+' · 改写'))));
+ filter()
+}
+function filter(){
+ keys=Object.keys(A.o).filter(k=>{
+ let [g,t,q]=Q[k],a=A.o[k],b=B.o[k];
+ return ($('group').value=='*'||$('group').value==g)&&(!$('skill').selectedIndex||+$('skill').value==t)&&q.includes($('search').value)&&(!$('errors').checked||!a[1]||(b&&!b[1]))&&(!$('different').checked||(b&&(a[0]!=b[0]||a[1]!=b[1]||a[2]!=b[2])))
+ });page=0;render()
+}
+function cell(r){return !r?'缺失':'<span class="'+(r[1]?'ok':'bad')+'">'+(r[1]?'✓ ':'✗ ')+esc(r[0])+(r[2]?'':' [未结束]')+'</span>'}
+function render(){
+ let start=page*20;$('prev').disabled=page===0;$('next').disabled=start+20>=keys.length;
+ $('count').textContent=keys.length?(start+1)+'–'+Math.min(start+20,keys.length)+' / '+keys.length:'0 条';
+ $('body').innerHTML=keys.slice(start,start+20).map(k=>{
+ let [g,t,q,a,w]=Q[k],x=A.o[k],y=B.o[k];
+ let target=esc(a)+(w?'<details><summary>演算目标</summary>'+esc(w)+'</details>':'');
+ if(w)target+='<br>甲'+(x[3]?'含演算':'直答')+(y?' / 乙'+(y[3]?'含演算':'直答'):'');
+ let prompt=q.length<200?esc(q):'<details><summary>'+esc(q.slice(0,42))+'…</summary><div>'+esc(q)+'</div></details>';
+ return '<tr><td><b>'+esc(T[t-1])+' · '+esc(g)+'</b><br>'+prompt+'</td><td>'+target+'</td><td>'+cell(x)+'</td><td>'+cell(y)+'</td></tr>'
+ }).join('')
+}
+$('prev').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};
+for(let id of ['a','b'])$(id).onchange=update;
+for(let id of ['group','skill','errors','different'])$(id).onchange=filter;
+$('search').oninput=filter;
+document.querySelectorAll('[data-arm]').forEach(b=>b.onclick=()=>{$('a').value=b.dataset.arm+'-s127';update()});
+update();
+</script></html>

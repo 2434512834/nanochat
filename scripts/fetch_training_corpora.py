@@ -1,7 +1,6 @@
 """Fetch a bounded ModelScope selection into a new root, or verify it fully offline."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import os
 from pathlib import Path

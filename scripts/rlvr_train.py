@@ -2,6 +2,7 @@
 import torch
 
 from nanochat.rollout import InvalidReward, sample_group
+from nanochat.readout import process_means, process_runs, require_process_sharing
 from nanochat.stage_objectives import completion_logps
 from nanochat.training_routes.advantages import group_advantages
 from scripts.reward_train import feature
@@ -13,13 +14,26 @@ def learned_score(tok, reference, prefix, text, head, weight):
     lines = text.splitlines() if head["kind"] == "process" else [text]
     if not lines or len(lines) > 32 or any(not line.strip() for line in lines):
         return 0.
-    scores = []
+    shared = head.get("share_process_prefixes", False)
+    if shared:
+        require_process_sharing(reference)
+    scores, steps = [], []
     for end in range(1, len(lines)+1):
         body = tok.encode("\n".join(lines[:end]))
         ids = prefix + body + [tok.encode_special("<|assistant_end|>")]
         if not body or len(ids) > reference.config.sequence_len:
             return 0.
-        scores.append(feature(reference, ids, len(prefix)) @ weight + head["bias"])
+        if shared:
+            steps.append((ids, len(prefix), len(ids) - 1, None))
+        else:
+            scores.append(feature(reference, ids, len(prefix)) @ weight + head["bias"])
+    if shared:
+        for ids, start, stop, boundaries in process_runs(steps):
+            x = torch.tensor([ids], device=weight.device)
+            hidden = reference(x, logits_mode="hidden")[0]
+            for vector, _ in process_means(hidden, start, stop, boundaries):
+                scores.append(vector @ weight + head["bias"])
+            del hidden
     # A minimum can hide +inf in an intermediate process score. Mark bad
     # logits before reduction and reuse the existing single device readback.
     logits = torch.stack(scores)
@@ -41,15 +55,21 @@ def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=Fals
     return list(zip(seqs, adv.tolist())), sum(r >= 1 for r in rewards)
 
 
-def backward_group(model, group, device, scale):
+def backward_group(model, group, device, scale, *, active_only=False, chunk_size=0):
     # One update per sampled group, no stale-policy reuse. Free each graph immediately.
-    from nanochat.stage_prefetch import batches, pair_plan
-    source = ((adv, pair_plan([seq])[0]) for seq, adv in group if adv)
-    for advantage, (inputs, targets) in batches(source, device):
-        logits = model(inputs)
-        loss = -completion_logps(logits, targets).sum() * advantage
+    from nanochat.stage_prefetch import batches
+    from nanochat.training_routes.policy import action_rows, token_logps, trajectory_plan
+    active_only = active_only or bool(chunk_size)
+    source = ((adv, trajectory_plan(action_rows(seq) if active_only else seq)) for seq, adv in group if adv)
+    for advantage, rows in batches(source, device):
+        if active_only:
+            logps = token_logps(model, rows, device, chunk_size=chunk_size)
+        else:
+            inputs, targets = rows
+            logps = completion_logps(model(inputs), targets)
+        loss = -logps.sum() * advantage
         if not torch.isfinite(loss):
-            raise ValueError("Nonfinite policy loss")
+            raise InvalidReward("Nonfinite policy loss")
         (loss * (scale / len(group))).backward()
 
 

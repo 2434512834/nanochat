@@ -30,9 +30,10 @@ def _finite(value):
 
 
 @torch.no_grad()
-def require_finite_state(model_state, optimizer_state=None):
+def require_finite_state(model_state, optimizer_state=None, stage_step=None):
     """Local pre-publication check. The publisher must propagate failures to peers."""
     checks = defaultdict(list)
+    destinations = {}
 
     def visit(value, path):
         if torch.is_tensor(value):
@@ -44,6 +45,14 @@ def require_finite_state(model_state, optimizer_state=None):
                 for part in value.chunk(2, dim):
                     visit(part, path)
             else:
+                # The master records the local parameter dtype. Older
+                # checkpoints only establish FP32 as an upper limit here.
+                target = destinations.get(path)
+                if (target is None and value.dtype == torch.float64 and path.startswith("optimizer/state/")
+                        and path.endswith(("/exp_avg", "/exp_avg_sq", "/momentum_buffer", "/second_momentum_buffer"))):
+                    target = torch.float32
+                if target is not None and value.dtype != target:
+                    checks[value.device].append((f"{path}/{value.dtype} -> {target}", torch.isfinite(value.to(target)).all()))
                 checks[value.device].append((path, torch.isfinite(value).all()))
                 if path.startswith("optimizer/") and path.endswith(("/exp_avg_sq", "/second_momentum_buffer")):
                     checks[value.device].append((path + "/nonnegative", (value >= 0).all()))
@@ -56,6 +65,24 @@ def require_finite_state(model_state, optimizer_state=None):
         elif isinstance(value, float) and not math.isfinite(value):
             raise FloatingPointError(f"Nonfinite checkpoint scalar in {path}")
 
+    if isinstance(optimizer_state, dict) and (stage_step is not None or "stage_rng" in optimizer_state):
+        from nanochat.training_routes.stage_optimizer import validate_stage_adamw_layout
+        validate_stage_adamw_layout(optimizer_state, require_initialized=bool(stage_step))
+    if isinstance(optimizer_state, dict) and isinstance(optimizer_state.get("state"), dict):
+        from nanochat.optimizer_state import validate_master, validate_slot_layout
+        groups = optimizer_state.get("param_groups")
+        param_moments = set()
+        if isinstance(groups, list) and any(isinstance(g, dict) and g.get("kind") in ("adamw", "muon")
+                                            for g in groups):
+            validate_slot_layout(groups, optimizer_state["state"], require_initialized=False)
+            for group in groups:
+                if group["kind"] == "adamw" and group.get("state_dtype", "param") == "param":
+                    param_moments.update(group["params"])
+        for index, slot in optimizer_state["state"].items():
+            if isinstance(slot, dict) and validate_master(slot) is not None:
+                keys = ("master_weight", "exp_avg", "exp_avg_sq") if index in param_moments else ("master_weight",)
+                for key in keys:
+                    destinations[f"optimizer/state/{index}/{key}"] = slot["master_dtype"]
     visit(model_state, "model")
     visit(optimizer_state, "optimizer")
     for rows in checks.values():
@@ -288,7 +315,7 @@ class TrainingHealth:
         if bad:
             raise FloatingPointError(f"Nonfinite health metrics: {bad}")
         deviations = {}
-        for key, value in metrics.items():
+        for key in metrics:
             recent = history.get(key, {}).get("recent", [])
             if len(recent) >= 5:
                 median = statistics.median(recent)

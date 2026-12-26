@@ -29,10 +29,10 @@ PY
 python -m scripts.tok_train --dataset-path "$NANOCHAT_BASE_DIR/converted/lccc" --max-chars=3000000 --vocab-size=8192 > "$NANOCHAT_BASE_DIR/tok.log" 2>&1 || { tail -6 "$NANOCHAT_BASE_DIR/tok.log"; exit 1; }
 r=$NANOCHAT_BASE_DIR
 function trial {
- export BENCH_STATS="$r/$1.json" TRANSFER=$2 MUON_STEPS=$3
- name=$1; n=$4; shift 4
+ export BENCH_STATS="$r/$1.json" TRANSFER=$2
+ name=$1; ns=$3; n=$4; shift 4
  echo "$name"
- python -m scripts.bench_lccc_pipeline --no-prefetch --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1500 --eval-tokens=131072 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="${dataset:-$r/converted/lccc}" "$@" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
+ python -m scripts.bench_lccc_pipeline --muon-ns-steps="$ns" --no-prefetch --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1500 --eval-tokens=131072 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="${dataset:-$r/converted/lccc}" "$@" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
  grep -E 'Run steady|Validation bpb' "$r/$name.log" | tail -2
 }
 mkdir "$r/full" "$r/code"

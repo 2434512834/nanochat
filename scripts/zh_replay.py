@@ -134,7 +134,9 @@ def _arm(stage, destination, pools, dev, tokenizer, capacity, seed, total, perce
     src = dict(id="replay", kind="jsonl", path=str(stage), dataset_version=version)
     spec = dict(sources=[src], field="domain", weight_unit="supervised", seed=seed,
                 weights=weights, samples=len(train), max_weight_error=0,
-                coverage=dict(min_supervised_tokens=total, supervised_shares=weights, max_share_error=0),
+                coverage=dict(min_supervised_tokens=total,
+                              supervised_shares={k: n / total for k, n in weights.items()},
+                              max_share_error=0),
                 allocation=dict(global_budget=dict(supervised=total), max_repeats=0))
     plan, _, _ = local_recipe.build(spec, tokenizer, capacity)
     if plan["coverage"]["supervised"] != weights or len(plan["indices"]) != len(train):

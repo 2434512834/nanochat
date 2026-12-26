@@ -3,14 +3,13 @@ import os
 from dataclasses import asdict
 
 import pytest
-import tiktoken
 import torch
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.local_recipe import build, replay
 from nanochat.supervised_loss import coefficients_for_window, resolve_region_weights
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 from scripts.audit_supervision import audit
 
 
@@ -45,9 +44,7 @@ def test_packed_fa2_no_cross_document_gradients():
 
 @pytest.fixture
 def tok():
-    return RustBPETokenizer(tiktoken.Encoding(
-        "audit", pat_str=SPLIT_PATTERN, mergeable_ranks={bytes([i]): i for i in range(256)},
-        special_tokens={n: 256+i for i, n in enumerate(SPECIAL_TOKENS)}), "<|bos|>")
+    return make_tokenizer(merges=False)
 
 
 def pair(user, answer):

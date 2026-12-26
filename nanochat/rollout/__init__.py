@@ -48,21 +48,55 @@ def prompt(example):
     return tuple(ids[:start])
 
 
-def stream_groups(examples, sample, rng, prefetch):
+class _ReservedSeeds:
+    """Read-only reservation boundary for one stream-v2 sampler."""
+
+    def __init__(self, cursor, size):
+        self.remaining = deque(cursor.randrange(2**31) for _ in range(size))
+
+    def randrange(self, stop):
+        if stop != 2**31 or not self.remaining:
+            raise ValueError("Rollout sampler exceeded its seed reservation")
+        return self.remaining.popleft()
+
+
+def stream_groups(examples, sample, rng, prefetch, *, group_size=None, legacy_rng=False):
     """Bound in-flight groups and consume in submission order before optimizer.step."""
-    if not prefetch:
+    if group_size is not None and (type(group_size) is not int or group_size < 1):
+        raise ValueError("Expected positive rollout group size")
+    if not prefetch or not examples:
         for example in examples:
             yield sample(example, rng)
         return
+    if not legacy_rng and group_size is None:
+        raise ValueError("Prefetch requires the exact rollout group_size")
+    # Never publish RNG advances for unconsumed work on close or failure.
+    cursor = random.Random(0)
+    cursor.setstate(rng.getstate())
     pending = deque()
+
+    def consume():
+        future, state, worker = pending.popleft()
+        value = future.result()
+        if not legacy_rng and worker.remaining:
+            raise ValueError("Rollout sampler left unused seeds")
+        rng.setstate(state)
+        return value
+
     with ThreadPoolExecutor(max_workers=min(prefetch, len(examples))) as pool:
         for example in examples:
-            pending.append(pool.submit(sample, example, random.Random(rng.getrandbits(64))))
+            if legacy_rng:
+                # Compatibility with checkpoints written before stream v2.
+                worker = random.Random(cursor.getrandbits(64))
+            else:
+                # sample_group consumes exactly one randrange per candidate.
+                # Reserve that same contiguous slice on the producer thread.
+                worker = _ReservedSeeds(cursor, group_size)
+            pending.append((pool.submit(sample, example, worker), cursor.getstate(), worker))
             if len(pending) == prefetch:
-                result = pending.popleft().result()
-                yield result
+                yield consume()
         while pending:
-            yield pending.popleft().result()
+            yield consume()
 
 
 def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *, audit=False, evidence=None):
@@ -111,6 +145,8 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
         turns = env.get("max_steps", 64) if interactive else len(steps)+1
         session = Session(env) if interactive else None
         remaining = getattr(args, "episode_budget", 0) or limit
+        if interactive and getattr(example, "info", {}).get("token_budget"):
+            remaining = min(remaining, example.info["token_budget"])
         for turn in range(turns):
             reply = []
             if evidence is not None:

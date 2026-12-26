@@ -21,7 +21,7 @@
 
 ## 已确认的训练与验收边界
 
-- `docs/text_profiles.md` 的训练命令只是缩小版示例：4 专家、top-2、4096 个 PLE 基础桶，不能视为官方 256 专家、top-8、1000 万基础桶的配置。默认训练路径也未自动切换到官方 tokenizer。
+- `docs/数据与中文能力/text_profiles.md` 的训练命令只是缩小版示例：4 专家、top-2、4096 个 PLE 基础桶，不能视为官方 256 专家、top-8、1000 万基础桶的配置。默认训练路径也未自动切换到官方 tokenizer。
 - 本地训练 tokenizer 的 `<|bos|>` ID 与官方控制 Token ID 不一致；现有 `tokenizer_id_alignment.json` 门禁为 FAIL。直接使用官方权重或数据时必须统一 tokenizer、控制 Token 和 EOS 边界。
 - 本地 Strata 主文件头没有提供独立的 `mtp.*` 文字草稿头；本次仅检验主文字解码器，MTP 未验证。
 - 量化权重并非官方 BF16 原值；全模型张量值映射、逐层 Hidden States、Logits、Loss、梯度仍为 UNVERIFIED。`qwen4_official_parity_gate.py` 的官方同权重门禁不能因本次结构 PASS 而改成 PASS。

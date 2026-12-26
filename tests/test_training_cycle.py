@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from nanochat.fixed_eval import sha256_file
+from eval.fixed_scoring import sha256_file
 from nanochat.training_routes.mtp import resolve_depth
 from scripts.stage_pipeline import run_pipeline
 from scripts.training_cycle import assess
@@ -86,6 +86,18 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
             assert "best_scores" not in best
     else:
         assert best == promoted
+        assert run_pipeline(path) == best
+        shard = data / "train" / "tiny.parquet"
+        original = shard.read_bytes()
+        shard.write_bytes(original + b"corrupt")
+        with pytest.raises(ValueError, match="Committed BASE dataset input changed"):
+            run_pipeline(path)
+        shard.write_bytes(original)
+        optimizer_file = root / "base_checkpoints" / "stage1" / "optim_000001_rank0.pt"
+        with optimizer_file.open("ab") as stream:
+            stream.write(b"corrupt")
+        with pytest.raises(ValueError, match="optimizer shard.*manifest"):
+            run_pipeline(path)
     assert best == json.loads((root / "best.json").read_bytes())
 
 
@@ -94,7 +106,7 @@ def test_agent_sampling():
     from types import SimpleNamespace
     from test_checkpoint_manager import make_tokenizer
     from nanochat.training_routes.encoding import encode_row
-    from nanochat.training_routes.episodes import prompt, sample_group, specification, verify
+    from nanochat.rollout import prompt, sample_group, specification, verify
     tok = make_tokenizer()
     row = dict(prompt="find", answer="2", verifier="numeric_last",
                agent_steps=[dict(action="look", observation="two")])

@@ -9,8 +9,7 @@ from .scaling import Verdict
 from .zh_format import REASONING_FIELDS, object_answer, valid_format
 from .zh_steps import check_steps
 
-
-VERSION = "zh-public-v2"
+VERSION = "zh-public-v3"
 _UNCLEAR = Verdict("uncertain", "无法按支持的题型完整核对问题与资料，请检查题意和依据。")
 _BAD_SUPPORT = Verdict("failed", "引文与问题所需的依据不一致，请核对主体、字段和全部相关记录。")
 _WRONG = Verdict("failed", "答案与相关资料或题设不一致，请检查数值、前提和应否拒答。")
@@ -21,8 +20,10 @@ _HEADERS = {
     "仅依据下列材料，不使用外部知识。无法确定写资料不足，同一字段的值互相矛盾写资料冲突。",
     "按要求完成下面的任务。", "我有一个问题需要你处理。", "请阅读这张任务单并给出所要求的内容。",
     "请依照题中约定作答。", "资料：", "材料：",
+    "只写数字，缺记录写资料不足，矛盾写资料冲突，前提不符写前提错误。",
+    "有记录写数字，缺记录写资料不足，矛盾写资料冲突，前提不符写前提错误。",
 }
-_FORMAT = re.compile(r"请?(?:只|仅)?(?:返回|输出|给出?|用|以)?[ \t]*JSON", re.I)
+_FORMAT = re.compile(r"请?(?:只|仅)?(?:返回|输出|给出?|用|以)?[ \t]*JSON", re.IGNORECASE)
 _NAME = r"[\u4e00-\u9fff]{1,6}?"
 _WHEN = r"今天|昨天|前天|今日|昨日"
 _NUM = r"(?:0|[1-9][0-9]{0,17})"
@@ -90,6 +91,10 @@ def _registration(question, sources, value):
     query = query.removesuffix("请核对资料，在answer中写正确总数。")
     query = re.sub(r"^(?:请问|问)[：:]?", "", query)
     query = "".join(query.split())
+    for opening, ending in (("帮我看下", "呗？"), ("查一下", "吧？"), ("能告诉我", "吗？"), ("想问问", "呢？")):
+        if query.startswith(opening) and query.endswith(ending):
+            query = query[len(opening):-len(ending)] + "是多少？"
+            break
     premise = None
     counted = False
     if m := re.fullmatch(rf"{_TOPIC}是多少[？?]", query):
@@ -102,6 +107,9 @@ def _registration(question, sources, value):
     else:
         return _UNCLEAR
 
+    ambiguous = rf"{_WHEN}|没|并非|未|不|猜测|如果|可能|并无|否认|从无"
+    if re.search(ambiguous, name + "|" + item):
+        return _UNCLEAR
     when = _DATES.get(when, when)
     records, guesses, topics = {}, {}, set()
     for label, line in sources.items():
@@ -118,7 +126,7 @@ def _registration(question, sources, value):
             return _UNCLEAR
         # A negation, a conditional or a second date must not be absorbed into
         # the name and thereby make a related statement look irrelevant.
-        if re.search(rf"{_WHEN}|没有|并非|未|不|猜测|如果|可能", who):
+        if re.search(ambiguous, who + "|" + obj):
             return _UNCLEAR
         time = _DATES.get(time, time)
         if who != name or (when and time and when != time):
@@ -178,6 +186,9 @@ def _archive(question, sources, value):
 
 def public_check(prompt):
     """Compile a check once per non-arithmetic prompt. No suite row or reference is accepted."""
+    if "state" in prompt and "citations" in prompt:
+        from .zh_citation import citation_check
+        return citation_check(prompt)
     structured = "json" in prompt.lower()
     kind = "json"
     if "answer" in prompt and "evidence" in prompt:
@@ -196,7 +207,7 @@ def public_check(prompt):
             if kind == "json":
                 return _UNCLEAR
         else:
-            value = dict(answer=text.strip())
+            value = {"answer": text.strip()}
         if not layout:
             return _UNCLEAR
         question, sources = layout

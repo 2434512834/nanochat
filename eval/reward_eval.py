@@ -88,14 +88,19 @@ def main():
         if any(key.hex() in known for r in rows
                for key in questions(r["text" if kind == "quality" else "prompt"])):
             raise ValueError("Reward evaluation overlaps training or validation")
-        x, y = features(model, tok, rows, kind, batch_size=args.feature_batch_size)
+        shared = head.get("share_process_prefixes", False)
+        process_stats = {}
+        x, y = features(model, tok, rows, kind, batch_size=args.feature_batch_size,
+                        share_process_prefixes=shared, process_stats=process_stats)
         logits = x @ w + head["bias"]
         if kind == "pair":
             # Include both orderings so the first response is not always labeled positive.
             logits, y = torch.cat([logits, -logits]), torch.cat([y, 1-y])
-        print(json.dumps(dict(**metrics(logits, y), rows=len(rows), kind=kind, head_sha256=sha,
-                              feature_batch_size=args.feature_batch_size),
-                         allow_nan=False))
+        result = dict(**metrics(logits, y), rows=len(rows), kind=kind, head_sha256=sha,
+                      feature_batch_size=args.feature_batch_size)
+        if shared:
+            result.update(share_process_prefixes=True, process_readout=process_stats)
+        print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":

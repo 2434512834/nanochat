@@ -27,9 +27,10 @@ def audit(run, previous_train=()):
     keys = set()
     for r, pred in zip(val, results, strict=True):
         terms = r["terms"]
-        if not (terms == pred["terms"] and key(terms) not in keys | seen):
+        expression = key(terms)
+        if terms != pred["terms"] or expression in keys or expression in seen:
             raise ValueError("Mismatched, duplicate or overlapping validation terms")
-        keys.add(key(terms))
+        keys.add(expression)
         n = len(terms)
         counts[n] += 1
         total = int(terms[0])
@@ -41,7 +42,7 @@ def audit(run, previous_train=()):
         failed += pred["output"] is None
         skipped += n - 1 - len(trace)
         for j, b in enumerate(map(int, terms[1:])):
-            if not (key([total, b]) not in seen):
+            if key([total, b]) in seen:
                 raise ValueError("Validation step overlaps training data")
             following = total + b
             expected = ""

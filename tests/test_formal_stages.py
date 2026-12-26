@@ -191,3 +191,40 @@ def test_worker_assignment_is_immutable(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="assignment changed"):
             current_assignment(device)
         window.finish({"fixture": True})
+
+
+@pytest.mark.parametrize("slot", ["clean", "classify", "dedup"])
+@pytest.mark.parametrize("change", ["overwrite", "remove", "extra", "link", "legacy"])
+def test_directory_reuse_binds_nested_files(tmp_path, slot, change):
+    product = tmp_path / "product"
+    (product / "rows").mkdir(parents=True)
+    sample = product / "rows" / "part"
+    sample.write_bytes(b"original")
+    manifest = product / "manifest.json"
+    manifest.write_text("{}")
+    record = dict(path=str(product), directory_sha256=formal_stages._directory_binding(product),
+                  manifest_sha256=formal_stages.sha256_file(manifest))
+    window = SimpleNamespace(config={}, completed=lambda key: record)
+    formal_stages.data_action(window, slot)
+    if change == "overwrite":
+        sample.write_bytes(b"modified")
+    elif change == "remove":
+        sample.unlink()
+    elif change == "extra":
+        (product / "extra").write_bytes(b"")
+    elif change == "link":
+        (product / "alias").symlink_to(sample)
+    else:
+        del record["directory_sha256"]
+    with pytest.raises(ValueError, match="artifacts changed|Unexpected stage output"):
+        formal_stages.data_action(window, slot)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "16"])
+def test_invalid_inference_budget_rejected_before_launch(tmp_path, bad):
+    config = read("runs/a800_6h_formal.json")
+    config["actions"]["infer"]["max_new_tokens"] = bad
+    path = tmp_path / "window.json"
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="infer.max_new_tokens"):
+        formal_stages.main(["--run", "--config", str(path), "--only", "infer"])

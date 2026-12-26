@@ -31,7 +31,11 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
     report.update(moe.configure(model, args, profile, device, distributed))
     reason = execution.graph_blocker(model, args, device, distributed)
     if reason is None and remaining_microsteps is not None and 0 < remaining_microsteps <= 3:
-        reason = "needs at least 4 microsteps (3 warmups and 1 replay)"
+        # Only dense, fixed-shape resumes can prime capture without mutating
+        # routing statistics or changing the active sequence length.
+        if (getattr(requested, "resume_from_step", -1) <= 0 or model.config.experts
+                or getattr(requested, "length_warmup", None) or model.config.mx_qat):
+            reason = "needs at least 4 microsteps (3 warmups and 1 replay)"
     if reason:
         # A profile is advisory. Preserve explicit requests so conflicts fail closed.
         for key in ("cuda_graph", "compile_projection", "compile_rmsnorm"):

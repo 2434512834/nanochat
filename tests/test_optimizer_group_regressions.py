@@ -68,8 +68,9 @@ def test_sft_splits_base_peaks_by_original_bucket_and_flags_ownership_change(ran
                 optimizer_group_initial_lrs=rates)
     lineage = base_optimizer_lineage(base)["base_optimizer"]
     assert lineage["user_config"]["expert_parallel"] is False
-    legacy = {"optimizer_group_initial_lrs": rates}
-    for source in (base, lineage, legacy):
+    with pytest.raises(ValueError, match="must declare expert_parallel"):
+        base_optimizer_layout({"optimizer_group_initial_lrs": rates}, groups, expert_parallel=True)
+    for source in (base, lineage):
         aligned, changed = base_optimizer_layout(source, groups, expert_parallel=True)
         assert changed
         for group, peak in zip(groups, aligned, strict=True):

@@ -135,7 +135,8 @@ def test_partial_fp32_moments_are_valid_only_for_imports():
                           state_dtype="float32", weight_decay=.01, eps=1e-10)])
     saved = deepcopy(opt.state_dict())
     moment = torch.full((4,), 1.0001, dtype=torch.float32)
-    saved["state"][0] = dict(step=1, exp_avg=moment, exp_avg_sq=moment.clone())
+    saved["state"][0] = dict(step=1, exp_avg=moment, exp_avg_sq=moment.clone(),
+                             master_version=1, master_dtype=table.dtype, master_weight=table.detach().float())
     opt.load_state_dict(saved)
     assert other not in opt.state
     assert torch.equal(opt.state[table]["exp_avg"], moment)

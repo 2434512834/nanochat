@@ -62,13 +62,24 @@ def diagnose(model, tokenizer, rows, *, gradients=False):
                                    for n, m in layers.items()}
                 with torch.enable_grad():
                     loss = model(tokens[:, :-1], targets=tokens[:, 1:])
-                    grads = torch.autograd.grad(loss, [p for _, _, p in params], allow_unused=True)
-                for (name, i, _), grad in zip(params, grads):
-                    if grad is not None:
-                        energy[key][name][i] += grad.float().square().sum()
         finally:
+            # Activation checkpointing replays the router during backward.
             for handle in handles:
                 handle.remove()
+        if gradients:
+            # Hooks on later routers run even when requesting only expert gradients.
+            # Isolate their in-place counts from any unfinished accumulation window.
+            pending = {m: m.pending_counts for m in layers.values() if m.training}
+            try:
+                for layer in pending:
+                    layer.pending_counts = None
+                grads = torch.autograd.grad(loss, [p for _, _, p in params], allow_unused=True)
+            finally:
+                for layer, counts in pending.items():
+                    layer.pending_counts = counts
+            for (name, i, _), grad in zip(params, grads):
+                if grad is not None:
+                    energy[key][name][i] += grad.float().square().sum()
     if not domains:
         raise ValueError("Empty diagnostic corpus")
     reports = {domain: {name: stats.report() for name, stats in group.items()}

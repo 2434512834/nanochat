@@ -133,11 +133,11 @@ def decay_fraction(kind, remaining):
     raise ValueError(f"Unknown decay {kind}")
 
 
-def base_muon_momentum(step, steps, warmdown_ratio, *, legacy=False):
+def base_muon_momentum(step, steps, warmdown_ratio):
     """Keep the 400-step ramp unless it would overlap momentum decay."""
     warmdown_steps = round(warmdown_ratio * steps)
     warmup_steps = 400
-    if warmdown_steps and not legacy:
+    if warmdown_steps:
         # Reserve the first update for 0.85 even when the ratio rounds to 100%.
         warmdown_steps = min(warmdown_steps, steps - 1)
         warmup_steps = min(warmup_steps, steps - warmdown_steps)

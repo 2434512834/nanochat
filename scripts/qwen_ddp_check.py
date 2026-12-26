@@ -27,8 +27,9 @@ def main():
         tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
         PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="<e>", bos_token="<b>",
                                 unk_token="?").save_pretrained(source)
-        for split in ("train","valid"):
-            (root/f"LCCC-base_{split}.json").write_text(json.dumps([["甲","乙"],["乙","乙"]]*1600))
+        for split, dialogues in (("train", [["甲", "乙"], ["乙", "乙"]]),
+                                 ("valid", [["乙", "甲"], ["甲", "甲"]])):
+            (root/f"LCCC-base_{split}.json").write_text(json.dumps(dialogues * 1600))
         args = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
                 "-m", "scripts.base_train", "--qwen", "--device", "cpu", "--model", str(source),
                 "--data", tmp, "--steps", "3", "--train-batches", "5", "--batch-size", "2"]

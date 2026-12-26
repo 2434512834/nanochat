@@ -11,6 +11,7 @@ from nanochat.attention.indexer_loss import IndexTeacher
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.common import resolve_precision_policy
 from nanochat.model_config import bind_model_config
+from nanochat.training_routes.experts import SparseExperts, finish_routing
 from nanochat.training_routes.parallel import checkpoint_weights
 
 
@@ -129,6 +130,7 @@ def _execute(a, p, group, evaluate):
         if not 0 <= a.lm_weight < float("inf") or not 0 < a.lr < float("inf"):
             p.error("Invalid LM weight or learning rate")
         trainable = list(model.parameters()) if a.lm_weight else params
+        routers = [m for m in model.modules() if isinstance(m, SparseExperts) and m.bias_rate] if a.lm_weight else []
         opt = torch.optim.AdamW([v.requires_grad_() for v in trainable], lr=a.lr)
         continual = None
         if a.continual_config:
@@ -201,14 +203,21 @@ def _execute(a, p, group, evaluate):
                 if a.lm_weight:
                     for layer in layers:
                         layer.observer = None
-                    loss = model(tokens[:, :-1], targets=tokens[:, 1:])
-                    (loss * a.lm_weight).backward()
-                    metrics["lm_loss"] = loss.detach().item()
-                    if continual:
-                        continual.mix()
-                    for layer in layers:
-                        if not layer.reuse:
-                            layer.observer = observer
+                    # Preserve eval kernels while collecting only LM and replay gradients.
+                    for router in routers:
+                        router.record_eval_routes = True
+                    try:
+                        loss = model(tokens[:, :-1], targets=tokens[:, 1:])
+                        (loss * a.lm_weight).backward()
+                        metrics["lm_loss"] = loss.detach().item()
+                        if continual:
+                            continual.mix()
+                    finally:
+                        for router in routers:
+                            router.record_eval_routes = False
+                        for layer in layers:
+                            if not layer.reuse:
+                                layer.observer = observer
                 if a.expert_parallel:
                     # Preserve one document per update. Expert gradients have
                     # already crossed ranks during the reverse token exchange.
@@ -236,6 +245,8 @@ def _execute(a, p, group, evaluate):
                             layer.observer = observer
                 else:
                     opt.step()
+                    if routers:
+                        finish_routing(model)
                 if controls.timed:
                     controls.complete(time.monotonic() - step_start, tokens.shape[1] * group.size,
                                       (tokens.shape[1] - 1) * group.size, group.size, per_token)
@@ -253,7 +264,7 @@ def _execute(a, p, group, evaluate):
         fields.update(bind_model_config(model.config), step=count, indexer_parent=meta["checkpoint_id"])
         if continual:
             fields.update(continual.metadata())
-        from nanochat.fixed_eval import sha256_file
+        from eval.fixed_scoring import sha256_file
         for layer in layers:
             layer.dense_warmup = False
         fields["indexer_dense_warmup"] = dense_warmup

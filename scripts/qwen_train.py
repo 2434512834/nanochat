@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM
 from nanochat import fp8
+from nanochat.dataset_isolation import admit_base_dataset, dataset_identity, shard_stat
 from nanochat.qwen_runtime import distributed, load_qwen_tokenizer, training_state
-from scripts.qwen_quant_check import batches, evaluate
+from scripts.qwen_quant_check import batches, conversations, conversation_text, evaluate
 from nanochat.stage_objectives import distillation_loss
 from scripts.qwen_eval_cases import guarded_kd_rate
 
@@ -75,9 +75,42 @@ def main(argv=None):
         train_model(args, workers)
 
 
+def lccc_inventory(data_dir):
+    directory = data_dir.resolve()
+    paths = {
+        "train": directory / "LCCC-base_train.json",
+        "val": directory / "LCCC-base_valid.json",
+        "test": directory / "LCCC-base_test.json",
+    }
+    return {
+        split: [(str(directory), str(path))] if split != "test" or path.exists() else []
+        for split, path in paths.items()
+    }
+
+
+def lccc_documents(path):
+    for turns in conversations(Path(path)):
+        yield conversation_text(turns)
+
+
 def train_model(args, workers):
+    report, snapshot = admit_base_dataset(
+        args.data, args.output / "data_quality", inventory_builder=lccc_inventory,
+        read_documents=lccc_documents, document_view="lccc-qwen-conversation-v1",
+    )
+    data_identity = dataset_identity(report)
     if args.resume:
-        state = training_state(args.resume)
+        resume_error = None
+        try:
+            state = training_state(args.resume)
+            if state.get("training_data_identity") != data_identity:
+                raise ValueError("Qwen BASE resume requires a matching verified dataset identity")
+        except Exception as error:
+            resume_error = f"{type(error).__name__}: {error}"
+        if any(errors := workers.gather(resume_error)):
+            raise ValueError(f"Qwen BASE resume refused: {errors}")
+    from transformers import AutoModelForCausalLM
+
     args.output.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(42)
     adapter = args.mode in ("nf4", "fp4")
@@ -98,9 +131,20 @@ def train_model(args, workers):
         if state.get("kd_config") != kd_config:
             raise ValueError("KD configuration changed since checkpoint")
         averages = state.get("kd_averages", {})
-    train = batches(args.data/"LCCC-base_train.json", tok, args.train_batches, workers.device,
-                    validate_all=args.validate_all)
-    val = batches(args.data/"LCCC-base_valid.json", tok, 64, workers.device, validate_all=args.validate_all)
+    loader_error = None
+    try:
+        train = batches(Path(snapshot["splits"]["train"][0]["path"]), tok, args.train_batches,
+                        workers.device, validate_all=args.validate_all)
+        val = batches(Path(snapshot["splits"]["val"][0]["path"]), tok, 64,
+                      workers.device, validate_all=args.validate_all)
+        for records in snapshot["splits"].values():
+            for row in records:
+                if shard_stat(row["path"]) != row["stat"]:
+                    raise ValueError(f"Dataset file changed after split isolation audit: {row['path']}")
+    except Exception as error:
+        loader_error = f"{type(error).__name__}: {error}"
+    if any(errors := workers.gather(loader_error)):
+        raise ValueError(f"Qwen BASE dataset initialization failed: {errors}")
     args.data_hash = hashlib.sha256(torch.cat((train, val)).cpu().numpy().tobytes()).hexdigest()
     if len(set(workers.gather(args.data_hash))) != 1:
         raise ValueError("Inconsistent tokens across ranks")
@@ -150,7 +194,7 @@ def train_model(args, workers):
             raise ValueError("Mismatched checkpoint")
         if state.get("batch_size", 1) != args.batch_size:
             raise ValueError("Batch size changed since checkpoint")
-        if state.get("train_batches", 100) != args.train_batches or state.get("data_hash", args.data_hash) != args.data_hash:
+        if state.get("train_batches", 100) != args.train_batches or state.get("data_hash") != args.data_hash:
             raise ValueError("Training or validation tokens changed since checkpoint")
         first = state["step"]
         workers.restore(state, opt)
@@ -212,6 +256,7 @@ def train_model(args, workers):
             if not args.benchmark and (step == args.steps or (args.save_every and step % args.save_every == 0)):
                 workers.save(args.output, model, tok, opt, step=step, mode=args.mode, model=args.model,
                              data_hash=args.data_hash, train_batches=args.train_batches, batch_size=args.batch_size,
+                             training_data_identity=data_identity,
                              **(dict(kd_config=kd_config, kd_averages=averages) if teacher is not None else {}))
     if workers.rank == 0:
         peak = torch.cuda.max_memory_allocated()/2**20 if args.device == "cuda" else None

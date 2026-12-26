@@ -7,19 +7,139 @@ import argparse
 import json
 import math
 import time
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import RoPEConfig, bind_model_config
 
 
-def probe(length, device, seed=42):
+class NativeCheckError(RuntimeError):
+    """A completed update whose requested postconditions failed."""
+
+    def __init__(self, result, error):
+        result.update(status="FAIL", error=str(error))
+        self.result = result
+        super().__init__(str(error))
+
+
+@torch.no_grad()
+def _last_attention(q, k, v):
+    """FP64 reference for the last query only, with bounded casts even at 1M."""
+    if q.size(-2) != 1:
+        raise ValueError("Expected one query")
+    query = q.double() / math.sqrt(q.size(-1))
+    scores = torch.cat([query @ chunk.double().transpose(-1, -2) for chunk in k.split(16384, dim=-2)], dim=-1)
+    weights = scores.softmax(-1)
+    result = torch.zeros_like(query)
+    for part, values in zip(weights.split(16384, dim=-1), v.split(16384, dim=-2)):
+        result.add_(part @ values.double())
+    return result
+
+
+class _AttentionTrace(TorchDispatchMode):
+    """Observe the real full/prefill/decode ATen operators without substituting a backend."""
+
+    def __init__(self, length):
+        super().__init__()
+        self.length = length
+        self.calls = []
+        self.samples = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        output = func(*args, **kwargs)
+        if func == torch.ops.aten.scaled_dot_product_attention.default:
+            q, k, v = args[:3]
+            self.calls.append({
+                "op": str(func), "q": list(q.shape), "k": list(k.shape), "dtype": str(q.dtype),
+                "causal": args[5] if len(args) > 5 else kwargs.get("is_causal", False),
+                "explicit_mask": (args[3] if len(args) > 3 else kwargs.get("attn_mask")) is not None,
+            })
+            if k.size(-2) == self.length:
+                self.samples.append((q[..., -1:, :].clone(), k, v, output[..., -1:, :].clone()))
+        return output
+
+    @torch.inference_mode()
+    def report(self):
+        evidence = {"calls": self.calls}
+        if len(self.samples) == 2:
+            (q, k, v, full), (last, keys, values, cached) = self.samples
+            reference = _last_attention(q, k, v)
+            evidence.update(
+                same_last_query=torch.equal(q, last), same_keys=torch.equal(k, keys),
+                same_values=torch.equal(v, values), output_max_abs=(full.float() - cached.float()).abs().max().item(),
+                full_fp64_max_abs=(full - reference).abs().max().item(),
+                cached_fp64_max_abs=(cached - reference).abs().max().item(),
+            )
+        return evidence
+
+
+def _verify_context(model, length, device, evidence):
+    from scripts.validation.context import physical
+
+    trace = _AttentionTrace(length)
+    profiler = torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) if device.type == "cuda" else nullcontext()
+    profile = None
+    try:
+        with profiler as profile, trace:
+            physical(SimpleNamespace(device=device), model, length, evidence)
+    finally:
+        evidence["attention"] = trace.report()
+        if profile is not None:
+            evidence["attention"]["flash_events"] = [
+                event.name.split("<", 1)[0] for event in profile.events() if "flash" in event.name
+            ]
+
+
+@torch.no_grad()
+def _verify_adamw_step(optimizer, initial):
+    """Check the entire first AdamW step against the closed-form, bias-corrected update."""
+    if not initial or set(optimizer.state) != set(initial):
+        raise ValueError("Optimizer state does not cover all trainable parameters")
+    differences = []
+    for group in optimizer.param_groups:
+        if group["kind"] != "adamw":
+            raise ValueError("Native probe expects only AdamW groups")
+        beta1, beta2, lr, decay, eps = torch.tensor(
+            [*group["betas"], group["lr"], group["weight_decay"], group["eps"]],
+            dtype=torch.float32, device="cpu",
+        )
+        for param in group["params"]:
+            state = optimizer.state[param]
+            if type(state.get("step")) is not int or state["step"] != 1 or param.grad is None:
+                raise ValueError("Expected exactly one AdamW update and a gradient per parameter")
+            grad = param.grad.float()
+            first, second = grad * (1 - beta1), grad.square() * (1 - beta2)
+            for name, expected in (("exp_avg", first), ("exp_avg_sq", second)):
+                value = state.get(name)
+                if not isinstance(value, torch.Tensor) or not torch.isfinite(value).all():
+                    raise ValueError(f"Missing or nonfinite AdamW {name}")
+                torch.testing.assert_close(value, expected, rtol=1e-5, atol=0)
+            # Preserve FP32 bias corrections and the final multiply-add. Algebraic
+            # cancellation of the moments changes the precision near zero crossings.
+            normalized = first / ((second / (1 - beta2)).sqrt() + eps)
+            expected = torch.add(initial[param] * (1 - lr * decay), normalized, alpha=-(lr / (1 - beta1)).item())
+            torch.testing.assert_close(param, expected, rtol=1e-5, atol=1e-7)
+            differences.append((param - expected).abs().amax())
+    return {"state_count": len(initial), "step": 1, "max_update_error": torch.stack(differences).amax().item()}
+
+
+def probe(length, device, seed=42, *, verify_update=False, fa2_single_split=False):
     device = torch.device(device)
     if type(length) is not int or length < 2 or device.type not in ("cpu", "cuda"):
         raise ValueError("Expected length >= 2 on CPU or CUDA")
+    if type(verify_update) is not bool:
+        raise ValueError("verify_update must be a boolean")
     cuda = device.type == "cuda"
+    if type(fa2_single_split) is not bool or (fa2_single_split and not cuda):
+        raise ValueError("Single-split FA2 requires CUDA and a boolean option")
     if not cuda and length > 4096:
         raise ValueError("CPU probe limited to 4096 positions to avoid quadratic attention buffers")
     if cuda:
@@ -36,28 +156,65 @@ def probe(length, device, seed=42):
     model.to_empty(device=device)
     model.init_weights()
     model.fused_softcap_ce = False
-    backend = model.configure_attention_backend(device, "fa2-torch" if cuda else "sdpa")
+    requested = "fa2" if fa2_single_split else ("fa2-torch" if cuda else "sdpa")
+    backend = model.configure_attention_backend(device, requested, fa2_single_split=fa2_single_split)
     optimizer = model.setup_optimizer(matrix_optimizer="adamw", matrix_lr=0.001)
     tokens = torch.randint(cfg.vocab_size, (1, length + 1), device=device)
     head = model.lm_head.weight
-    before = head.detach().clone()
+    initial = {p: p.detach().clone() for p in model.parameters() if p.requires_grad} if verify_update else None
+    before = initial[head] if verify_update else head.detach().clone()
+    timed = verify_update and cuda
+    if timed:
+        begin = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        stream = torch.cuda.current_stream(device)
     if cuda:
         torch.cuda.synchronize(device)
     start = time.perf_counter()
+    if timed:
+        begin.record(stream)
     loss = model(tokens[:, :-1], targets=tokens[:, 1:])
     loss.backward()
     grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
     optimizer.step()
+    if timed:
+        end.record(stream)
     delta = (head.detach() - before).float().norm().item()
     if not (math.isfinite(loss.item()) and math.isfinite(delta) and delta > 0 and grad.item() > 0
             and model.cos.size(1) == length):
         raise RuntimeError("No finite update at the requested native context length")
-    return dict(length=length, supervised_tokens=length, seed=seed, backend=backend,
+    result = dict(length=length, supervised_tokens=length, seed=seed, backend=backend,
                 device=torch.cuda.get_device_name(device) if cuda else "cpu",
                 torch_version=str(torch.__version__), loss=loss.item(), grad_norm=grad.item(),
                 lm_head_delta=delta, elapsed_seconds=time.perf_counter() - start,
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(device) if cuda else None,
                 **bind_model_config(cfg))
+    if fa2_single_split:
+        result["fa2_single_split"] = True
+    if verify_update:
+        if timed:
+            end.synchronize()
+            elapsed_ms = begin.elapsed_time(end)
+            if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
+                raise RuntimeError("Invalid CUDA event interval")
+            result.update(cuda_update_ms=elapsed_ms, cuda_tokens_per_second=length * 1000 / elapsed_ms)
+        evidence = {"phase": "optimizer"}
+        result["post_update"] = evidence
+        try:
+            result["adamw"] = _verify_adamw_step(optimizer, initial)
+            optimizer.zero_grad(set_to_none=True)
+            model.eval()
+            evidence["phase"] = "full"
+            _verify_context(model, length, device, evidence)
+            evidence.pop("phase")
+        except (ValueError, RuntimeError, AssertionError) as exc:
+            evidence[evidence["phase"]] = "FAIL"
+            raise NativeCheckError(result, exc) from exc
+        finally:
+            if cuda:
+                result["peak_including_checks_bytes"] = torch.cuda.max_memory_allocated(device)
+        result["status"] = "PASS"
+    return result
 
 
 def main():
@@ -65,11 +222,20 @@ def main():
     parser.add_argument("--lengths", nargs="+", type=int, required=True)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fa2-single-split", action="store_true",
+                        help="Use external FA2 for full and cached attention, with num_splits=1 for KV")
+    parser.add_argument("--verify-update", action="store_true",
+                        help="Check first-step AdamW state, post-update full vs cached logits and CUDA event time")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file with one record per update")
     args = parser.parse_args()
     with args.output.open("x", encoding="utf-8") as report:
         for length in args.lengths:
-            result = probe(length, args.device, args.seed)
+            try:
+                result = probe(length, args.device, args.seed, verify_update=args.verify_update,
+                               fa2_single_split=args.fa2_single_split)
+            except NativeCheckError as exc:
+                print(json.dumps(exc.result, allow_nan=False), file=report, flush=True)
+                raise
             print(json.dumps(result, allow_nan=False), file=report, flush=True)
             print(length, result["loss"], result["lm_head_delta"], flush=True)
 

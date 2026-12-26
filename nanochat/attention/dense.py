@@ -1,0 +1,207 @@
+"""Projection and attention operations shared by dense and latent attention."""
+import math
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from nanochat.flash_attention import flash_attn
+from nanochat.training_routes.rotary import yarn_gain
+
+from .fa2_train import packed_fa2, segmented_fa2
+
+
+# PyTorch 2.9's mm meta kernel lacks out_dtype. A single custom op also
+# keeps Inductor from materializing a second full copy of the CE gradient.
+@torch.library.custom_op("nanochat::bf16_head_backward", mutates_args=())
+def _bf16_head_backward(dy: torch.Tensor, x: torch.Tensor, w: torch.Tensor,
+                        need_x: bool, need_w: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    dx = torch.mm(dy, w, out_dtype=torch.float32).to(x.dtype) if need_x else x.new_empty(0)
+    dw = (torch.mm(dy.T, x, out_dtype=torch.float32) if need_w
+          else x.new_empty(0, dtype=torch.float32))
+    return dx, dw
+
+
+@_bf16_head_backward.register_fake
+def _bf16_head_backward_shape(dy, x, w, need_x, need_w):
+    return (x.new_empty(x.shape if need_x else (0,)),
+            w.new_empty(w.shape if need_w else (0,), dtype=torch.float32))
+
+
+class _HeadProjection(torch.autograd.Function):
+    """Keep long vocabulary and token reductions independent of BF16 split-K rounding."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        w = weight.to(x.dtype)
+        ctx.save_for_backward(x, w)
+        return F.linear(x, w)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w = ctx.saved_tensors
+        dy = grad.reshape(-1, w.size(0))
+        need_x, need_w = ctx.needs_input_grad
+        dx, dw = _bf16_head_backward(dy, x.reshape(-1, w.size(1)), w, need_x, need_w)
+        return dx.view_as(x) if need_x else None, dw if need_w else None
+
+
+class Linear(nn.Linear):
+    """nn.Linear that casts weights to match input dtype in forward.
+    Replaces autocast: master weights stay fp32 for optimizer precision,
+    but matmuls run in the activation dtype (typically bf16 from embeddings)."""
+    fp32_backward = False
+
+    def forward(self, x):
+        if (self.fp32_backward and torch.is_grad_enabled() and x.is_cuda
+                and x.dtype == torch.bfloat16 and self.weight.dtype == torch.float32):
+            return _HeadProjection.apply(x, self.weight)
+        return F.linear(x, self.weight.to(dtype=x.dtype))
+
+
+def apply_rotary_emb(x, cos, sin):
+    # note: this rotates by -theta, the transpose of the textbook convention. Functionally
+    # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
+    assert x.ndim == 4  # multihead attention
+    d = x.shape[3] // 2
+    x1, x2 = x[..., :d], x[..., d:] # split up last dim into two halves
+    y1 = x1 * cos + x2 * sin # rotate pairs of dims
+    y2 = x1 * (-sin) + x2 * cos
+    return torch.cat([y1, y2], 3)
+
+
+class AttentionBase(nn.Module):
+    fa2_mode = "full"
+    fa2_chunk_size = 256
+
+    def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
+                document_mask=None, *, _validated_pos=None, _observe_qk=None, _store_only=False):
+        dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
+        B, T, _ = x.shape
+        scale_kwargs = {}
+        if (type(self) is CausalSelfAttention and self.training and kv_cache is None
+                and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
+                and self.fa2_mode == "full" and document_mask is None and _observe_qk is None
+                and (window_size[0] < 0 or window_size[0] >= T - 1)
+                and attention_backend is not None and attention_backend.name in ("fa2", "sdpa")):
+            # Both Flash kernels use exp2. With scale * log2(e) == 1 the
+            # score and row maximum cannot round differently when scaled
+            # before vs after subtraction. Keep the standard Q/K gains
+            # through the existing project() and evidence interfaces.
+            scale_kwargs["_softmax_scale"] = math.log(2.0)
+        if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
+            q, k, v = self.compiled_projection(self, x, cos_sin, **scale_kwargs)
+        else:
+            q, k, v = self.project(x, cos_sin, **scale_kwargs)
+        if _observe_qk is not None:
+            _observe_qk(q, k)
+        # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
+        if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
+            y = packed_fa2(q, k, v, document_mask, window_size, dropout_p,
+                           deterministic=getattr(self, "fa2_deterministic", False))
+        elif kv_cache is None and self.training and self.fa2_mode != "full":
+            if document_mask is not None or attention_backend.name != "fa2":
+                raise ValueError("Segmented FA2 needs continuous FA2 input")
+            y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size, dropout_p)
+        elif kv_cache is None:
+            # Training: causal attention with optional sliding window
+            y = flash_attn.flash_attn_func(
+                q, k, v, causal=True, window_size=window_size, backend=attention_backend,
+                _document_mask=document_mask, dropout_p=dropout_p, **scale_kwargs,
+            )
+        else:
+            # Inference: use flash_attn_with_kvcache which handles cache management
+            if hasattr(kv_cache, "store_quantized"):
+                k_cache, v_cache = kv_cache.store_quantized(self.layer_idx, k, v, _validated_pos)
+                # The existing backend writes the current slice. Avoid overlapping copies.
+                k, v = k_cache[:, -T:].clone(), v_cache[:, -T:].clone()
+            else:
+                k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
+            y = flash_attn.flash_attn_with_kvcache(
+                q, k_cache, v_cache,
+                k=k, v=v,
+                cache_seqlens=kv_cache.cache_seqlens,
+                causal=True,
+                window_size=window_size,
+                backend=attention_backend,
+                _validated_pos=_validated_pos, _store_only=_store_only,
+            )
+            if _store_only:
+                return None
+
+        # Re-assemble the heads and project back to residual stream
+        y = y.contiguous().view(B, T, -1)
+        return self.project_output(x, y)
+
+    def project_output(self, x, y):
+        return self.c_proj(y)
+
+
+class CausalSelfAttention(AttentionBase):
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.attention_dropout = config.attention_dropout
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.n_embd = config.n_embd
+        self.head_dim = config.attention_head_dim
+        if config.position is not None:
+            self.rotary_dim = int(self.head_dim * config.position.partial_rotary_factor)
+        self.rotary_gain = yarn_gain(config)
+        assert self.n_embd % self.n_head == 0
+        assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
+        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
+        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
+
+    @torch.no_grad()
+    def prepack_inference_qkv(self, dtype):
+        """Cache a single projection on a private eval model. Keep all checkpoint keys."""
+        if type(self) is not CausalSelfAttention or self.training:
+            raise ValueError("QKV prepacking requires native dense eval attention")
+        weights = (self.c_q.weight, self.c_k.weight, self.c_v.weight)
+        if any(w.is_inference() for w in weights):
+            raise ValueError("Load QKV weights outside inference_mode so mutations can be detected")
+        packed = torch.cat([w.to(dtype=dtype) for w in weights])
+        self.register_buffer("_packed_qkv", packed, persistent=False)
+        self._qkv_sources = tuple((w, w._version) for w in weights)
+        self._qkv_rows = tuple(w.size(0) for w in weights)
+        return packed.numel() * packed.element_size()
+
+    def project(self, x, cos_sin, *, _softmax_scale=None):
+        B, T, C = x.size()
+
+        # Project the input to get queries, keys, and values
+        # Shape: (B, T, H, D), the FlashAttention layout.
+        if hasattr(self, "_qkv_sources"):
+            if self.training or torch.is_grad_enabled():
+                raise RuntimeError("Prepacked QKV requires eval with gradients disabled")
+            weights = (self.c_q.weight, self.c_k.weight, self.c_v.weight)
+            if any(w is not src or w._version != version
+                   for w, (src, version) in zip(weights, self._qkv_sources)):
+                raise RuntimeError("QKV weights changed after prepacking, reload the inference model")
+            q, k, v = F.linear(x, self._packed_qkv).split(self._qkv_rows, dim=-1)
+        else:
+            q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
+        q = q.view(B, T, self.n_head, self.head_dim)
+        k = k.view(B, T, self.n_kv_head, self.head_dim)
+        v = v.view(B, T, self.n_kv_head, self.head_dim)
+
+        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
+        cos, sin = cos_sin
+        rotary = getattr(self, "rotary_dim", self.head_dim)
+        if rotary == self.head_dim:
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        else:
+            cos, sin = cos[..., :rotary // 2], sin[..., :rotary // 2]
+            q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
+            k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
+        q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,)) # QK norm
+        gain = 1.2 * self.rotary_gain
+        if _softmax_scale is not None:
+            # (gain Q) (gain K)^T / sqrt(D) with just one BF16 rounding.
+            q_gain = gain * gain * self.head_dim ** -0.5 / _softmax_scale
+            return q * q_gain, k, v
+        return q * gain, k * gain, v

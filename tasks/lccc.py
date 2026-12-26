@@ -7,6 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from data.session_identity import SESSION_FIELDS
+from data.text_signals import has_visible_text
 from nanochat.dataset import get_parquet_paths
 from nanochat.tokenizer import render_complete_assistant_prefix
 from tasks.common import Task
@@ -114,7 +115,7 @@ def classify_lccc_turns(turns):
     if any(not isinstance(turn, str) for turn in turns[:kept]):
         return {"status": "rejected", "reason_code": "invalid_turn_type", "original_turns": original,
                 "retained_turns": 0, "messages": []}
-    if any(not turn.strip() for turn in turns[:kept]):
+    if any(not has_visible_text(turn) for turn in turns[:kept]):
         return {"status": "rejected", "reason_code": "empty_message", "original_turns": original,
                 "retained_turns": 0, "messages": []}
     messages = [

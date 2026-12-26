@@ -7,11 +7,15 @@ import torch
 from nanochat.checkpoint_manager import build_model, tokenizer_sha256
 
 
+def selected_states(model, inputs, positions):
+    states = model(inputs, logits_mode="hidden").flatten(0, 1)
+    return states.index_select(0, positions)
+
+
 def project_positions(model, inputs, positions):
     if positions is None:
         return model(inputs)
-    states = model(inputs, logits_mode="hidden").flatten(0, 1)
-    return model._project_logits(states.index_select(0, positions))
+    return model._project_logits(selected_states(model, inputs, positions))
 
 
 class TeacherMixture:
@@ -27,19 +31,35 @@ class TeacherMixture:
             scale = max(weight for _, weight in teachers)
             self.log_total = math.log(scale) + math.log(math.fsum(weight / scale for _, weight in teachers))
 
-    @torch.no_grad()
+    def for_task(self, task):
+        if not self.routes:
+            return self
+        if task not in self.routes:
+            raise ValueError(f"No teacher route for task {task!r}")
+        return self.routes[task]
+
     def __call__(self, inputs, *, positions=None, task=None):
-        if self.routes:
-            if task not in self.routes:
-                raise ValueError(f"No teacher route for task {task!r}")
-            return self.routes[task](inputs, positions=positions)
+        return self.for_task(task).mix(lambda teacher, _: project_positions(teacher, inputs, positions))
+
+    @torch.no_grad()
+    def mix(self, project):
+        """Stream one teacher projection at a time in the selected route's weight order."""
         mixture = None
-        for teacher, weight in self.teachers:
-            logits = project_positions(teacher, inputs, positions).float()
-            log_p = (logits / self.temperature).log_softmax(-1) + (math.log(weight) - self.log_total)
-            mixture = log_p if mixture is None else torch.logaddexp(mixture, log_p)
+        for i, (teacher, weight) in enumerate(self.teachers):
+            logits = project(teacher, i).float()
+            # A float32 projection can alias teacher-owned storage. Only reuse
+            # the private log_softmax result inside this no-grad calculation.
+            log_p = (logits / self.temperature).log_softmax(-1)
             del logits
-        return mixture * self.temperature
+            log_p.add_(math.log(weight) - self.log_total)
+            if mixture is None:
+                mixture = log_p
+            else:
+                if log_p.shape != mixture.shape:
+                    raise ValueError("Teacher distributions must cover the same positions and vocabulary")
+                torch.logaddexp(mixture, log_p, out=mixture)
+            del log_p
+        return mixture.mul_(self.temperature)
 
 
 def load_mixture(args, primary, tokenizer, device, precision):

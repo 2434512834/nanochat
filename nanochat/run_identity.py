@@ -15,6 +15,7 @@ import re
 import socket
 import subprocess
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -121,7 +122,16 @@ def fingerprint_manifested_parquet(manifest_path: str | Path) -> str:
 
 def _source_snapshot(root: Path, path: Path, entries: list[dict]) -> None:
     """Archive only the files enumerated by the previously computed digest."""
-    staged = path.with_name(path.name + ".tmp")
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".snapshot-") as tmp:
+        staged = Path(tmp) / path.name
+        _write_source_tar(root, staged, entries)
+        # Also catch additions and edits to files already consumed by tar.
+        if source_fingerprint(root)["files"] != entries:
+            raise ValueError("source changed while archiving: inventory or content mismatch")
+        os.replace(staged, path)
+
+
+def _write_source_tar(root: Path, staged: Path, entries: list[dict]) -> None:
     with staged.open("wb") as stream:
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             for entry in entries:
@@ -138,7 +148,6 @@ def _source_snapshot(root: Path, path: Path, entries: list[dict]) -> None:
                 archive.addfile(info, io.BytesIO(data))
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(staged, path)
 
 
 def _git_revision(root: Path) -> str | None:
@@ -206,7 +215,7 @@ class RunRecorder:
                  run_id: str | None = None, effective_config: dict | None = None,
                  data_fingerprints: dict | None = None, tokenizer_sha256: str | None = None,
                  source_checkpoint: dict | None = None, topology: list[dict] | None = None):
-        if phase not in {"base", "sft", "rl", "eval"}:
+        if phase not in {"base", "sft", "dpo", "rl", "eval"}:
             raise ValueError(f"invalid run phase {phase!r}")
         self.run_id = run_id or os.environ.get("NANOCHAT_RUN_ID") or uuid4().hex
         if not re.fullmatch(r"[0-9a-f]{32}", self.run_id):

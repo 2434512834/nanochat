@@ -1,0 +1,6 @@
+compute_dtype: bfloat16
+enabled: true
+fake_from: 2
+freeze_from: 4
+method: qat
+qat_enabled: true

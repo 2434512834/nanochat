@@ -180,6 +180,17 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     assert best["mode"] == "joint"
     assert json.loads((root / "promoted.json").read_bytes())["mode"] == "dpo"
     assert not json.loads((root / "decision-5.json").read_bytes())["passed"]
+    spec = dict(stages=stages, evaluations=gates, run_dir=str(root))
+    (root / "context-1.json").write_text('{"uncommitted": true}')
+    assert cycle.run_cycle(spec, native, evaluate, GateRejected) == best
+    journal = json.loads((root / "run_manifest.json").read_bytes())
+    assert journal["status"] == "completed"
+    assert journal["stages"]["5"]["status"] == "skipped"
+    assert journal["stages"]["8"]["evaluation"] == {"status": "completed", "passed": True}
+    assert [attempt["mode"] for attempt in journal["attempts"]] == ["fresh", "resume"]
+    (root / "eval-1-0.json").write_text("{}")
+    with pytest.raises(ValueError, match="Committed cycle artifact changed"):
+        cycle.run_cycle(spec, native, evaluate, GateRejected)
     scores = iter([0.0])
     rejected = tmp_path / "rejected"
     with pytest.raises(GateRejected, match=r"base failed evaluation.*0.00%.*decision-1.json"):
@@ -201,6 +212,68 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     assert best["mode"] == "self_improve"
     assert cycle.run_cycle(dict(stages=stages, evaluations=gates, run_dir=str(root), self_improve={}),
                            native, evaluate, GateRejected) == best
+
+
+def test_cycle_recovers_committed_stage_before_promotion_pointer(tmp_path, monkeypatch):
+    import nanochat.tokenizer
+    monkeypatch.setattr(nanochat.tokenizer, "get_tokenizer", make_tokenizer)
+    monkeypatch.setattr(cycle, "load_suite", lambda *a, **k: ([], "digest"))
+    monkeypatch.setattr(cycle, "audit_stage_splits", lambda *a, **k: {})
+    monkeypatch.setattr(cycle, "execute", lambda *a: None)
+    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint",
+                        lambda path, *a, **kw: {"checkpoint_id": str(path)})
+    calls = []
+    monkeypatch.setattr(cycle, "train_direct", lambda stage, *a: calls.append(stage["mode"]))
+    root = tmp_path / "cycle"
+    spec = dict(run_dir=str(root), stages=[dict(mode="tokenizer"), dict(mode="base", steps=1)],
+                evaluations=[dict(suite="dev", sha256="digest", min_accuracy=.1, max_drop=.1)])
+    publish = cycle.publish
+
+    def evaluate(*args):
+        calls.append("eval")
+        report = args[-1] / "report.json"
+        publish(report, {"scoring": {"normalized": {"overall": {"accuracy": .5}}}})
+        return report
+
+    def interrupt_on_pointer(path, value):
+        if path.name == "best.json":
+            raise KeyboardInterrupt
+        publish(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(cycle, "publish", interrupt_on_pointer)
+        with pytest.raises(KeyboardInterrupt):
+            cycle.run_cycle(spec, None, evaluate, GateRejected)
+    state = json.loads((root / "run_manifest.json").read_bytes())
+    assert state["status"] == "interrupted" and state["stages"]["1"]["status"] == "completed"
+    assert not (root / "promoted.json").exists()
+    # Model abrupt process death after the commit, before any shutdown handler wrote the attempt status.
+    state["attempts"][-1]["status"] = state["status"] = "running"
+    publish(root / "run_manifest.json", state)
+    best = cycle.run_cycle(spec, None, evaluate, GateRejected)
+    assert calls == ["base", "eval"]
+    assert json.loads((root / "promoted.json").read_bytes()) == best
+    restored = json.loads((root / "run_manifest.json").read_bytes())
+    assert restored["run_id"] == state["run_id"]
+    assert [attempt["status"] for attempt in restored["attempts"]] == ["interrupted", "completed"]
+
+
+def test_cycle_publish_syncs_data_before_rename_and_directory_after(tmp_path, monkeypatch):
+    import nanochat.run_identity
+    events = []
+    path = tmp_path / "state.json"
+    real_replace = nanochat.run_identity.os.replace
+
+    def replace(source, destination):
+        events.append("replace")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(nanochat.run_identity.os, "fsync", lambda fd: events.append("file"))
+    monkeypatch.setattr(nanochat.run_identity.os, "replace", replace)
+    monkeypatch.setattr(cycle, "_sync_directory", lambda directory: events.append("directory"))
+    cycle.publish(path, {"status": "completed"})
+    assert events == ["file", "replace", "directory"]
+    assert json.loads(path.read_bytes()) == {"status": "completed"}
 
 
 @pytest.mark.parametrize("joint", [False, True, "sharded", "bad_loss", "bad_reward", "bad_joint"])
@@ -235,7 +308,7 @@ if fault.startswith("bad_"):
     if os.environ["RANK"] == "0":
         if fault == "bad_loss":
             original = policy.clipped
-            policy.clipped = lambda *args: original(*args) * float("nan")
+            policy.clipped = lambda *args, **kwargs: original(*args, **kwargs) * float("nan")
         else:
             original = policy.sample_group
             def broken(*args, **kwargs):

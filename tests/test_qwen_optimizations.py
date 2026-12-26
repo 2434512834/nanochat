@@ -10,6 +10,25 @@ from nanochat.qwen_runtime import Workers, load_qwen_tokenizer, training_state
 from scripts.qwen_grpo import attempt_limits, save_progress
 
 
+@torch.no_grad()
+def test_int8_single_token_projection_dtype(monkeypatch):
+    from nanochat.qwen_inference import PackedProjection
+
+    def gemv(x, weight, scale):
+        return torch.nn.functional.linear(x.float(), weight.float() * scale.float()[:, None])
+
+    monkeypatch.setattr(torch.ops.aten, "_weight_int8pack_mm", gemv, raising=False)
+    layer = torch.nn.Linear(8, 4, dtype=torch.bfloat16)
+    layer.weight.fill_(1)
+    layer.bias.fill_(0.5)
+    projection = PackedProjection(layer, "int8").eval()
+    x = torch.ones(1, 2, 8, dtype=torch.bfloat16)
+    decoded = projection(x[:, :1])
+    assert decoded.dtype == x.dtype
+    torch.testing.assert_close(decoded, projection(x)[:, :1], atol=0, rtol=0)
+    torch.testing.assert_close(decoded, layer(x[:, :1]), atol=0, rtol=0)
+
+
 def test_grpo_attempt_budget():
     assert attempt_limits(100, None) == (1200, 2400)
     assert attempt_limits(1, None)[0] >= 100

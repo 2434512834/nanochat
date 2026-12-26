@@ -244,3 +244,23 @@ def test_three_source_committed_epoch_and_two_plus_two(tmp_path, monkeypatch):
         assert set(shares) == {"chat", "chars", "facts"}
         assert item["sft_coverage"]["effective_targets"] == sum(
             row["supervised"] for row in plan["distribution"]["source_id"].values())
+
+
+@pytest.mark.parametrize("explicit", [None, "0", 0])
+def test_local_ordinal_is_not_shared_across_splits(tmp_path, explicit):
+    spec = _sources(tmp_path)
+    for split in ("train", "dev"):
+        path = tmp_path / "chat" / (split + ".jsonl")
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        if explicit is None:
+            del rows[0]["sample_id"]
+        else:
+            rows[0]["sample_id"] = explicit
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    tok = make_tokenizer()
+    if explicit is not None:
+        with pytest.raises(ValueError, match="cross-split sample_id"):
+            local_recipe.build(spec, tok, 129)
+    else:
+        recipe, train, _ = local_recipe.build(spec, tok, 129)
+        assert local_recipe.replay(recipe, tok, 129)[0] == train

@@ -90,12 +90,11 @@ class ModelStats:
         """Yield (layer, bytes per token per row) for the Engine's KV layout."""
         options = self.kv_cache_options()
         head_dim = self.config.attention_head_dim
-        width = self.config.n_kv_head * head_dim
-        # Match KVCache._shapes(), even when a sparse layer uses fewer heads.
+        width = (1 if options.get("single_kv_head") else self.config.n_kv_head) * head_dim
         elements = width // 4 + 2 * max(1, head_dim // 4) if options["latent"] else 2 * width
         for layer in options["kv_layers"]:
             count = elements
-            if self.config.dsa_mla:
+            if self.config.latent_dsa:
                 attn = self.transformer.h[layer].attn
                 if not attn.reuse:
                     count += attn.index_dim
@@ -108,6 +107,12 @@ class ModelStats:
     def kv_read_bytes(self, context_len):
         """Estimate visible KV bytes per decode step per row, before sparse selection.
         A left window reads up to `window + 1` keys, including the current one."""
+        from nanochat.attention.config import SHARED_KV
+        if self.config.attention_variant in SHARED_KV:
+            # Shared buffers are allocated once, but read by every consumer.
+            sizes = dict(self._kv_layer_bytes())
+            return sum(sizes[block.attn.source] * _window_key_count(window, context_len)
+                       for block, (window, _) in zip(self.transformer.h, self.window_sizes))
         return sum(size * _window_key_count(self.window_sizes[layer][0], context_len)
                    for layer, size in self._kv_layer_bytes())
 

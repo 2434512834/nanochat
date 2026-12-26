@@ -5,7 +5,7 @@
 ## 从证据到决策
 
 - [本轮基线](MASTER_PLAN.md) 与 [源码复核](CORE_REVIEW.md) 记录原始调用关系、首组项目及风险。身份错误、版本复用、权重和训练入口的边界分别见 [检索和小模型](REPRESENTATION_REVIEW.md)、[算法](ALGORITHM_REVIEW.md)、[型号复核](MODEL_RELEASES.md)。
-- [技术优先级](TECHNIQUE_DATABASE.md)、[修改和回滚](OPTIMIZATION_LOG.md)、[统一训练基准](BENCHMARK_RESULTS.md)、[分词](TOKENIZER_EXPERIMENT.md)、[数据](DATA_EXPERIMENT.md) 与 [回归](REGRESSION_RESULTS.md) 记录实验。[决策](DECISIONS.md) 说明尚未获准的项目。
+- [技术优先级](TECHNIQUE_DATABASE.md)、[修改和回滚](OPTIMIZATION_LOG.md)、[统一训练基准](../实验报告/研究对照/BENCHMARK_RESULTS.md)、[分词](../实验报告/研究对照/TOKENIZER_EXPERIMENT.md)、[数据](../实验报告/研究对照/DATA_EXPERIMENT.md) 与 [回归](../实验报告/研究对照/REGRESSION_RESULTS.md) 记录实验。[决策](DECISIONS.md) 说明尚未获准的项目。
 - [catalog.json](catalog.json) 存放工作簿原值、单元格链接、行号和文件 SHA-256。工作簿仅用作输入，存在错行链接、厂商错误和多次重复的模型系列，不能按 URL 或项目名去重。
 - [sources.json](sources.json) 是本轮检索快照。189 条有可访问的候选仓库或相关仓库，涉及 155 个不同地址，187 条有默认分支提交日期。其余按模型卡、作者、框架等证据分开处理。355 个文件指纹涵盖 165 份 Markdown、180 份 Python、1 份 CUDA、4 个 Shell 与 5 个 YAML。按路径计数，未把相关框架等同于原始训练代码。默认分支可能移动，以文件 blob SHA 为准。papers 为文档中提到的论文线索，不表示已审读全部论文。
 - own 表示所读仓库内的文件，linked 是关联实现。页面的首个符号由静态提取产生，变量、导入或配置均可能命中，只供进一步追踪。未核实项保持待核。上游文档与代码只读，不执行。评测数值只来自本地。

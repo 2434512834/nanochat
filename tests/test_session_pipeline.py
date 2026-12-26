@@ -20,7 +20,8 @@ def _view(tmp_path):
     for split, text, group in (("train", "东 站\nＦＯＯ", "pool"), ("val", "西 站\nBar", "reserved")):
         folder = data / "base" / split
         folder.mkdir(parents=True)
-        pq.write_table(pa.table({"text": [text], "session_id": [group]}), folder / "data.parquet")
+        pq.write_table(pa.table({"text": [text], "session_id": [group],
+                                 "source_document": [[f"source-{group}"]]}), folder / "data.parquet")
     root, manifest = prepare_view(data, tmp_path / "cache", [], base_only=True)
     return dict(directory=str(root), **manifest)
 
@@ -52,6 +53,8 @@ def test_new_policy_is_explicit_and_pinned():
     (_dialogue("西站", "ＢＡＲ"), _dialogue("新问题", "新回复")),
     (_dialogue("新问题", "新回复"), _dialogue("东站", "foo")),
     (_dialogue("其他内容", "回复", conversation_id="reserved"), _dialogue("新问题", "新回复")),
+    (_dialogue("不同上下文", "答案", document_id="source-reserved"), _dialogue("新问题", "新回复")),
+    (_dialogue("其他问题", "新的答案"), _dialogue("另一份数据", "参考", source_document_id="source-pool")),
 ])
 def test_both_directions_and_metadata(tmp_path, train, held):
     stage = _stage(tmp_path, "distill", train, held)

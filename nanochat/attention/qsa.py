@@ -3,8 +3,9 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.training_routes.recompute import recompute
+
+from .dense import CausalSelfAttention, Linear, apply_rotary_emb
 from .selection import stable_indices
-from nanochat.attention_common import CausalSelfAttention, Linear, apply_rotary_emb
 
 
 class QwenSparseAttention(CausalSelfAttention):
@@ -120,23 +121,25 @@ class QwenSparseAttention(CausalSelfAttention):
         return self._compact_indices(scores, chosen, first, tail, positions, length)
 
     def _compact_indices(self, scores, chosen, first, tail, positions, length):
-        rows = torch.arange(chosen.size(0), device=chosen.device)[:, None, None]
-        base = first.expand(chosen.size(0), -1)[rows, chosen]
+        base = first.unsqueeze(1).expand_as(scores).gather(-1, chosen)
         offsets = torch.arange(self.group, device=chosen.device)
         ids = (base[..., None] + offsets).flatten(-2).clamp_max(length - 1)
-        logits = scores.gather(-1, chosen).repeat_interleave(self.group, -1)
-        if self.reference_graph:
-            bias = torch.zeros_like(logits).masked_fill(~logits.isfinite(), -torch.inf)
+        selected = scores.gather(-1, chosen)
+        if self.reference_graph or torch.is_inference_mode_enabled():
+            # Only the validity bit matters here. Expand after masking the groups.
+            bias = torch.zeros_like(selected).masked_fill_(~selected.isfinite(), -torch.inf)
+            bias = bias.repeat_interleave(self.group, -1)
         else:
-            proxy = logits.masked_fill(~logits.isfinite(), 0.)
-            bias = (proxy - proxy.detach()).masked_fill(~logits.isfinite(), -torch.inf)
+            logits = selected.repeat_interleave(self.group, -1)
+            invalid = ~logits.isfinite()
+            proxy = logits.masked_fill(invalid, 0.)
+            bias = (proxy - proxy.detach()).masked_fill(invalid, -torch.inf)
         suffix = tail.unsqueeze(-1) + offsets[:-1]
         suffix_bias = torch.zeros_like(suffix, dtype=bias.dtype).masked_fill(
             suffix > positions[:, None], -torch.inf)
         return torch.cat((ids, suffix.clamp_max(length - 1)), -1), torch.cat((bias, suffix_bias), -1)
 
-    def _cached_parts(self, iq, ik, cos, sin, cache, start, chunk_size):
-        end = start + iq.size(1)
+    def _append_index(self, ik, cos, sin, cache, start):
         keys = ik[:, :0]
         if start:
             keys, pending, old_cos, old_sin = cache.hybrid[self.layer_idx]
@@ -153,15 +156,19 @@ class QwenSparseAttention(CausalSelfAttention):
         cache.pending_hybrid[self.layer_idx] = (keys, ik[:, complete:].clone(),
                                                 cos[:, complete:].clone(), sin[:, complete:].clone())
         # A masked dummy block permits top-k when the first group is incomplete.
-        if not keys.size(1):
-            keys = ik[:, :1]
+        return keys if keys.size(1) else ik[:, :1]
+
+    def _cached_parts(self, iq, keys, start, chunk_size):
+        end = start + iq.size(1)
+        keys = keys.float()
         first = (torch.arange(keys.size(1), device=iq.device) * self.group)[None]
+        positions = torch.arange(start, end, device=iq.device)
+        tail = ((positions + 1) // self.group * self.group)[None].expand(iq.size(0), -1)
+        starts = torch.zeros_like(tail)
         for offset in range(0, iq.size(1), chunk_size):
-            query = iq[:, offset:offset+chunk_size]
-            positions = torch.arange(start+offset, start+offset+query.size(1), device=iq.device)
-            tail = ((positions + 1) // self.group * self.group)[None].expand(iq.size(0), -1)
-            scores, ids = self._rank(query, keys, first, torch.zeros_like(tail), tail)
-            yield self._compact_indices(scores, ids, first, tail, positions, end)
+            sl = slice(offset, offset + chunk_size)
+            scores, ids = self._rank(iq[:, sl], keys, first, starts[:, sl], tail[:, sl])
+            yield self._compact_indices(scores, ids, first, tail[:, sl], positions[sl], end)
 
     def _aligned_mask(self, iq, ik, cos, sin, pos):
         """Contiguous sequences need neither per-token group IDs nor scatter pooling."""
@@ -219,15 +226,16 @@ class QwenSparseAttention(CausalSelfAttention):
         ).squeeze(-2)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, *, _validated_pos=None):
+                document_mask=None, *, _validated_pos=None, _store_only=False):
         b, t, c = x.shape
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q, k, v = self.compiled_projection(self, x, cos_sin)
         else:
             q, k, v = self.project(x, cos_sin)
-        iq = self.index_q(x).view(b, t, self.index_heads, self.index_dim)
         cos_sin = tuple(a[..., :self.index_dim // 2] for a in cos_sin)
-        iq = self._rotate(self._index_norm(iq, query=True), *cos_sin)
+        if not _store_only:
+            iq = self.index_q(x).view(b, t, self.index_heads, self.index_dim)
+            iq = self._rotate(self._index_norm(iq, query=True), *cos_sin)
         ik = self.index_k(x)
         cos, sin = (a.expand(b, -1, -1, -1) for a in cos_sin)
         if kv_cache is not None:
@@ -236,6 +244,9 @@ class QwenSparseAttention(CausalSelfAttention):
             kc, vc = kv_cache.get_layer_cache(self.layer_idx)
             kc[:, start:end].copy_(k)
             vc[:, start:end].copy_(v)
+            keys = self._append_index(ik, cos, sin, kv_cache, start)
+            if _store_only:
+                return None
             k, v = kc[:, :end], vc[:, :end]
         # Bound full-sequence bias and index scores for continuous training.
         whole = (self.training and kv_cache is None and document_mask is None and x.is_cuda
@@ -248,7 +259,7 @@ class QwenSparseAttention(CausalSelfAttention):
             selected = min(k.size(1), self.budget + self.group - 1)
             chunk = max(1, min(64, 4194304 // (b * self.n_head * self.head_dim * selected)))
             if kv_cache is not None:
-                parts = self._cached_parts(iq, ik, cos, sin, kv_cache, start, chunk)
+                parts = self._cached_parts(iq, keys, start, chunk)
             else:
                 parts = self._mask(iq, ik, cos, sin, document_mask, compact=True, chunk_size=chunk)
             output = []

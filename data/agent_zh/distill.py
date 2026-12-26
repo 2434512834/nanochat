@@ -12,6 +12,53 @@ from .publish import FORMAT, output_folder
 from .views import demonstration
 
 
+class QwenTeacher:
+    """KD only. Reuse the local teacher decoder and retain real environment observations."""
+
+    def __init__(self, path, step, device, temperature, reply_budget, episode_budget):
+        import torch
+        from nanochat.checkpoint_manager import build_model
+        from nanochat.generation_config import validate_sampling_config
+        from nanochat.qwen_runtime import resolve_qwen
+
+        snapshot = resolve_qwen(path, step)
+        if snapshot is None or step < 0 or min(reply_budget, episode_budget) < 1:
+            raise ValueError("Expected a local Qwen teacher, nonnegative step and positive budgets")
+        self.temperature, _ = validate_sampling_config(temperature, None)
+        self.reply_budget, self.episode_budget = reply_budget, episode_budget
+        self.model, self.tokenizer, meta = build_model(path, step, torch.device(device), "eval")
+        version = meta.get("checkpoint_id")
+        if not version:
+            # Raw local snapshots may have no training ID. Bind all local
+            # weights, tokenizer assets and configuration by file content.
+            files = {}
+            for file in sorted(snapshot.iterdir()):
+                if file.is_file() and file.suffix in (".json", ".safetensors", ".bin", ".model", ".txt"):
+                    h = sha256()
+                    with file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1 << 20), b""):
+                            h.update(chunk)
+                    files[file.name] = h.hexdigest()
+            if not any(name.endswith((".safetensors", ".bin")) for name in files):
+                raise ValueError("Local teacher has no identifiable weight files")
+            version = digest(files)
+        self.checkpoint_id = f"qwen:{version}@{step}"
+
+    def __call__(self, messages, turn):
+        from scripts.kd_generate import generate, InvalidAnswer
+        if not turn:
+            self.remaining = self.episode_budget
+        self.last = dict(generated=0)
+        try:
+            return generate(self.model, self.tokenizer, messages, min(self.reply_budget, self.remaining),
+                            temperature=self.temperature, seed=(self.seed + turn) % 2**31,
+                            token_counter=self.last)
+        except InvalidAnswer as error:
+            raise GenerationLimit(str(error)) from error
+        finally:
+            self.remaining -= self.last["generated"]
+
+
 def _source(root, manifest, split):
     name = f"agent/{split}.jsonl"
     path = root / name

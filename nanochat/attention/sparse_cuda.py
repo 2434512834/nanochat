@@ -6,10 +6,10 @@ import triton.language as tl
 
 @triton.jit
 def _select(Dot, W, Visible, Id, Score, S: tl.constexpr, K: tl.constexpr,
-            N: tl.constexpr, BATCH_MASK: tl.constexpr):
+            N: tl.constexpr, BATCH_MASK: tl.constexpr, ROWS: tl.constexpr = 0):
     row = tl.program_id(0)
     col = tl.arange(0, N)
-    off = (row if BATCH_MASK else row % S) * S
+    off = (row if BATCH_MASK else row % (ROWS if ROWS else S)) * S
     valid = tl.load(Visible + off + col, col < S, other=0).to(tl.int1)
     total = tl.full((N,), 0., tl.float32)
     for h in tl.static_range(4):
@@ -35,7 +35,7 @@ def _select(Dot, W, Visible, Id, Score, S: tl.constexpr, K: tl.constexpr,
 @triton.jit
 def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
                        S: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
-                       SCALE: tl.constexpr):
+                       SCALE: tl.constexpr, COMPACT: tl.constexpr = False):
     row = tl.program_id(0)
     j = tl.arange(0, K)
     d = tl.arange(0, D)
@@ -46,7 +46,8 @@ def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
     dk = tl.full((K, D), 0., tl.float32)
     for h in tl.static_range(4):
         head = row * 4 + h
-        dot = tl.load(Dots + head * S + idx).to(tl.float32)
+        loc = head * K + j if COMPACT else head * S + idx
+        dot = tl.load(Dots + loc).to(tl.float32)
         q = tl.load(Q + head * D + d).to(tl.float32)
         w = tl.load(W + head).to(tl.float32)
         dw = (ds * tl.maximum(dot, 0.)).to(tl.bfloat16).to(tl.float32)
@@ -60,7 +61,7 @@ def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
 
 class SelectDSA(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, keys, weights, visible, budget):
+    def forward(ctx, q, keys, weights, visible, budget, compact=False):
         b, s, heads, d = q.shape
         scale = d ** -0.5
         dots = (torch.bmm(q.flatten(1, 2), keys.transpose(1, 2)) * scale).contiguous()
@@ -68,6 +69,9 @@ class SelectDSA(torch.autograd.Function):
         values = torch.empty_like(ids, dtype=torch.float32)
         _select[(b*s,)](dots, weights, visible.contiguous(), ids, values, s, budget,
                          triton.next_power_of_2(s), visible.numel() > s*s, num_warps=4)
+        ctx.compact = compact
+        if compact:
+            dots = dots.view(b, s, heads, s).gather(-1, ids.unsqueeze(2).expand(-1, -1, heads, -1))
         ctx.save_for_backward(q, keys, weights, dots, ids)
         return ids, values
 
@@ -79,8 +83,8 @@ class SelectDSA(torch.autograd.Function):
         dk = torch.zeros_like(keys, dtype=torch.float32)
         dw = torch.empty_like(weights)
         _selected_backward[(b*s,)](q, keys, weights, dots, ids, grad.contiguous(),
-                                    dq, dk, dw, s, ids.size(-1), d, d ** -0.5, num_warps=4)
-        return dq, dk.to(keys.dtype), dw, None, None
+                                    dq, dk, dw, s, ids.size(-1), d, d ** -0.5, COMPACT=ctx.compact, num_warps=4)
+        return dq, dk.to(keys.dtype), dw, None, None, None
 
 
 @triton.jit

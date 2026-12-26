@@ -19,7 +19,7 @@
 
 ```bash
 .venv/bin/python -m scripts.stage_pipeline runs/training_cycle.example.json
-.venv/bin/python -m scripts.eval_matrix capabilities --check --config eval/capabilities.example.json
+.venv/bin/python -m eval.eval_matrix capabilities --check --config eval/capabilities.example.json
 ```
 
 先替换示例中的数据路径和门槛。v2 在 base 后允许连续多个 cpt，各自设置语料、步数、回放和验证门槛。长上下文使用 context。联合训练 joint 后、dpo 前可插入 agent。每个正式阶段都需要独立验证门槛。评测规则见 ../eval/README.md。
@@ -29,7 +29,7 @@
 ```bash
 .venv/bin/python -m scripts.chat_rl --multi-task --help
 .venv/bin/python -m scripts.rlvr_train --help
-.venv/bin/python -m scripts.agent_train --help
+.venv/bin/python -m nanochat.agent.train --help
 .venv/bin/python -m scripts.rejection_sampling --source "$MODEL" --source-step 100 --prompts prompts.jsonl --output verified.jsonl --reject-samples 8
 ```
 

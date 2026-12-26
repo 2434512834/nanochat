@@ -124,7 +124,9 @@ def _norms():
     for group in opt.param_groups:
         grads = [p.grad for p in group["params"]]
         reduced.extend([torch.stack(grads)] if group["kind"] == "muon" else grads)
-    expected = torch.stack(torch._foreach_norm(reduced, 2, dtype=torch.float32)).square().sum().sqrt()
+    # Independent CPU reference: accumulate squares before rounding each
+    # vector norm to FP32. The final optimizer result must still match exactly.
+    expected = torch.stack([g.double().square().sum().sqrt().float() for g in reduced]).square().sum().sqrt()
     with torch.compiler.set_stance("force_eager"):
         opt.step()
     stats = opt.last_step_stats

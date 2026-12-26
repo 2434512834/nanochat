@@ -1,4 +1,5 @@
 from contextlib import closing
+import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -45,7 +46,7 @@ def test_large_python_metadata_stays_compact_and_is_decoded_once(tmp_path, monke
     path = tmp_path / "large.parquet"
     _write(path, 65536)
     reads = _trace_reads(monkeypatch)
-    monkeypatch.setattr(dataloader.tempfile, "TemporaryFile",
+    monkeypatch.setattr(tempfile, "TemporaryFile",
                         lambda *args, **kwargs: pytest.fail("compact metadata should not spill"))
     with closing(dataloader._RowGroupProvenanceCache([path])) as cache:
         for row in (0, 65535, 23456, 3, 10000, 0, 40000, 1):

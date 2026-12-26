@@ -42,6 +42,17 @@ nanochat_new_training_run() {
     printf 'nanochat run directory: %s\n' "$NANOCHAT_BASE_DIR"
 }
 
+nanochat_sweep_workers() {
+    if [[ -z ${NPROC_PER_NODE:-} ]]; then
+        # Ask the training runtime to resolve CUDA masks, including UUIDs and disabled devices.
+        NPROC_PER_NODE=$("$python" -c 'import torch; print(max(1, torch.cuda.device_count()))')
+    fi
+    if [[ ! $NPROC_PER_NODE =~ ^[1-9][0-9]*$ ]]; then
+        echo 'NPROC_PER_NODE must be a positive integer.' >&2
+        return 2
+    fi
+}
+
 nanochat_sweep_point() {
     local kind=$1 results=$2 tag=$3 depth=$4 budget=$5
     shift 5
@@ -51,6 +62,8 @@ nanochat_sweep_point() {
         result_args+=(--budget "$budget")
     fi
     if [[ -f $results/completed/$tag.json ]]; then
+        "$python" -m scripts.training_result verify "$results" "$kind" \
+            "$tag" "$depth" "${result_args[@]}" || return "$?"
         printf 'Skipping %s (verified completion)\n' "$tag"
         return 0
     fi

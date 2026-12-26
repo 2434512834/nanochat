@@ -92,6 +92,7 @@ class JointControl:
             row[0] += 1
             row[1] += hit
             row[2] += cost
+            row[15] += sum(lengths)
             row[3] += risk
             row[4] += int(disagreement)
             row[5] += int(issue == "suspicious")
@@ -103,7 +104,7 @@ class JointControl:
         return torch.tensor(rewards,dtype=torch.float32), hits
 
     def begin(self):
-        self.stats = {n:[0.]*15 for n in self.names}
+        self.stats = {n:[0.]*16 for n in self.names}
 
     def finish(self, group, device):
         summary, scales = {}, {}
@@ -128,7 +129,8 @@ class JointControl:
             s["mean"] += delta*count/combined
             s["count"] = int(combined)
             scales[name] = max(.05, math.sqrt(s["m2"]/combined))
-            summary[name] = dict(attempts=int(count), accuracy=hits/count, cost=cost/count,
+            summary[name] = dict(attempts=int(count), accuracy=hits/count, reward_mean=total/count, cost=cost/count,
+                                 generated_tokens=int(row[15]),
                                  risk=risk/count, conflicts=int(conflict), suspicious=int(suspicious),
                                  loops=int(loops), scale=scales[name], weight=self.weight(name),
                                  tiers=list(s["tiers"]), cost_price=s["cost_price"], risk_price=s["risk_price"])

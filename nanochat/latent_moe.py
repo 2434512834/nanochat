@@ -2,6 +2,8 @@
 import torch
 from torch import nn
 
+from nanochat.training_routes.experts import weight_expert_output
+
 
 class LatentMoE(nn.Module):
     def __init__(self, dim, latent_dim, experts=4, top_k=2):
@@ -25,6 +27,6 @@ class LatentMoE(nn.Module):
         for i, expert in enumerate(self.experts):
             rows, slots = torch.where(routes == i)
             if rows.numel():
-                values = expert(z[rows]) * weights[rows, slots, None].to(z.dtype)
+                values = weight_expert_output(expert(z[rows]), weights[rows, slots, None])
                 out.index_add_(0, rows, values)
         return self.up(out).reshape_as(x)

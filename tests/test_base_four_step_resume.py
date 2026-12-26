@@ -105,8 +105,125 @@ def _prepare(tmp_path, monkeypatch, hook):
     return full, part, args
 
 
+_ACCUMULATION_BOUNDARY = r"""
+import os
+from nanochat.gpt import GPT
+from nanochat.optim import MuonAdamW
+
+scenario = os.environ["NANOCHAT_TEST_BASE_FAULT"]
+original = GPT.forward
+
+def inject(self, inputs, targets=None, **options):
+    training = self.training and torch.is_grad_enabled() and targets is not None
+    if training and scenario == "zero":
+        targets.fill_(-1)
+    value = original(self, inputs, targets, **options)
+    if training and scenario == "large":
+        value = value + value.new_tensor(3e38)
+        assert torch.isfinite(value)
+    return value
+
+GPT.forward = inject
+if scenario == "zero":
+    def unexpected_update(*args, **kwargs):
+        raise AssertionError("optimizer invoked with zero supervised targets")
+
+    MuonAdamW.step = unexpected_update
+"""
+
+
+@pytest.mark.parametrize("scenario", ["large", "zero"])
+def test_base_real_accumulation_checks_finite_sum_and_global_supervision(tmp_path, monkeypatch, scenario):
+    root, _, args = _prepare(tmp_path, monkeypatch, _ACCUMULATION_BOUNDARY)
+    args[args.index("--num-iterations=4")] = "--num-iterations=1"
+    args[args.index("--warmup-steps=2")] = "--warmup-steps=0"
+    args[args.index("--eval-every=2")] = "--eval-every=-1"
+    monkeypatch.setenv("NANOCHAT_TEST_BASE_FAULT", scenario)
+    result = base._run_training(args, base_dir=root, send_signal=False)
+    directory = root / "base_checkpoints" / "trajectory"
+    updates = [event for file in directory.rglob("events.jsonl")
+               for event in base._events(file.parent) if event["event"] == "update"]
+
+    if scenario == "zero":
+        assert result.returncode != 0 and "zero valid targets across all ranks" in result.stderr, result.stderr
+        assert not updates and not list(directory.glob("meta_*.json"))
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        update, = updates
+        expected = 2 * torch.tensor(3e38).item()
+        assert update["loss_nats_sum"] == pytest.approx(expected, rel=1e-12)
+        assert update["valid_targets"] > 0
+        assert update["loss_per_target"] == pytest.approx(expected / update["valid_targets"])
+        assert checkpoints.find_last_step(directory, purpose="resume") == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_base_cuda_prefetch_step_timing_does_not_synchronize_whole_device(tmp_path, monkeypatch):
+    from nanochat.prefetch import SUPPORTED
+
+    if not SUPPORTED:
+        pytest.skip("requires the Linux CPU prefetch ring")
+    hook = r"""
+from nanochat.gpt import GPT
+from nanochat.run_identity import RunRecorder
+
+in_training_window = False
+forward, synchronize, record = GPT.forward, torch.cuda.synchronize, RunRecorder.log
+
+def track_forward(self, inputs, targets=None, **options):
+    global in_training_window
+    if self.training and torch.is_grad_enabled() and targets is not None:
+        in_training_window = True
+    return forward(self, inputs, targets, **options)
+
+def check_sync(*args, **kwargs):
+    if in_training_window and sys._getframe(1).f_code.co_filename.endswith("/scripts/base_train.py"):
+        raise AssertionError("device-wide synchronization during a prefetched BASE training window")
+    return synchronize(*args, **kwargs)
+
+def finish(self, event, **data):
+    global in_training_window
+    if event == "update":
+        assert in_training_window
+        in_training_window = False
+    return record(self, event, **data)
+
+GPT.forward, torch.cuda.synchronize, RunRecorder.log = track_forward, check_sync, finish
+"""
+    root, _, args = _prepare(tmp_path, monkeypatch, hook)
+    args[args.index("--device-type=cpu")] = "--device-type=cuda"
+    args[args.index("--num-iterations=4")] = "--num-iterations=2"
+    args[args.index("--warmup-steps=2")] = "--warmup-steps=0"
+    args[args.index("--eval-every=2")] = "--eval-every=-1"
+    args[args.index("--save-every=1")] = "--save-every=-1"
+    args.extend(("--compute-dtype=float32", "--cuda-graph=off", "--prefetch"))
+    monkeypatch.setenv("NANOCHAT_MEASURE_CUDA", "1")
+    result = base._run_training(args, base_dir=root, send_signal=False, profile=False)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CPU prefetch: RAM limit" in result.stdout
+    directory = root / "base_checkpoints" / "trajectory"
+    updates = [event for file in directory.rglob("events.jsonl")
+               for event in base._events(file.parent) if event["event"] == "update"]
+    assert [event["step"] for event in updates] == [1, 2]
+    assert all(event["cuda_ms"] > 0 and event["valid_targets"] > 0 for event in updates)
+
+
 @pytest.mark.parametrize("dsa,warmup", [(False, False), (True, False), (False, True)])
 def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup):
+    _assert_base_four_updates(tmp_path, monkeypatch, dsa=dsa, warmup=warmup)
+
+
+def test_base_fim_four_updates_match_two_plus_two(tmp_path, monkeypatch):
+    _assert_base_four_updates(tmp_path, monkeypatch, fim=True)
+
+
+def test_strict_base_replays_with_eager_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
+    _assert_base_four_updates(tmp_path, monkeypatch, strict=True)
+
+
+def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False, fim=False, strict=False):
     full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
     if warmup:
         args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
@@ -114,10 +231,19 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup
         args.remove("--attention=mha")
         args.remove("--attention-dropout=.2")
         args.extend(["--attention=dsa", "--dsa-top-k=128", "--dsa-score-gap=4"])
+    if fim:
+        from nanochat.training_routes.fim import MARKERS
+
+        args[args.index("--max-seq-len=8")] = "--max-seq-len=64"
+        args[args.index("--total-batch-size=16")] = "--total-batch-size=128"
+        args[args.index("--eval-tokens=16")] = "--eval-tokens=128"
+        args.extend(("--fim-rate=1", "--fim-spm-rate=0.5", "--shuffle-buffer-size=5"))
 
     def run(root, extra=()):
         result = base._run_training([*args, *extra], base_dir=root, send_signal=False)
         assert result.returncode == 0, result.stdout[-1200:] + result.stderr[-1800:]
+        if strict:
+            assert "Strict replay: eager model execution" in result.stdout
 
     def directory(root):
         return root / "base_checkpoints" / "trajectory"
@@ -129,10 +255,16 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup
     assert checkpoints.find_last_step(directory(part), purpose="resume") == 2
     boundary = json.loads((directory(part) / "meta_000002.json").read_bytes())
     assert boundary["optimization_run"]["status"] == "signal_stopped"
+    if strict:
+        assert boundary["training_schedule"]["strict_eager_model"] is True
     if dsa:
         assert boundary["model_config"]["dsa_backward"] == "visible"
+    if fim:
+        config = boundary["dataloader"]["states"][0]["config"]
+        assert config["fim_rate"] == 1.0 and config["fim_spm_rate"] == 0.5
     run(part, ["--resume-from-step=2"])
 
+    saw_resumed_fim = False
     for step in range(1, 5):
         a, b = [json.loads((root / f"observed-{step}.json").read_bytes()) for root in (full, part)]
         assert a["step"] == step and len(a["consumed"]) == 2 and a["valid_targets"] > 0
@@ -146,6 +278,9 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup
         _exact(*gradients)
         left, right = [checkpoints.load_checkpoint_with_tokenizer(
             directory(root), step, torch.device("cpu"), load_optimizer=True) for root in (full, part)]
+        if fim and step > 2:
+            saw_resumed_fim |= any(MARKERS[2] in left[3].decode(row)
+                                   for inputs, _, _ in b["consumed"] for row in inputs)
         _exact(left[:2], right[:2])
         for record in (left[2], right[2]):
             rng = record["loop_state"]
@@ -178,6 +313,8 @@ def test_base_four_updates_match_two_plus_two(tmp_path, monkeypatch, dsa, warmup
     assert initial["fingerprint"] == left[2]["validation_data_fingerprint"]
     assert initial["scored_bytes"] == left[2]["validation_details"]["scored_bytes"] > 0
     assert initial["bpb"] > 0
+    if fim:
+        assert saw_resumed_fim
 
 
 _FAULT = r"""
@@ -225,7 +362,9 @@ def test_base_failed_resume_preserves_committed_steps(tmp_path, monkeypatch):
         "gradient": "NonFiniteGradientError",
         "cuda": "simulated CUDA OOM",
         "conflict": "--warmup-steps conflicts",
-        "data": "dataloader initialization failed",
+        "schedule": "inconsistent BASE training schedule: final_lr_frac",
+        "legacy-muon": "Unsupported BASE Muon momentum schedule",
+        "data": "BASE data isolation failed: ArrowInvalid",
         "optimizer": "does not match the checkpoint manifest",
     }
     for fault, message in faults.items():
@@ -234,11 +373,25 @@ def test_base_failed_resume_preserves_committed_steps(tmp_path, monkeypatch):
             options[options.index("--warmup-steps=2")] = "--warmup-steps=3"
         monkeypatch.setenv("NANOCHAT_TEST_BASE_FAULT", fault)
         path = {"data": tmp_path / "dataset/train/sample.parquet",
+                "schedule": directory / "meta_000002.json",
+                "legacy-muon": directory / "meta_000002.json",
                 "optimizer": directory / "optim_000002_rank0.pt"}.get(fault)
         if path is not None:
             data = path.read_bytes()
-            path.write_bytes(b"fault-injected")
         try:
+            if fault == "schedule":
+                meta = json.loads(data)
+                assert meta["training_schedule"]["final_lr_frac"] == meta["user_config"]["final_lr_frac"] == .05
+                meta["user_config"]["final_lr_frac"] = .95
+                path.write_text(json.dumps(meta))
+                assert checkpoints.find_last_step(directory, purpose="resume") == 1
+                assert checkpoints.find_last_step(directory, purpose="model") == 2
+            elif fault == "legacy-muon":
+                meta = json.loads(data)
+                meta["training_schedule"]["muon_momentum_schedule"] = "fixed_400"
+                path.write_text(json.dumps(meta))
+            elif path is not None:
+                path.write_bytes(b"fault-injected")
             result = base._run_training(options, base_dir=root, send_signal=False)
             assert result.returncode != 0 and message in result.stderr, (fault, result.stderr)
         finally:

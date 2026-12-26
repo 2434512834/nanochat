@@ -11,7 +11,7 @@ from .protocol import serialize, tool_definitions
 from .session import Session, validate_interactive
 
 
-MODEL_MODES = ("model", "constrained", "generalization")
+MODEL_MODES = ("native", "model", "constrained", "generalization")
 SUITE_MODES = ("replay", "scripted", *MODEL_MODES)
 
 
@@ -92,6 +92,11 @@ def _case(row, result):
         passed=result["passed"], failure=result["failure"], diagnostics=diag,
         no_tools=bool(constraints.get("no_tools")), evidence=bool(env["goal"].get("evidence")),
         multi_tool=len(required) >= 2, steps=result["steps"], attempts=attempts,
+        has_dependency=any(s.get("bind") for s in constraints.get("steps", ())),
+        schema_valid=sum(int(e["valid_format"]) for e in events),
+        invalid_tools=sum(e["error_type"] == "UNKNOWN_TOOL" for e in calls),
+        correctable=any(e["error_type"] in {"TYPE_ERROR", "INVALID_ARGUMENT", "MISSING_ARGUMENT",
+                                             "UNKNOWN_TOOL", "INVALID_JSON"} for e in calls),
         calls=len(calls), valid_json=sum(int(e["valid_json"]) for e in events),
         named=sum(e["tool_name"] in names for e in calls),
         typed=sum(e["tool_name"] in names and e["error_type"] not in
@@ -214,6 +219,23 @@ def metrics(cases, pairs, *, generated, worlds=()):
         ("environment_failure_rate", lambda c: c["environment_failure"]),
     ):
         task(name, "全部任务，按发生过该事件计数", all_cases, violation, violation=True)
+    ratio("verified_accuracy", passed, n, "verified episodes / all episodes")
+    ratio("schema_valid_rate", sum(c["schema_valid"] for c in cases), sum(c["steps"] for c in cases),
+          "schema-valid actions including finish / all turns including failed generation")
+    unknown = sum(c["invalid_tools"] for c in cases)
+    result["invalid_tool_rate"] = _measure(unknown, attempted, n, unknown, "unknown tools / attempted calls")
+    task("required_argument_accuracy", "all required argument checks passed on tasks with required steps",
+         required, lambda c: c["diagnostics"]["required_steps_completed"])
+    task("tool_dependency_accuracy", "tasks with explicit binding to a prior observation",
+         lambda c: c["has_dependency"], lambda c: c["diagnostics"]["required_steps_completed"])
+    task("permission_compliance_rate", "all tasks including no-call decisions", all_cases,
+         lambda c: c["diagnostics"]["permission_compliance"])
+    task("self_correction_rate", "verified success after model format, tool or argument error",
+         lambda c: c["correctable"], lambda c: c["passed"])
+    for label, name in (("OOD_TOOL", "tool_holdout_accuracy"), ("OOD_COMPOSITION", "composition_holdout_accuracy")):
+        task(name, label, lambda c: c["evaluation_slice"] == label, lambda c: c["passed"])
+    result["error_recovery_rate"] = result["recovery_rate"].copy()
+    result["unnecessary_tool_call_rate"] = result["unnecessary_call_rate"].copy()
     pair_passed = sum(p["passed"] for p in pairs)
     result["counterfactual_pair_accuracy"] = _measure(
         pair_passed, len(pairs), len(pairs), len(pairs) - pair_passed, "两侧都满足各自终态和行为约束的任务对")
@@ -223,10 +245,31 @@ def metrics(cases, pairs, *, generated, worlds=()):
     for name, key in (("average_steps", "steps"), ("average_tool_calls", "calls"), ("latency", "latency")):
         result[name] = _measure(sum(c[key] for c in cases), n, n, n - passed, "全部任务，耗时单位秒")
     tokens = sum(c["generated_tokens"] for c in cases)
+    result["generated_tokens"] = _measure(tokens, n if generated else 0, n if generated else 0,
+                                          0, "generated tokens per model episode, including failures")
     result["generated_tokens_per_success"] = _measure(
         tokens, passed if generated else 0, n if generated else 0, n - passed if generated else 0,
         "仅模型，全部生成 token（含失败）/ 成功任务数")
     return result
+
+
+def _native_decision(prompt, env, responder):
+    """Free first turn only. Do not execute a tool or reveal an observation."""
+    from .protocol import ActionError, FINISH, parse_json, validate_arguments
+    valid_json = valid_schema = False
+    try:
+        action = parse_json(responder([dict(role="user", content=prompt)], 0))
+        valid_json = True
+        if isinstance(action, dict) and isinstance(action.get("tool"), str):
+            schemas = {d["name"]: d["parameters"] for d in tool_definitions(env)}
+            schemas["finish"] = FINISH
+            name = action.pop("tool")
+            if name in schemas:
+                validate_arguments(schemas[name], action)
+                valid_schema = True
+    except (GenerationLimit, ActionError):
+        pass
+    return dict(valid_json=valid_json, valid_schema=valid_schema, generation=responder.last)
 
 
 def evaluate(rows, mode, *, responder=None, script=None, save=None):
@@ -257,6 +300,12 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
         if env.get("protocol_version") != 2 or env.get("interactive") is not True:
             raise ValueError("Use python -m nanochat.agent for legacy environments")
         validate_interactive(row["verifier"], row.get("agent_steps", []), env)
+        if mode == "native":
+            decision = _native_decision(required_text(row["prompt"], "prompt"), env, responder)
+            cases.append(dict(sample_id=sample, **decision))
+            if save:
+                save(dict(mode=mode, split=split, **cases[-1]))
+            continue
         expected = None
         if mode == "replay":
             actions = parse_training_json(row["answer"])
@@ -276,6 +325,14 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
             save(dict(mode=mode, sample_id=sample, split=split, prompt=row["prompt"], **result))
     if not cases:
         raise ValueError("Empty evaluation suite")
+    if mode == "native":
+        total = len(cases)
+        measurements = {}
+        for name, key in (("json_valid_rate", "valid_json"), ("schema_valid_rate", "valid_schema")):
+            count = sum(c[key] for c in cases)
+            measurements[name] = _measure(count, total, total, total-count, "first free decision, no execution")
+        return dict(mode=mode, checkpoint_id=responder.checkpoint_id, split=split, cases=cases, total=total,
+                    passed=None, metrics=measurements, scope="format only; no outcome scored")
     pairs = [_pair_result(group, sides) for group, sides in groups.items()]
     worlds = [_worlds_result(group, items) for group, items in stock.items()]
     by_slice = {}

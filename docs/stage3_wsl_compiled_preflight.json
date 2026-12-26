@@ -1,0 +1,408 @@
+[
+  {
+    "requested": {
+      "depth": 2,
+      "aspect_ratio": 32,
+      "head_dim": 16,
+      "attention": "gqa-2",
+      "ffn_ratio": "4",
+      "ffn_align": 128
+    },
+    "actual": {
+      "n_embd": 64,
+      "n_head": 4,
+      "n_kv_head": 2,
+      "head_dim": 16,
+      "ffn_hidden_dim": 256,
+      "window_sizes": [
+        [
+          16,
+          0
+        ],
+        [
+          16,
+          0
+        ]
+      ]
+    },
+    "parameters": {
+      "wte": 8192,
+      "value_embeds": 4096,
+      "lm_head": 8192,
+      "transformer_matrices": 90136,
+      "scalars": 30,
+      "total": 110646
+    },
+    "training_flops_per_token_estimate": 614688,
+    "kv_bytes_per_token": 256,
+    "optimizer_lr_multipliers": {
+      "adamw_model_width": 3.464101615137755,
+      "muon_by_matrix_shape": {
+        "2x12": 1.0,
+        "32x64": 1.0,
+        "64x64": 1.0,
+        "64x256": 1.0,
+        "256x64": 2.0
+      }
+    },
+    "optimizer_schedule_manifest": {
+      "base_weight_decay_rule": "cli_weight_decay * sqrt(effective_total_batch_size / 524288) * (D_REF / target_tokens)",
+      "required_for_fair_comparison": [
+        "effective_total_batch_size and gradient_accumulation_steps",
+        "target_tokens, D_REF, and actual weight_decay_scaled",
+        "effective AdamW and shape-specific Muon learning rates",
+        "frozen num_iterations, warmup, warmdown, evaluation, and save schedule",
+        "model seed and exact training data order"
+      ],
+      "note": "Base derives weight decay and schedule from candidate-specific parameter counts; record their realized values before comparing quality."
+    },
+    "compute_dtype": "torch.bfloat16",
+    "model_config": {
+      "sequence_len": 16,
+      "vocab_size": 128,
+      "n_layer": 2,
+      "n_head": 4,
+      "n_kv_head": 2,
+      "n_embd": 64,
+      "window_pattern": "SL",
+      "ffn_hidden_dim": 256,
+      "long_window": null,
+      "short_window": null,
+      "embedding_precision": "A",
+      "compute_dtype": "bfloat16"
+    },
+    "planned_seeds": {
+      "model_seed": 42,
+      "data_shuffle_seed": 42
+    },
+    "gpu_preflight": {
+      "world_size": 1,
+      "requested_batch_sizes": [
+        1
+      ],
+      "recommended_device_batch_size": 1,
+      "recommended_attention_backend": "fa3",
+      "recommended_effective_training_backend": "fa3",
+      "recommended_base_cli_args": [
+        "--depth=2",
+        "--aspect-ratio=32",
+        "--head-dim=16",
+        "--max-seq-len=16",
+        "--attention=gqa-2",
+        "--window-pattern=SL",
+        "--ffn-expansion=4.0",
+        "--ffn-align=128",
+        "--embedding-precision=A",
+        "--device-batch-size=1",
+        "--total-batch-size=16",
+        "--attention-backend=fa3",
+        "--model-seed=42",
+        "--data-shuffle-seed=42",
+        "--embedding-lr=0.3",
+        "--unembedding-lr=0.008",
+        "--scalar-lr=0.5",
+        "--matrix-lr=0.02",
+        "--weight-decay=0.28"
+      ],
+      "recommendation": {
+        "trial_index": 0,
+        "device_batch_size": 1,
+        "attention_backend": "fa3",
+        "effective_training_backend": "fa3",
+        "grad_accum_steps": 1,
+        "total_batch_size": 16,
+        "base_cli_args": [
+          "--depth=2",
+          "--aspect-ratio=32",
+          "--head-dim=16",
+          "--max-seq-len=16",
+          "--attention=gqa-2",
+          "--window-pattern=SL",
+          "--ffn-expansion=4.0",
+          "--ffn-align=128",
+          "--embedding-precision=A",
+          "--device-batch-size=1",
+          "--total-batch-size=16",
+          "--attention-backend=fa3",
+          "--model-seed=42",
+          "--data-shuffle-seed=42",
+          "--embedding-lr=0.3",
+          "--unembedding-lr=0.008",
+          "--scalar-lr=0.5",
+          "--matrix-lr=0.02",
+          "--weight-decay=0.28"
+        ],
+        "expected_model_config": {
+          "sequence_len": 16,
+          "vocab_size": 128,
+          "n_layer": 2,
+          "n_head": 4,
+          "n_kv_head": 2,
+          "n_embd": 64,
+          "window_pattern": "SL",
+          "ffn_hidden_dim": 256,
+          "long_window": null,
+          "short_window": null,
+          "embedding_precision": "A",
+          "compute_dtype": "bfloat16"
+        },
+        "scope": "memory_and_backend_preflight"
+      },
+      "reserve_mib": 0.0,
+      "reserve_fraction": 0.0,
+      "trials": [
+        {
+          "status": "ok",
+          "batch_size": 1,
+          "requested_backend": "auto",
+          "selected_backend": "fa3",
+          "effective_training_backend": "fa3",
+          "failure_kind": null,
+          "configuration": {
+            "model_config": {
+              "sequence_len": 16,
+              "vocab_size": 128,
+              "n_layer": 2,
+              "n_head": 4,
+              "n_kv_head": 2,
+              "n_embd": 64,
+              "window_pattern": "SL",
+              "ffn_hidden_dim": 256,
+              "long_window": null,
+              "short_window": null,
+              "embedding_precision": "A",
+              "compute_dtype": "bfloat16"
+            },
+            "batch_size": 1,
+            "grad_accum_steps": 1,
+            "attention_backend": "auto",
+            "compile_model": true,
+            "model_seed": 42,
+            "fp8": false,
+            "fp8_recipe": "tensorwise",
+            "independent_documents": false,
+            "reset_document_positions": false,
+            "optimizer": {
+              "embedding_lr": 0.3,
+              "unembedding_lr": 0.008,
+              "scalar_lr": 0.5,
+              "matrix_lr": 0.02,
+              "weight_decay": 0.28
+            },
+            "warmup_updates": 1,
+            "steady_updates": 2
+          },
+          "attempts": [
+            {
+              "status": "ok",
+              "kind": null,
+              "process_pid": 482,
+              "exit_code": 0,
+              "timed_out": false,
+              "command": [
+                "/mnt/d/Python/nanochat/.venv/bin/python",
+                "-m",
+                "scripts.optimization_preflight_worker",
+                "--spec"
+              ],
+              "rank_reports": [
+                {
+                  "status": "ok",
+                  "rank": 0,
+                  "local_rank": 0,
+                  "world_size": 1,
+                  "pid": 482,
+                  "gpu_name": "NVIDIA GeForce RTX 4060 Ti",
+                  "compute_capability": [
+                    8,
+                    9
+                  ],
+                  "compute_dtype": "torch.bfloat16",
+                  "requested_backend": "auto",
+                  "resolved_backend": "fa3",
+                  "effective_training_backend": "fa3",
+                  "fp8": false,
+                  "fp8_linear_count": 0,
+                  "batch_size": 1,
+                  "grad_accum_steps": 1,
+                  "warmup_updates": 1,
+                  "steady_updates": 2,
+                  "successful_updates": 3,
+                  "finite_loss_grad_and_parameters": true,
+                  "warmup_seconds": 43.60629359800009,
+                  "steady_seconds": 0.022753961000034906,
+                  "first_update_peak_reserved_mib": 56.0,
+                  "first_update_peak_allocated_mib": 50.7802734375,
+                  "warmup_peak_reserved_mib": 56.0,
+                  "warmup_peak_allocated_mib": 50.7802734375,
+                  "steady_peak_reserved_mib": 56.0,
+                  "steady_peak_allocated_mib": 18.5615234375,
+                  "peak_reserved_mib": 56.0,
+                  "peak_allocated_mib": 50.7802734375,
+                  "min_observed_free_mib": 15125.0,
+                  "total_memory_mib": 16379.5,
+                  "optimizer_storage": {
+                    "parameter_bytes": 418008,
+                    "optimizer_state_bytes": 481664,
+                    "groups": [
+                      {
+                        "index": 0,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 32768,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 32768
+                        },
+                        "state_bytes": 65536,
+                        "state_dtype_bytes": {
+                          "torch.float32": 65536
+                        }
+                      },
+                      {
+                        "index": 1,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 16384,
+                        "parameter_dtype_bytes": {
+                          "torch.bfloat16": 16384
+                        },
+                        "state_bytes": 32768,
+                        "state_dtype_bytes": {
+                          "torch.bfloat16": 32768
+                        }
+                      },
+                      {
+                        "index": 2,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 8192,
+                        "parameter_dtype_bytes": {
+                          "torch.bfloat16": 8192
+                        },
+                        "state_bytes": 16384,
+                        "state_dtype_bytes": {
+                          "torch.bfloat16": 16384
+                        }
+                      },
+                      {
+                        "index": 3,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 8,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 8
+                        },
+                        "state_bytes": 16,
+                        "state_dtype_bytes": {
+                          "torch.float32": 16
+                        }
+                      },
+                      {
+                        "index": 4,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 8,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 8
+                        },
+                        "state_bytes": 16,
+                        "state_dtype_bytes": {
+                          "torch.float32": 16
+                        }
+                      },
+                      {
+                        "index": 5,
+                        "kind": "adamw",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 104,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 104
+                        },
+                        "state_bytes": 208,
+                        "state_dtype_bytes": {
+                          "torch.float32": 208
+                        }
+                      },
+                      {
+                        "index": 6,
+                        "kind": "muon",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 96,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 96
+                        },
+                        "state_bytes": 144,
+                        "state_dtype_bytes": {
+                          "torch.float32": 144
+                        }
+                      },
+                      {
+                        "index": 7,
+                        "kind": "muon",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 32768,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 32768
+                        },
+                        "state_bytes": 33792,
+                        "state_dtype_bytes": {
+                          "torch.float32": 33792
+                        }
+                      },
+                      {
+                        "index": 8,
+                        "kind": "muon",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 65536,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 65536
+                        },
+                        "state_bytes": 66560,
+                        "state_dtype_bytes": {
+                          "torch.float32": 66560
+                        }
+                      },
+                      {
+                        "index": 9,
+                        "kind": "muon",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 131072,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 131072
+                        },
+                        "state_bytes": 133120,
+                        "state_dtype_bytes": {
+                          "torch.float32": 133120
+                        }
+                      },
+                      {
+                        "index": 10,
+                        "kind": "muon",
+                        "state_dtype_policy": "param",
+                        "parameter_bytes": 131072,
+                        "parameter_dtype_bytes": {
+                          "torch.float32": 131072
+                        },
+                        "state_bytes": 133120,
+                        "state_dtype_bytes": {
+                          "torch.float32": 133120
+                        }
+                      }
+                    ]
+                  }
+                }
+              ],
+              "output_tail": "2026-12-13 18:07:16,651 - nanochat.common - \u001b[32m\u001b[1mINFO\u001b[0m - Distributed world size: 1\nScaling the LR for the AdamW parameters ∝1/√(64/768) = 3.464102\nW1213 18:07:36.695000 482 .venv/lib/python3.10/site-packages/torch/_inductor/utils.py:1613] [0/0] Not enough SMs to use max_autotune_gemm mode\n"
+            }
+          ],
+          "memory_margin": {
+            "admitted": true,
+            "tightest_rank": 0,
+            "slack_mib": 15125.0,
+            "required_reserve_mib": 0.0
+          }
+        }
+      ]
+    }
+  }
+]

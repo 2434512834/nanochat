@@ -11,11 +11,10 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tiktoken
 
 from nanochat.campaign import Campaign
 from nanochat.checkpoint_manager import tokenizer_sha256
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 from data.verifiable_tasks import write_dataset
 
 
@@ -72,12 +71,7 @@ def _run(module, args, *, root, run_id, dataset_sha, stop_base=False, stop_sft=F
 def test_campaign_fresh_resume_and_evaluation_retry(tmp_path):
     root = tmp_path / "run"
     root.mkdir()
-    ranks = {bytes([value]): value for value in range(256)}
-    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
-    tokenizer = RustBPETokenizer(tiktoken.Encoding(
-        "campaign-smoke", pat_str=SPLIT_PATTERN,
-        mergeable_ranks=ranks, special_tokens=specials,
-    ), "<|bos|>")
+    tokenizer = make_tokenizer(merges=False)
     tokenizer.save(root / "tokenizer")
     dataset = tmp_path / "data"
     for split in ("train", "val", "test"):
@@ -118,7 +112,7 @@ def test_campaign_fresh_resume_and_evaluation_retry(tmp_path):
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     with campaign.locked():
         assert campaign.next_action() == ("base_eval", 2)
-    base_eval = _run("scripts.base_eval", ["--device-type=cpu", "--attention-backend=sdpa",
+    base_eval = _run("eval.base_eval", ["--device-type=cpu", "--attention-backend=sdpa",
         "--model-tag=smoke", "--step=2", f"--dataset-path={dataset}",
         "--device-batch-size=1", "--split-tokens=128", "--eval=bpb", "--split=test",
         "--bpb-breakdown"], root=root, run_id=run_id, dataset_sha=dataset_sha)
@@ -151,7 +145,7 @@ def test_campaign_fresh_resume_and_evaluation_retry(tmp_path):
         "answer": "hello",
     }) + "\n", encoding="utf-8")
     report = root / "one_case_report.json"
-    fixed = _run("scripts.fixed_eval", ["--device-type=cpu", "--attention-backend=sdpa",
+    fixed = _run("eval.fixed_eval", ["--device-type=cpu", "--attention-backend=sdpa",
         "--source=sft", "--model-tag=smoke", "--step=2", f"--suite={suite}",
         "--suite-sha256=" + hashlib.sha256(suite.read_bytes()).hexdigest(),
         "--max-new-tokens=4", f"--output={report}"], root=root,

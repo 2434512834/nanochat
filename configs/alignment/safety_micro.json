@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "offline": true,
+  "policy_version": "synthetic-zh-safety-v1",
+  "seed": 42,
+  "stage_budget": 256,
+  "save_every": 64,
+  "lr": 0.003,
+  "normal_replay_ratio": 0.2,
+  "level": 7,
+  "prefetch_groups": 0,
+  "beta": 0.1,
+  "promotion": "diagnostic_only"
+}

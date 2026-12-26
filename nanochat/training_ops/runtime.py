@@ -231,7 +231,7 @@ class Controls:
                     self.window.after_save(self.window_root)
             self._primary(record)
 
-    def metadata(self):
+    def metadata(self, *, mark_save=True):
         if not self.config:
             return {}
         result = dict(training_ops_sha256=self.identity, stage_id=self.stage,
@@ -243,7 +243,7 @@ class Controls:
                                          **self.config.get("checkpoint", {})})
         if self.timed:
             result["budget_state"] = self._primary(lambda: self.budget.snapshot())
-            if self.window:
+            if self.window and mark_save:
                 self.window.pending_save = True
         if self.health is not None:
             result["monitor_state"] = self.health.state_dict()

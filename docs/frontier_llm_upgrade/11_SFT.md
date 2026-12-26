@@ -70,5 +70,5 @@ python -m scripts.launch_text a800 --no-teacher --mid-budget "$MID_BUDGET" --sft
 `training_cycle.train_direct → scripts.chat_sft`，微型 FP32 模型、SDPA、单卡上下文 128，
 4 次更新后检查参数改变、优化器存在、实际提交量及重复调用。记录用时 10.84 秒，
 峰值 allocated 65.40 MiB、reserved 68.00 MiB，验证 BPB 8.0131。
-这一结果仅用于流程核验。不得据此推断 D32 吞吐或中文质量。末轮回归见 [本轮记录](23_REGRESSION_RESULTS.md)。
+这一结果仅用于流程核验。不得据此推断 D32 吞吐或中文质量。末轮回归见 [本轮记录](../../实验报告/专项测试/23_REGRESSION_RESULTS.md)。
 正式 4K 混合数据、D32、BF16、分布式、跨进程 CUDA 逐位一致、所有九类真实数据的完整晋升及性能收益仍未验证。

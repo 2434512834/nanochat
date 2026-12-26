@@ -103,7 +103,7 @@ def test_agent_task_identity(storage):
         def collect(ex, rng):
             return sample_group(SimpleNamespace(generate=controlled), tok, ex, rng, 512, args, None, False, tasks)
 
-        results = list(stream_groups(list(data), collect, random.Random(33), 2))
+        results = list(stream_groups(list(data), collect, random.Random(33), 2, group_size=args.group_size))
         assert [[r for _, r in group] for group in results] == [[1, 1], [1, 1]]
         assert all(len(seq[0]) == len(seq[1]) for group in results for seq, _ in group)
 
@@ -225,6 +225,30 @@ def compare_resume(root, mode, name, initial):
     assert opt_a.pop("agent_audit") == opt_b.pop("agent_audit")
     torch.testing.assert_close(opt_a, opt_b, atol=0, rtol=0)
     assert meta["stage_training"]["agent_audit"]["updates"] == 4
+    # Interrupt twice, independently of the periodic step-2 checkpoint.
+    twice = root/"twice"
+    for start in (None, 1):
+        polls = iter([False, True])
+        with patch.object(stage_train, "StopSignals", Interrupt), pytest.raises(SystemExit) as exc:
+            run_stage(root, mode, twice, 4, resume=start)
+        assert exc.value.code == 130
+    run_stage(root, mode, twice, 4, resume=2)
+    second = records(twice)
+    assert_updates(second, 4)
+    for a, b, c in zip(expected, actual, second, strict=True):
+        for key in ("samples", "loss", "lr", "history_sha256", "gradient_norm", "parameter_delta",
+                    "advantage_std", "policy_loss", "kl_loss", "reward_sequence"):
+            assert a.get(key) == b.get(key) == c.get(key)
+        for episode in zip(*(item.get("rollouts", []) for item in (a, b, c)), strict=True):
+            for key in ("identity", "seed", "turns", "replies", "raw_reward", "diagnostics"):
+                assert episode[0][key] == episode[1][key] == episode[2][key]
+            observations = [[e["observation"] for e in r["events"]] for r in episode]
+            assert observations[0] == observations[1] == observations[2]
+    final, _, _ = build_model(twice, 4, CPU, "eval")
+    torch.testing.assert_close(final.state_dict(), reference.state_dict(), atol=0, rtol=0)
+    opt_c = load_optimizer_checkpoint(twice, 4, CPU)
+    assert opt_c.pop("agent_audit") == load_optimizer_checkpoint(full, 4, CPU)["agent_audit"]
+    torch.testing.assert_close(opt_c, opt_a, atol=0, rtol=0)
     return expected
 
 
@@ -245,7 +269,7 @@ def test_agent_real_dpo(tiny):
 
 def test_agent_controlled_policy_update(tiny):
     root, tok, model = tiny
-    replies = iter([True, False, True, False]*8)
+    replies = iter([True, False, True, False]*12)
 
     def controlled(self, prefix, budget, *, seed, temperature):
         text = tok.decode(prefix)

@@ -12,11 +12,8 @@ from data.zh_skills.revision import _review, publish_revisions
 from eval.zh_scoring import load_rows
 from nanochat.training_routes.encoding import encode_row
 from scripts import review_zh
-from test_checkpoint_manager import make_tokenizer
-
-
-def reply(row):
-    return row["messages"][-1]["content"]
+from tokenizer_test_helpers import make_tokenizer
+from zh_test_helpers import last_reply
 
 
 @pytest.mark.parametrize("split", SPLITS)
@@ -28,14 +25,14 @@ def test_enhanced_style_keeps_controls_and_diversifies_actions(split):
         assert len(rows) == 5
         for level, row in enumerate(rows[:4]):
             assert row["messages"][0]["content"].startswith(f"精简等级 {level}，")
-            assert all(x in reply(row) for x in row["protected"] + row["negations"])
-            assert re.findall(r"\d+", reply(row)) == row["numbers"]
+            assert all(x in last_reply(row) for x in row["protected"] + row["negations"])
+            assert re.findall(r"\d+", last_reply(row)) == row["numbers"]
             if level:
-                assert len(reply(row)) < len(reply(rows[level-1]))
+                assert len(last_reply(row)) < len(last_reply(rows[level-1]))
         actions.add(rows[0]["protected"][4])
-        assert len(reply(rows[-1])) <= rows[-1]["max_chars"]
+        assert len(last_reply(rows[-1])) <= rows[-1]["max_chars"]
     assert len(actions) == 8
-    assert "发放" in reply(generate_group("style", split, 1)[0])
+    assert "发放" in last_reply(generate_group("style", split, 1)[0])
 
 
 def test_one_fact_many_instructions_and_held_out_orders():
@@ -50,7 +47,7 @@ def test_one_fact_many_instructions_and_held_out_orders():
             assert len({row["group_id"] for row in group}) == 1
             source = facts[0]["source"]
             assert all(row["messages"][0]["content"].endswith("原文：" + source) for row in facts)
-            values = {r["skill"]: reply(r) for r in facts}
+            values = {r["skill"]: last_reply(r) for r in facts}
             slots = facts[0]["slots"]
             fields = {"主语": slots["subject"], "动作": slots["action"], "宾语": slots["object"]}
             assert values["fact_who"] == values["fact_subject"] == slots["subject"]
@@ -112,9 +109,9 @@ def test_cli_revisions_and_actual_training_formats(course, tmp_path):
     tok = make_tokenizer()
     for review, critique, fixed, pair in zip(*(read(out / f"{key}.jsonl")
                                               for key in ("reviews", "critique", "rft", "dpo")), strict=True):
-        response = json.loads(reply(critique))
+        response = json.loads(last_reply(critique))
         assert response["critique"] == review["critique"]
-        assert response["revision"] == pair["chosen"] == reply(fixed)
+        assert response["revision"] == pair["chosen"] == last_reply(fixed)
         assert pair["rejected"] == review["draft"] != pair["chosen"]
         assert pair["parent_id"] == review["sample_id"]
         assert pair["rejected"] in critique["messages"][0]["content"]
@@ -128,7 +125,7 @@ def test_drafts_never_admit_other_splits_or_unreviewed_text(course, tmp_path):
     out, path = tmp_path / "accepted", tmp_path / "drafts.jsonl"
     row = next(r for r in read(course / "train.jsonl") if r["skill"] == "fact_refined")
     dev = next(r for r in read(course / "dev.jsonl") if r["skill"] == "fact_refined")
-    item = dict(sample_id=row["id"], response=reply(row) + "其余未知。")
+    item = dict(sample_id=row["id"], response=last_reply(row) + "其余未知。")
     for invalid in (b"", encode(item) * 2, encode(dict(item, sample_id=dev["id"])),
                     encode(dict(item, response=" ")), encode(dict(item, split="test")),
                     b'{"sample_id":"a","sample_id":"b","response":"x"}\n'):

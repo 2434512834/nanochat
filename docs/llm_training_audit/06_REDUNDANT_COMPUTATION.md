@@ -2,7 +2,7 @@
 
 |位置|证据与处理|边界|
 |---|---|---|
-|update_diagnostics.summarize_update_probe|旧实现每组先读取有限性再读取比例。现按设备打包范数、更新量、比例后一次转回主机，按组号还原|减少同步，不改优化器或反传。微基准见 [性能](21_PERFORMANCE.md)|
+|update_diagnostics.summarize_update_probe|旧实现每组先读取有限性再读取比例。现按设备打包范数、更新量、比例后一次转回主机，按组号还原|减少同步，不改优化器或反传。微基准见 [性能](../../实验报告/专项测试/21_PERFORMANCE.md)|
 |training_routes/fairness 与 exposure|将首轮置换提取共享，按已提交全局前缀推覆盖|不重分词，不在每步维护全量跨卡集合。多窗行在报告时仍有扫描成本|
 |training_routes/budgets.integer|共用参数读取，避免 dry-run 与计划编译各解析一次语法规则|保留各实际入口的最终参数验证|
 |tests/mid_fixture|同一份隔离 MID 数据构造器供 3090 与精确视图集成使用|生产缺文件继续拒绝，不填假正式语料|

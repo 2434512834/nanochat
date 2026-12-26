@@ -1,6 +1,8 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 dev-ignore/
 report.md
 eval_bundle/
@@ -12,17 +14,34 @@ eval_bundle/
 CLAUDE.md
 wandb/
 
-# Local training data and pilot checkpoints
+# Local backups and exported bundles
+/.local-pull-backup/
+/nanochat-*.tar.gz
+/nanochat-*.zip
+/nanochat-*.zip.sha256
+/muon-*-results-*.tar.gz
+
+# Local training data
 /data/base/
 /data/dialogue/
 /data/mid/
+/data/mid_reviewed/
+/data/mid_specialist/
+
+# Run artifacts only. Keep reproduction scripts, patches and notes visible.
+/outputs/**/*.pt
+/outputs/**/*.bin
+/outputs/**/*.parquet
+/outputs/**/*.json
+/outputs/**/*.jsonl
+/outputs/**/*.log
+/outputs/**/*.lock
+/outputs/**/*.xml
+/outputs/**/*.tar.gz
+# Windows Git cannot traverse the reserved AUX path used by these runs.
+/outputs/skill_transfer_*/aux/
 /outputs/scale-pilot/
 /outputs/**/node_modules/
 /outputs/qwen_plus/
 /outputs/qwen4_official_parity/reference_env/
 /outputs/qwen4_official_parity/checkpoint/
-/outputs/qwen4_official_parity/reference_metadata/*.header.bin
-/outputs/qwen4_official_parity/reference_metadata/*.first_mib.bin
-/outputs/qwen4_official_parity/reference_metadata/transformers-*.tar.gz
-/data/mid_reviewed/
-/data/mid_specialist/

@@ -102,6 +102,11 @@ def test_joint_resume(tmp_path, monkeypatch, capsys):
     assert len(reports) == 2
     assert reports[0]["tasks"]["train"]["answer_tokens"] > 0
     assert reports[1]["tasks"]["other"]["active_groups"] == 1
+    for row, task in zip(reports, ("train", "other")):
+        stats = row["tasks"][task]
+        assert stats["entropy"] > 0 and stats["mean_abs_advantage"] > 0
+        assert stats["successful_updates"] == 2
+        assert stats["generated_tokens"] >= stats["answer_tokens"] > 0
     completed = out.rename(tmp_path/"completed")
     shutil.copytree(completed,out,ignore=shutil.ignore_patterns("*000002*"))
     monkeypatch.setattr(sys,"argv",cmd+["--resume-step=1"])

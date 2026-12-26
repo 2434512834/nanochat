@@ -1,5 +1,7 @@
 # nanochat
 
+[文档导航](docs/README.md) · [实验报告](实验报告/README.md) · [研究目录](research/README.md)
+
 ![nanochat logo](dev/nanochat.png)
 ![scaling laws](dev/scaling_laws_jan26.png)
 
@@ -82,8 +84,9 @@ Get it to write stories or poems. Ask it to tell you who you are to see a halluc
 A few more notes:
 
 - The code will run just fine on the Ampere 8XA100 GPU node as well, but a bit slower.
-- All code will run just fine on even a single GPU by omitting `torchrun`, and will produce ~identical results (code will automatically switch to gradient accumulation), but you'll have to wait 8 times longer.
-- Single-GPU pretraining detects supported cards by default. See [GPU profiles](docs/gpu_profiles.md) for `--gpu-model auto`, explicit device checks and per-kernel controls. Set `--device-batch-size` explicitly to override the starting microbatch if the model needs more memory.
+- Fresh training defaults to one global microbatch per update. For BASE and SFT this is `device_batch_size × sequence_length × world_size` tokens. Set `--total-batch-size` to a larger multiple to accumulate gradients. BASE also accepts an explicit `--total-batch-size=-1` for automatic scaling.
+- Stage training defaults to `--accumulation-steps=1`. Chat RL defaults to one prompt per rank and one device batch of replies per prompt. With a device batch of one, explicitly request at least two samples for group-relative rewards. Explicit recipe settings and frozen checkpoint schedules still apply.
+- Single-GPU pretraining detects supported cards by default. See [GPU profiles](docs/运行与评测/gpu_profiles.md) for `--gpu-model auto`, explicit device checks and per-kernel controls. Set `--device-batch-size` explicitly to override the starting microbatch if the model needs more memory.
 - Most of the code is fairly vanilla PyTorch so it should run on anything that supports that - xpu, mps, or etc, but I haven't personally exercised all of these code paths so there might be sharp edges.
 
 ## Research
@@ -118,7 +121,7 @@ All source files selected for one dataset must use the same format across its su
 The converter writes each dataset under its name with Parquet shards in `train/`, `val/`, and `test/` and a manifest that lists the outputs. A completed dataset directory must be moved before reusing its output name.
 
 ```bash
-python -m scripts.base_eval --eval bpb --split test \
+python -m eval.base_eval --eval bpb --split test \
     --dataset-path "/mnt/d/data/nanochat/lccc_base"
 ```
 
@@ -132,7 +135,7 @@ The smoke run defaults to 20 BASE updates and 8 SFT updates. Each invocation wit
 
 Without a local SFT dataset, `scripts.chat_sft` reserves a fixed, disjoint tail of the shuffled SmolTalk and GSM8K training splits for development validation. MMLU uses its separate `validation` split. The official test splits remain for final evaluation; periodic public-test ChatCORE is disabled by default and requires an explicit `--chatcore-every` value. The split boundaries and source identity are saved with SFT resume state.
 
-`scripts.chat_rl` trains on the remaining GSM8K training rows and validates on the same held-out GSM8K development rows. A fresh RL run requires an SFT v3 checkpoint that proves the matching holdout and source fingerprint. Checkpoints from older built-in SFT/RL split protocols cannot be resumed as if they had used this validation protocol. See the [single-GPU audit](docs/single_gpu_audit_2026-12-14.md) for the migration and verification limits.
+`scripts.chat_rl` trains on the remaining GSM8K training rows and validates on the same held-out GSM8K development rows. A fresh RL run requires an SFT v3 checkpoint that proves the matching holdout and source fingerprint. Checkpoints from older built-in SFT/RL split protocols cannot be resumed as if they had used this validation protocol. See the [single-GPU audit](docs/审计/single_gpu_audit_2026-12-14.md) for the migration and verification limits.
 
 ### Moving and loading checkpoints
 
@@ -142,7 +145,7 @@ New checkpoints store the tokenizer snapshot in `tokenizers/<sha256>.json` withi
 
 For inference on another machine, copy the model-tag directory with its weights, metadata, and `tokenizers/` subdirectory. Keep it under the same stage directory (`base_checkpoints`, `chatsft_checkpoints`, or `chatrl_checkpoints`) and set `NANOCHAT_BASE_DIR` to the parent of the stage directory. Install the locked dependencies on the destination machine. Both supported tokenizer encoding behavior versions use `tiktoken==0.11.0` from `uv.lock`. Exact BASE resume also uses the optimizer shards for every rank and requires the matching training data and resume settings.
 
-Only the current nanochat v2 checkpoint format is supported. Model weights must match the file manifest, model configuration digest and bundled tokenizer snapshot. Chat checkpoints also require the current chat protocol. Start a new run in a separate model-tag directory if the original checkpoint lacks these bindings.
+Nanochat requires v2 checkpoints and v2 tokenizer snapshots with the fixed special-token registry. Model weights must match the file manifest, model configuration digest and bundled tokenizer snapshot. Chat checkpoints also require the current chat protocol. Train a new tokenizer and start a fresh run if the original artifacts use an earlier format.
 
 ### Training experiments
 
@@ -213,7 +216,7 @@ FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS=80 MAX_JOBS=4 NVCC_THREAD
 .venv/bin/python -m scripts.verify_flash --backend fa2 --output fa2-check.json
 ```
 
-Use a fresh output filename for each probe. The [upstream FA3 release](https://github.com/Dao-AILab/flash-attention#flashattention-3-beta-release) targets Hopper. On A800 the project uses a separate [community FA3 build](https://huggingface.co/kernels-community/flash-attn3) via `kernels`. Verify that build with `--backend fa3` and a separate output file before selecting it. The FA2 extra does not install the FA3 kernel. See the [A800 workload comparison](docs/flash_validation.md) for differences between continuous training, prefill and decoding.
+Use a fresh output filename for each probe. The [upstream FA3 release](https://github.com/Dao-AILab/flash-attention#flashattention-3-beta-release) targets Hopper. On A800 the project uses a separate [community FA3 build](https://huggingface.co/kernels-community/flash-attn3) via `kernels`. Verify that build with `--backend fa3` and a separate output file before selecting it. The FA2 extra does not install the FA3 kernel. See the [A800 workload comparison](实验报告/训练性能与显存/flash_validation.md) for differences between continuous training, prefill and decoding.
 
 With a tokenizer prepared and `NANOCHAT_DATASET_DIR` set, the following example uses FA2 for a single-GPU GQA run. SFT loads that base checkpoint, and the chat CLI loads the resulting SFT checkpoint.
 
@@ -223,8 +226,6 @@ python -m scripts.base_train --attention=gqa-2 --attention-backend=fa2 \
 python -m scripts.chat_sft --attention-backend=fa2 --model-tag=d8-fa2
 python -m scripts.chat_cli --attention-backend=fa2 --model-tag=d8-fa2
 ```
-
-The standalone inference commands still accept `NANOCHAT_ATTENTION_BACKEND` and `NANOCHAT_DTYPE` as legacy fallbacks. Migrate training launches to the training variables or set the corresponding CLI flags explicitly.
 
 GPU profiles can select a backend based on the stage, attention variant, document isolation and installed packages. Without a profile or checkpoint override, dense CUDA FP16/BF16 base training defaults to FA2. The generic CUDA `auto` resolver selects FA3 for BF16 with a head dimension divisible by eight and FA2 otherwise. Non-CUDA devices use SDPA. A failed load or probe stops the launch. To use SDPA on CUDA, pass `--attention-backend=sdpa`. Independent-document training can use variable-length FA2 or segmented SDPA for packed batches. Base training saves per-rank reports under `base_checkpoints/<model-tag>/attention_preflight/` and embeds the rank-zero report in the run manifest and checkpoint training policy.
 
@@ -330,9 +331,9 @@ I've published a number of guides that might contain helpful information, most r
 
 ## Data and training optimization
 
-See [implementation and acceptance guide](docs/optimization_implementation.md) for document-boundary training, data integrity, SFT resume, effective-token accounting, and WSL test commands.
+See [implementation and acceptance guide](docs/变更记录/optimization_implementation.md) for document-boundary training, data integrity, SFT resume, effective-token accounting, and WSL test commands.
 
-The current Excel optimization review is recorded in the [81-row audit and per-item plan](docs/optimization_audit_2026-12-13.md) and [implementation status](docs/optimization_implementation_2026-12-13.md). The [4060 campaign guide](docs/campaign.md) describes the local workflow and its acceptance records.
+The current Excel optimization review is recorded in the [81-row audit and per-item plan](docs/审计/optimization_audit_2026-12-13.md) and [implementation status](docs/变更记录/optimization_implementation_2026-12-13.md). The [4060 campaign guide](docs/运行与评测/campaign.md) describes the local workflow and its acceptance records.
 
 ## Contributing
 

@@ -7,7 +7,7 @@ from threading import Barrier, Thread
 
 import pytest
 
-from scripts import online_bench, eval_matrix, infer_bench
+from eval import online_bench, eval_matrix, infer_bench
 
 
 def test_stream_missing_usage_and_partial_stream():
@@ -68,7 +68,7 @@ def test_matched_benchmark_comparison():
 
 def test_eval_matrix_real_checkpoint(tmp_path, monkeypatch):
     from nanochat.checkpoint_manager import save_checkpoint
-    from nanochat.fixed_eval import sha256_file
+    from eval.fixed_scoring import sha256_file
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.tokenizer import RustBPETokenizer
 

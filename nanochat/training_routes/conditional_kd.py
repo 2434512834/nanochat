@@ -79,7 +79,7 @@ def encode_conditional(row, tokenizer, limit, args, split):
 
 
 def sample_candidates(model, tokenizer, example, limit, rng, args, objective):
-    import torch
+    from .sampling import highest_loss
     from scripts.online_pair import sample_reply
 
     ids, _ = example[0]
@@ -98,5 +98,4 @@ def sample_candidates(model, tokenizer, example, limit, rng, args, objective):
         candidates.append(StageExample(reply, info) if args.self_distill or args.teacher_route else reply)
     if len(candidates) == 1:
         return candidates[0]
-    with torch.no_grad():
-        return max(candidates, key=lambda ex: objective(ex)[0].item())
+    return highest_loss(candidates, objective, label="distillation")

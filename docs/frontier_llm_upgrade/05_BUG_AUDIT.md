@@ -1,6 +1,6 @@
 # 05 缺陷与九类历史风险
 
-将改前问题、本轮候选失败、环境限制分别记录。代码与调用链见 [01](01_REPOSITORY_BASELINE.md) 和 [22](22_IMPLEMENTATION_LOG.md)。所有插入均未改变正式词表或 D32 默认超参。单卡证据见 [23](23_REGRESSION_RESULTS.md)。
+将改前问题、本轮候选失败、环境限制分别记录。代码与调用链见 [01](01_REPOSITORY_BASELINE.md) 和 [22](22_IMPLEMENTATION_LOG.md)。所有插入均未改变正式词表或 D32 默认超参。单卡证据见 [23](../../实验报告/专项测试/23_REGRESSION_RESULTS.md)。
 
 ## 缺陷复核
 

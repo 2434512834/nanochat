@@ -9,8 +9,41 @@ import pyarrow.parquet as pq
 import pytest
 
 from nanochat.tokenizer import RustBPETokenizer
-from scripts.tok_benchmark import benchmark
-from scripts.tok_train import main, sample_stats, sampling_inputs, text_iterator
+from eval.tok_benchmark import benchmark
+from scripts.tok_train import main, quota_budgets, sample_stats, sampling_inputs, text_iterator
+
+
+@pytest.mark.parametrize(
+    "shares,expected",
+    [
+        ({"c": 0.5, "a": 0, "b": 0.5}, {"a": 0, "b": 3, "c": 2}),
+        ({"a": 0, "b": 0, "c": 1}, {"a": 0, "b": 0, "c": 5}),
+        ({"a": 0, "b": 0.333, "c": 0.667}, {"a": 0, "b": 2, "c": 3}),
+        ({"a": 1, "b": 0}, {"a": 5, "b": 0}),
+        ({"a": 0.25, "b": 0.25, "c": 0.5}, {"a": 2, "b": 1, "c": 2}),
+    ],
+)
+def test_quota_budgets_allocate_remainder_to_positive_shares(tmp_path, shares, expected):
+    quotas = tmp_path / "quotas.json"
+    quotas.write_text(json.dumps(shares), encoding="utf-8")
+    for _ in range(3):
+        budgets = quota_budgets(quotas, 5)
+        assert budgets == expected
+        assert sum(budgets.values()) == 5
+
+
+def test_text_iterator_excludes_zero_share_source(tmp_path):
+    quotas = tmp_path / "quotas.json"
+    quotas.write_text(json.dumps({"a": 0, "b": 0.5, "c": 0.5}), encoding="utf-8")
+    path = tmp_path / "sample.parquet"
+    pq.write_table(pa.table({"text": ["禁禁禁禁禁", "乙乙乙乙乙", "丙丙丙丙丙"],
+                             "source_id": ["a", "b", "c"]}), path)
+    stats = sample_stats()
+    docs = list(text_iterator([path], quota_budgets(quotas, 5), stats, seed=7,
+                              doc_cap=5, max_chars=5, quota_field="source_id"))
+    assert sorted(docs) == ["丙丙", "乙乙乙"]
+    assert stats["characters"] == 5
+    assert stats["by_quota"] == {"b": 3, "c": 2}
 
 
 @pytest.mark.parametrize("cap", [3, 6, 10, 20])

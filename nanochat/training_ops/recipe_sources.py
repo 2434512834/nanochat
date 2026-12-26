@@ -1,7 +1,7 @@
 """Explicit corpus/Agent adapters for finite local recipes. No tools or model calls at import."""
 from pathlib import Path
 
-from nanochat.training_routes.admission import parse_training_row
+from nanochat.training_routes.admission import document_ids, parse_training_row
 
 
 def source_paths(source):
@@ -126,14 +126,13 @@ def split_guard(train, dev):
     """Group related views without merging different environments sharing a public question."""
     def keys(rows):
         for row in rows:
-            for field in ("parent_id", "group_id", "semantic_cluster", "environment_id", "trajectory_id",
-                          "document_id"):
+            for field in ("parent_id", "group_id", "semantic_cluster", "environment_id", "trajectory_id"):
                 if row.get(field) is not None:
                     yield field, str(row[field])
+            for doc in document_ids(row):
+                yield "document", doc
             meta = row.get("agent_metadata", {})
             if meta:
                 yield "question", meta["question_sha256"]
-                for key in meta.get("source_document", []):
-                    yield "source_document", key
     if set(keys(dev)).intersection(keys(train)):
         raise ValueError("Derived sample, document or Agent scenario crosses train/dev")

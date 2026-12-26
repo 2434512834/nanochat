@@ -100,7 +100,7 @@ python -m scripts.mid_train "$MID_SPEC"
 `python -m pytest -q tests/test_frontier_mid_sft.py` 为定向入口。
 代码修改集中于 `scripts/mid_train.py`、`scripts/stage_train.py`、
 `nanochat/training_routes/exposure.py` 和正式启动器。CLI 非默认参数会进入训练设置与恢复契约。
-单卡短测和正式回归统计以 [本轮记录](23_REGRESSION_RESULTS.md) 为准。
+单卡短测和正式回归统计以 [本轮记录](../../实验报告/专项测试/23_REGRESSION_RESULTS.md) 为准。
 包含 MID 的 CPU 归档组共 2 项通过、1 项跳过，用时 3.87 秒。
 包含 MID 和 SFT 的 CUDA 组合共 3 项通过，用时 12.94 秒。这是测试组总耗时。
 七段正式数据的实际测量预算、所有阶段的连续晋升、12K D32 整步及其续训、跨进程结果和吞吐变化均未验收。

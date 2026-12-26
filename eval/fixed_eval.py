@@ -1,7 +1,7 @@
 """Run a pinned, locally supplied domain and unseen-sample evaluation suite.
 
 Example:
-    python -m scripts.fixed_eval --source sft --suite eval/domain.jsonl \
+    python -m eval.fixed_eval --source sft --suite eval/domain.jsonl \
         --suite-sha256 <sha256sum> --train-dataset-dir /data/converted/corpus \
         --output eval/report.json
 """
@@ -28,6 +28,7 @@ from eval.eval_protocol import renderer_record, context_band, summarize_bands, t
 from nanochat.engine import Engine
 from eval.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from eval.fixed_scoring import (
+    NUMERIC_LAST_RULE,
     SCORING_RULES_VERSION,
     case_groups,
     collect_generation,
@@ -209,7 +210,7 @@ def main(argv=None):
                     "rules_version": SCORING_RULES_VERSION,
                     "answer_projection": "assistant_text",
                     "legacy_exact_v1": "Unicode NFC and outer whitespace trim",
-                    "legacy_numeric_last_v1": "last decimal number in completion",
+                    NUMERIC_LAST_RULE: "last signed decimal, including fullwidth signs and digits",
                     "literal_v2": "raw string equality",
                     "nfc_trim_v2": "Unicode NFC and outer whitespace trim",
                     "zh_short_v2": "NFC, outer trim, at most one final Chinese sentence mark",

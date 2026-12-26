@@ -19,7 +19,7 @@ model_tag=d6
 
 # train tokenizer on ~2B characters (~34 seconds on my MacBook Pro M3 Max)
 "$python" -m scripts.tok_train --max-chars=2000000000
-"$python" -m scripts.tok_eval
+"$python" -m eval.tok_eval
 
 # train a small 6 layer model
 # I tuned this run to complete in about 30 minutes on my MacBook Pro M3 Max.
@@ -39,7 +39,7 @@ model_tag=d6
     --num-iterations=5000 \
     --run="$WANDB_RUN"
 base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
-"$python" -m scripts.base_eval --model-tag="$model_tag" --step="$base_step" \
+"$python" -m eval.base_eval --model-tag="$model_tag" --step="$base_step" \
     --device-batch-size=1 --split-tokens=16384 --max-per-task=16
 
 # SFT (~10 minutes on my MacBook Pro M3 Max)

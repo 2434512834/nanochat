@@ -8,7 +8,7 @@ nanochat_training_environment existing
 LABEL=jan26
 FLOPS_BUDGETS=(1e18 2.15e18 4.64e18 1e19)
 DEPTHS=(10 12 14 16 18 20)
-NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
+nanochat_sweep_workers
 WANDB_RUN="${WANDB_RUN:-scaling_${LABEL}}"
 EVAL_TOKENS=$((100 * 524288))
 RESULTS_DIR="$NANOCHAT_BASE_DIR/scaling_laws_results_${LABEL}/verified"

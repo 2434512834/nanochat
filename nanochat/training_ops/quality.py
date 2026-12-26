@@ -16,7 +16,7 @@ from filelock import FileLock
 from data.dataset_reader import DatasetRecord, iter_records
 from data.parquet.quality import NORMALIZATION_VERSION, normalized_hash, raw_hash, sha256_file
 from data.session_identity import SESSION_VERSION, session_keys
-from nanochat.training_routes.admission import required_text, reward_question_key
+from nanochat.training_routes.admission import document_ids, required_text, reward_question_key
 from .quality_index import QualityIndex
 from .quality_rules import (GROUPS, LONG_TYPES, ORIGINS, SESSION_KEYS, STRICT, STRUCTURAL, configuration,
                             content, invalid_value, python_stats, signals, split_name)
@@ -71,12 +71,24 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
                      ("reward_prompt", reward_question_key(prompt).hex()), ("qa", raw_hash([prompt, answer]))})
     if pairs and isinstance(row.get("prompt"), str) and row["prompt"].strip():
         keys.add(("prompt", raw_hash(row["prompt"])))
+    # Joining chat turns with newlines does not turn a short label into a
+    # standalone paragraph. Keep prompts, full QA keys and explicit blocks.
+    short_labels = Counter(answer for _, answer in pairs if len(answer.strip()) < cfg["answer_min_chars"])
     for paragraph in paragraphs:
+        if "paragraph" not in cfg["block_cross"] and short_labels[paragraph]:
+            short_labels[paragraph] -= 1
+            continue
         keys.add(("paragraph", normalized_hash(paragraph)))
     width = cfg["fragment_chars"]
     for start in range(0, len(text) - width + 1, max(1, width // 2)):
         keys.add(("fragment", normalized_hash(text[start:start + width])))
+    try:
+        keys.update(("document", raw_hash(doc)) for doc in document_ids(row))
+    except ValueError:
+        issues.add("invalid_metadata")
     for field, kind in GROUPS.items():
+        if kind == "document":
+            continue
         value = row.get(field)
         if value is None:
             continue

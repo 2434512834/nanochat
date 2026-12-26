@@ -1,6 +1,10 @@
 """Map source fields to conversation messages without editing text."""
 
-from typing import Any, Mapping, cast
+from collections.abc import Mapping
+from typing import Any, cast
+
+from data.text_fields import join_text_fields, lookup_field, text_fields
+from data.text_signals import has_visible_text
 
 from .schemas import Message, NormalizationResult, NormalizedSample, SampleType, SourceRecord
 
@@ -28,6 +32,25 @@ _SAMPLE_FIELDS = {
     'sample_id': ('sample_id', 'id'),
     **_MESSAGE_FIELDS,
 }
+_CONTENT_GROUPS = (('messages',), ('question', 'answer'), ('text',))
+
+
+def _content_group(fields, mapping):
+    # A declared content column must not be shadowed by unrelated aliases.
+    # Parquet union schemas may also pad the other layouts with nulls.
+    if not fields:
+        return None
+    targets = set(mapping.values())
+    groups = [group for group in _CONTENT_GROUPS if targets.intersection(group)] or _CONTENT_GROUPS
+    for group in groups:
+        if any(fields.get(key) is not None for key in group):
+            return group[0]
+    # If every layout is null, report the null text itself before treating
+    # an unused null messages column as a malformed conversation.
+    for group in reversed(groups):
+        if any(key in fields for key in group):
+            return group[0]
+    return None
 
 
 def validate_normalizer_config(source: Mapping[str, Any]) -> None:
@@ -39,50 +62,89 @@ def normalize_record(record: SourceRecord, source: Mapping[str, Any]) -> Normali
     if record.read_error is not None:
         return NormalizationResult(record, errors=(record.read_error,))
 
-    mapping, role_mapping, configured_type = _normalizer_config(source)
+    mapping, role_mapping, configured_type, columns = _normalizer_config(source)
 
     raw = record.raw
+    if (mapping and not isinstance(raw, Mapping)
+            and source.get('format', '').lower() in ('json', 'jsonl', 'ndjson')
+            and source.get('record_type') != 'dialogue_turns'):
+        # A list of message objects may use a per-message role/text mapping.
+        # A bare string or string list cannot supply named corpus columns.
+        targets = set(mapping.values())
+        message_objects = isinstance(raw, list) and any(isinstance(item, Mapping) for item in raw)
+        if targets.intersection(('question', 'answer')) or ('text' in targets and not message_objects):
+            return NormalizationResult(record, errors=('Missing mapped fields',), issues=('unmapped_record',))
     fields = _fields(raw, mapping, _SAMPLE_FIELDS) if isinstance(raw, Mapping) else {}
     raw_fields = raw if isinstance(raw, Mapping) else {'raw': raw}
     issues: list[str] = []
-    if 'messages' in fields or isinstance(raw, (list, tuple)):
+    dialogue = source.get('record_type') == 'dialogue_turns'
+    if columns:
+        if not isinstance(raw, Mapping):
+            return NormalizationResult(record, errors=('Missing configured text field',), issues=('unmapped_record',))
+        try:
+            if dialogue or 'text_field' in source:
+                fields['text'] = lookup_field(raw, columns[0])
+            else:
+                fields['text'] = join_text_fields(raw, columns)
+        except ValueError as exc:
+            return NormalizationResult(record, errors=(str(exc),), issues=('unmapped_record',))
+        content = 'text'
+    else:
+        content = _content_group(fields, mapping)
+    if dialogue:
+        layout = 'dialogue_turns'
+        # Match the converter's selected list even when unrelated question,
+        # prompt or messages columns are present in the same record.
+        turns = raw
+        if isinstance(raw, Mapping):
+            if columns or 'messages' in mapping.values() or 'text' in mapping.values():
+                turns = fields.get(content)
+            else:
+                turns = raw.get('text', fields.get('messages'))
+        if not isinstance(turns, (tuple, list)) or not all(isinstance(turn, str) for turn in turns):
+            return NormalizationResult(record, errors=('Expected a list of strings',), issues=('invalid_turns',))
+        messages = [
+            _message('user' if i % 2 == 0 else 'assistant', turn, _MISSING, {}, issues)
+            for i, turn in enumerate(turns)
+        ]
+        if not messages:
+            issues.append('empty_messages')
+    elif content == 'messages' or isinstance(raw, (list, tuple)):
+        layout = 'messages'
         messages = _normalize_messages(fields.get('messages', raw), mapping, role_mapping, issues)
-    elif 'question' in fields or 'answer' in fields:
+    elif content == 'question':
+        layout = 'question_answer'
         messages = [
             _message(role, fields[field], _MISSING, {}, issues)
             for field, role in (('question', 'user'), ('answer', 'assistant'))
             if field in fields
         ]
-    elif 'text' in fields or isinstance(raw, str):
+    elif content == 'text' or isinstance(raw, str):
+        layout = 'text'
         messages = [
             _message(fields.get('role', _MISSING), fields.get('text', raw), _MISSING, role_mapping, issues)
         ]
     else:
-        messages = []
-        issues.append('unmapped_record')
+        return NormalizationResult(record, errors=('No mapped text fields contain text',), issues=('unmapped_record',))
 
-    users = sum(message.role == 'user' and message.text is not None for message in messages)
-    assistants = sum(message.role == 'assistant' and message.text is not None for message in messages)
-    if users and not assistants:
-        issues.append('missing_reply')
-    if assistants and not users:
-        issues.append('missing_question')
-    if any(message.role == 'unknown' for message in messages) or (messages and not users and not assistants):
-        issues.append('unknown_boundary')
+    pairs = _count_pairs(messages, issues)
 
-    record_type = fields.get('sample_type', 'unknown')
+    record_type = fields.get('sample_type')
+    if record_type is None:
+        record_type = 'unknown'
     if record_type not in ('single', 'multi', 'unknown'):
         issues.append('invalid_sample_type')
         record_type = 'unknown'
     sample_type = configured_type if configured_type != 'unknown' else record_type
-    if sample_type == 'unknown' and users and assistants:
-        sample_type = 'single' if users == assistants == 1 else 'multi'
+    if sample_type == 'unknown' and pairs:
+        sample_type = 'single' if pairs == 1 else 'multi'
 
     issue_codes = tuple(dict.fromkeys(issues))
     if not any(message.text is not None for message in messages):
         return NormalizationResult(record, errors=('No mapped text fields contain text',), issues=issue_codes)
 
     metadata = {
+        'layout': layout,
         'source_metadata': source.get('source_metadata', {}),
         'record_metadata': fields.get('metadata', {}),
     }
@@ -100,6 +162,35 @@ def normalize_record(record: SourceRecord, source: Mapping[str, Any]) -> Normali
         issues=issue_codes,
     )
     return NormalizationResult(record, sample, issues=issue_codes)
+
+
+def _count_pairs(messages, issues):
+    """Count answered prompts without turning a tool continuation into a new pair."""
+    pairs = 0
+    pending = False
+    previous = None
+    for message in messages:
+        role = message.role
+        if role == 'unknown':
+            issues.append('unknown_boundary')
+        if role in ('user', 'assistant'):
+            if not message.text or not has_visible_text(message.text):
+                issues.append('missing_question' if role == 'user' else 'missing_reply')
+            elif role == 'user':
+                if pending:
+                    issues.append('missing_reply')
+                pending = True
+            elif pending:
+                pairs += 1
+                pending = False
+            elif not (previous == 'tool' and pairs):
+                issues.append('missing_question')
+        previous = role
+    if pending:
+        issues.append('missing_reply')
+    if messages and not any(m.role in ('user', 'assistant') for m in messages):
+        issues.append('unknown_boundary')
+    return pairs
 
 
 def _normalize_messages(raw, mapping, role_mapping, issues) -> list[Message]:
@@ -174,6 +265,13 @@ def _string_mapping(source: Mapping[str, Any], name: str) -> Mapping[str, str]:
 
 
 def _normalizer_config(source):
+    if source.get('record_type', 'text') not in ('text', 'dialogue_turns'):
+        raise ValueError('record_type must be text or dialogue_turns')
+    columns = ()
+    if 'text_field' in source or 'text_columns' in source:
+        columns = text_fields(source)
+        if source.get('format', '').lower() in ('txt', 'code'):
+            columns = ()
     mapping = _string_mapping(source, 'field_mapping')
     for target in mapping.values():
         if target in _SAMPLE_FIELDS:
@@ -185,7 +283,7 @@ def _normalizer_config(source):
     sample_type = source.get('sample_type', 'unknown')
     if sample_type not in ('single', 'multi', 'unknown'):
         raise ValueError('sample_type must be single, multi, or unknown')
-    return mapping, role_mapping, sample_type
+    return mapping, role_mapping, sample_type, columns
 
 
 def _fields(raw, mapping, aliases) -> dict[str, Any]:
@@ -195,7 +293,7 @@ def _fields(raw, mapping, aliases) -> dict[str, Any]:
         if target not in aliases:
             continue
         configured.add(target)
-        value = _lookup(raw, original)
+        value = lookup_field(raw, original, _MISSING)
         if value is not _MISSING:
             fields.setdefault(target, value)
     for target, names in aliases.items():
@@ -203,16 +301,6 @@ def _fields(raw, mapping, aliases) -> dict[str, Any]:
             for name in names:
                 if name in raw:
                     fields[target] = raw[name]
-                    break
+                    if raw[name] is not None:
+                        break
     return fields
-
-
-def _lookup(raw, name):
-    if name in raw:
-        return raw[name]
-    value = raw
-    for key in name.split('.'):
-        if not isinstance(value, Mapping) or key not in value:
-            return _MISSING
-        value = value[key]
-    return value

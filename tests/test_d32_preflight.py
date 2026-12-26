@@ -100,10 +100,14 @@ def _compare_trajectories(device, matched, dtype, chunk_size):
                 assert torch.equal(expected, p.grad)
             runs.append((logits.detach(), losses.detach(), grads,
                          [p.detach()-old for p, old in zip(m.parameters(), before)],
-                         opt.state_dict()))
+                         copy.deepcopy(opt.state_dict())))
         # Group metadata includes strings. Compare it exactly, and compare the
         # tensor-valued state and full forward/backward with the FP32 thresholds.
         assert runs[0][-1].pop("param_groups") == runs[1][-1].pop("param_groups")
+        # torch.testing.assert_close has no comparison pair for torch.dtype.
+        for key, state in runs[0][-1]["state"].items():
+            if "master_dtype" in state:
+                assert state.pop("master_dtype") == runs[1][-1]["state"][key].pop("master_dtype")
         _report_errors(runs, list(dict(model.named_parameters())), device, dtype, matched, i + 1)
         torch.testing.assert_close(*runs, rtol=1e-5, atol=1e-6)
         if i == 1:

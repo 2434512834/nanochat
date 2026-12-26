@@ -178,3 +178,32 @@ if __name__ == "__main__":
     for case in CASES:
         with pytest.MonkeyPatch.context() as patch:
             compare(patch, *case, include_baseline=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_muon_after_reduction_cache_pressure():
+    """Prior projection shapes must not change the arithmetic of the next group."""
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    # Keep the cold Dynamo cache and the reduced specialization budget private.
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        (str(root), str(root / "tests"), os.environ.get("PYTHONPATH", ""))))
+    probe = """
+from test_muon_chunk_oracle import CASES, compare, optim, pytest, torch
+
+with torch._dynamo.config.patch(recompile_limit=2), torch.no_grad():
+    for count in (2, 3):
+        work = torch.ones(count, 64, 64, device="cuda")
+        optim._prepare_fp32(work, torch.zeros_like(work), torch.tensor(.95), 0, False, False)
+        optim._scale_fp32(work, torch.zeros_like(work[..., :1]), torch.tensor(.9), -1, False)
+    with pytest.MonkeyPatch.context() as patch:
+        compare(patch, *CASES[-1], include_baseline=False)
+    assert torch._dynamo.config.recompile_limit == 2
+"""
+    result = subprocess.run([sys.executable, "-c", probe], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr

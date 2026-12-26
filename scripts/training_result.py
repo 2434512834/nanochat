@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import json
 import math
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ from filelock import FileLock
 
 from nanochat.checkpoint_manager import find_last_step
 from nanochat.run_identity import _write_json_atomic
+from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report
 
 
@@ -23,14 +23,19 @@ SCALING_FIELDS = ("flops_budget", "depth", "model_dim", "params_wte",
                   "num_iterations", "tokens_trained", "val_bpb", "core_score", "train_time_sec")
 
 
-def _completed_checkpoint(root, tag, stage):
+def _model_tag(tag):
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", tag):
         raise ValueError("invalid model tag")
+    return tag
+
+
+def _completed_checkpoint(root, tag, stage):
+    _model_tag(tag)
     directory = root / ("base_checkpoints" if stage == "base" else "chatsft_checkpoints") / tag
     step, rejected = find_last_step(directory, purpose="resume", return_details=True)
     if rejected:
         raise ValueError(f"{stage} has a rejected newer checkpoint")
-    meta = json.loads((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))
+    meta = parse_training_row((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))
     identity = meta["run_identity"]
     if any(not re.fullmatch(r"[0-9a-f]{32}", identity[k]) for k in ("run_id", "attempt_id")):
         raise ValueError(f"{stage} checkpoint has an invalid attempt identity")
@@ -38,9 +43,9 @@ def _completed_checkpoint(root, tag, stage):
     event = {}
     with log.open(encoding="utf-8") as stream:
         for line in stream:
-            event = json.loads(line)
+            event = parse_training_row(line)
     if (event.get("event") != "finished" or event.get("phase") != stage
-            or event.get("step") != step or event.get("status") != "complete"
+            or type(event.get("step")) is not int or event["step"] != step or event.get("status") != "complete"
             or any(event.get(key) != identity[key] for key in ("run_id", "attempt_id"))):
         raise ValueError(f"{stage} did not finish at its verified checkpoint")
     if stage == "base":
@@ -49,28 +54,38 @@ def _completed_checkpoint(root, tag, stage):
             raise ValueError("Base did not finish the scheduled number of updates")
     else:
         report = directory / f"sft_eval_{step:06d}.json"
-        validate_sft_final_eval_report(json.loads(report.read_text(encoding="utf-8")),
+        validate_sft_final_eval_report(parse_training_row(report.read_text(encoding="utf-8")),
                                        step, meta["checkpoint_id"])
     return step, meta, event
 
 
 def _sweep_row(root, tag, depth, budget):
     step, meta, event = _completed_checkpoint(root, tag, "base")
-    if meta["model_config"]["n_layer"] != depth:
+    if meta.get("user_config", {}).get("model_tag", tag) != tag:
+        raise ValueError("sweep tag does not match the checkpoint")
+    if type(depth) is not int or depth < 1 or meta["model_config"]["n_layer"] != depth:
         raise ValueError("sweep depth does not match the checkpoint model")
-    if budget is not None and float(budget) != meta["user_config"]["target_flops"]:
-        raise ValueError("sweep budget does not match the checkpoint schedule")
-    if not event["final_evaluation_complete"]:
+    if budget is not None:
+        target = float(budget)
+        if (isinstance(budget, bool) or not math.isfinite(target) or target <= 0
+                or target != meta["user_config"]["target_flops"]):
+            raise ValueError("sweep budget does not match the checkpoint schedule")
+    if event["final_evaluation_complete"] is not True:
         raise ValueError("sweep requires a final validation report")
     bpb, core, seconds = (event[k] for k in ("validation_bpb", "core_score", "attempt_wall_seconds"))
     if not all(type(value) in (int, float) and math.isfinite(value) for value in (bpb, core, seconds)):
         raise ValueError("sweep metrics must include finite validation BPB, CORE and runtime")
     batch = meta["training_schedule"]["total_batch_size"]
-    if type(batch) is not int or batch <= 0 or event["total_batch_size"] != batch:
+    if (type(batch) is not int or batch <= 0 or type(event["total_batch_size"]) is not int
+            or event["total_batch_size"] != batch):
         raise ValueError("sweep effective batch size does not match the checkpoint")
     params = event["parameter_counts"]
     scaling = event["scaling_parameters"]
-    if type(scaling) is not int or scaling <= 0:
+    groups = ("wte", "lm_head", "transformer_matrices", "scalars")
+    if (type(scaling) is not int or scaling <= 0
+            or any(type(params[key]) is not int or params[key] < 0 for key in (*groups, "total"))
+            or params["total"] != sum(params[key] for key in groups)
+            or scaling != params["lm_head"] + params["transformer_matrices"]):
         raise ValueError("invalid scaling parameter count")
     tokens = step * batch
     return {
@@ -85,23 +100,46 @@ def _sweep_row(root, tag, depth, budget):
     }
 
 
+def _verified_row(path, kind, *, depth=None, budget=None):
+    """Rebuild the record from its checkpoint and final event before reuse."""
+    if path.is_symlink():
+        raise ValueError(f"linked sweep record: {path}")
+    saved = parse_training_row(path.read_text(encoding="utf-8"))
+    if (not isinstance(saved.get("run_dir"), str) or not Path(saved["run_dir"]).is_absolute()
+            or "depth" not in saved or "flops_budget" not in saved):
+        raise ValueError(f"invalid sweep record: {path}")
+    if depth is None:
+        depth, budget = saved["depth"], saved["flops_budget"]
+    if (kind == "scaling") != (budget is not None):
+        raise ValueError(f"mismatched sweep kind or budget: {path}")
+    expected = _sweep_row(Path(saved["run_dir"]), path.stem, depth, budget)
+    # Do not let Python's True == 1 or a truncated row masquerade as an exact replay.
+    if (saved != expected or any(type(saved[k]) is not type(v) for k, v in expected.items())):
+        raise ValueError(f"inconsistent sweep record: {path}")
+    return expected
+
+
 def _write_results(directory, kind, *, tag=None, row=None):
     completed = directory / "completed"
     completed.mkdir(parents=True, exist_ok=True)
     with FileLock(str(directory / ".results.lock")):
+        rows = {path.stem: _verified_row(path, kind) for path in completed.glob("*.json")}
         if tag is not None:
-            record = completed / f"{tag}.json"
-            if not record.exists():
-                _write_json_atomic(record, row)
+            if (kind == "scaling") != (row["flops_budget"] is not None):
+                raise ValueError("mismatched sweep kind or budget")
+            if tag in rows and rows[tag] != row:
+                raise ValueError(f"conflicting sweep completion: {tag}")
+            if tag not in rows:
+                _write_json_atomic(completed / f"{tag}.json", row)
+                rows[tag] = row
         fields = SCALING_FIELDS if kind == "scaling" else SERIES_FIELDS
-        rows = [json.loads(path.read_text(encoding="utf-8")) for path in completed.glob("*.json")]
-        rows.sort(key=lambda item: (float(item["flops_budget"] or 0), item["depth"]))
+        ordered = sorted(rows.values(), key=lambda item: (float(item["flops_budget"] or 0), item["depth"]))
         temporary = directory / f".results-{uuid4().hex}.csv"
         try:
             with temporary.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fields, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(rows)
+                writer.writerows(ordered)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, directory / "results.csv")
@@ -116,13 +154,14 @@ def main():
     checkpoint.add_argument("root", type=Path)
     checkpoint.add_argument("tag")
     checkpoint.add_argument("stage", choices=("base", "sft"))
-    for command in ("sync", "record"):
+    for command in ("sync", "record", "verify"):
         sweep = subcommands.add_parser(command)
         sweep.add_argument("directory", type=Path)
         sweep.add_argument("kind", choices=("series", "scaling"))
         if command == "record":
             sweep.add_argument("root", type=Path)
-            sweep.add_argument("tag")
+        if command != "sync":
+            sweep.add_argument("tag", type=_model_tag)
             sweep.add_argument("depth", type=int)
             sweep.add_argument("--budget")
     args = parser.parse_args()
@@ -132,10 +171,13 @@ def main():
             print(step)
         elif args.command == "sync":
             _write_results(args.directory, args.kind)
+        elif args.command == "verify":
+            _verified_row(args.directory / "completed" / f"{args.tag}.json", args.kind,
+                          depth=args.depth, budget=args.budget)
         else:
             row = _sweep_row(args.root, args.tag, args.depth, args.budget)
             _write_results(args.directory, args.kind, tag=args.tag, row=row)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
         parser.exit(2, f"training result: {error}\n")
 
 

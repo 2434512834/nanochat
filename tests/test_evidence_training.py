@@ -70,10 +70,12 @@ def test_cross_split_leakage(tmp_path):
 def test_restore_evidence_mid_interval(tmp_path, monkeypatch):
     make_dataset(tmp_path/"data", 8, 4)
     monkeypatch.setattr(evidence_train, "get_tokenizer", make_tokenizer)
-    args = ["--data", str(tmp_path/"data"), "--mode", "links", "--decay", "cosine",
+    args = ["--data", str(tmp_path/"data"), "--mode", "links",
             "--device", "cpu", "--steps", "4", "--eval-every", "2", "--batch-size", "4"]
     def run(name, *extra):
         evidence_train.main(args + ["--output", str(tmp_path/name), *extra])
+    with pytest.raises(SystemExit):
+        run("removed-option", "--decay", "cosine")
     run("whole")
     run("segment", "--stop-at", "1")
     with pytest.raises(ValueError, match="Resume contract"):
@@ -86,7 +88,7 @@ def test_restore_evidence_mid_interval(tmp_path, monkeypatch):
     torch.testing.assert_close(a, b, atol=0, rtol=0)
     torch.testing.assert_close(opt, opt2, atol=0, rtol=0)
     assert meta["curve"] == meta2["curve"]
-    assert meta["curve"][-1]["weight"] == 0
+    assert all(row["weight"] == .5 for row in meta["curve"])
     assert json.loads((tmp_path/"whole/result.json").read_bytes())["test"]["total"] == 16
 
 

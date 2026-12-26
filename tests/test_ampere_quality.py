@@ -12,6 +12,7 @@ from eval import context_curriculum as ctx
 from eval.promotion import improves
 from experiments.text_skills.writing import review
 from nanochat.training_routes.objectives import make_objective
+from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.stage_options import stage_settings
 from scripts import launch_text, reasoning_search
 from test_checkpoint_manager import make_tokenizer
@@ -66,7 +67,8 @@ def test_reject_unsafe_plan(card, override):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("targets", [[-100, 3, -100, 5, 6], [-100]*4+[2], [2, 3, 4, 5, 6]])
-def test_response_ce_gradients_and_state(device, targets):
+@pytest.mark.parametrize("chunk", [0, 2])
+def test_response_ce_gradients_and_state(device, targets, chunk):
     torch.manual_seed(12)
     net = model(device)
     sample = [([1, 2, 3, 4, 5], targets)]
@@ -78,11 +80,14 @@ def test_response_ce_gradients_and_state(device, targets):
     grads = {n: p.grad for n, p in net.named_parameters() if p.grad is not None}
     net.zero_grad(set_to_none=True)
     args.response_active_only = True
+    args.recompute, args.loss_chunk_size = "off", chunk
+    configure_memory(net, args)
     assert stage_settings(args)["response_active_only"]
     with patch.object(net.lm_head, "forward", wraps=net.lm_head.forward) as project:
         actual, _ = loss(sample, [tuple(torch.tensor([v], device=device) for v in sample[0])])
-        states = project.call_args.args[0]
-        assert states.numel() // states.size(-1) == sum(t != -100 for t in targets)
+        widths = [c.args[0].numel() // c.args[0].size(-1) for c in project.call_args_list]
+        count = sum(t != -100 for t in targets)
+        assert widths == ([min(chunk, count-i) for i in range(0, count, chunk)] if chunk else [count])
     actual.backward()
     torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close({n:p.grad for n,p in net.named_parameters() if p.grad is not None},

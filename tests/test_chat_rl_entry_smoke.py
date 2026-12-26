@@ -70,7 +70,7 @@ class TinyEngine:
         return sequences, masks, metadata
 
 
-def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=False):
+def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=False, extra_args=(), default_batch=False):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(base_dir))
     monkeypatch.setenv("WANDB_MODE", "disabled")
     arguments = [
@@ -81,17 +81,20 @@ def _run_rl(monkeypatch, base_dir, *, resume_step=-1, signal_limit=16, audit=Fal
         f"--max-no-signal-windows={signal_limit}", "--eval-samples=1",
         "--policy-probe-examples=1",
     ]
+    if default_batch:
+        arguments.remove("--examples-per-step=1")
+        arguments.remove("--num-samples=2")
     if audit:
         arguments.extend(["--audit-logp", "--audit-trajectories"])
     if resume_step >= 0:
         arguments.append(f"--resume-from-step={resume_step}")
     else:
         arguments.extend(("--compute-dtype=float32", "--attention-backend=sdpa"))
-    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(sys, "argv", arguments + list(extra_args))
     runpy.run_module("scripts.chat_rl", run_name="__main__")
 
 
-def _configure_tiny_rl(monkeypatch, dsa_top_k=None):
+def _configure_tiny_rl(monkeypatch, dsa_top_k=None, **model_options):
     # TinyTask supplies all examples; don't require an unrelated GSM8K cache.
     monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
     torch.set_num_threads(1)
@@ -103,7 +106,7 @@ def _configure_tiny_rl(monkeypatch, dsa_top_k=None):
 
     def track_policy_forward(model, *args, **kwargs):
         if kwargs.get("loss_reduction") == "none":
-            policy_forward_calls.append(1)
+            policy_forward_calls.append(kwargs.get("sparse_lm_head_capacity"))
         return real_forward(model, *args, **kwargs)
 
     monkeypatch.setattr(GPT, "forward", track_policy_forward)
@@ -120,7 +123,7 @@ def _configure_tiny_rl(monkeypatch, dsa_top_k=None):
         config = GPTConfig(
             sequence_len=32, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
             n_head=1, n_kv_head=1, n_embd=32, window_pattern="L",
-            dsa_top_k=dsa_top_k,
+            dsa_top_k=dsa_top_k, **model_options,
             embedding_precision="C", compute_dtype="float32",
         )
         model = GPT(config).to(device)
@@ -151,12 +154,38 @@ def _configure_tiny_rl(monkeypatch, dsa_top_k=None):
                         nanochat_optim.adamw_step_fused.__wrapped__)
     monkeypatch.setattr(nanochat_optim, "muon_step_fused",
                         nanochat_optim.muon_step_fused.__wrapped__)
-    monkeypatch.setattr("tasks.gsm8k.GSM8K", TinyTask)
+    monkeypatch.setattr("eval.gsm8k.GSM8K", TinyTask)
     monkeypatch.setattr("nanochat.engine.Engine", TinyEngine)
     def fingerprint(path):
         return source_fingerprint["value"]
     monkeypatch.setattr("nanochat.run_identity.fingerprint_manifested_parquet", fingerprint)
     return source_fingerprint, policy_forward_calls
+
+
+def test_rl_default_one_microbatch(tmp_path, monkeypatch):
+    _, calls = _configure_tiny_rl(monkeypatch)
+    _run_rl(monkeypatch, tmp_path, default_batch=True)
+    directory = tmp_path / "chatrl_checkpoints" / "tiny"
+    _, _, meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(directory, 2, "cpu")
+    config = meta["rl_resume"]["config"]
+    assert config["examples_per_step"] == 1
+    assert config["num_samples"] == config["device_batch_size"] == 2
+    assert calls == [None]
+
+
+def test_rl_active_only_resume_restores_training_and_probe_projection(tmp_path, monkeypatch):
+    _, calls = _configure_tiny_rl(monkeypatch)
+    monkeypatch.setattr(TinyEngine, "fail_second_attempt", True)
+    with pytest.raises(RuntimeError, match="synthetic stop"):
+        _run_rl(monkeypatch, tmp_path, audit=True, extra_args=("--rl-active-only", "--audit-logp-update"))
+    assert calls == []
+    monkeypatch.setattr(TinyEngine, "fail_second_attempt", False)
+    _run_rl(monkeypatch, tmp_path, resume_step=1, extra_args=("--resume",))
+    assert calls == [2, 2, 2]  # Training, pre-update replay, post-update replay.
+    directory = tmp_path / "chatrl_checkpoints" / "tiny"
+    _, _, meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(directory, 2, "cpu")
+    assert meta["rl_resume"]["config"]["rl_active_only"] is True
+    assert meta["rl_resume"]["successful_update_step"] == 1
 
 
 @pytest.mark.parametrize("dsa_top_k", [None, 128])
@@ -165,7 +194,7 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     reference = tmp_path / "reference"
     TinyEngine.fail_second_attempt = False
     _run_rl(monkeypatch, reference)
-    assert len(policy_forward_calls) == 1
+    assert policy_forward_calls == [None]
     reference_dir = reference / "chatrl_checkpoints" / "tiny"
     reference_weights, _, reference_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
         reference_dir, 2, "cpu", load_optimizer=True,
@@ -211,7 +240,17 @@ def test_rl_zero_target_skip_and_resume_match_continuous_run(tmp_path, monkeypat
     with pytest.raises(ValueError, match="RL checkpoint train/dev partition differs"):
         _run_rl(monkeypatch, interrupted, resume_step=1)
     source_fingerprint["value"] = "a" * 64
-    _run_rl(monkeypatch, interrupted, resume_step=1)
+
+    def load_legacy(*args, **kwargs):
+        model, tokenizer, meta = configured_load_model(*args, **kwargs)
+        del meta["rl_resume"]["config"]["rl_active_only"]
+        return model, tokenizer, meta
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoint_manager, "load_model", load_legacy)
+        with pytest.raises(SystemExit):
+            _run_rl(patch, interrupted, resume_step=1, extra_args=("--rl-active-only",))
+        _run_rl(patch, interrupted, resume_step=1)
     resumed_weights, _, resumed_meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(
         interrupted_dir, 2, "cpu", load_optimizer=True,
     )
@@ -380,3 +419,14 @@ def test_rl_final_label_waits_for_successful_terminal_evaluation(tmp_path, monke
     _run_rl(monkeypatch, tmp_path, resume_step=2)
     assert json.loads(labels_path.read_text(encoding="utf-8"))["final"] == labels["latest"]
     assert verify_resume(directory, 2)["complete"]
+
+
+def test_rl_router_bias_follows_successful_updates(tmp_path, monkeypatch):
+    _configure_tiny_rl(monkeypatch, experts=4, router_bias_rate=.05)
+    _run_rl(monkeypatch, tmp_path)
+    directory = tmp_path / "chatrl_checkpoints" / "tiny"
+    for step in (1, 2):
+        state, _, meta, _ = checkpoint_manager.load_checkpoint_with_tokenizer(directory, step, "cpu")
+        bias = state["transformer.h.0.mlp.route_bias"]
+        assert meta["rl_resume"]["successful_update_step"] == step - 1
+        assert bool(bias.any()) == (step == 2)

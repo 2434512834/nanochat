@@ -1,7 +1,7 @@
 """Native Engine generation for curriculum reports, including independent history policies."""
-from functools import partial
 import hashlib
 import json
+from functools import partial
 from types import SimpleNamespace
 
 from eval.fixed_scoring import collect_generation
@@ -10,7 +10,7 @@ from nanochat import chat_protocol
 from nanochat.agent.session import Session, validate_interactive
 from nanochat.reasoning.scaling import Policy, search
 from nanochat.reasoning.zh_format import object_answer
-from nanochat.reasoning.zh_verification import VERSION as VERIFIER_VERSION, public_check
+from nanochat.reasoning.zh_verification import VERSION as VERIFIER_VERSION
 from nanochat.rewards import same, schema_validator
 
 
@@ -63,20 +63,13 @@ def _prompt(engine, messages, history):
         {"messages": [*messages, {"role": "assistant", "content": ""}]}, max_tokens=None)
 
 
-def _public_check(user):
-    """Compatibility adapter for callers of the original JSON diagnostic callback."""
-    if "json" not in user.lower():
-        return None
-    check = public_check(user)
-    return lambda text: check(text).issue
-
-
 def _search(engine, messages, history, prefix, args, level, reserve):
     # The verifier receives only this turn's public question and model drafts.
     question = messages[-1]["content"]
     verified = args.mode == "verified"
     policy = Policy(candidates=args.candidates, refinements=args.refinements, routing="fixed",
                     budget=(args.candidates + args.refinements) * args.max_new_tokens,
+                    early_stop=not getattr(args, "fixed_search_budget", False),
                     verification="public" if verified else "off")
     attempts = []
 
@@ -100,15 +93,26 @@ def _search(engine, messages, history, prefix, args, level, reserve):
         # Do not silently promote a truncated or rejected draft to the final answer.
         selected = dict(first, completion="", history_token_ids=[], finish_reason="rejected",
                         generated_tokens=0, repeated_3gram_ratio=0.)
-    details = dict(search=dict(stop=choice["stop_reason"], attempts=[_diagnostics(g) for g in attempts],
-                               trace=choice["trace"], selected=choice["answer"],
-                               verifier=VERIFIER_VERSION if verified else None,
-                               verified=choice["verified"],
-                               checked=any("issue" in s for s in choice["samples"]),
-                               issues=[s.get("issue") for s in choice["samples"]]),
-                   extra_calls=len(attempts)-1,
-                   extra_generated_tokens=sum(g["generated_tokens"] for g in attempts[1:]),
-                   extra_prefill_tokens=sum(g["prompt_tokens"] for g in attempts[1:]))
+    action = "return" if choice["answer"] is not None else "no_completed_candidate"
+    if verified and choice["answer"] is None and choice["samples"]:
+        action = "verification_block"
+    details = {
+        "search": {
+            "stop": choice["stop_reason"],
+            "attempts": [_diagnostics(g) for g in attempts],
+            "action": action,
+            "agreement": choice["agreement"],
+            "trace": choice["trace"],
+            "selected": choice["answer"],
+            "verifier": VERIFIER_VERSION if verified else None,
+            "verified": choice["verified"],
+            "checked": any("issue" in s for s in choice["samples"]),
+            "issues": [s.get("issue") for s in choice["samples"]],
+        },
+        "extra_calls": len(attempts) - 1,
+        "extra_generated_tokens": sum(g["generated_tokens"] for g in attempts[1:]),
+        "extra_prefill_tokens": sum(g["prompt_tokens"] for g in attempts[1:]),
+    }
     return selected, first, details
 
 
@@ -149,7 +153,7 @@ def evaluate_episode(row, engine, args):
     if args.mode == "tool":
         raise ValueError("Tool mode requires an interactive environment")
     history, transcript, items = None, [], []
-    context_tokens = 0
+    context_tokens = context_prefill = context_calls = 0
     multi = len(row["messages"]) > 2
     for i in range(0, len(row["messages"]), 2):
         user, reference = row["messages"][i:i+2]
@@ -176,11 +180,16 @@ def evaluate_episode(row, engine, args):
             g = _generate(engine, prompt, cap=args.max_new_tokens, seed=args.seed, level=level,
                           direct_limit=getattr(args, "direct_limit", None))
         if context_only:
-            context_tokens += g["generated_tokens"] + extra.get("extra_generated_tokens", 0)
+            attempts = extra.get("search", {}).get("attempts", [g])
+            context_tokens += sum(attempt["generated_tokens"] for attempt in attempts)
+            context_prefill += len(prompt) + extra.get("extra_prefill_tokens", 0)
+            context_calls += 1 + extra.get("extra_calls", 0)
         else:
             item = _item(row, i//2 + 1, messages, reference["content"], g)
             if context_tokens:
                 item["context_generated_tokens"] = context_tokens
+                item["context_prefill_tokens"] = context_prefill
+                item["context_calls"] = context_calls
             item.update(score_turn(row, item["answer"], g, sandbox=args.sandbox_code),
                         control_level=level, **extra)
             if multi:
@@ -203,7 +212,7 @@ def _action_schema(tool, arg):
     fields = {"tool": {"const": tool}}
     if arg is not None:
         fields[arg] = {"type": "string", "minLength": 1}
-    return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
 
 def _validator(tools):
@@ -270,7 +279,7 @@ def _tool_episode(row, engine, args):
         step["observation"] = observation
         transcript = [*messages, {"role": "assistant", "content": g["completion"]}]
         history = chat_protocol.append_assistant_turn(engine.tokenizer, prompt, g["history_token_ids"])
-        user = dict(role="user", content=observation)
+        user = {"role": "user", "content": observation}
     references = [object_answer(m["content"]) for m in row["messages"][1::2]]
     sequence_match = same(actions, references)
     item = _item(row, 1, messages, row["messages"][-1]["content"], g)

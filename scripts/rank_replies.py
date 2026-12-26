@@ -25,6 +25,8 @@ def main(argv=None):
     p.add_argument("--projection-chunk", type=int, default=128)
     p.add_argument("--reuse-prefix", action="store_true",
                    help="Share prompt prefill within one call. Low-precision scores can differ.")
+    p.add_argument("--share-answer-prefix", action="store_true",
+                   help="Share prompt, common answer tokens and next-token scores. Near ties may change.")
     p.add_argument("--length-power", type=float, default=0.)
     p.add_argument("--min-margin", type=float, default=0.)
     a = p.parse_args(argv)
@@ -41,7 +43,7 @@ def main(argv=None):
         result = Engine(net, tok).rank_replies(a.prompt, a.choice, check=allowed, draft=a.draft,
                                                length_power=a.length_power, min_margin=a.min_margin,
                                                batch_size=a.batch_size, projection_chunk=a.projection_chunk,
-                                               reuse_prefix=a.reuse_prefix)
+                                               reuse_prefix=a.reuse_prefix, share_answer_prefix=a.share_answer_prefix)
     print(json.dumps(dict(checkpoint=meta["checkpoint_id"], **result), ensure_ascii=False, allow_nan=False))
 
 

@@ -1,0 +1,7 @@
+version: 1
+device: cpu
+model: {source: fixtures/source, step: 256, dtype: float32}
+pool_bytes: 8388608
+gate: {max_slowdown: 0.05, max_peak_growth: 0.05, max_cv: 0.10}
+warmup: 2
+repeats: 5

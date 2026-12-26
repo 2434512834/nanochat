@@ -11,7 +11,7 @@
 
 1. `scripts.agent_data` 调用 `data.agent_zh`。先分配场景，再选择公开工具菜单和隐藏状态。`verified_episode` 经 `Session.step` 回放，分叉时重放可见前缀。正确参考轨迹只用于生成数据、校验和独立回放。
 2. `scripts.agent_pipeline` 编译原生 v1 阶段清单。`scripts.stage_pipeline` 负责按顺序加载父模型、检查跨阶段切分、调用训练进程、校验检查点并执行门槛。已有 `scripts.launch_text → scripts.sft_cycle.bind → scripts.training_cycle.train_direct → scripts.chat_sft → local_recipe.replay` 仍处理原本地 SFT 配方。训练数据集进入打包与已提交曝光统计，`--sft-local-recipe` 已有实际消费路径。本次 Agent 任务借用共用阶段训练器的监督交叉熵，支持直接接入任意原生父检查点。
-3. `scripts.distill_train / scripts.chat_dpo / scripts.agent_train → scripts.stage_train → encode_row / make_objective`。前两者分别监督完整轨迹和只评分叉动作。RLVR 经 `policy_update → sample_group → GPT.generate → Session.step → render_next_turn`，仅将已发生的真实反馈交给下一轮。按组取优势、计算策略损失、回传、裁剪、更新，最后调用 `checkpoint_manager.save_checkpoint`。
+3. `scripts.distill_train / scripts.chat_dpo / nanochat.agent.train → scripts.stage_train → encode_row / make_objective`。前两者分别监督完整轨迹和只评分叉动作。RLVR 经 `policy_update → sample_group → GPT.generate → Session.step → render_next_turn`，仅将已发生的真实反馈交给下一轮。按组取优势、计算策略损失、回传、裁剪、更新，最后调用 `checkpoint_manager.save_checkpoint`。
 4. `scripts.agent_chat / scripts.agent_eval → ModelResponder → GPT.generate`。开启约束时改用同一模型的 logits 和对象语法；记录解码模式。默认不把脚本或参考轨迹作为失败回退。
 5. 混合后的普通中文能力走 `scripts.zh_eval`。`eval.stage_metrics` 的领域命中率采用与训练相同的任务索引。
 

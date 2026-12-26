@@ -2,12 +2,16 @@
 import torch
 
 
+def stable_sort_limit(is_cuda, budget):
+    # Radix sorting short CUDA rows is cheaper than launching several
+    # selection kernels. Prefer it until long-context selection pays off.
+    return max(8192 if is_cuda else 256, 4 * budget)
+
+
 @torch.no_grad()
 def stable_indices(scores, budget):
     n = scores.size(-1)
-    # Radix sorting short CUDA rows is cheaper than launching several
-    # selection kernels. Prefer it until long-context selection pays off.
-    if n <= max(8192 if scores.is_cuda else 256, 4 * budget):
+    if n <= stable_sort_limit(scores.is_cuda, budget):
         return scores.argsort(dim=-1, descending=True, stable=True)[..., :budget]
     # Find the boundary without sorting the full context. Resolve ties before
     # ordering the smaller set, so future masked keys cannot change the result.

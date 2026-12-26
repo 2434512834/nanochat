@@ -63,15 +63,29 @@ common.unscale_and_check_overflow = inject
 MuonAdamW.step = checked_step
 """
 
-# CPU BASE normally has no scaler. Install a real CPU scaler in this subprocess
-# only. Fail if the construction site changes. Keep the actual retry loop intact.
+# The production CPU policy only allows FP32. Exercise real CPU FP16 kernels
+# and a matching scaler in this child without weakening checkpoint validation.
 _CPU_ENTRY = """
-src = Path("scripts/base_train.py").resolve()
-code = src.read_text(encoding="utf-8")
-needle = "scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None"
-assert code.count(needle) == 1
-code = code.replace(needle, 'scaler = torch.amp.GradScaler("cpu", init_scale=1024.)')
-exec(compile(code, str(src), "exec"), dict(__name__="__main__", __file__=str(src)))
+resolve = common.resolve_precision_policy
+def cpu_fp16(device, requested=None, *, strict_fp32=False):
+    if torch.device(device).type == "cpu" and requested == "float16" and not strict_fp32:
+        return common.PrecisionPolicy(torch.device(device), "float16", torch.float16,
+                                      False, False, "CPU FP16 overflow test")
+    return resolve(device, requested, strict_fp32=strict_fp32)
+common.resolve_precision_policy = cpu_fp16
+class CPUScaler(torch.amp.GradScaler):
+    def __init__(self):
+        super().__init__("cpu", init_scale=1024.)
+
+    def update(self, new_scale=None):
+        # The no-fault control must compute each successful backward at the
+        # same FP16 scale. A smaller scale changes subnormal rounding.
+        if "REFERENCE_RETRIES" in os.environ:
+            plan = json.loads(os.environ["REFERENCE_RETRIES"])
+            new_scale = 1024. / 2**sum(plan[:step_index + 1])
+        super().update(new_scale)
+torch.amp.GradScaler = CPUScaler
+runpy.run_module('scripts.base_train', run_name='__main__')
 """
 
 
@@ -92,18 +106,21 @@ def _ledger(root):
 
 def test_base_overflow_restart_never_double_commits_or_changes_muon(tmp_path, monkeypatch):
     full, part, args = replay._prepare(tmp_path, monkeypatch, replay._OBSERVE + _FAULTS)
-    args.extend(["--compute-dtype=float32", "--cuda-graph=off", "--max-fp16-retries=2"])
+    args.extend(["--compute-dtype=float16", "--cuda-graph=off", "--max-fp16-retries=2"])
     start = "runpy.run_module('scripts.base_train', run_name='__main__')"
     assert replay.base._RUN_BASE.count(start) == 1
     runner = replay.base._RUN_BASE.replace(start, _CPU_ENTRY)
 
-    def run(root, plan, *, resume=0, stop=False, strict=True, error=None):
+    def run(root, plan, *, resume=0, stop=False, strict=True, error=None, reference=None):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="", NANOCHAT_BASE_DIR=str(root),
                    NANOCHAT_STRICT_REPLAY=str(int(strict)), NANOCHAT_OFFLINE="1",
                    OMP_NUM_THREADS="1", WANDB_MODE="disabled", TORCH_COMPILE_DISABLE="1",
                    OVERFLOW_PLAN=json.dumps(plan), BEGIN_AT=str(resume))
         for k in ("NANOCHAT_DTYPE", "NANOCHAT_DATASET_DIR", "NANOCHAT_TEST_SIGNAL_AFTER_UPDATE"):
             env.pop(k, None)
+        env.pop("REFERENCE_RETRIES", None)
+        if reference is not None:
+            env["REFERENCE_RETRIES"] = json.dumps(reference)
         if stop:
             env["EXIT_AT_TWO"] = "1"
         flags = [*args, f"--exposure-audit-dir={root / 'audit'}"]
@@ -125,8 +142,8 @@ def test_base_overflow_restart_never_double_commits_or_changes_muon(tmp_path, mo
             directory(root), step, torch.device("cpu"), load_optimizer=True
         )
 
-    run(full, [0] * 4)
     plan = [0, 1, 2, 0]
+    run(full, [0] * 4, reference=plan)
     run(part, plan, stop=True)
     assert replay.checkpoints.find_last_step(directory(part), purpose="resume") == 2
     saved = state(part, 2)

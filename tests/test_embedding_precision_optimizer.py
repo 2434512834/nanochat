@@ -24,6 +24,7 @@ def test_fp32_moments_survive_bf16_parameter_checkpoint_restore():
     assert not torch.equal(moment, moment.to(torch.bfloat16).float())
     optimizer.state[param] = {
         "step": 4,
+        "master_version": 1, "master_dtype": param.dtype, "master_weight": param.detach().float(),
         "exp_avg": moment.clone(),
         "exp_avg_sq": (moment.square() + 2 ** -20).clone(),
     }

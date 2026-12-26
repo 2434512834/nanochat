@@ -15,15 +15,24 @@ class ActorCritic(torch.nn.Module):
         torch.nn.init.zeros_(self.critic.weight)
         torch.nn.init.zeros_(self.critic.bias)
 
-    def forward(self, inputs, targets, temperature):
+    def forward(self, inputs, targets, temperature, *, positions=None, chunk_size=0):
         states = self.actor(inputs, logits_mode="hidden")[0]
-        active = targets != -100
-        states = states[active]
-        logits = self.actor._project_logits(states).float()
-        logps = -F.cross_entropy(logits / temperature, targets[active], reduction="none")
+        if positions is None:
+            active = targets != -100
+            states = states[active]
+            targets = targets[active]
+        else:
+            states = states.index_select(0, positions)
+        if chunk_size:
+            from .chunked_loss import chunked_action_logps
+            logps = chunked_action_logps(self.actor._project_logits, states, targets, chunk_size, temperature)
+        else:
+            logits = self.actor._project_logits(states).float()
+            logps = -F.cross_entropy(logits / temperature, targets, reduction="none")
         return logps, self.critic(states.float()).squeeze(-1)
 
-    def restore_critic(self, state, group):
+    def restore_critic(self, state):
+        """Restore locally within the stage's shared optimizer restore guard."""
         saved = state.pop("rlvr_critic", None)
         expected = self.critic.state_dict()
         valid = isinstance(saved, dict) and saved.keys() == expected.keys() and all(
@@ -31,7 +40,7 @@ class ActorCritic(torch.nn.Module):
             and value.dtype == expected[name].dtype and torch.isfinite(value).all()
             for name, value in saved.items()
         )
-        if group.total(not valid):
+        if not valid:
             raise ValueError("Missing or invalid PPO critic on resume")
         self.critic.load_state_dict(saved)
 

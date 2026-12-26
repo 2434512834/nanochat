@@ -5,15 +5,16 @@ import math
 import torch
 import torch.distributed as dist
 
+from scripts.chat_rl_rollout import policy_logp
 from scripts.chat_rl_state import policy_probe_mode
-from tasks.gsm8k import extract_answer
+from eval.gsm8k import extract_answer
 
 
 def validate_rank_settings(args):
     """Detect divergent collective schedules before any rollout."""
     keys = ("audit_logp", "audit_logp_update", "policy_probe_every", "policy_probe_examples", "examples_per_step",
             "device_batch_size", "num_samples", "num_epochs", "max_new_tokens", "tools",
-            "advantage", "sampling_base_seed", "eval_every", "eval_samples", "eval_examples",
+            "advantage", "rl_active_only", "sampling_base_seed", "eval_every", "eval_samples", "eval_examples",
             "eval_max_new_tokens", "eval_temperature", "eval_top_k", "eval_tools", "eval_seed",
             "eval_context_len", "rollout_context_len", "save_every", "max_no_signal_windows", "resume_from_step",
             "embedding_lr", "unembedding_lr", "matrix_lr", "init_lr_frac", "weight_decay", "adamw_weight_decay")
@@ -179,10 +180,12 @@ class PolicyAudit:
         self.replay = replay
         self.batch = None
 
-    def record(self, inputs, targets, train_logp, metadata):
+    def record(self, inputs, targets, train_logp, metadata, *, sampled_tokens=None):
         if self.batch is not None:
             return
         behavior = [p for row in metadata for p in row["sampled_logps"]]
+        if sampled_tokens is not None and sampled_tokens != len(behavior):
+            raise ValueError("sparse projection and rollout action counts differ")
         if not behavior:
             return
         taken = train_logp.detach()[targets >= 0].float()
@@ -198,11 +201,12 @@ class PolicyAudit:
         # Training captures a matched full-sequence eval replay before stepping.
         if self.replay:
             self.before = sampled
+            self.sampled_tokens = sampled_tokens
 
     def _replay_logp(self, model, device):
         _, inputs, targets = self.batch
         with policy_probe_mode(model, device):
-            logp = -model(inputs, targets, loss_reduction="none").view_as(inputs)
+            logp = policy_logp(model, inputs, targets, sampled_tokens=self.sampled_tokens)
             return logp[targets >= 0].float()
 
     def capture_before(self, model, device):

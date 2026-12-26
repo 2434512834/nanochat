@@ -1,0 +1,68 @@
+{
+  "workload": "synthetic; no real tokenizer, corpus, model, compile or full training",
+  "device": "cuda",
+  "torch_version": "2.9.1+cu128",
+  "cuda_name": "NVIDIA GeForce RTX 4060 Ti",
+  "loader": {
+    "measured_batches": 20,
+    "batch_size": 2,
+    "sequence_len": 256,
+    "buffer_size": 256,
+    "loader_wall_ms_mean": 0.5816075999973691,
+    "loader_wall_ms_stdev": 0.5789458987434921,
+    "valid_targets_per_second": 872237.5704896132,
+    "phase_ms_mean": {
+      "read_wait_s": 0.017308999997567298,
+      "tokenize_s": 0.0034288000051674317,
+      "pack_s": 0.35411169995995806,
+      "cpu_build_s": 0.08628994999071438,
+      "h2d_s": 0.09818089998816504
+    },
+    "pack_fraction_of_loader_wall": 0.6088498499014797,
+    "h2d_fraction_of_loader_wall": 0.1688095203511941,
+    "peak_allocated_delta_mib": 0.0,
+    "peak_allocated_mib": 0.009765625,
+    "peak_reserved_mib": 2.0
+  },
+  "packing_operation_microbench": {
+    "measured_batches": 20,
+    "documents_packed": 137,
+    "candidate_choices": 137,
+    "packing_loop_ms_per_batch": 0.15951955000446105,
+    "scan_ms_per_batch": 0.09506675003194687,
+    "list_pop_ms_per_batch": 0.000894749950930418,
+    "tensor_build_and_write_ms_per_batch": 0.057474999948681216,
+    "scan_fraction_of_packing_loop": 0.5959567340134063,
+    "tensor_fraction_of_packing_loop": 0.3603006650098618
+  },
+  "segmented_sdpa_microbench": {
+    "batch_size": 2,
+    "sequence_len": 256,
+    "head_count": 4,
+    "head_dim": 64,
+    "dtype": "torch.bfloat16",
+    "left_window": 63,
+    "mask_shape": [
+      2,
+      1,
+      256,
+      256
+    ],
+    "mask_logical_mib": 0.125,
+    "mask_only": {
+      "ms_per_call": 0.11360050000348565,
+      "peak_allocated_delta_mib": 0.626953125,
+      "peak_allocated_mib": 1.37890625,
+      "peak_reserved_mib": 2.0
+    },
+    "sdpa_forward_backward_including_mask": {
+      "ms_per_call": 0.4926386000079219,
+      "peak_allocated_delta_mib": 3.0087890625,
+      "peak_allocated_mib": 3.7607421875,
+      "peak_reserved_mib": 6.0
+    },
+    "isolated_mask_time_over_full_call": 0.23059601907292462,
+    "ratio_note": "isolated timings are diagnostic; their ratio is not an additive training-step share"
+  },
+  "decision": "insufficient_for_training_merge; compare real unprofiled end-to-end runs"
+}

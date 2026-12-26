@@ -58,10 +58,10 @@ SPLIT_PATTERN = (
 
 # -----------------------------------------------------------------------------
 # Tokenizer based on rustbpe + tiktoken combo
-import pickle
 import rustbpe
 import tiktoken
-from nanochat.offline import TOKENIZER_BYTES_FILENAME, TOKENIZER_SNAPSHOT_FILENAME, offline_enabled
+from nanochat.offline import TOKENIZER_BYTES_FILENAME as TOKENIZER_BYTES_FILENAME
+from nanochat.offline import TOKENIZER_SNAPSHOT_FILENAME, offline_enabled
 
 _TIKTOKEN_OFFLINE_LOCK = threading.Lock()
 
@@ -75,9 +75,7 @@ MAX_SPECIAL_TOKENS = 1024
 MAX_SPECIAL_NAME_BYTES = 256
 MAX_PATTERN_BYTES = 4096
 _MAX_MANIFEST_BYTES = 4 * 1024**2
-_LEGACY_SNAPSHOT_FORMAT_VERSION = 1
-_LEGACY_ENCODING_BEHAVIOR_VERSION = 1
-_TIKTOKEN_VERSION = "0.11.0"  # Tested encoder for both behavior versions, as pinned in uv.lock.
+_TIKTOKEN_VERSION = "0.11.0"  # Tested encoder version pinned in uv.lock.
 
 
 class UnapprovedTokenizerPattern(ValueError):
@@ -175,25 +173,22 @@ def _offline_tiktoken_loading():
             tiktoken_load.read_file = original
 
 
-def _validate_vocab(mergeable_ranks, special_tokens, *, fixed_special_ids):
+def _validate_vocab(mergeable_ranks, special_tokens):
     if b"" in mergeable_ranks or any(bytes([byte]) not in mergeable_ranks for byte in range(_BYTE_VOCAB_SIZE)):
         raise ValueError("Tokenizer must cover all single bytes and contain no empty token.")
     token_ids = [*mergeable_ranks.values(), *special_tokens.values()]
     if any(type(token_id) is not int for token_id in token_ids) or sorted(token_ids) != list(range(len(token_ids))):
         raise ValueError("Tokenizer must have unique, contiguous token IDs.")
-    if fixed_special_ids:
-        if special_tokens != SPECIAL_TOKEN_IDS_V1:
-            raise ValueError("Tokenizer special IDs do not match registry v1.")
-        if any(mergeable_ranks[bytes([byte])] != byte for byte in range(_BYTE_VOCAB_SIZE)):
-            raise ValueError("Tokenizer registry v1 requires each base byte ID to equal its byte value.")
+    if special_tokens != SPECIAL_TOKEN_IDS_V1:
+        raise ValueError("Tokenizer special IDs do not match registry v1.")
+    if any(mergeable_ranks[bytes([byte])] != byte for byte in range(_BYTE_VOCAB_SIZE)):
+        raise ValueError("Tokenizer registry v1 requires each base byte ID to equal its byte value.")
 
 
-def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, *, fixed_special_ids):
+def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token):
     snapshot = {
-        "format_version": SNAPSHOT_FORMAT_VERSION if fixed_special_ids else _LEGACY_SNAPSHOT_FORMAT_VERSION,
-        "encoding_behavior_version": (
-            ENCODING_BEHAVIOR_VERSION if fixed_special_ids else _LEGACY_ENCODING_BEHAVIOR_VERSION
-        ),
+        "format_version": SNAPSHOT_FORMAT_VERSION,
+        "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
         "pattern": pattern,
         "mergeable_ranks": [
             [base64.b64encode(token).decode("ascii"), rank]
@@ -201,10 +196,9 @@ def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, *, fix
         ],
         "special_tokens": sorted(special_tokens.items()),
         "bos_token": bos_token,
+        "special_token_registry_version": SPECIAL_TOKEN_REGISTRY_VERSION,
+        "bos_token_id": special_tokens[bos_token],
     }
-    if fixed_special_ids:
-        snapshot["special_token_registry_version"] = SPECIAL_TOKEN_REGISTRY_VERSION
-        snapshot["bos_token_id"] = special_tokens[bos_token]
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -215,14 +209,13 @@ class RustBPETokenizer:
         self._fixed_special_ids = enc.name == _FIXED_ENCODING_NAME
         if self._fixed_special_ids:
             _validate_encoding_runtime()
-            _validate_vocab(enc._mergeable_ranks, enc._special_tokens, fixed_special_ids=True)
+            _validate_vocab(enc._mergeable_ranks, enc._special_tokens)
             if bos_token != _BOS_TOKEN:
                 raise ValueError(f"Tokenizer registry v1 requires {_BOS_TOKEN!r} as BOS.")
         elif enc.name.startswith(_FIXED_ENCODING_PREFIX):
             raise ValueError(f"Unsupported tokenizer registry encoding: {enc.name!r}.")
         self.enc = enc
         self._bos_token = bos_token
-        self._contiguous_ids = self._fixed_special_ids
         self.bos_token_id = self.encode_special(bos_token)
         self._encoding_versions = {"tiktoken": version("tiktoken")} if versions is None else dict(versions)
 
@@ -256,15 +249,7 @@ class RustBPETokenizer:
         """Load a canonical JSON tokenizer, optionally bound to an independent SHA-256."""
         directory = Path(tokenizer_dir)
         snapshot_path = directory / TOKENIZER_SNAPSHOT_FILENAME
-        try:
-            snapshot = read_tokenizer_snapshot(snapshot_path)
-        except FileNotFoundError:
-            if (directory / "tokenizer.pkl").is_file():
-                raise FileNotFoundError(
-                    f"Missing {snapshot_path}. Convert the trusted historical tokenizer with "
-                    "scripts.migrate_tokenizer_snapshot --trust-local-pickle."
-                ) from None
-            raise
+        snapshot = read_tokenizer_snapshot(snapshot_path)
         digest = hashlib.sha256(snapshot).hexdigest()
         if expected_sha256 is not None:
             _check_sha256(expected_sha256)
@@ -285,36 +270,18 @@ class RustBPETokenizer:
             expected_vocab_size = manifest.get("actual_vocab_size")
             if type(expected_vocab_size) is not int or expected_vocab_size <= 0:
                 raise ValueError("Tokenizer training manifest must declare its actual vocabulary size.")
-        return cls.from_snapshot_bytes(snapshot, versions=versions, expected_vocab_size=expected_vocab_size,
-                                       allow_legacy_pattern=expected_sha256 is not None)
-
-    @classmethod
-    def from_trusted_legacy_directory(cls, tokenizer_dir):
-        """Read the original encoding object for explicitly authorized local migration only."""
-        pickle_path = Path(tokenizer_dir) / "tokenizer.pkl"
-        with pickle_path.open("rb") as stream, _offline_tiktoken_loading():
-            try:
-                encoding = pickle.load(stream)
-            except (EOFError, pickle.UnpicklingError) as error:
-                raise ValueError("Invalid original tokenizer.pkl.") from error
-            version_data = stream.read(_MAX_MANIFEST_BYTES + 1)
-        if not isinstance(encoding, tiktoken.Encoding):
-            raise ValueError("Legacy tokenizer pickle must contain a tiktoken Encoding.")
-        if len(version_data) > _MAX_MANIFEST_BYTES:
-            raise ValueError("Legacy tokenizer version metadata is too large.")
-        versions = (_validate_version_metadata(_read_json_object(version_data, "tokenizer version metadata"))
-                    if version_data else {})
-        return cls(encoding, _BOS_TOKEN, versions=versions)
+        return cls.from_snapshot_bytes(snapshot, versions=versions, expected_vocab_size=expected_vocab_size)
 
     @cached_property
     def _snapshot_bytes(self) -> bytes:
+        if not self._fixed_special_ids:
+            raise ValueError("Tokenizer snapshots require the current special-token registry.")
         _validate_encoding_runtime()
         if any(len(token) > MAX_TOKEN_BYTES for token in self.enc._mergeable_ranks):
             raise ValueError(f"Tokenizer merge token exceeds the snapshot limit of {MAX_TOKEN_BYTES} bytes.")
         # This is the actual encoder configuration, including any stored training pattern.
         data = _encode_snapshot(
             self.enc._pat_str, self.enc._mergeable_ranks, self.enc._special_tokens, self._bos_token,
-            fixed_special_ids=self._fixed_special_ids,
         )
         if len(data) > MAX_TOKENIZER_SNAPSHOT_BYTES:
             raise ValueError(f"Tokenizer snapshot exceeds {MAX_TOKENIZER_SNAPSHOT_BYTES} bytes.")
@@ -325,8 +292,7 @@ class RustBPETokenizer:
         return self._snapshot_bytes
 
     @classmethod
-    def from_snapshot_bytes(cls, data: bytes, *, versions=None, expected_vocab_size=None,
-                            allow_legacy_pattern=False):
+    def from_snapshot_bytes(cls, data: bytes, *, versions=None, expected_vocab_size=None):
         """Rebuild the exact encoding declared by a canonical tokenizer snapshot."""
         if not isinstance(data, bytes):
             raise TypeError("Tokenizer snapshot must be UTF-8 bytes.")
@@ -334,27 +300,23 @@ class RustBPETokenizer:
             raise ValueError(f"Tokenizer snapshot exceeds {MAX_TOKENIZER_SNAPSHOT_BYTES} bytes.")
         snapshot = _read_json_object(data, "tokenizer snapshot")
         format_version = snapshot.get("format_version")
-        if type(format_version) is not int or format_version not in (_LEGACY_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION):
+        if type(format_version) is not int or format_version != SNAPSHOT_FORMAT_VERSION:
             raise ValueError(f"Unsupported tokenizer snapshot format version: {format_version!r}.")
-        fixed_special_ids = format_version == SNAPSHOT_FORMAT_VERSION
         behavior_version = snapshot.get("encoding_behavior_version")
-        expected_behavior = ENCODING_BEHAVIOR_VERSION if fixed_special_ids else _LEGACY_ENCODING_BEHAVIOR_VERSION
-        if type(behavior_version) is not int or behavior_version != expected_behavior:
+        if type(behavior_version) is not int or behavior_version != ENCODING_BEHAVIOR_VERSION:
             raise ValueError(f"Unsupported tokenizer encoding behavior version: {behavior_version!r}.")
         fields = {"format_version", "encoding_behavior_version", "pattern", "bos_token",
-                  "mergeable_ranks", "special_tokens"}
-        if fixed_special_ids:
-            fields.update(("special_token_registry_version", "bos_token_id"))
-            registry_version = snapshot.get("special_token_registry_version")
-            if type(registry_version) is not int or registry_version != SPECIAL_TOKEN_REGISTRY_VERSION:
-                raise ValueError("Unsupported tokenizer special token registry version.")
+                  "mergeable_ranks", "special_tokens", "special_token_registry_version", "bos_token_id"}
+        registry_version = snapshot.get("special_token_registry_version")
+        if type(registry_version) is not int or registry_version != SPECIAL_TOKEN_REGISTRY_VERSION:
+            raise ValueError("Unsupported tokenizer special token registry version.")
         if set(snapshot) != fields:
             raise ValueError("Invalid tokenizer snapshot fields.")
 
         pattern, bos_token = snapshot["pattern"], snapshot["bos_token"]
         _bounded_text(pattern, MAX_PATTERN_BYTES, "split pattern")
-        if pattern != SPLIT_PATTERN and not allow_legacy_pattern:
-            raise UnapprovedTokenizerPattern("Unapproved tokenizer split pattern requires an independently trusted snapshot.")
+        if pattern != SPLIT_PATTERN:
+            raise UnapprovedTokenizerPattern("Unapproved tokenizer split pattern.")
         _bounded_text(bos_token, MAX_SPECIAL_NAME_BYTES, "BOS token name")
         merge_entries, special_entries = snapshot["mergeable_ranks"], snapshot["special_tokens"]
         if not isinstance(merge_entries, list) or not isinstance(special_entries, list):
@@ -365,7 +327,7 @@ class RustBPETokenizer:
             raise ValueError("Tokenizer vocabulary size or special token count is outside supported limits.")
         if expected_vocab_size is not None and (type(expected_vocab_size) is not int or vocab_size != expected_vocab_size):
             raise ValueError(f"Tokenizer vocabulary size {vocab_size} does not match expected size {expected_vocab_size}.")
-        if fixed_special_ids and len(special_entries) != len(SPECIAL_TOKEN_IDS_V1):
+        if len(special_entries) != len(SPECIAL_TOKEN_IDS_V1):
             raise ValueError("Tokenizer special IDs do not match registry v1.")
 
         ids, special_tokens = set(), {}
@@ -385,10 +347,9 @@ class RustBPETokenizer:
                 elif (not isinstance(name, str) or not 1 <= len(name) <= 4 * ((MAX_TOKEN_BYTES + 2) // 3)
                       or not name.isascii()):
                     raise ValueError("Invalid or oversized tokenizer Base64 entry.")
-        if bos_token not in special_tokens or (fixed_special_ids and bos_token != _BOS_TOKEN):
+        if bos_token != _BOS_TOKEN or bos_token not in special_tokens:
             raise ValueError("Tokenizer snapshot must declare BOS as a special token.")
-        if fixed_special_ids and (type(snapshot.get("bos_token_id")) is not int
-                                  or snapshot["bos_token_id"] != special_tokens[bos_token]):
+        if type(snapshot["bos_token_id"]) is not int or snapshot["bos_token_id"] != special_tokens[bos_token]:
             raise ValueError("Tokenizer snapshot BOS ID does not match the special token mapping.")
         mergeable_ranks = {}
         for encoded_token, rank in merge_entries:
@@ -399,22 +360,19 @@ class RustBPETokenizer:
             if not 1 <= len(token) <= MAX_TOKEN_BYTES or token in mergeable_ranks:
                 raise ValueError("Duplicate, empty or oversized tokenizer byte token.")
             mergeable_ranks[token] = rank
-        _validate_vocab(mergeable_ranks, special_tokens, fixed_special_ids=fixed_special_ids)
-        canonical = _encode_snapshot(
-            pattern, mergeable_ranks, special_tokens, bos_token, fixed_special_ids=fixed_special_ids,
-        )
+        _validate_vocab(mergeable_ranks, special_tokens)
+        canonical = _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token)
         if canonical != data:
             raise ValueError("Tokenizer snapshot JSON is not canonical.")
 
         _validate_encoding_runtime()
         enc = tiktoken.Encoding(
-            name=_FIXED_ENCODING_NAME if fixed_special_ids else "rustbpe",
+            name=_FIXED_ENCODING_NAME,
             pat_str=pattern,
             mergeable_ranks=mergeable_ranks,
             special_tokens=special_tokens,
         )
         tokenizer = cls(enc, bos_token, versions={} if versions is None else versions)
-        tokenizer._contiguous_ids = True
         tokenizer._snapshot_bytes = canonical
         return tokenizer
 
@@ -458,7 +416,7 @@ class RustBPETokenizer:
         if isinstance(value, str) and value in self.enc._special_tokens:
             return self.enc._special_tokens[value]
         if type(value) is int and 0 <= value < self.get_vocab_size():
-            if self._contiguous_ids:
+            if self._fixed_special_ids:
                 return value
             try:
                 self.enc.decode_single_token_bytes(value)
@@ -565,7 +523,7 @@ class RustBPETokenizer:
         RESET = '\033[0m'
         GRAY = '\033[90m'
         tokens = []
-        for i, (token_id, mask_val) in enumerate(zip(ids, mask)):
+        for token_id, mask_val in zip(ids, mask):
             token_str = self.decode([token_id])
             color = GREEN if mask_val == 1 else RED
             tokens.append(f"{color}{token_str}{RESET}")

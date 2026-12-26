@@ -921,3 +921,34 @@ def test_invalid_prefill_chunk_size(size):
     with pytest.raises(ValueError, match="prefill_chunk_size"):
         list(Engine(model, ByteTokenizer()).generate_steps([261, 1], prefill_chunk_size=size))
     assert model.forward_lengths == []
+
+
+@pytest.mark.parametrize("penalty", [0, -1, True, float("nan"), float("inf"), 1e-99, 1e80])
+def test_repetition_invalid(penalty):
+    model = CountingModel()
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        list(Engine(model, ByteTokenizer()).generate_steps([1], repetition_penalty=penalty))
+    assert not model.forward_lengths
+
+
+def test_repetition_history_and_row_isolation(monkeypatch):
+    class Scores(MockModel):
+        def forward(self, *args, **kwargs):
+            logits = super().forward(*args, **kwargs)
+            logits[..., 7:11] = torch.tensor([6., -2., 5., 4.])
+            return logits
+
+    calls = []
+
+    def sample(logits, rng, temperature, top_k):
+        calls.append(logits[:, 7:11].tolist())
+        return torch.tensor([[9], [10]])
+
+    monkeypatch.setattr(engine_module, "_sample_next_token", sample)
+    engine = Engine(Scores(), ByteTokenizer())
+    list(engine.generate_steps([7, 8, 7], num_samples=2, max_tokens=2, prefill_chunk_size=1,
+                               repetition_penalty=2, enable_tools=False))
+    assert calls == [[[3, -4, 5, 4]] * 2, [[3, -4, 2.5, 4], [3, -4, 5, 2]]]
+    for extra in (dict(speculative=True), dict(action_logp_observer=lambda *x: None)):
+        with pytest.raises(ValueError, match="repetition_penalty"):
+            list(engine.generate_steps([7], repetition_penalty=2, **extra))

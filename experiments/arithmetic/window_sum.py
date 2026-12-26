@@ -58,7 +58,7 @@ def corpus():
     val = []
     keys = set()
     for n in (2, 3, 4, 6, 10, 16, 24, 32):
-        while sum(len(r["terms"]) == n for r in val) < 32:
+        for _ in range(32):
             terms = [number(rng.randint(3, 10))] + [
                 number(rng.randint(1, 10)) for _ in range(n - 1)
             ]
@@ -67,7 +67,7 @@ def corpus():
                 held.add(pair(total, b))
                 total = str(int(total) + int(b))
             key = tuple(sorted(terms))
-            if not (key not in keys):
+            if key in keys:
                 raise ValueError("Duplicate validation expression")
             keys.add(key)
             val.append({"terms": terms, "answer": total})
@@ -85,7 +85,7 @@ def corpus():
             continue
         seen.add(key)
         train.append({"terms": [a, b], "target": reference(a, b)})
-    if not (not held & seen):
+    if not held.isdisjoint(seen):
         raise ValueError("Training and validation operands overlap")
     return train, val
 
@@ -149,7 +149,7 @@ def main():
     model.init_weights()
     model.load_state_dict(state["model"])
     if args.expr:
-        if not args.load or not re.fullmatch(r"[0-9]+(?:\+[0-9]+)+", args.expr):
+        if not re.fullmatch(r"[0-9]+(?:\+[0-9]+)+", args.expr):
             p.error("Supply --load checkpoint --expr 12+345+6+78")
         print(predict(model, tok, [args.expr.split("+")]))
         return
@@ -172,7 +172,7 @@ def main():
             device="cuda",
         )
         print(data.shape, flush=True)
-        if not (data.size(1) == model.config.sequence_len):
+        if data.size(1) != model.config.sequence_len:
             raise ValueError("Encoded example length differs from model context")
         opt = torch.optim.AdamW(model.parameters(), lr=0.001, fused=True)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(

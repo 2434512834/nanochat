@@ -2,7 +2,7 @@
 
 ## 审计基线
 
-以 main 的 ce3656fa8eedbbd4c56006c91279eadbd35d64ea 及保留的本地改动为起点，只读核对正式清单、训练与采样调用链、恢复和相关测试。本文没有修改、运行训练或测试代码。执行证据由本轮总验收单列。旧 [算法审计](../llm_training_audit/14_REINFORCEMENT_LEARNING.md)、[GSM8K 诊断](../rl_diagnostics.md)、[联合训练说明](../joint_rl_control.md) 仅作对照。
+以 main 的 ce3656fa8eedbbd4c56006c91279eadbd35d64ea 及保留的本地改动为起点，只读核对正式清单、训练与采样调用链、恢复和相关测试。本文没有修改、运行训练或测试代码。执行证据由本轮总验收单列。旧 [算法审计](../llm_training_audit/14_REINFORCEMENT_LEARNING.md)、[GSM8K 诊断](../训练方法/rl_diagnostics.md)、[联合训练说明](../训练方法/joint_rl_control.md) 仅作对照。
 
 **端到端模型效果为 BLOCKED。** 有可执行的偏好优化、组内优势、可验证奖励和联合任务控制分支。尚无本轮真实独立任务上有效策略更新、泛化改善及保持原有能力的证据。未启用任何新的正式训练阶段。
 

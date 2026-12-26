@@ -1,4 +1,5 @@
 """Measure sequences actually consumed by completed CPT updates."""
+from bisect import bisect_right
 
 
 class Exposure:
@@ -6,6 +7,9 @@ class Exposure:
         self.limit = limit
         self.domain_supervision = domain_supervision
         self.primary = primary
+        # Scratch space only. Resume reconstructs coverage from global counters
+        # and the same frozen document order, never from prefetched samples.
+        self.coverage = {}
         self.counts = {
             "sequences": 0,
             "full_length_sequences": 0,
@@ -18,9 +22,14 @@ class Exposure:
         if saved is not None:
             self.counts.update(saved)
 
-    def record(self, examples, *, fim=True, splits=None):
+    def record(self, examples, *, fim=True, splits=None, supervised_counts=None):
+        if supervised_counts is not None and len(supervised_counts) != len(examples):
+            raise ValueError("CPT supervision counts must match the committed examples")
         for i, ((ids, labels),) in enumerate(examples):
-            supervised = sum(t != -100 for t in labels)
+            supervised = (sum(t != -100 for t in labels) if supervised_counts is None
+                          else supervised_counts[i])
+            if type(supervised) is not int or not 0 <= supervised <= len(labels):
+                raise ValueError("Invalid committed CPT supervision count")
             if splits is not None:
                 prefix = "corpus/" + splits[i] + "/"
                 self.counts[prefix + "sequences"] += 1
@@ -48,32 +57,62 @@ class Exposure:
         return {"length": self.limit, **dict(zip(keys, totals, strict=True))}
 
 
-def document_coverage(ends, sampler, name, draws):
+class _DocumentPrefix:
+    """Coverage of a committed first-pass prefix over frozen document ends."""
+    def __init__(self, ends, layout):
+        self.ends = ends
+        self.layout = layout
+        self.bits = bytearray((len(ends) + 7) // 8)
+        self.draws = self.unique = 0
+
+    def advance(self, draws):
+        _, size, start, stride = self.layout
+        index = (start + self.draws * stride) % size
+        for _ in range(self.draws, draws):
+            row = bisect_right(self.ends, index)
+            byte, bit = divmod(row, 8)
+            flag = 1 << bit
+            if not self.bits[byte] & flag:
+                self.bits[byte] |= flag
+                self.unique += 1
+            index += stride
+            if index >= size:
+                index -= size
+        self.draws = draws
+        return self.unique
+
+
+def document_coverage(ends, sampler, name, draws, *, coverage=None):
     """Count physical JSONL rows in committed fair draws, including all ranks.
 
     Rank r draws global offsets r, r+world_size, ... in the same permutation.
     A row is covered once any window was updated. After one pass all rows
     have appeared. Reconstruct the prefix without reading any token payload.
     """
-    from bisect import bisect_right
     size = ends[-1]
-    if draws >= size:
-        unique = len(ends)
-    elif len(ends) == size:
-        unique = draws
+    if not draws or draws >= size or len(ends) == size:
+        unique = min(draws, len(ends))
+        if coverage is not None:
+            coverage.pop(name, None)
     else:
+        # Only the first permutation can introduce unseen documents. Once it
+        # completes, all subsequent reports use the constant-time case above.
         start, stride = sampler.permutation(name, size, 0)
-        seen = bytearray(len(ends))
-        for i in range(draws):
-            seen[bisect_right(ends, (start + i * stride) % size)] = 1
-        unique = sum(seen)
+        layout = (len(ends), size, start, stride)
+        progress = coverage.get(name) if coverage is not None else None
+        if (progress is None or progress.ends is not ends or progress.layout != layout
+                or draws < progress.draws):
+            progress = _DocumentPrefix(ends, layout)
+            if coverage is not None:
+                coverage[name] = progress
+        unique = progress.advance(draws)
     return dict(documents=len(ends), unique_documents=unique, repeated_documents=draws - unique,
                 repeat_ratio=(draws - unique) / draws if draws else 0.,
                 dataset_coverage=unique / len(ends), windows=size, unique_windows=min(draws, size),
                 repeated_windows=max(0, draws-size), window_epochs=draws / size)
 
 
-def supervision_report(summary, windows, sampler, args, update):
+def supervision_report(summary, windows, sampler, args, update, *, coverage=None):
     target = args.min_supervised_tokens
     actual = summary["supervised_tokens"]
     final = update == args.steps
@@ -98,7 +137,7 @@ def supervision_report(summary, windows, sampler, args, update):
         for name, ends in windows.documents.items():
             prefix = f"corpus/{name}/"
             draws = summary[prefix + "sequences"]
-            sources[name] = dict(document_coverage(ends, sampler, name, draws),
+            sources[name] = dict(document_coverage(ends, sampler, name, draws, coverage=coverage),
                                  consumed_tokens=summary[prefix + "tokens"],
                                  supervised_tokens=summary[prefix + "supervised_tokens"])
         for key in ("unique_documents", "repeated_documents", "dataset_coverage", "repeat_ratio"):

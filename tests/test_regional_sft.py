@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.loss_eval import evaluate_sft_metrics
+from eval.loss_eval import evaluate_sft_metrics
 from nanochat.reasoning.protocol import REGION_IDS
 from nanochat.supervised_loss import (
     coefficients_for_window, count_target_regions, regional_metrics, resolve_region_weights, sum_region_losses,
@@ -113,8 +113,29 @@ def test_weighted_global_split_and_locally_masked_rank_have_expected_gradient():
         resolve_region_weights("token_weighted", answer_weight=1, overrides=["answer=5"])
 
 
+@pytest.mark.parametrize("weight", [1e-300, float(torch.finfo(torch.float32).max)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_extreme_equal_sft_weights_keep_positive_loss_and_gradients(weight, device):
+    logits = torch.tensor([[2., 0., -1.], [0., -2., 1.]], device=device, requires_grad=True)
+    targets = torch.tensor([1, 0], device=device)
+    regions = torch.tensor([A, A], device=device)
+    counts = count_target_regions(regions).tolist()
+    weights = resolve_region_weights("token_weighted", answer_weight=weight)
+    coefficients = torch.tensor(coefficients_for_window(counts, weights, 1), device=device)
+    loss = (F.cross_entropy(logits, targets, reduction="none") * coefficients[regions]).sum()
+    reference = F.cross_entropy(logits.double(), targets)
+
+    gradient, = torch.autograd.grad(loss, logits)
+    expected, = torch.autograd.grad(reference, logits)
+    assert loss.item() > 0 and torch.count_nonzero(gradient) == gradient.numel()
+    torch.testing.assert_close(loss.double(), reference)
+    torch.testing.assert_close(gradient, expected)
+
+
 @pytest.mark.parametrize("mode", ["uniform", "token_weighted"])
-def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode):
+@pytest.mark.parametrize("chunk", [0, 2])
+def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode, chunk):
     torch.manual_seed(41)
     model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=1, n_kv_head=1, n_embd=32,
                           window_pattern="L", compute_dtype="float32"))
@@ -132,6 +153,7 @@ def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode):
     dense.backward()
     reference = [parameter.grad.clone() for parameter in model.parameters()]
     model.zero_grad(set_to_none=True)
+    model.sparse_loss_chunk_size = chunk
     sparse_losses = model(inputs, targets, loss_reduction="none", sparse_lm_head_capacity=4).view_as(targets)
     sparse = (sparse_losses * coefficients[regions]).sum()
     sparse.backward()

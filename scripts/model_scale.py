@@ -2,18 +2,18 @@
 import torch
 from nanochat.ffn import resolve_ffn_width
 
-from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
-from nanochat.training_routes.architecture import profile_attention, DEFAULTS
-from scripts.training_cli import GQA_KV_HEADS, DEFAULT_TRAIN_ATTENTION
+from nanochat.training_routes.architecture import DEFAULTS, profile_attention, resolve_expert_count
 
 
 def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
+    extensions["experts"] = resolve_expert_count(getattr(args, "model_type", None), getattr(args, "experts", None))
     if extensions["text_profile"] == "qwen4" and (getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0)):
         extensions["mtp_attention"] = True
     if aspect_ratio is not None and attention == "mha":
@@ -23,7 +23,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
             extensions["first_dense_layers"] = depth - 1
         if extensions["residual_span"] > depth:
             extensions.update(residual_span=0, gated_residual=False)
-        for name in ("depth_init", "attention_output_gate",
+        for name in ("depth_init", "attention_output_gate", "attention_block_size", "tpa_rank",
                      "qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "qwen_gated_streams", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
                      "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
@@ -32,8 +32,14 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
     model_dim, num_heads, num_kv_heads = head_layout(
         depth, args.aspect_ratio if aspect_ratio is None else aspect_ratio,
-        args.head_dim, GQA_KV_HEADS.get(attention),
+        args.head_dim, ATTENTION_KV_HEADS.get(attention),
     )
+    # A valid deep target can have a bottleneck wider than its D12 reference.
+    # Widen only that otherwise invalid MHA reference, retaining the expert layout.
+    latent = extensions["expert_latent_dim"]
+    if aspect_ratio is not None and attention == "mha" and latent is not None and latent >= model_dim:
+        num_heads = num_kv_heads = latent // args.head_dim + 1
+        model_dim = num_heads * args.head_dim
     align = 128 if args.ffn_align is None else args.ffn_align
     ffn_hidden_dim = resolve_ffn_width(model_dim, args.ffn_activation, expansion=args.ffn_expansion,
                                       hidden=args.ffn_hidden_dim, align=align)
@@ -67,8 +73,6 @@ def preview_model(args, vocab_size, dtype):
     args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(getattr(args, "text_profile", "native"), "relu2")
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
-    if args.model_type == "moe" and not args.experts:
-        args.experts = 8
     for name in ("dsa_top_k", "qsa_budget", "sparse_budget"):
         if getattr(args, name) is None:
             setattr(args, name, 128)
@@ -79,6 +83,8 @@ def estimate(args, vocab_size):
     model = preview_model(args, vocab_size, "float32")
     bind_model_config(model.config)
     batch = args.total_batch_size
+    if batch is None:
+        batch = args.device_batch_size * args.max_seq_len
     if batch <= 0 or args.device_batch_size <= 0 or batch % (args.device_batch_size * args.max_seq_len):
         raise ValueError("Preview needs a positive whole number of microbatches")
     per_token = model.estimate_flops()

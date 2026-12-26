@@ -1,12 +1,12 @@
 """High-confidence text signals, without editing the sample."""
 
-from data.text_signals import count_control_characters
+from data.text_signals import count_control_characters, has_visible_text
 
 from .. import Rule, finding
 
 
 def _empty_text(sample):
-    empty = not any(message.text and message.text.strip() for message in sample.messages)
+    empty = not any(message.text and has_visible_text(message.text) for message in sample.messages)
     return finding(sample, "empty_text", "hit" if empty else "pass")
 
 
@@ -23,6 +23,6 @@ def _unicode_integrity(sample):
 
 
 DEFAULT_RULES = (
-    Rule("empty_text", "空白文本", "common", "1", _empty_text),
+    Rule("empty_text", "空白文本", "common", "2", _empty_text),
     Rule("unicode_integrity", "Unicode 完整性", "common", "1", _unicode_integrity),
 )

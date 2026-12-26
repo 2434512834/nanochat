@@ -120,7 +120,7 @@ def _state(folder, step, mode, previous, expected_tokenizer):
 
 def _native(root, index, stage, parent, meta, row, seen):
     from eval.fixed_scoring import sha256_file
-    from eval.promotion import enforce_gates
+    from eval.promotion import enforce_gates, preference_gates
     from scripts.stage_pipeline import read_manifest, verify_teachers
 
     training = meta["stage_training"]
@@ -130,7 +130,9 @@ def _native(root, index, stage, parent, meta, row, seen):
              and record["steps"] == row["step"] and record["output_dir"] == row["dir"],
              "Stage manifest and promoted candidate disagree")
     _require(record["_formal"] and record["gates"], "No native validation gate")
-    _exact(stage["gates"], record["gates"], f"stage {index} gates")
+    # read_manifest adds the mandatory preference floors for formal DPO.
+    expected = preference_gates(stage["gates"]) if stage["mode"] == "dpo" else stage["gates"]
+    _exact(expected, record["gates"], f"stage {index} gates")
     enforce_gates(str(index), training, record["gates"])
     verify_teachers(training)
     _require({"train", "validation"} <= training["inputs"].keys(), "Missing training split")

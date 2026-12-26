@@ -1,0 +1,6 @@
+compute_dtype: bfloat16
+enabled: true
+granularity: tensor
+method: qat
+qat_enabled: true
+weight_dtype: e4m3

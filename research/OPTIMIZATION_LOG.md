@@ -15,6 +15,6 @@
 - [优化器](../nanochat/optim.py) 的 5 个 lerp 调用原先在 2.5.1 eager CUDA 收到零维 CPU 张量，首次更新失败。新函数只在此类主机标量和非编译 CUDA 组合走标量重载。算术完成后再取值，不对 CUDA 张量调用 item。测试与同设备张量系数逐位比较。主版本编译路径原样保留。
 - [计时器](../nanochat/training_stats.py) 原先要求事件参数，旧版 Dynamo 调用时为空，第一次验证无法编译。改为可选参数，不影响计时区间。BASE 和 SFT 均使用该计时器。见 [回归](../tests/test_torch25_training.py)。
 - [发射脚本](../runs/3090.sh) 在 [统一入口](../scripts/launch_text.py) 增加单独的 3090 档，可通过停用该 Shell 回滚。启动前校验设备、BF16、GQA、文档屏蔽、前向及 Q/K/V 的解析梯度。以目标外设备执行 --run 时必须拒绝。
-- [数据](DATA_EXPERIMENT.md) 与 [分词](TOKENIZER_EXPERIMENT.md) 保留开关和独立输出。未选择 --exact-view 就不做额外训练集去重。修复留出集覆盖不足对所有入口生效，禁止通过还原旧缓存绕过留出题校验。
-- [GPU 实验](BENCHMARK_RESULTS.md) 与 [长上下文](benchmarks/context_12k.json) 都不改变模型默认配置。用 python -m research.probe_context CHECKPOINT_DIR 20 NEW_OUTPUT.json 可对已训练的普通 Dense 模型做内存内原生扩窗实验，未保存改写后的权重。
+- [数据](../实验报告/研究对照/DATA_EXPERIMENT.md) 与 [分词](../实验报告/研究对照/TOKENIZER_EXPERIMENT.md) 保留开关和独立输出。未选择 --exact-view 就不做额外训练集去重。修复留出集覆盖不足对所有入口生效，禁止通过还原旧缓存绕过留出题校验。
+- [GPU 实验](../实验报告/研究对照/BENCHMARK_RESULTS.md) 与 [长上下文](benchmarks/context_12k.json) 都不改变模型默认配置。用 python -m research.probe_context CHECKPOINT_DIR 20 NEW_OUTPUT.json 可对已训练的普通 Dense 模型做内存内原生扩窗实验，未保存改写后的权重。
 - 如需撤回核心兼容性修复，在隔离环境核对首个补丁提交，并重新验证当前代码的分支行为。不要用全仓重置、清理未跟踪文件或覆盖历史运行目录来回滚。

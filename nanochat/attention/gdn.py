@@ -3,8 +3,9 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from nanochat.attention_common import Linear
 from nanochat.training_routes.recompute import recompute
+
+from .dense import Linear
 from .delta_chunk import chunk_delta, normalize_key
 
 
@@ -64,7 +65,7 @@ class GatedDeltaNet(nn.Module):
     # Compile the projection separately from recurrent execution.
     @torch.compiler.disable
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, *, _validated_pos=None):
+                document_mask=None, *, _validated_pos=None, _store_only=False):
         b, t, c = x.shape
         h, d = self.heads, self.dim
         fused_scan = self.full_sequence_backend == "fla" and kv_cache is None and x.is_cuda and t >= 8
@@ -107,12 +108,17 @@ class GatedDeltaNet(nn.Module):
             stride = t
         chunks = []
         for start in range(0, t, stride):
-            sl = slice(start, start + stride)
-            args = (raw[:, sl], decay[:, sl], beta[:, sl], state, history,
-                    None if keep is None else keep[:, sl])
-            args += (taps,)
+            if kv_cache is not None and t <= stride:
+                args = (raw, decay, beta, state, history, keep, taps)
+            else:
+                sl = slice(start, start + stride)
+                args = (raw[:, sl], decay[:, sl], beta[:, sl], state, history,
+                        None if keep is None else keep[:, sl], taps)
             if parallel and self.grouped_values:
                 args += (True,)
+            if _store_only:
+                _, state, history = scan(*args, state_only=True)
+                continue
             if self.checkpoint_scan and self.training and torch.is_grad_enabled() and kv_cache is None:
                 result = recompute(scan, *args)
             else:
@@ -121,7 +127,9 @@ class GatedDeltaNet(nn.Module):
             chunks.append(out)
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state, history)
-        y = F.rms_norm(torch.cat(chunks, 1), (d,), eps=1e-6)
+            if _store_only:
+                return None
+        y = F.rms_norm(chunks[0] if len(chunks) == 1 else torch.cat(chunks, 1), (d,), eps=1e-6)
         return self._output(y, x)
 
     def _output(self, normalized, x):
@@ -139,7 +147,7 @@ class GatedDeltaNet(nn.Module):
             gate = F.silu(self.gate(x))
         return self.c_proj(normalized.to(x.dtype).flatten(-2) * gate)
 
-    def _scan(self, raw, decay, beta, state, history, keep, taps=None):
+    def _scan(self, raw, decay, beta, state, history, keep, taps=None, *, state_only=False):
         b, t, _ = raw.shape
         h, d = self.heads, self.dim
         taps = (self.taps if taps is None else taps).to(raw.dtype)
@@ -148,18 +156,34 @@ class GatedDeltaNet(nn.Module):
             if keep is not None:
                 history = history.masked_fill(~keep[:, i, None, None], 0.)
                 state = state.masked_fill(~keep[:, i, None, None, None], 0.)
-            frames = torch.cat((history, raw[:, i:i+1]), dim=1)
+            frames = torch.cat((history, raw if t == 1 else raw[:, i:i+1]), dim=1)
             history = frames[:, 1:]
             filtered = F.silu((frames * taps.T).sum(1))
             features = filtered.float().view(b, 1 + 2 * self.updates, h, d)
-            q = features[:, 0]
-            q = normalize_key(q, self.grouped_values) * d ** -0.5
-            state = state * decay[:, i].unsqueeze(-1)
+            decode = t == 1 and not torch.is_grad_enabled()
+            if decode:
+                parts = features.unbind(1)
+                rates = beta.select(1, 0).unbind(1)
+                # GDP writes sequentially, but each key's norm is independent.
+                if self.updates > 1:
+                    keys = normalize_key(features[:, 1::2], self.grouped_values).unbind(1)
+            if not state_only:
+                q = normalize_key(parts[0] if decode else features[:, 0], self.grouped_values) * d ** -0.5
+            state = state * decay.select(1, i).unsqueeze(-1)
             for j in range(self.updates):
-                k = normalize_key(features[:, 1 + 2 * j], self.grouped_values)
-                v = features[:, 2 + 2 * j]
+                if decode:
+                    key, v = parts[1 + 2*j], parts[2 + 2*j]
+                    rate = rates[j].unsqueeze(-1)
+                else:
+                    key, v = features[:, 1 + 2*j], features[:, 2 + 2*j]
+                    rate = beta[:, i, j, :, None]
+                k = keys[j] if decode and self.updates > 1 else normalize_key(key, self.grouped_values)
                 error = v - (k.unsqueeze(-2) @ state).squeeze(-2)
-                delta = beta[:, i, j, :, None] * error
+                delta = rate * error
                 state = state + k.unsqueeze(-1) * delta.unsqueeze(-2)
-            outputs.append((q.unsqueeze(-2) @ state).squeeze(-2))
-        return torch.stack(outputs, 1), state, history
+            if not state_only:
+                outputs.append((q.unsqueeze(-2) @ state).squeeze(-2))
+        if state_only:
+            return None, state, history
+        y = outputs[0].unsqueeze(1) if t == 1 else torch.stack(outputs, 1)
+        return y, state, history

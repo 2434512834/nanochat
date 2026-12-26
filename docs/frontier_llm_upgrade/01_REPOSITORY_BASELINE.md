@@ -1,6 +1,6 @@
 # 基线与修改前验收计划
 
-2026-12-25 16:48 UTC+8。GitHub API 与 git fetch --no-tags origin main 核对，HEAD、FETCH_HEAD 和 origin/main 均为 ce3656fa8eedbbd4c56006c91279eadbd35d64ea。未合并、重置、推送或清理。原工作区七项跟踪修改为 docs/d32_a800_acceptance.md、docs/facts_review_20261225.md、nanochat/attention/dsa.py、nanochat/optim.py、scripts/indexer_train.py、tests/test_group_advantages.py 和 tests/test_indexer_observer.py，另有未跟踪测试与实验。[初始状态](../../outputs/frontier-1645/git-before.log) 含清单。期间另见 tests/test_sft_trajectory.py 等并行变动。以 [903 项 LF 内容哈希](../../outputs/frontier-1645/before.sha) 为被测输入边界，不主张当前工作区或整个远端一致。保留改前 DSA 副本。只在必要位置插入新路径。
+2026-12-25 16:48 UTC+8。GitHub API 与 git fetch --no-tags origin main 核对，HEAD、FETCH_HEAD 和 origin/main 均为 ce3656fa8eedbbd4c56006c91279eadbd35d64ea。未合并、重置、推送或清理。原工作区七项跟踪修改为 实验报告/训练性能与显存/d32_a800_acceptance.md、docs/审计/facts_review_20261225.md、nanochat/attention/dsa.py、nanochat/optim.py、scripts/indexer_train.py、tests/test_group_advantages.py 和 tests/test_indexer_observer.py，另有未跟踪测试与实验。[初始状态](../../outputs/frontier-1645/git-before.log) 含清单。期间另见 tests/test_sft_trajectory.py 等并行变动。以 [903 项 LF 内容哈希](../../outputs/frontier-1645/before.sha) 为被测输入边界，不主张当前工作区或整个远端一致。保留改前 DSA 副本。只在必要位置插入新路径。
 
 本地 WSL 无可用发行版。项目 Python 在现有 Linux 云端隔离目录 /hy-tmp/nanochat-frontier-1645 执行，before 只作基线，current 接收必要增量。py3.11.10、torch 2.9.1+cu128、Triton 3.5.1、pyarrow 27.0.0、flash-attn 2.8.3、驱动 535.104.05。A800 80GB PCIe 初查 81046 MiB 空闲，数据盘余 89759567872 B。GPU 另批最多 30 分钟，限单卡开发。禁止正式训练和质量长训。分布式只开发，不运行 CPU 或 GPU 分布式验证。
 

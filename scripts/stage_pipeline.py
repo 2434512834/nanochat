@@ -20,7 +20,7 @@ from nanochat.training_routes.pipeline_audit import audit_stage_splits
 
 ENTRY_POINTS = {"cpt": "cpt_train", "distill": "distill_train", "dpo": "chat_dpo", "rlvr": "rlvr_train"}
 MANAGED_OPTIONS = {"--source-dir", "--source-step", "--output-dir", "--steps",
-                   "--resume-step", "--pipeline-id"}
+                   "--resume", "--run-id", "--resume-step", "--pipeline-id"}
 
 
 def read_manifest(path):
@@ -229,7 +229,11 @@ def run_pipeline(path, *, on_promotion=None):
                        "--output-dir", str(output), "--steps", str(step), "--pipeline-id", pipeline_id]
             if output.is_dir() and any(output.glob("meta_*.json")):
                 resume = find_last_step(output, purpose="resume")
-                verify_binding(_verify_candidate_checkpoint(output, resume, purpose="resume"))
+                boundary = _verify_candidate_checkpoint(output, resume, purpose="resume")
+                verify_binding(boundary)
+                run_id = (boundary.get("run_identity") or {}).get("run_id")
+                if stage["mode"] == "dpo" and run_id:
+                    command.extend(("--resume", "--run-id", run_id))
                 command.extend(("--resume-step", str(resume)))
             if workers > 1:
                 command[1:1] = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={workers}"]

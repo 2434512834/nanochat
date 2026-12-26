@@ -1,0 +1,26 @@
+{
+  "parallel": {
+    "nodes": 1,
+    "data_parallel": 4,
+    "activation_mib": 2048,
+    "reserve_mib": 2048,
+    "reducer": "ddp",
+    "bucket_cap_mb": 16
+  },
+  "model": {
+    "n_layer": 7,
+    "n_embd": 512,
+    "n_head": 8,
+    "n_kv_head": 4,
+    "vocab_size": 32768,
+    "sequence_len": 2048,
+    "ffn_activation": "swiglu",
+    "compute_dtype": "bfloat16"
+  },
+  "training": {
+    "gpus_per_node": 4,
+    "device_batch_size": 2,
+    "total_batch_size": 65536,
+    "available_mib": 16384
+  }
+}

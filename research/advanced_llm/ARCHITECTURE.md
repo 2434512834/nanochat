@@ -1,6 +1,6 @@
 # 文字模型研发入口
 
-[进度与阻塞](PROGRESS.md) · [基准数据](BENCHMARK_RESULTS.md) · [配置约束](HYPERPARAMETERS.md) · [稳定版地图](../ARCHITECTURE.md)
+[进度与阻塞](PROGRESS.md) · [基准数据](../../实验报告/前沿研究/BENCHMARK_RESULTS.md) · [配置约束](HYPERPARAMETERS.md) · [稳定版地图](../ARCHITECTURE.md)
 
 在 WSL 的仓库根目录执行，使用已配置 torch、PyArrow、rustbpe、tiktoken 的 Linux Python。每次指定未使用的输出路径。Shell 仅暴露第一张可见卡，保留显式隐藏。未指定动作只打印帮助。实验只读既有语料。以下示例中搜索动作只生成配方。
 
@@ -13,7 +13,7 @@ bash runs/advanced_llm.sh curriculum cuda "$data" outputs/reading-new
 bash runs/advanced_llm.sh search configs/advanced_llm/A1.json --kv-heads 1 2 4 --gdn-every 0 2 --rotary 1 .25 --out outputs/grid-new
 ```
 
-最后一条加上 `--device cpu --dataset "$data"` 后会真实训练。小模型复现和正式从零训练使用不同配置。正式档 `runs/A100.sh`、`runs/A800.sh` 仍为单卡，消费卡实验档 `runs/4060_full.sh` 仍兼容 4090 与 5090。硬件未在本轮复测。高级配方不接受这些稳定版的检查点。
+最后一条加上 `--device cpu --dataset "$data"` 后会真实训练。小模型复现和正式从零训练使用不同配置。正式档 `runs/ampere.sh a100`、`runs/ampere.sh a800` 仍为单卡，消费卡实验档 `runs/4060_full.sh` 仍兼容 4090 与 5090。硬件未在本轮复测。高级配方不接受这些稳定版的检查点。
 
 ## 共享与隔离
 
@@ -51,4 +51,4 @@ python -m advanced_llm.infer "$model" --device cuda --backend math --evaluate "$
 python -m research.advanced_llm.cache_precision_probe "$model" /mnt/d/data/nanochat/lccc_base "$probe/cache.json"
 ```
 
-独立提问实测返回 `24+2`，计算和格式均失败。[全部试题与误差](BENCHMARK_RESULTS.md) 单独保留。此入口不启用计算器、搜索或教师模型。
+独立提问实测返回 `24+2`，计算和格式均失败。[全部试题与误差](../../实验报告/前沿研究/BENCHMARK_RESULTS.md) 单独保留。此入口不启用计算器、搜索或教师模型。

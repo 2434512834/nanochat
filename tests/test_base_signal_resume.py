@@ -9,12 +9,11 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tiktoken
 import torch
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 
 
 _RUN_BASE = """
@@ -31,7 +30,7 @@ def no_compile(model=None, **kwargs):
     return (lambda function: function) if model is None else model
 torch.compile = no_compile
 if os.getenv("NANOCHAT_TEST_BPB"):
-    import nanochat.loss_eval as loss_eval
+    import eval.loss_eval as loss_eval
     original_eval = loss_eval.evaluate_bpb
     scores = iter(map(float, os.environ["NANOCHAT_TEST_BPB"].split(",")))
     def scored_eval(*args, **kwargs):
@@ -61,13 +60,7 @@ runpy.run_module('scripts.base_train', run_name='__main__')
 
 
 def _make_tokenizer(directory):
-    ranks = {bytes([byte]): byte for byte in range(256)}
-    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
-    encoding = tiktoken.Encoding(
-        "base-signal-integration", pat_str=SPLIT_PATTERN,
-        mergeable_ranks=ranks, special_tokens=specials,
-    )
-    RustBPETokenizer(encoding, "<|bos|>").save(directory)
+    make_tokenizer(merges=False).save(directory)
 
 
 def _write_shard(path, *, offset):
@@ -77,7 +70,7 @@ def _write_shard(path, *, offset):
     pq.write_table(pa.table({"text": texts}), path, row_group_size=4)
 
 
-def _run_training(args, *, base_dir, send_signal, offline=False):
+def _run_training(args, *, base_dir, send_signal, offline=False, profile=True):
     env = os.environ.copy()
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
         env.pop(name, None)
@@ -88,9 +81,9 @@ def _run_training(args, *, base_dir, send_signal, offline=False):
         NANOCHAT_TEST_SIGNAL_AFTER_UPDATE="1" if send_signal else "0",
         NANOCHAT_OFFLINE="1" if offline else "0",
     )
+    profile_args = [f"--train-profile-dir={base_dir / 'profile'}"] if profile else []
     return subprocess.run(
-        [sys.executable, "-c", _RUN_BASE, *args,
-         f"--train-profile-dir={base_dir / 'profile'}"],
+        [sys.executable, "-c", _RUN_BASE, *args, *profile_args],
         cwd=Path(__file__).resolve().parents[1],
         env=env, capture_output=True, text=True, timeout=180,
     )
@@ -261,7 +254,8 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
 
     assert first_metadata["dataloader"]["states"][0]["config"].get("row_group_cache_bytes", 0) == cache_mib * 1024**2
     resume_args = [arg for arg in args if not arg.startswith("--row-group-cache-mib=")]
-    resumed = _run_training([*resume_args, "--resume-from-step=1"], base_dir=base_dir, send_signal=False)
+    recovery = ["--resume", "--run-id", first_identity["run_id"]] if cache_mib else ["--resume"]
+    resumed = _run_training([*resume_args, *recovery], base_dir=base_dir, send_signal=False)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert sorted(path.name for path in checkpoint_dir.glob("meta_*.json")) == [
         "meta_000001.json", "meta_000002.json",

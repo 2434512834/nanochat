@@ -22,30 +22,33 @@ import torch.nn.functional as F
 from nanochat.common import print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
 from nanochat.flash_attention import (
     flash_attn as flash_attn, resolve_attention_backend, preflight_attention_backend,
-    check_cached_attention_backend, packed_document_attention_masks,
+    SDPA, check_cached_attention_backend, packed_document_attention_masks,
 )
-from nanochat.attention_common import CausalSelfAttention, Linear, apply_rotary_emb as apply_rotary_emb
-from nanochat.mla import MultiHeadLatentAttention
-from nanochat.dsa import DeepSeekSparseAttention
-from nanochat.gdn import GatedDeltaNet
-from nanochat.qsa import QwenSparseAttention
+from nanochat.attention.dense import CausalSelfAttention, Linear, apply_rotary_emb as apply_rotary_emb
+from nanochat.attention.mla import MultiHeadLatentAttention
+from nanochat.attention.dsa import DeepSeekSparseAttention
+from nanochat.attention.gdn import GatedDeltaNet
+from nanochat.attention.qsa import QwenSparseAttention
 from nanochat.model_stats import ModelStats
 from nanochat.residual import StreamGate
 from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
+from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes
+from nanochat.attention.csa2 import CompressedSparseAttention
+from nanochat.attention.hybrids import GatedDSA, GatedDeltaProduct, GatedMLA, KimiDeltaAttention, SparseMQA
 from nanochat.attention.fa2_train import packed_offsets
 from nanochat.optim import MuonAdamW
 from nanochat.context_policy import resolve_context_policy
 from nanochat.control import inject_control, validate_request_level
 from nanochat.ffn import get_ffn_activation
 from nanochat.model_config import (
-    FFN_ACTIVATIONS as FFN_ACTIVATIONS, GPTConfig as GPTConfig, ROPE_BASE, attention_window_lengths, ffn_width,
+    FFN_ACTIVATIONS as FFN_ACTIVATIONS, GPTConfig as GPTConfig, ROPE_BASE, ffn_width,
     validate_model_config,
 )
 
 
 from nanochat.training_routes.recompute import recompute
-from nanochat.training_routes.chunked_loss import projected_loss
+from nanochat.training_routes.chunked_loss import projected_loss, supervised_mean
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import rotary_limits, scale_frequencies
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
@@ -53,21 +56,84 @@ from nanochat.mx_quant import MXLinear
 from nanochat.vision import VisionEncoder
 
 
+@torch.library.custom_op("nanochat::token_embedding_backward", mutates_args=())
+def _token_embedding_backward(grad: torch.Tensor, ids: torch.Tensor, rows: int) -> torch.Tensor:
+    # Keep Inductor from decomposing the native reduction into unordered
+    # scatter-adds. Repeated IDs can otherwise change moments across restarts.
+    return torch.ops.aten.embedding_dense_backward.default(grad, ids, rows, -1, False)
+
+
+@_token_embedding_backward.register_fake
+def _token_embedding_shape(grad, ids, rows):
+    return grad.new_empty((rows, grad.shape[-1]))
+
+
+class _TokenLookup(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, ids):
+        ctx.save_for_backward(ids)
+        ctx.rows = weight.size(0)
+        return F.embedding(ids, weight)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (ids,) = ctx.saved_tensors
+        return _token_embedding_backward(grad, ids, ctx.rows), None
+
+
+class _FP16TokenEmbedding(nn.Embedding):
+    def forward(self, input):
+        if torch.compiler.is_compiling() and input.is_cuda and torch.is_grad_enabled():
+            return _TokenLookup.apply(self.weight, input)
+        return super().forward(input)
+
+
+# Inductor may fuse the gather into the final RMSNorm, rounding the
+# supervised states differently from a full projection. Materialize its
+# BF16 input at the same boundary as the dense GEMM.
+@torch.library.custom_op("nanochat::gather_supervised", mutates_args=())
+def _gather_supervised(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    return x.index_select(0, indices)
+
+
+@_gather_supervised.register_fake
+def _gather_supervised_shape(x, indices):
+    return x.new_empty((indices.numel(), x.size(1)))
+
+
+class _GatherSupervised(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, indices):
+        ctx.save_for_backward(indices)
+        ctx.shape = x.shape
+        return _gather_supervised(x, indices)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (indices,) = ctx.saved_tensors
+        # topk returns distinct rows, including the unused spare slots.
+        return grad.new_zeros(ctx.shape).index_copy_(0, indices, grad), None
+
+
 def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
 
-def _supervised_cross_entropy(logits, targets, reduction):
+def _supervised_cross_entropy(logits, targets, reduction, *, softcapped=False):
     targets = targets.reshape(-1)
     logits = logits.reshape(-1, logits.size(-1))
     # Raw Qwen4 logits retain the activation dtype for generation. Even
     # finite per-token losses can overflow an FP16 sum before division.
     if logits.dtype in (torch.float16, torch.bfloat16):
         logits = logits.float()
+        # Raw projections can overflow on an ignored row. ignore_index alone
+        # does not stop log_softmax backward from multiplying NaN by zero.
+        logits.masked_fill_(targets[:, None].eq(-1), 0)
+    elif not softcapped:
+        logits = logits.masked_fill(targets[:, None].eq(-1), 0)
     if reduction == 'mean':
-        # Ignore-only windows have a connected zero loss in every projection path.
-        total = F.cross_entropy(logits, targets, ignore_index=-1, reduction='sum')
-        return total / (targets != -1).sum().clamp_min(1)
+        losses = F.cross_entropy(logits, targets, ignore_index=-1, reduction='none')
+        return supervised_mean(losses, targets)
     return F.cross_entropy(logits, targets, ignore_index=-1, reduction=reduction)
 
 
@@ -82,6 +148,10 @@ class MLP(nn.Module):
         self.c_fc = linear(config.n_embd, hidden_dim, bias=False)
         self.activation = config.ffn_activation
         self.activate = activation.apply
+        self.fused_swiglu = (
+            self.activation == "swiglu" and not config.mx_qat and torch.version.cuda is not None
+            and find_spec("triton") is not None
+        )
         self.c_gate = linear(config.n_embd, hidden_dim, bias=False) if activation.gated else None
         self.c_proj = linear(hidden_dim, config.n_embd, bias=False)
 
@@ -92,6 +162,12 @@ class MLP(nn.Module):
         return self.c_proj(self.gated_product(self.c_gate(x), value))
 
     def gated_product(self, gate, value):
+        if (self.fused_swiglu and self.training and gate.is_cuda and gate.device == value.device
+                and gate.dtype == value.dtype == torch.bfloat16 and gate.shape == value.shape
+                and gate.is_contiguous() and value.is_contiguous() and 0 < gate.numel() < 2**31
+                and not torch.compiler.is_compiling() and torch.cuda.get_device_capability(gate.device)[0] >= 8):
+            from nanochat.training_routes.swiglu import FusedSwiGLU
+            return FusedSwiGLU.apply(gate, value)
         return self.activate(gate, value)
 
 
@@ -150,10 +226,45 @@ class Block(nn.Module):
         return x + result
 
 
+# Only these implementations publish all persistent state before their readout.
+_CACHE_ONLY_ATTENTION = (
+    CausalSelfAttention, MultiHeadLatentAttention, GatedMLA, DeepSeekSparseAttention,
+    GatedDSA, SparseMQA, GatedDeltaNet, KimiDeltaAttention, GatedDeltaProduct,
+    QwenSparseAttention, CompressedSparseAttention,
+)
+
+
+def _can_store_final_kv(block):
+    if (type(block) is not Block or type(block.attn) not in _CACHE_ONLY_ATTENTION
+            or type(block.mlp) is not MLP or block.attn_stream is not None
+            or block.training or block.attn.training or block.ple is not None
+            or getattr(block.attn, "observer", None) is not None):
+        return False
+    # Dynamic IndexCache may call an earlier layer's selector (and its hooks).
+    if isinstance(block.attn, DeepSeekSparseAttention) and block.attn.reuse and block.attn.refresh_threshold is not None:
+        return False
+    # Observers and hooks that alter the computation must see the full call.
+    if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+        return False
+    return not any(m._forward_hooks or m._forward_pre_hooks for m in block.modules())
+
+
+class _WeightRevision:
+    """A shared load hook, without a reference cycle back to the model."""
+
+    def __init__(self):
+        self.owner = object()
+
+    def invalidate(self, *_):
+        self.owner = object()
+
+
 class GPT(ModelStats, nn.Module):
     block_type = Block
     recompute_mode = "off"
     loss_chunk_size = 0
+    # Recorded separately because old SFT runs chunked only the dense fallback.
+    sparse_loss_chunk_size = 0
 
     def __init__(self, config, pad_vocab_size_to=64):
         """
@@ -167,6 +278,7 @@ class GPT(ModelStats, nn.Module):
             config.compute_dtype = compute_dtype_name(COMPUTE_DTYPE)
         self.compute_dtype = compute_dtype_from_name(config.compute_dtype)
         self.config = config
+        self._revision = _WeightRevision()
         self.residual_path = None
         if config.residual_mode != "standard" or config.residual_span:
             from nanochat.experiments.residual import ResidualPath
@@ -181,10 +293,12 @@ class GPT(ModelStats, nn.Module):
         # Pad vocab for efficiency (DDP, tensor cores). This is just an optimization - outputs are cropped in forward().
         # https://huggingface.co/docs/transformers/main_classes/model#transformers.PreTrainedModel.resize_token_embeddings
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
-        if padded_vocab_size != config.vocab_size:
+        self._has_vocab_padding = padded_vocab_size != config.vocab_size
+        if self._has_vocab_padding:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
         self.transformer = nn.ModuleDict({
-            "wte": nn.Embedding(padded_vocab_size, config.n_embd),
+            "wte": (_FP16TokenEmbedding if self.compute_dtype == torch.float16 else nn.Embedding)(
+                padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([self.block_type(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
         self.control_embedding = None
@@ -194,6 +308,7 @@ class GPT(ModelStats, nn.Module):
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
         self.vision = VisionEncoder(config) if config.vision_image_size else None
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        self.lm_head.fp32_backward = True
         if config.text_profile == "plain":
             self.ngram = self.backout_layer = None
         else:
@@ -204,6 +319,21 @@ class GPT(ModelStats, nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
+
+        # A direct subtree restore bypasses the root module's load hooks.
+        # Invalidate before copying any parameter, including on a failed load.
+        for module in self.modules():
+            if module is self or module._parameters or module._buffers:
+                module.register_load_state_dict_pre_hook(self._revision.invalidate)
+
+    @property
+    def _cache_owner(self):
+        return self._revision.owner
+
+    def train(self, mode=True):
+        if mode:
+            self._revision.invalidate()
+        return super().train(mode)
 
     def enable_conditional_embedding(self):
         """Attach once before optimizer construction, including a fresh SFT from BASE."""
@@ -246,14 +376,22 @@ class GPT(ModelStats, nn.Module):
     def attention_backend(self):
         return self._attention_backend.name if self._attention_backend is not None else None
 
-    def configure_attention_backend(self, device, requested=None, *, preflight_batch_size=None, report=None):
+    def configure_attention_backend(self, device, requested=None, *, preflight_batch_size=None, report=None,
+                                    fa2_single_split=False):
         """Bind the runtime backend after model initialization and before compilation."""
+        if type(fa2_single_split) is not bool or (fa2_single_split and requested != "fa2"):
+            raise ValueError("Single-split KV requires explicit fa2")
         head_dim = self.config.attention_head_dim
         if any(getattr(self.config, name, None) for name in ("dsa_top_k", "qsa_budget", "attention_variant")):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
             requested = "sdpa"
         backend = resolve_attention_backend(device, self.cos.dtype, head_dim, requested, report=report)
+        if fa2_single_split:
+            from dataclasses import replace
+            backend = replace(backend, fa2_single_split=True)
+            if report is not None:
+                report["fa2_single_split"] = True
         if report is not None:
             report.update(selected=backend.name, stage="预检")
         if preflight_batch_size is not None and backend.name in ("fa2", "fa3", "fa2-torch"):
@@ -281,6 +419,7 @@ class GPT(ModelStats, nn.Module):
             mlp.c_proj:      zeros (Qwen4 uses normal std=0.02 for all MLP matrices)
         """
 
+        self._revision.invalidate()
         if self.ngram is not None:
             torch.nn.init.zeros_(self.ngram.weight)
         if self.control_embedding is not None:
@@ -349,6 +488,8 @@ class GPT(ModelStats, nn.Module):
                     bound = (3 / projection.in_features) ** 0.5
                     torch.nn.init.uniform_(projection.weight, -bound, bound)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
+            if hasattr(block.attn, "reset_attention_parameters"):
+                block.attn.reset_attention_parameters()
             if block.ple is not None:
                 block.ple.reset_parameters()
             for stream in (block.attn_stream, block.mlp_stream):
@@ -478,30 +619,7 @@ class GPT(ModelStats, nn.Module):
         return cos, sin
 
     def _compute_window_sizes(self, config):
-        """
-        Compute per-layer window sizes for sliding window attention.
-
-        Returns list of (left, right) tuples for FA3's window_size parameter:
-        - left: how many tokens before current position to attend to (-1 = unlimited)
-        - right: how many tokens after current position to attend to (0 for causal)
-
-        Pattern string is tiled across layers. Final layer always gets L (full context).
-        Characters: L=long (full context), S=short (quarter context)
-        """
-        pattern = config.window_pattern.upper()
-        long_window, short_window = attention_window_lengths(config)
-        char_to_window = {
-            "L": (long_window, 0),
-            "S": (short_window, 0),
-        }
-        # Tile pattern across layers
-        window_sizes = []
-        for layer_idx in range(config.n_layer):
-            char = pattern[layer_idx % len(pattern)]
-            window_sizes.append(char_to_window[char])
-        # Final layer always gets full context
-        window_sizes[-1] = (long_window, 0)
-        return window_sizes
+        return attention_window_sizes(config)
 
     def get_device(self):
         return self.transformer.wte.weight.device
@@ -586,6 +704,11 @@ class GPT(ModelStats, nn.Module):
         buckets = {}
         for p in matrix_params:
             buckets.setdefault((p.shape, rows.get(p, 0)), []).append(p)
+        # Small DSA rounding differences are amplified by BF16 Newton-Schulz
+        # iterations. Keep the choice in the checkpointed Muon group policy.
+        precise_dsa = (torch.are_deterministic_algorithms_enabled()
+                       and self.get_device().type == "cuda"
+                       and any(isinstance(m, DeepSeekSparseAttention) for m in self.modules()))
         for (_, block_rows), group_params in sorted(buckets.items()):
             if matrix_optimizer == "adamw":
                 # Preserve bucket order and BASE matrix schedules across optimizer arms.
@@ -599,7 +722,7 @@ class GPT(ModelStats, nn.Module):
                 kind='muon', params=group_params, lr=matrix_lr,
                 block_rows=block_rows,
                 momentum=0.95, ns_steps=muon_ns_steps, beta2=0.9, weight_decay=weight_decay,
-                use_bf16=self.compute_dtype == torch.bfloat16,
+                use_bf16=self.compute_dtype == torch.bfloat16 and not precise_dsa,
             ))
 
         if getattr(self, "expert_parallel", False):
@@ -631,6 +754,10 @@ class GPT(ModelStats, nn.Module):
         logits = logits.float()
         return softcap * torch.tanh(logits / softcap)
 
+    def _projected_ce(self, states, targets, reduction):
+        return _supervised_cross_entropy(self._project_logits(states), targets, reduction,
+                                         softcapped=self.config.text_profile != "qwen4")
+
     def _sparse_supervised_loss(self, states, targets, reduction, capacity, targets_verified=False):
         """Use a fixed projection capacity and fall back to dense when needed.
 
@@ -646,16 +773,31 @@ class GPT(ModelStats, nn.Module):
             raise ValueError("sparse_lm_head_capacity must be a positive integer")
         if capacity >= total_positions:
             return None
+
+        def score_rows(rows, labels):
+            if not self.sparse_loss_chunk_size:
+                return self._projected_ce(rows, labels, reduction)
+
+            # Include spare capacity with ignore_index=-1. In particular a
+            # local all-masked microbatch must keep a connected zero gradient.
+            return projected_loss(self._project_logits, rows.unsqueeze(0), labels,
+                                  self.sparse_loss_chunk_size, reduction, loss_fn=self._projected_ce)
+
         def sparse_path(x, y):
             flat_y = y.reshape(-1)
             valid_y = flat_y != -1
             position = torch.arange(total_positions, device=y.device)
             rank = torch.where(valid_y, total_positions - position, 0)
             selected = torch.topk(rank, capacity, dim=0).indices
-            selected_states = x.reshape(-1, x.size(-1)).index_select(0, selected)
+            rows = x.reshape(-1, x.size(-1))
+            if (targets_verified and torch.compiler.is_compiling() and rows.is_cuda
+                    and rows.dtype == torch.bfloat16):
+                # The dynamic path below already has a torch.cond boundary.
+                selected_states = _GatherSupervised.apply(rows, selected)
+            else:
+                selected_states = rows.index_select(0, selected)
             selected_targets = flat_y.index_select(0, selected)
-            logits = self._project_logits(selected_states)
-            losses = _supervised_cross_entropy(logits, selected_targets, reduction)
+            losses = score_rows(selected_states, selected_targets)
             if reduction == 'none':
                 return torch.zeros_like(flat_y, dtype=losses.dtype).scatter(0, selected, losses)
             return losses
@@ -665,26 +807,37 @@ class GPT(ModelStats, nn.Module):
         valid = flat_targets != -1
         if torch.compiler.is_compiling():
             def dense_path(x, y):
-                return _supervised_cross_entropy(self._project_logits(x), y, reduction)
+                if self.sparse_loss_chunk_size:
+                    return score_rows(x.reshape(-1, x.size(-1)), y.reshape(-1))
+                return self._projected_ce(x, y, reduction)
             return torch.cond(valid.sum() > capacity, dense_path, sparse_path, (states, targets))
         if int(valid.sum().item()) > capacity:
             return None
         return sparse_path(states, targets)
 
+    def uses_latent_kv(self):
+        return self.config.use_mla or self.config.latent_dsa or self.config.attention_variant in LATENT
+
     def kv_cache_options(self):
-        return dict(kv_layers=self.kv_cache_layers(), latent=self.config.use_mla or self.config.dsa_mla)
+        options = dict(kv_layers=self.kv_cache_layers(), latent=self.uses_latent_kv())
+        if self.config.attention_variant in ("csa2", "gdp+sparse-mqa"):
+            options["single_kv_head"] = True
+        return options
 
     def kv_cache_layers(self):
-        """Delta recurrence keeps its own state instead of token KV history."""
+        """Token KV is allocated once per owning layer, apart from recurrent state."""
         return tuple(i for i, block in enumerate(self.transformer.h)
-                     if not isinstance(block.attn, GatedDeltaNet))
+                     if not isinstance(block.attn, GatedDeltaNet)
+                     and not getattr(block.attn, "recurrent_state", False)
+                     and getattr(block.attn, "owns_kv", True)
+                     and not (isinstance(block.attn, CompressedSparseAttention) and block.attn.mode != 0))
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
                 document_ids=None, reset_document_positions=False, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None,
-                mrope_position_ids=None, control_level=None):
+                mrope_position_ids=None, control_level=None, media_embeddings=None):
         B, T = idx.size()
         if self.control_embedding is None and control_level is not None:
             raise ValueError("control_level requires a conditional embedding checkpoint")
@@ -725,8 +878,14 @@ class GPT(ModelStats, nn.Module):
                 raise TypeError("document_ids must have an integer dtype.")
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
+        if B < 1:
+            raise ValueError("Input batch must contain at least one sequence")
         if T < 1:
             raise ValueError("Input must contain at least one token")
+        if self._has_vocab_padding or torch.compiler.is_compiling():
+            # Padding rows have no IDs, and compiled embedding can wrap negative indices.
+            valid = (idx >= 0) & (idx < self.config.vocab_size)
+            torch._assert_async(valid.all(), "Input token outside vocabulary")
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == self.compute_dtype, f"Rotary embeddings must be in {self.compute_dtype}, got {self.cos.dtype}"
         attention_backend = self._attention_backend
@@ -739,21 +898,29 @@ class GPT(ModelStats, nn.Module):
         T0 = 0
         if kv_cache is not None:
             T0 = kv_cache.validate_layout()
+            if T0 and kv_cache.state_owner is not self._cache_owner:
+                raise ValueError("KV cache belongs to another model or weight revision")
             validate_request_level(control_level, self.control_embedding is not None)
             if T0 and getattr(kv_cache, "control_level", None) != control_level:
                 raise ValueError("control_level cannot change within a KV cache")
-            if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
+            uses_hybrid = (self.config.qsa_budget is not None
+                           or self.config.attention_variant in (*RECURRENT, *LINEAR)
+                           or (kv_cache.latent and self.config.latent_dsa))
+            if uses_hybrid:
                 kv_cache.pending_hybrid.clear()
                 if T0 and any(i not in kv_cache.hybrid for i, block in enumerate(self.transformer.h)
                               if self.config.qsa_budget is not None or isinstance(block.attn, GatedDeltaNet)
-                              or (self.config.dsa_mla and not block.attn.reuse)):
+                              or getattr(block.attn, "recurrent_state", False)
+                              or (kv_cache.latent and self.config.latent_dsa and not block.attn.reuse)):
                     raise ValueError("Missing hybrid attention cache state")
             head_dim = self.config.attention_head_dim
-            if kv_cache.latent and not (self.config.use_mla or self.config.dsa_mla):
+            if kv_cache.single_kv_head and self.config.attention_variant not in ("csa2", "gdp+sparse-mqa"):
+                raise ValueError("This model does not support single-head KV storage")
+            if kv_cache.latent and not self.uses_latent_kv():
                 raise ValueError("Latent cache requires MLA")
             if (kv_cache.n_layers != self.config.n_layer or kv_cache.batch_size != B
                     or kv_cache.n_heads != self.config.n_kv_head or kv_cache.head_dim != head_dim
-                    or kv_cache.k_cache.device != idx.device or kv_cache.k_cache.dtype != self.compute_dtype):
+                    or kv_cache.k_cache.device != idx.device or getattr(kv_cache, 'compute_dtype', kv_cache.k_cache.dtype) != self.compute_dtype):
                 raise ValueError("KV cache is incompatible with this model and input")
             prev = kv_cache.prev_embedding
             if self.config.text_profile == "plain":
@@ -765,6 +932,9 @@ class GPT(ModelStats, nn.Module):
             elif (prev is None or prev.shape != (B, 1, self.config.n_embd)
                     or prev.device != idx.device or prev.dtype != self.compute_dtype):
                 raise ValueError("Non-empty KV cache has invalid prev_embedding")
+            if T0 + T > kv_cache.max_seq_len and hasattr(kv_cache, "growth"):
+                from nanochat.quantization.cache import grow
+                grow(kv_cache, T0, T0 + T)
             if T0 + T > kv_cache.max_seq_len:
                 raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
             for window_size in self.window_sizes:
@@ -812,6 +982,15 @@ class GPT(ModelStats, nn.Module):
         x = x.to(self.compute_dtype) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
+        if media_embeddings is not None:
+            if (images is not None or T0 or document_ids is not None or self.ngram is not None
+                    or media_embeddings.ndim != 3 or media_embeddings.size(0) != B
+                    or media_embeddings.size(2) != x.size(2) or media_embeddings.device != idx.device
+                    or not media_embeddings.is_floating_point()
+                    or not 0 < media_embeddings.size(1) < T - 1):
+                raise ValueError("Media slots require one unpacked prefill with matching floating features")
+            end = 1 + media_embeddings.size(1)
+            x = torch.cat((x[:, :1], media_embeddings.to(x.dtype), x[:, end:]), dim=1)
         if images is not None:
             if (self.vision is None or T0 or document_ids is not None
                     or images.ndim not in (4, 5) or images.size(0) != B):
@@ -845,10 +1024,14 @@ class GPT(ModelStats, nn.Module):
             # KV cache inference: read prev embedding from cache, store current for next step
             x_pre_smear = kv_cache.prev_embedding
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
-            first = x[:, :1] if x_pre_smear is None else x[:, :1] + gate[:, :1] * x_pre_smear
-            x_smear = torch.cat([first, x[:, 1:] + gate[:, 1:] * x[:, :-1]], dim=1)
-            next_embedding = x[:, -1:, :].clone() if T > 1 else x
-            x = x_smear
+            if T == 1:
+                next_embedding = x
+                if x_pre_smear is not None:
+                    x = x + gate * x_pre_smear
+            else:
+                first = x[:, :1] if x_pre_smear is None else x[:, :1] + gate[:, :1] * x_pre_smear
+                next_embedding = x[:, -1:, :].clone()
+                x = torch.cat([first, x[:, 1:] + gate[:, 1:] * x[:, :-1]], dim=1)
 
         # Forward the trunk of the Transformer
         if self.stream_readout is not None:
@@ -868,17 +1051,39 @@ class GPT(ModelStats, nn.Module):
             x = mixed if path is None else path.read(block, i, x, mixed)
             del mixed
             window_size = self.window_sizes[i]
-            if (shared is None and self.training and torch.is_grad_enabled() and kv_cache is None
+            # The last layer still owns its KV, index and recurrent state.
+            # Cross-layer selections in shared expire with this forward.
+            if (logits_mode == "none" and i == self.config.n_layer - 1
+                    and not self.training and torch.is_inference_mode_enabled()
+                    and attention_backend == SDPA and path is None and _can_store_final_kv(block)):
+                kwargs = {} if shared is None else {"shared": shared}
+                block.attn(norm(x), cos_sin, window_size, kv_cache, attention_backend,
+                           _validated_pos=T0, _store_only=True, **kwargs)
+                break
+            if ((shared is None or self.config.attention_variant in SHARED_KV)
+                    and self.training and torch.is_grad_enabled() and kv_cache is None
                     and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
+                # Keep the tensors read by each checkpoint immutable when its
+                # KV producer runs again during backward.
+                kwargs = {}
+                if shared is not None:
+                    source = block.attn.source
+                    layer_kv = {} if block.attn.owns_kv else {source: shared[source]}
+                    kwargs["shared"] = layer_kv
                 x = recompute(block, x, cos_sin, window_size, None, attention_backend,
-                              document_masks.get(window_size), report_router)
+                              document_masks.get(window_size), report_router, **kwargs)
+                if shared is not None and block.attn.owns_kv:
+                    shared[source] = layer_kv[source]
             else:
                 x = block(x, cos_sin, window_size, kv_cache, attention_backend,
                           document_masks.get(window_size), report_router,
                           _validated_pos=T0 if kv_cache is not None else None, shared=shared)
             if report_router:
                 x, balance, z_loss = x
-                penalties = penalties + router_balance * balance + router_z_loss * z_loss
+                if router_balance:
+                    penalties = penalties + router_balance * balance
+                if router_z_loss:
+                    penalties = penalties + router_z_loss * z_loss
             if path is not None:
                 x = path.write(block, i, x)
             if i == self.backout_layer:
@@ -902,14 +1107,15 @@ class GPT(ModelStats, nn.Module):
                 output = self._project_logits(x)
             if kv_cache is not None:
                 # Only publish a successful chunk. Retries overwrite any uncommitted suffix.
+                next_token = idx[:, -1:].clone() if self.ngram is not None else None
                 kv_cache.advance(T, _validated_pos=T0)
+                kv_cache.state_owner = self._cache_owner
                 if self.control_embedding is not None:
                     kv_cache.control_level = control_level
-                if self.config.qsa_budget is not None or self.config.attention_variant in RECURRENT or (kv_cache.latent and self.config.dsa_mla):
+                if uses_hybrid:
                     kv_cache.hybrid, kv_cache.pending_hybrid = kv_cache.pending_hybrid, {}
                 kv_cache.prev_embedding = next_embedding
-                if self.ngram is not None:
-                    kv_cache.prev_token = idx[:, -1:].clone()
+                kv_cache.prev_token = next_token
             return output
 
         if mtp_depth or report_router:
@@ -917,7 +1123,9 @@ class GPT(ModelStats, nn.Module):
             primary = projected_loss(self._project_logits, x, targets, size, "sum",
                                      loss_fn=self._training_loss)
             if report_router:
-                primary = primary + penalties * targets.ne(-1).sum() / (self.config.n_layer - self.config.first_dense_layers)
+                routed_layers = self.config.n_layer - self.config.first_dense_layers
+                penalty = penalties * targets.ne(-1).sum() / routed_layers
+                primary = primary + penalty.to(primary.dtype)
             if mtp_depth:
                 primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids)
             return primary
@@ -942,11 +1150,11 @@ class GPT(ModelStats, nn.Module):
                 and loss_reduction in ("mean", "sum", "none")
                 and 0 < targets.numel() * self.config.vocab_size < 2**31):
             from nanochat.training_routes.softcap_ce import softcap_ce
-            return softcap_ce(self.lm_head(x)[..., :self.config.vocab_size], targets, loss_reduction)
+            return softcap_ce(self.lm_head(x), targets, loss_reduction, vocab_size=self.config.vocab_size)
         if self.training and getattr(self, "require_fused_ce", False):
             raise RuntimeError("--fused-ce=on cannot fall back to ordinary CE; check CUDA, "
                                "int64 labels, reduction and projection size")
-        return _supervised_cross_entropy(self._project_logits(x), targets, loss_reduction)
+        return self._projected_ce(x, targets, loss_reduction)
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42, *, control_level=None):

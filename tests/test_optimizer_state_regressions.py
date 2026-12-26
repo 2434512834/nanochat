@@ -156,3 +156,41 @@ def test_watched_adam_group_clips_all_devices_using_one_norm():
     for param, grad in zip(params, (1.5, 2.), strict=True):
         assert param.item() < 1.
         assert param.grad.item() == pytest.approx(grad)
+
+
+@pytest.mark.parametrize("key", ["exp_avg", "exp_avg_sq", "momentum_buffer", "second_momentum_buffer"])
+@pytest.mark.parametrize("dtype,source_dtype,magnitude", [
+    (torch.float32, torch.float64, 1e39),
+    (torch.bfloat16, torch.float32, torch.finfo(torch.float32).max),
+])
+def test_restore_rejects_moment_overflow_before_mutation(key, dtype, source_dtype, magnitude):
+    p = _param(dtype)
+    opt = MuonAdamW([_adam(p) if key.startswith("exp") else _muon(p)])
+    opt.step()
+    before = opt.state[p]
+    saved = deepcopy(opt.state_dict())
+    saved["state"][0][key] = torch.full_like(before[key], magnitude, dtype=source_dtype)
+    with pytest.raises(ValueError, match=key):
+        opt.load_state_dict(saved, require_initialized=True)
+    assert opt.state[p] is before
+    opt.step()
+    assert torch.isfinite(p).all() and torch.isfinite(opt.state[p][key]).all()
+
+
+def test_shared_moments_resume_like_independent_values():
+    p, q = _param(), _param()
+    opt, ref = MuonAdamW([_adam(p)]), MuonAdamW([_adam(q)])
+    opt.step()
+    ref.step()
+    saved = deepcopy(opt.state_dict())
+    slot = saved["state"][0]
+    slot["exp_avg_sq"] = slot["exp_avg"].view_as(p)
+    opt.load_state_dict(saved, require_initialized=True)
+    slot["exp_avg_sq"] = slot["exp_avg"].clone()
+    ref.load_state_dict(deepcopy(saved), require_initialized=True)
+    for _ in range(3):
+        opt.step()
+        ref.step()
+        assert torch.equal(p, q)
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(opt.state[p][key], ref.state[q][key])

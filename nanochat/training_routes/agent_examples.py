@@ -133,9 +133,12 @@ def agent_mask(tok, messages, ids, mask, skip, mode):
 def attach_metadata(row, example, stats):
     meta = row["agent_metadata"]
     level, family = meta["difficulty"], meta["task_family"]
-    if type(level) is not int or not 0 <= level <= 6 or not isinstance(family, str) or not family.strip():
+    if type(level) is not int or not 0 <= level <= 9 or not isinstance(family, str) or not family.strip():
         raise ValueError("Invalid agent difficulty or task family")
     targets = sum(t != -100 for _, labels in example for t in labels)
     stats.update(supervised_tokens=targets, masked_tokens=sum(len(y) for _, y in example)-targets)
-    return StageExample(example, dict(family=family, level=level, stats=stats,
+    budget = meta.get("token_budget")
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise ValueError("Invalid Agent token budget")
+    return StageExample(example, dict(family=family, level=level, stats=stats, token_budget=budget,
                                       sample_id=meta.get("sample_id")))

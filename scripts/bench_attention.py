@@ -1,4 +1,4 @@
-"""Run with python -m scripts.bench_attention on a CUDA device."""
+"""CUDA forward/backward (no optimizer), cached prefill and teacher-forced decode."""
 import argparse
 import gc
 import json
@@ -8,37 +8,71 @@ from pathlib import Path
 
 import torch
 
-from nanochat.attention import BUDGETED, VARIANTS, VENDORS
+from nanochat.attention.config import ATTENTION_CHOICES, ATTENTION_KV_HEADS, BLOCKS, BUDGETED, VARIANTS, VENDORS
 from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig
 
 
-def measure(fn, repeats):
-    for _ in range(2):
-        fn()
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    samples = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        result = fn()
+EXTRA_CASES = ("dsa-mla", "swa-full-gqa", "gated-full-gqa", "mla+gated-dsa+indexcache")
+
+
+def measure(fn, repeats, *, prepare=None, units=1):
+    """Report synchronized wall and CUDA times per unit, excluding any setup."""
+    if repeats < 1 or units < 1:
+        raise ValueError("repeats and units must be positive")
+    begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    samples, device_ms = [], []
+    peak = 0
+    for i in range(repeats + 2):
+        if prepare is not None:
+            prepare()
         torch.cuda.synchronize()
-        samples.append((time.perf_counter() - start) * 1000)
+        torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        begin.record()
+        result = fn()
+        end.record()
+        torch.cuda.synchronize()
+        if i >= 2:
+            samples.append((time.perf_counter() - start) * 1000 / units)
+            device_ms.append(begin.elapsed_time(end) / units)
+            peak = max(peak, torch.cuda.max_memory_allocated())
         if not torch.isfinite(result).all().item():
             raise ValueError("nonfinite output")
         del result
     return dict(ms=statistics.median(samples), samples_ms=samples,
-                peak_MiB=torch.cuda.max_memory_allocated() / 2**20)
+                gpu_ms=statistics.median(device_ms), peak_MiB=peak / 2**20)
 
 
-def build_case(name, length):
+def kv_heads(name):
+    name = name.lower()
+    if name == "gqa-1":
+        return 1
+    if name in ("swa-full-gqa", "gated-full-gqa"):
+        return ATTENTION_KV_HEADS["gqa-2"]
+    if name in ATTENTION_KV_HEADS:
+        return ATTENTION_KV_HEADS[name]
+    if name in ("mha", "mla", "gqa-8", *EXTRA_CASES, *VENDORS):
+        return 8
+    raise ValueError(f"Unknown attention benchmark case: {name!r}")
+
+
+def build_case(name, length, dtype="bfloat16"):
+    name = name.lower()
+    kv = kv_heads(name)
     torch.manual_seed(2026)
-    kv = int(name[-1]) if name.startswith("gqa-") else 8
+    variant = "gated-dsa+indexcache" if name == "mla+gated-dsa+indexcache" else name
+    budget = 4 if variant in BLOCKS else 64
     cfg = GPTConfig(sequence_len=length + 16, vocab_size=8192, n_layer=4, n_embd=512,
-                    n_head=8, n_kv_head=kv, compute_dtype="bfloat16", use_mla=name == "mla",
-                    dsa_top_k=64 if name == "dsa" else None, qsa_budget=64 if name == "gdn+qsa" else None,
-                    attention_variant=name if name in VARIANTS else None,
-                    sparse_budget=64 if name in BUDGETED else 128)
+                    n_head=8, n_kv_head=kv, compute_dtype=dtype, use_mla=name == "mla",
+                    dsa_top_k=64 if name in ("dsa", "dsa-mla") else None,
+                    dsa_mla=name in ("dsa-mla", "mla+gated-dsa+indexcache"),
+                    qsa_budget=64 if name == "gdn+qsa" else None,
+                    window_pattern="SSSL" if name == "swa-full-gqa" else "L",
+                    short_window=max(1, length // 4) if name in ("swa-gqa", "swa-full-gqa", "gdn+swa") else None,
+                    attention_output_gate=name == "gated-full-gqa",
+                    attention_variant=variant if variant in VARIANTS else None,
+                    sparse_budget=budget if variant in BUDGETED else 128)
     tokens = torch.randint(cfg.vocab_size, (2, length + 16), device="cuda")
     with torch.device("cuda"):
         model = GPT(cfg)
@@ -46,7 +80,11 @@ def build_case(name, length):
     model.configure_attention_backend("cuda", "sdpa")
     for block in model.transformer.h:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=0.02)
-    row = dict(name=name, length=length, params=sum(p.numel() for p in model.parameters()))
+    row = dict(name=name, length=length, query_heads=cfg.n_head, configured_kv_heads=cfg.n_kv_head,
+               windows=model.window_sizes, block_size=cfg.attention_block_size,
+               sparse_budget=cfg.sparse_budget if variant in BUDGETED else None,
+               attention_layers=[type(block.attn).__name__ for block in model.transformer.h],
+               params=sum(p.numel() for p in model.parameters()))
 
     def train():
         model.zero_grad(set_to_none=True)
@@ -57,61 +95,80 @@ def build_case(name, length):
     return model, tokens, train, row
 
 
-def run(name, length, repeats):
-    model, tokens, train, row = build_case(name, length)
-    kv = model.config.n_kv_head
-    row["train"] = measure(train, repeats)
-    row["train_tps"] = 2000 * length / row["train"]["ms"]
-    model.zero_grad(set_to_none=True)
+def run(name, length, repeats, *, prefill_chunk_size=None, inference_batch_size=1,
+        dtype="bfloat16", inference_only=False):
+    batch = inference_batch_size
+    chunk = length if prefill_chunk_size is None else prefill_chunk_size
+    if any(type(x) is not int or x < 1 for x in (batch, chunk, length, repeats)):
+        raise ValueError("length, repeats, prefill_chunk_size and inference_batch_size must be positive integers")
+    model, tokens, train, row = build_case(name, length, dtype)
+    row.update(inference_batch_size=batch, prefill_chunk_size=min(length, chunk), dtype=dtype,
+               attention_backend=model.attention_backend)
+    if not inference_only:
+        row["train"] = measure(train, repeats)
+        row["train_tps"] = 2000 * length / row["train"]["ms"]
+        model.zero_grad(set_to_none=True)
     model.eval()
     with torch.inference_mode():
-        cache = KVCache(1, kv, length + 16, 64, 4, "cuda", torch.bfloat16)
+        cfg = model.config
+        if batch > tokens.size(0):
+            tokens = torch.randint(cfg.vocab_size, (batch, length + 16), device=tokens.device)
+        tokens = tokens[:batch]
+        chunks = tokens[:, :length].split(chunk, dim=1)
+        cache = KVCache(batch_size=batch, num_heads=cfg.n_kv_head, seq_len=length + 16,
+                        head_dim=cfg.attention_head_dim, num_layers=cfg.n_layer,
+                        device=model.get_device(), dtype=model.compute_dtype, **model.kv_cache_options())
+        # Only preallocated token KV. Recurrent state contributes to the measured peak.
+        row["kv_buffer_bytes"] = cache.k_cache.nbytes + cache.v_cache.nbytes
 
         def prefill():
             cache.reset()
-            return model(tokens[:1, :length], kv_cache=cache, logits_mode="last")
+            for part in chunks[:-1]:
+                model(part, kv_cache=cache, logits_mode="none")
+            return model(chunks[-1], kv_cache=cache, logits_mode="last")
+
+        def decode():
+            for j in range(length, length + 16):
+                logits = model(tokens[:, j:j+1], kv_cache=cache, logits_mode="last")
+            return logits
 
         row["prefill"] = measure(prefill, repeats)
-        initial = KVCache(1, kv, length + 16, 64, 4, "cuda", torch.bfloat16)
-        initial.prefill(cache)
-        times = []
-        torch.cuda.reset_peak_memory_stats()
-        for i in range(repeats + 2):
-            cache.reset()
-            cache.prefill(initial)
-            torch.cuda.synchronize()
-            start = time.perf_counter()
-            for j in range(length, length + 16):
-                logits = model(tokens[:1, j:j+1], kv_cache=cache, logits_mode="last")
-            torch.cuda.synchronize()
-            elapsed = (time.perf_counter() - start) * 1000 / 16
-            if not logits.isfinite().all().item():
-                raise ValueError("nonfinite decode")
-            if i >= 2:
-                times.append(elapsed)
-        row["decode"] = dict(ms=statistics.median(times), samples_ms=times,
-                             peak_MiB=torch.cuda.max_memory_allocated() / 2**20)
+        # Rebuild the prompt outside decode timing instead of keeping a second cache.
+        row["decode"] = measure(decode, repeats, prepare=prefill, units=16)
+        row["prefill_tps"] = 1000 * batch * length / row["prefill"]["ms"]
+        row["decode_tps"] = 1000 * batch / row["decode"]["ms"]
     return row
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lengths", nargs="+", type=int, default=[128, 512])
-    parser.add_argument("--names", nargs="+", default=["mha", "gqa-2", "gqa-4", "mla", *VENDORS])
+    parser.add_argument("--names", nargs="+", default=[*ATTENTION_CHOICES, *EXTRA_CASES])
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--prefill-chunk-size", type=int, help="Tokens per prefill call (default: whole prompt)")
+    parser.add_argument("--inference-batch-size", type=int, default=1, help="Requests per batch, training stays at 2")
+    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    parser.add_argument("--inference-only", action="store_true", help="Skip full-sequence forward/backward")
     parser.add_argument("--out", type=Path, default=Path("attention_gpu.json"))
     args = parser.parse_args()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     report = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
                   repeats=args.repeats, rows=[])
     for length in args.lengths:
         for name in args.names:
             gc.collect()
             torch.cuda.empty_cache()
-            row = run(name, length, args.repeats)
+            row = run(name, length, args.repeats, prefill_chunk_size=args.prefill_chunk_size,
+                      inference_batch_size=args.inference_batch_size, dtype=args.dtype,
+                      inference_only=args.inference_only)
             report["rows"].append(row)
             args.out.write_text(json.dumps(report, indent=2))
-            print(length, name, round(row["train_tps"]), round(row["train"]["peak_MiB"]),
-                  round(row["prefill"]["ms"], 2), round(row["decode"]["ms"], 2), flush=True)
+            if args.inference_only:
+                print(length, name, "prefill tok/s", round(row["prefill_tps"]), "decode tok/s",
+                      round(row["decode_tps"], 2), "prefill MiB", round(row["prefill"]["peak_MiB"], 2), flush=True)
+            else:
+                print(length, name, round(row["train_tps"]), round(row["train"]["peak_MiB"]),
+                      round(row["prefill"]["ms"], 2), round(row["decode"]["ms"], 2), flush=True)
 
 
 if __name__ == "__main__":

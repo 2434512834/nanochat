@@ -265,7 +265,7 @@ def transfer(d):
         raise ValueError(op)
 
     for op, cmd1, cmd2, base in cases:
-        for i, cmd in enumerate((cmd1, cmd2)):
+        for cmd in (cmd1, cmd2):
             for tail in ("uL0", "uL", "L0"):
                 raw = base + tail
                 d(

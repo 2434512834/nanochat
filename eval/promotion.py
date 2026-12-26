@@ -134,8 +134,14 @@ def enforce_gates(name, training, gates):
         wins, ties = (scores.get(k) for k in ("preference_win_rate", "preference_tie_rate"))
         if (type(total) is not int or type(decisive) is not int or not 0 <= decisive <= total or total <= 0
                 or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (wins, ties))
-                or not math.isclose(ties, (total - decisive) / total) or wins > decisive / total):
+                or ties != (total - decisive) / total or wins > decisive / total):
             raise GateRejected(f"{name} missing or inconsistent strict preference measurements")
+        # evaluate_stage counts whole wins and credits half of each tie.
+        win_count = round(wins * total)
+        accuracy = scores.get("preference_accuracy")
+        if wins != win_count / total or ("preference_accuracy" in scores and (
+                type(accuracy) not in (int, float) or accuracy != (win_count + 0.5 * (total - decisive)) / total)):
+            raise GateRejected(f"{name} inconsistent preference counts or accuracy")
     for gate in gates:
         split, metric, op, limit = (gate[key] for key in ("split", "metric", "op", "value"))
         value = (training.get("after") or {}).get(split, {}).get(metric)

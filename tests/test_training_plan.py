@@ -5,10 +5,10 @@ import pytest
 import torch
 
 from scripts.turn_audit import scan
-from scripts.judge_zh import judge
+from eval.judge_zh import judge
 from scripts.training_plan import scaling, select, schedule
 from scripts.post_train import digest
-from scripts.reward_eval import metrics
+from eval.reward_eval import metrics
 
 
 def test_turn_overlap(tmp_path):
@@ -58,7 +58,7 @@ def test_plan():
 
 
 def test_remote_contract_without_network(monkeypatch):
-    from scripts import judge_zh
+    from eval import judge_zh
     from urllib.error import HTTPError
 
     calls = []

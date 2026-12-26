@@ -54,13 +54,13 @@ if [[ -n ${NANOCHAT_GPU_BUDGET_HOURS:-} ]]; then
                  --budget-reserve-seconds="${NANOCHAT_BUDGET_RESERVE_SECONDS:-300}"
                  --budget-expected-step-seconds="${NANOCHAT_BUDGET_EXPECTED_STEP_SECONDS:-300}")
 fi
-convert_config_args=()
+convert_config_args=(--session-isolation)
 convert_config_sha=none
 if [[ -n ${NANOCHAT_4060_CONVERT_CONFIG:-} ]]; then
     convert_config=$(realpath -e -- "$NANOCHAT_4060_CONVERT_CONFIG")
     [[ -f $convert_config ]] || fail 'NANOCHAT_4060_CONVERT_CONFIG must name a YAML file.'
     convert_config_sha=$(sha256sum "$convert_config" | cut -d' ' -f1)
-    convert_config_args=(--config="$convert_config")
+    convert_config_args+=(--config="$convert_config")
 fi
 
 inference_prompt=${CHAT_PROMPT:-你好，今天过得怎么样？}
@@ -242,6 +242,8 @@ exact_report = manifest.get("quality_report", {}).get("exact_duplicates")
 if not isinstance(exact_report, dict) or exact_report.get("policy") != manifest.get("duplicate_policy"):
     raise SystemExit("LCCC exact duplicate report disagrees with its conversion policy.")
 remaining_cross_split = remaining_cross_split_count(exact_report)
+if not exact_report.get("session_isolation"):
+    raise SystemExit("LCCC training requires session_isolation: true and a fresh Parquet version.")
 if remaining_cross_split != 0:
     raise SystemExit(f"LCCC retains {remaining_cross_split!r} exact cross-split duplicates; "
                      "publish a corrected data version before training.")
@@ -282,8 +284,12 @@ if [[ -n ${NANOCHAT_4060_QUALITY_POLICY:-} && -z ${NANOCHAT_4060_EVAL_SUITE:-} ]
     fail 'A quality policy requires an explicit sealed NANOCHAT_4060_EVAL_SUITE.'
 fi
 suite=$(realpath -e -- "$suite")
-if [[ $profile == formal ]] && cmp -s -- "$suite" eval/zh_capability_dev_v1.jsonl; then
-    fail 'Formal training cannot use the development suite as a sealed test.'
+if [[ $profile == formal ]]; then
+    for development in eval/zh_capability_dev_v1.jsonl eval/zh_transfer_dev_v1.jsonl; do
+        if cmp -s -- "$suite" "$development"; then
+            fail 'Formal training cannot use the development suite as a sealed test.'
+        fi
+    done
 fi
 suite_sha=$(sha256sum "$suite" | cut -d' ' -f1)
 split_audit_args=()
@@ -309,7 +315,12 @@ if policy.get("suite_sha256") != sys.argv[2]:
     raise SystemExit("The sealed suite does not match the quality policy SHA256")
 PY
 fi
+plan=$("$python" -m scripts.dense_budget "$run_yaml" "$NANOCHAT_BASE_DIR" "$base_steps" "$sft_steps")
+read -r base_save sft_save params versions required <<<"$plan"
+base_eval=$((base_save == 5 ? 10 : base_save))
+stage "Checkpoint estimate: $params parameters, $versions versions including staging, $required bytes with reserve"
 settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_ratio/head$head_dim/context$context" \
+    "save-base-$base_save/sft-$sft_save/base-eval-$base_eval/timer-off" \
     "attention-$attention/backend-$backend/ffn-$ffn_activation/eval-tokens-$eval_tokens" \
     "documents-isolate-$isolate/reset-positions-$reset_positions" \
     "sft-eval-every-$sft_eval_every/min-examples-$sft_min_examples/min-targets-$sft_min_targets/min-task-examples-$sft_min_task_examples/patience-$sft_early_stop_patience" \
@@ -353,16 +364,27 @@ else
 fi
 if [[ $profile == formal ]]; then
     "$python" -m scripts.pretraining_audit --dataset "$parquet_dir" --tokenizer "$tokenizer_dir" \
-        --context "$context" --output "$NANOCHAT_BASE_DIR/pretraining-audit.json"
+        --context "$context" --check-lccc-splits --output "$NANOCHAT_BASE_DIR/pretraining-audit.json"
 fi
 if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
     stage 'Evaluate the tokenizer'
-    "$python" -m scripts.tok_eval --dataset-path "$parquet_dir"
+    "$python" -m eval.tok_eval --dataset-path "$parquet_dir"
     touch -- "$NANOCHAT_BASE_DIR/tokenizer-eval.done"
 fi
 
 settings_sha=$(sha256sum "$config_file" | cut -d' ' -f1)
-tokenizer_sha=$("$python" -c 'from nanochat.tokenizer import get_tokenizer; from nanochat.checkpoint_manager import tokenizer_sha256; print(tokenizer_sha256(get_tokenizer()))')
+tokenizer_sha=$("$python" - "$vocab_size" <<'PY'
+import sys
+from nanochat.tokenizer import get_tokenizer
+from nanochat.checkpoint_manager import tokenizer_sha256
+
+tokenizer = get_tokenizer()
+if tokenizer.get_vocab_size() != int(sys.argv[1]):
+    raise SystemExit(f"Expected vocabulary {sys.argv[1]}, trained {tokenizer.get_vocab_size()}. "
+                     "Check corpus diversity and tokenizer.max_chars before starting a new run.")
+print(tokenizer_sha256(tokenizer))
+PY
+)
 run_id=$("$python" -m scripts.campaign init --run-dir "$NANOCHAT_BASE_DIR" \
     --mode="${NANOCHAT_4060_MODE:-auto}" --model-tag="$model_tag" \
     --base-steps="$base_steps" --sft-steps="$sft_steps" \
@@ -398,8 +420,8 @@ for ((transition=0; transition<12; transition++)); do
                 --attention="$attention" --ffn-activation="$ffn_activation" "${ffn_args[@]}" --window-pattern=L --max-seq-len="$context" \
                 --reject-cross-split-duplicates "${base_document_args[@]}" \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
-                --warmup-steps=2 --timing-warmup-steps=2 --eval-every=10 --eval-tokens="$eval_tokens" \
-                --core-metric-every=-1 --sample-every=-1 --save-every=5 --save-every-seconds=900 \
+                --warmup-steps=2 --timing-warmup-steps=2 --eval-every="$base_eval" --eval-tokens="$eval_tokens" \
+                --core-metric-every=-1 --sample-every=-1 --save-every="$base_save" --save-every-seconds=0 \
                 --run="${WANDB_RUN:-dummy}"
             ;;
         base_eval)
@@ -407,9 +429,9 @@ for ((transition=0; transition<12; transition++)); do
             base_eval_args=("${gpu_args[@]}" --step="$action_step" --dataset-path "$parquet_dir" \
                 --device-batch-size=1 --split-tokens="$eval_tokens" --eval=bpb --bpb-breakdown)
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
-                --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}"
+                --stage=base_eval --gpus=1 -- "$python" -m eval.base_eval "${base_eval_args[@]}"
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
-                --stage=base_eval --gpus=1 -- "$python" -m scripts.base_eval "${base_eval_args[@]}" --split=test
+                --stage=base_eval --gpus=1 -- "$python" -m eval.base_eval "${base_eval_args[@]}" --split=test
             base_report=$("$python" -m scripts.campaign find-base-report --run-dir "$NANOCHAT_BASE_DIR" --split=test)
             "$python" -m scripts.campaign record-eval --run-dir "$NANOCHAT_BASE_DIR" \
                 --stage=base_eval --report="$base_report"
@@ -436,14 +458,14 @@ for ((transition=0; transition<12; transition++)); do
                 --sparse-lm-head-capacity="$sft_sparse_capacity" \
                 --eval-every="$sft_eval_every" --min-val-examples="$sft_min_examples" --min-val-targets="$sft_min_targets" \
                 --min-val-task-examples="$sft_min_task_examples" --early-stop-patience="$sft_early_stop_patience" \
-                --chatcore-every=-1 --save-every=2 --save-every-seconds=900 --run="${WANDB_RUN:-dummy}"
+                --chatcore-every=-1 --save-every="$sft_save" --save-every-seconds=0 --run="${WANDB_RUN:-dummy}"
             ;;
         sft_eval)
             report_id=$("$python" -c 'from uuid import uuid4; print(uuid4().hex)')
             report="$NANOCHAT_BASE_DIR/eval/sft_dev_step${action_step}_${report_id}.json"
             stage "Run diagnostic Chinese development suite on SFT step $action_step"
             "$python" -m scripts.campaign charge --run-dir "$NANOCHAT_BASE_DIR" \
-                --stage=sft_eval --gpus=1 -- "$python" -m scripts.fixed_eval \
+                --stage=sft_eval --gpus=1 -- "$python" -m eval.fixed_eval \
                 "${gpu_args[@]}" --source=sft --step="$action_step" \
                 --suite="$suite" --suite-sha256="$suite_sha" --train-dataset-dir="$parquet_dir" \
                 "${split_audit_args[@]}" \
@@ -469,9 +491,9 @@ sft_step=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1], enc
 
 if [[ ${PUBLIC_EVAL:-0} == 1 ]]; then
     stage 'Run optional public BASE and chat benchmarks'
-    "$python" -m scripts.base_eval "${gpu_args[@]}" --step="$base_steps" --eval=core,sample \
+    "$python" -m eval.base_eval "${gpu_args[@]}" --step="$base_steps" --eval=core,sample \
         --dataset-path="$parquet_dir" --device-batch-size=1 --split-tokens="$eval_tokens"
-    "$python" -m scripts.chat_eval "${gpu_args[@]}" --source=sft --step="$sft_step" --batch-size=1
+    "$python" -m eval.chat_eval "${gpu_args[@]}" --source=sft --step="$sft_step" --batch-size=1
 fi
 
 stage "Run inference from final SFT"

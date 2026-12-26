@@ -22,7 +22,7 @@ from nanochat.base_rng import validate_base_rng
 from nanochat.chat_protocol import SFT_RESUME_VERSION, require_training_chat_binding
 from nanochat.checkpoint_manager import (
     CHECKPOINT_FORMAT_VERSION, CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
-    load_optimizer_checkpoint, quarantine_rejected_checkpoint,
+    _read_metadata, quarantine_rejected_checkpoint,
 )
 from nanochat.common import resolve_precision_policy
 from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
@@ -226,13 +226,9 @@ class Campaign:
             for key, value in expected.items():
                 if self.manifest.get(key) != value:
                     raise CampaignError(f"campaign {key} differs from its frozen manifest")
-            if "gpu_budget_hours" in self.manifest:
-                if self.manifest["gpu_budget_hours"] != gpu_budget_hours:
-                    raise CampaignError("campaign GPU budget differs from its frozen manifest")
-            else:
-                # An older manifest can adopt the cap already frozen in settings_sha256.
-                self.manifest["gpu_budget_hours"] = gpu_budget_hours
-                self._save()
+            if ("gpu_budget_hours" not in self.manifest
+                    or self.manifest["gpu_budget_hours"] != gpu_budget_hours):
+                raise CampaignError("campaign GPU budget differs from its frozen manifest")
             if (quality_policy is not None
                     and self.manifest.get("quality_policy_sha256") != quality_policy_sha256):
                 raise CampaignError("quality policy differs from its frozen manifest")
@@ -316,7 +312,7 @@ class Campaign:
             step, rejected = find_last_step(directory, purpose="resume", return_details=True)
         except (CheckpointError, FileNotFoundError) as error:
             raise CampaignError(f"{phase} has no valid resumable checkpoint: {error}") from error
-        metadata = json.loads((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))
+        metadata = _read_metadata(directory, step)
         identity = metadata.get("run_identity") or {}
         if identity.get("run_id") != self.manifest["run_id"]:
             raise CampaignError(f"{phase} checkpoint belongs to a different run_id")
@@ -544,8 +540,7 @@ class Campaign:
             if base is not None and checkpoint_budget is None:
                 raise CampaignError("budgeted Base checkpoint has no GPU budget")
         elif checkpoint_budget is not None:
-            # Older manifests did not record the cap separately from settings.
-            cap = checkpoint_budget[0]
+            raise CampaignError("Base checkpoint has a GPU budget but the campaign has no frozen cap")
         if cap is None:
             return None
         attempt_floor = max((item["starting_used_gpu_seconds"] + item["gpu_seconds"]
@@ -849,14 +844,12 @@ class Campaign:
             try:
                 _, optimizer, verified, _ = load_checkpoint_with_tokenizer(
                     checkpoint["directory"], checkpoint["step"], "cpu", load_optimizer=True,
+                    mmap=True, expected_resume=metadata,
                 )
                 integrity = verified["checkpoint_file_integrity"]
                 if optimizer is None or not _has_exact_resume_state(verified, phase):
                     restore_errors.append(f"{phase}: optimizer or exact per-rank resume state is incomplete")
-                else:
-                    for rank in verified["optimizer_ranks"][1:]:
-                        load_optimizer_checkpoint(checkpoint["directory"], checkpoint["step"],
-                                                  "cpu", rank=rank)
+                del optimizer
             except Exception as error:
                 restore_errors.append(f"{phase}: {type(error).__name__}: {error}")
             loaded[phase] = {"step": checkpoint["step"],
@@ -919,7 +912,8 @@ class Campaign:
                                    f"split_isolation={isolation_ok}, unseen_items={unseen_items}, "
                                    f"exact_overlap={overlap_ok}")
         existing_path = self.root / "acceptance.json"
-        if existing_path.is_file():
+        # An old successful report cannot override a new failure on the same artifacts.
+        if not restore_errors and not inference_errors and existing_path.is_file():
             existing = json.loads(existing_path.read_text(encoding="utf-8"))
             if (existing.get("run_id") == self.manifest["run_id"]
                     and existing.get("acceptance_gate_version") == ACCEPTANCE_GATE_VERSION
@@ -956,6 +950,12 @@ def choose_resumable(root, run_id=None):
     """Only auto-select when exactly one unlocked unfinished campaign exists."""
     candidates = []
     for path in Path(root).glob("*/run_manifest.json"):
+        try:
+            header = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            header = None
+        if isinstance(header, dict) and header.get("kind") == "training_cycle":
+            continue
         campaign = Campaign(path.parent)
         try:
             with campaign.locked():

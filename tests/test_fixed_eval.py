@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from nanochat.fixed_eval import (
+from eval.fixed_scoring import (
     check_unseen_exact_overlap,
     case_groups,
     collect_generation,
@@ -158,7 +158,7 @@ def test_fixed_eval_cli_pins_assistant_projection_in_protocol(tmp_path, monkeypa
     from nanochat.checkpoint_manager import save_checkpoint
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.tokenizer import RustBPETokenizer
-    from scripts import fixed_eval
+    from eval import fixed_eval
 
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     tokenizer = RustBPETokenizer.train_from_iterator(iter(["Hi A\n"] * 4), vocab_size=265)
@@ -472,7 +472,8 @@ def test_stage_development_gate(tmp_path, monkeypatch):
     from nanochat.checkpoint_manager import save_checkpoint
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.tokenizer import RustBPETokenizer
-    from scripts import stage_pipeline, fixed_eval
+    from scripts import stage_pipeline
+    from eval import fixed_eval
     from types import SimpleNamespace
 
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))

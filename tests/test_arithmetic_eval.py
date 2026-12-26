@@ -4,12 +4,12 @@ import pytest
 
 from data.arithmetic_corpus import make_case
 from data.reasoning_corpus import teacher_completion
-from scripts.reasoning_eval import _arithmetic_metrics, _score_response
+from eval.reasoning_eval import _arithmetic_metrics, _score_response
 
 
 def test_no_gold_and_scoring_after_generation(monkeypatch):
     from nanochat.generation_config import GenerationConfig
-    from scripts import reasoning_eval as evaluation
+    from eval import reasoning_eval as evaluation
 
     events = []
     cases = [make_case(("addition", a, -5), "A", "test") for a in (8, 9)]

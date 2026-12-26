@@ -12,11 +12,14 @@ Further contributions from @karpathy and @chrisjmccormick.
 import math
 from collections import defaultdict
 from ctypes import c_float
+from functools import wraps
 
 import torch
+import torch._dynamo.exc
 import torch.distributed as dist
 from torch import Tensor
 from nanochat.common import COMPUTE_DTYPE
+from nanochat.optimizer_state import validate_master, validate_moment
 from nanochat.training_routes.decay import safe_decay_product
 
 # -----------------------------------------------------------------------------
@@ -75,7 +78,13 @@ def adamw_step_fused(
     # Compute update and apply
     denom = (exp_avg_sq32 / bias2).sqrt() + eps_t
     step_size = lr_t / bias1
-    p32.add_(exp_avg32 / denom, alpha=-step_size)
+    update = exp_avg32 / denom
+    if not torch.compiler.is_compiling() and step_size.device.type == "cpu":
+        # Preserve eager add_'s fused rounding for the host scalar.
+        p32.add_(update, alpha=-float(step_size))
+    else:
+        # Keep the coefficient in the graph without a device scalar read.
+        p32.sub_(update * step_size)
     # Write back (no-ops in the common case where everything is already fp32)
     p.copy_(p32)
     exp_avg.copy_(exp_avg32)
@@ -181,9 +190,15 @@ def muon_step_fused(
 
 def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows, *, reuse_work=False):
     # Nesterov momentum
-    momentum = momentum_t.to(stacked_grads.dtype)
-    momentum_buffer.lerp_(stacked_grads, _lerp_weight(momentum_buffer, 1 - momentum))
-    g = stacked_grads.lerp_(momentum_buffer, _lerp_weight(stacked_grads, momentum))
+    # Form the complement before casting: BF16 rounds 0.999 to exactly 1.
+    contribution = (1 - momentum_t).to(stacked_grads.dtype)
+    momentum_buffer.lerp_(stacked_grads, _lerp_weight(momentum_buffer, contribution))
+    if stacked_grads.dtype == torch.bfloat16:
+        g = torch.lerp(momentum_buffer, stacked_grads, _lerp_weight(stacked_grads, contribution),
+                       out=stacked_grads)
+    else:
+        momentum = momentum_t.to(stacked_grads.dtype)
+        g = stacked_grads.lerp_(momentum_buffer, _lerp_weight(stacked_grads, momentum))
 
     # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
     X = g.bfloat16() if use_bf16 else g
@@ -208,17 +223,22 @@ def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_ro
     return X.div_(denominator) if reuse_work else X / denominator
 
 
-def _polar_iterations(X, ns_steps, *, fused=False):
+def _polar_iterations(X, ns_steps, *, fused=False, factored=False):
     coeffs = polar_express_coeffs_8 if ns_steps == 8 else polar_express_coeffs[:ns_steps]
+    # Block FP32 projections can change the sign of a near-zero update
+    # (and thus the cautious decay mask). Factor A(bI+cA) so the two
+    # terms combine inside the GEMM instead of rounding A² separately.
+    if factored:
+        eye = torch.eye(min(X.shape[-2:]), device=X.device, dtype=X.dtype)
     if X.size(-2) > X.size(-1): # Tall matrix
         for a, b, c in coeffs:
             A = X.mT @ X
-            B = b * A + c * (A @ A)
+            B = A @ (b * eye + c * A) if factored else b * A + c * (A @ A)
             X = torch.baddbmm(X, X, B, beta=a) if fused else a * X + X @ B
     else: # Wide matrix (original math)
         for a, b, c in coeffs:
             A = X @ X.mT
-            B = b * A + c * (A @ A)
+            B = A @ (b * eye + c * A) if factored else b * A + c * (A @ A)
             X = torch.baddbmm(X, B, X, beta=a) if fused else a * X + B @ X
     return X
 
@@ -233,13 +253,13 @@ def _scale_muon(g, second_momentum_buffer, beta2_t, red_dim, *, reuse_work=False
     g = g.mul_(factor) if reuse_work else g * factor
 
     # Variance reduction
-    beta2 = beta2_t.to(g.dtype)
+    contribution = (1 - beta2_t).to(second_momentum_buffer.dtype)
     v_mean = g.float().square().mean(dim=red_dim, keepdim=True)
     red_dim_size = g.size(red_dim)
     v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
     v_norm = v_norm_sq.sqrt()
     second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype),
-                                 _lerp_weight(second_momentum_buffer, 1 - beta2))
+                                 _lerp_weight(second_momentum_buffer, contribution))
     step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
     scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
     v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
@@ -255,13 +275,37 @@ def _apply_muon(g, stacked_params, lr_t, wd_t):
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
 
-@torch.compile(dynamic=True)
+def _muon_graph(fn, *, dynamic):
+    """Never mix eager and compiled rounding when a new shape misses the cache."""
+    compiled = torch.compile(fn, dynamic=dynamic, fullgraph=True)
+
+    @wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return compiled(*args, **kwargs)
+        except getattr(torch._dynamo.exc, "FailOnRecompileLimitHit", ()):
+            # In pinned torch 2.9 fullgraph raises before executing the graph.
+            # Retry only this stage, never an earlier in-place moment update.
+            # Serialize the temporary compiler setting with other compilations.
+            from torch._dynamo.convert_frame import compile_lock
+            with compile_lock:
+                config = torch._dynamo.config
+                if config.recompile_limit >= 64 or config.fail_on_recompile_limit_hit:
+                    raise
+                with config.patch(recompile_limit=64):
+                    return compiled(*args, **kwargs)
+
+    return run
+
+
+# These reductions always see a full parameter group. Specialize both on
+# its shape so a fresh process cannot choose different reduction arithmetic
+# from a process that has already seen the other projection shapes.
 def _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, chunked=False):
     reuse = not torch.compiler.is_compiling() and chunked and use_bf16
     work.copy_(_prepare_muon(work, momentum, momentum_t, use_bf16, block_rows, reuse_work=reuse).view_as(work))
 
 
-@torch.compile(dynamic=None)
 def _scale_fp32(work, variance, beta2_t, red_dim, chunked=False):
     reuse = not torch.compiler.is_compiling() and chunked
     work.copy_(_scale_muon(work, variance, beta2_t, red_dim, reuse_work=reuse))
@@ -270,13 +314,31 @@ def _scale_fp32(work, variance, beta2_t, red_dim, chunked=False):
 # Specializing on each tail length can exhaust the compilation cache and
 # mix eager and compiled arithmetic within one step. Only GEMMs and the
 # pointwise parameter update see a variable batch dimension.
-@torch.compile(dynamic=True)
-def _polar_batched(x, ns_steps):
+def _polar_batched(x, ns_steps, *, factored=False):
     # Fuse the residual addition into GEMM to avoid a rounded a*x temporary.
-    return _polar_iterations(x, ns_steps, fused=x.dtype == torch.float32)
+    return _polar_iterations(x, ns_steps, fused=x.dtype == torch.float32, factored=factored)
 
 
-_apply_fp32 = torch.compile(_apply_muon, dynamic=True)
+def _polar_with_precision(operand, ns_steps, *, factored=False):
+    # A preceding inference load may have enabled TF32 globally. The FP32
+    # Newton-Schulz iterations need full mantissas even under that policy.
+    if not operand.is_cuda or operand.dtype != torch.float32:
+        return _polar_batched(operand, ns_steps)
+    options = {"factored": True} if factored else {}
+    previous = torch.get_float32_matmul_precision()
+    if previous == "highest":
+        return _polar_batched(operand, ns_steps, **options)
+    try:
+        torch.set_float32_matmul_precision("highest")
+        return _polar_batched(operand, ns_steps, **options)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+_prepare_fp32 = _muon_graph(_prepare_fp32, dynamic=False)
+_scale_fp32 = _muon_graph(_scale_fp32, dynamic=False)
+_polar_batched = _muon_graph(_polar_batched, dynamic=True)
+_apply_fp32 = _muon_graph(_apply_muon, dynamic=True)
 
 
 def _staged_fp32_update(work, params, momentum, variance, momentum_t, lr_t, wd_t, beta2_t,
@@ -304,7 +366,8 @@ def _staged_fp32_update(work, params, momentum, variance, momentum_t, lr_t, wd_t
         # padded tail has no base. Detach the no-grad operand without copying
         # so the compiled polynomial specializes only on its actual input.
         operand = x.bfloat16() if use_bf16 else x.detach()
-        result = _polar_batched(torch.cat((operand, operand)) if padded else operand, ns_steps)
+        result = _polar_with_precision(torch.cat((operand, operand)) if padded else operand, ns_steps,
+                                       factored=bool(block_rows) and not use_bf16)
         x.copy_(result[:len(x)])
         del result, operand
 
@@ -350,6 +413,11 @@ def _coefficient_error(group):
                 return "Missing or invalid Muon precision policy"
             if not (0 <= group["momentum"] <= 1 and 0 <= group["beta2"] <= 1):
                 return "Invalid Muon momentum or beta2"
+            # An explicit 1 can disable the corresponding moment. Never
+            # silently turn a positive gradient contribution into that policy.
+            for key in ("momentum", "beta2"):
+                if group[key] < 1 and c_float(group[key]).value == 1:
+                    return f"Invalid Muon {key}: rounds to 1 in FP32"
     except (KeyError, TypeError, ValueError, OverflowError):
         return "Invalid optimizer coefficients"
     return None
@@ -568,6 +636,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 for pinfo in info["param_infos"].values():
                     if pinfo["future"] is not None:
                         pinfo["future"].wait()
+                        pinfo.pop("reduce_input", None)
             elif info["future"] is not None:
                 info["future"].wait()
 
@@ -613,7 +682,11 @@ class MuonAdamW(torch.optim.Optimizer):
         local_norm_sq = None
         for key, grads in by_device.items():
             num_counted = counted.get(key, 0)
-            norms = torch.stack(torch._foreach_norm(grads, 2, dtype=torch.float32))
+            # Long CPU vector_norm reductions lose small squares in FP32.
+            # Round each norm back before squaring so overflow rejection and
+            # the all-reduce dtype stay FP32, including on padding-only ranks.
+            accumulation = torch.float64 if key.type == "cpu" else torch.float32
+            norms = torch.stack(torch._foreach_norm(grads, 2, dtype=accumulation)).float()
             partial = norms[:num_counted].square().sum()
             if num_counted < len(grads):
                 # Propagate bad replicas through the same SUM as the norm.
@@ -648,6 +721,7 @@ class MuonAdamW(torch.optim.Optimizer):
     def load_state_dict(
         self, state_dict: dict, *, allow_muon_precision_change: bool = False,
         allow_muon_ns_steps_change: bool = False, require_initialized: bool = False,
+        synchronize: bool = False,
     ) -> None:
         """Restore FP32 AdamW moments without PyTorch downcasting them to BF16.
 
@@ -662,9 +736,34 @@ class MuonAdamW(torch.optim.Optimizer):
         Pass require_initialized=True after a successful update to require
         complete state. AdamW step counts are local to each parameter: groups
         added later and partial warm starts can have different moment ages.
+        Set synchronize=True for all-rank preflight after a coordinated shard read.
+        Low-precision AdamW masters must round to the already loaded local weights.
         Set allow_muon_ns_steps_change=True to adopt a different valid
         iteration count from the checkpoint instead of rejecting the mismatch.
         """
+        from contextlib import nullcontext
+        from nanochat.checkpoint_manager import optimizer_restore_guard
+
+        with optimizer_restore_guard("MuonAdamW preflight") if synchronize else nullcontext():
+            wrapped_state, resolved_muon_policies, preserved_params = self._prepare_restore(
+                state_dict, allow_muon_precision_change, allow_muon_ns_steps_change, require_initialized,
+            )
+        # Give the standard loader its usual parameter/group mapping and hooks.
+        # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,
+        # so its FP32 payload is not passed through PyTorch's dtype cast.
+        super().load_state_dict({**state_dict, "state": wrapped_state})
+        for current_group, use_bf16 in zip(self.param_groups, resolved_muon_policies):
+            if use_bf16 is not None:
+                # Explicit warm starts retain the destination compute precision.
+                current_group["use_bf16"] = use_bf16
+        for param in preserved_params:
+            state = self.state[param]
+            for key, value in state.items():
+                if isinstance(value, _PreservedStateTensor):
+                    state[key] = value.tensor
+
+    def _prepare_restore(self, state_dict, allow_muon_precision_change,
+                         allow_muon_ns_steps_change, require_initialized):
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
             raise ValueError("Optimizer parameter group count does not match checkpoint")
@@ -759,20 +858,34 @@ class MuonAdamW(torch.optim.Optimizer):
                         raise ValueError(f"AdamW checkpoint has invalid {key} shape")
                     if saved_policy == "float32" and value.dtype != torch.float32:
                         raise ValueError(f"FP32 AdamW checkpoint requires FP32 {key}")
-                if saved_policy == "float32":
-                    wrapped_state[saved_id] = {
-                        **saved_param_state,
-                        "exp_avg": _PreservedStateTensor(saved_param_state["exp_avg"]),
-                        "exp_avg_sq": _PreservedStateTensor(saved_param_state["exp_avg_sq"]),
-                    }
+                low_precision = param.dtype in (torch.bfloat16, torch.float16)
+                master = validate_master(saved_param_state)
+                if master is not None:
+                    if saved_param_state["master_dtype"] != param.dtype or not torch.isfinite(master).all():
+                        raise ValueError(f"Invalid FP32 master in group {index}, parameter {saved_id}")
+                    local = param.detach()
+                    if world_size > 1 and param.numel() >= 1024:
+                        local = local.chunk(world_size)[dist.get_rank()]
+                    if not torch.equal(master.to(local), local):
+                        raise ValueError(f"FP32 master differs from model in group {index}, parameter {saved_id}")
+                elif low_precision:
+                    raise ValueError(f"Missing FP32 master in group {index}, parameter {saved_id}")
+                if saved_policy == "float32" or master is not None:
+                    slot = wrapped_state[saved_id] = dict(saved_param_state)
+                    names = ["exp_avg", "exp_avg_sq"] if saved_policy == "float32" else []
+                    if master is not None:
+                        names.append("master_weight")
+                    for key in names:
+                        slot[key] = _PreservedStateTensor(slot[key].detach().to(param.device, copy=True))
                     preserved_params.append(param)
 
         # Validate supplied moments before changing live state.
         if require_initialized or state_dict["state"]:
-            for group in saved_groups:
+            storages = set()
+            for group_id, (group, current) in enumerate(zip(saved_groups, self.param_groups, strict=True)):
                 muon = group["kind"] == "muon"
                 ids = group["params"][:1] if muon else group["params"]
-                for index in ids:
+                for index, param in zip(ids, current["params"]):
                     if not require_initialized and index not in state_dict["state"]:
                         continue
                     state = state_dict["state"].get(index, {})
@@ -782,46 +895,58 @@ class MuonAdamW(torch.optim.Optimizer):
                             raise ValueError("Invalid or missing AdamW checkpoint step")
                     keys = (("momentum_buffer", "second_momentum_buffer") if muon
                             else ("exp_avg", "exp_avg_sq"))
+                    # PyTorch casts to the destination parameter dtype except for
+                    # the explicitly preserved FP32 AdamW moments. A finite
+                    # checkpoint value can become Inf in the narrower dtype.
+                    dtype = param.dtype if muon or group.get("state_dtype") != "float32" else torch.float32
                     for key in keys:
                         moment = state.get(key)
-                        if (not isinstance(moment, Tensor) or not moment.is_floating_point()
-                                or not torch.isfinite(moment).all()
-                                or (key == keys[1] and (moment < 0).any())):
-                            raise ValueError(f"Invalid or missing checkpoint {key}")
+                        try:
+                            validate_moment(moment, key, dtype)
+                        except ValueError as error:
+                            source = getattr(moment, "dtype", None)
+                            raise ValueError(f"{error}, group {group_id}, parameter {index}, "
+                                             f"{source} -> {dtype} on {param.device}") from error
+                        # In-place moment updates must never write another slot.
+                        # FP32-preserved moments already get independent copies.
+                        if muon or group.get("state_dtype") != "float32":
+                            storage = (moment.device, moment.untyped_storage().data_ptr())
+                            if storage in storages or not moment.is_contiguous():
+                                wrapped_state[index] = {
+                                    **wrapped_state[index], key: moment.clone(memory_format=torch.contiguous_format)
+                                }
+                            storages.add(storage)
 
-        # Give the standard loader its usual parameter/group mapping and hooks.
-        # _PreservedStateTensor is deliberately neither a Tensor nor Iterable,
-        # so its FP32 payload is not passed through PyTorch's dtype cast.
-        super().load_state_dict({**state_dict, "state": wrapped_state})
-        for current_group, use_bf16 in zip(self.param_groups, resolved_muon_policies):
-            if use_bf16 is not None:
-                # Explicit warm starts retain the destination compute precision.
-                current_group["use_bf16"] = use_bf16
-        for param in preserved_params:
-            state = self.state[param]
-            for key in ("exp_avg", "exp_avg_sq"):
-                wrapped = state[key]
-                state[key] = wrapped.tensor.to(device=param.device, dtype=torch.float32, copy=True)
+        return wrapped_state, resolved_muon_policies, preserved_params
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
         param_infos = {}
+        gloo = world_size > 1 and dist.get_backend() == "gloo"
         for p in group['params']:
             grad = p.grad
             if world_size == 1:
                 # Single rank: no communication, update the full param in place
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
-            elif p.numel() < 1024:
+                continue
+            # Collectives operate in storage order, which may differ across ranks.
+            # Gloo sums before dividing, so even a finite FP16 mean can overflow.
+            op = dist.ReduceOp.SUM if gloo else dist.ReduceOp.AVG
+            if gloo and grad.dtype == torch.float16:
+                grad = grad.to(torch.float32, memory_format=torch.contiguous_format)
+            else:
+                grad = grad.contiguous()
+            if p.numel() < 1024:
                 # Small params: all_reduce (no scatter/gather needed)
-                future = self._waitable(dist.all_reduce(grad, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
+                future = self._waitable(dist.all_reduce(grad, op=op, async_op=True))
                 param_infos[p] = dict(future=future, grad_slice=grad, is_small=True)
             else:
                 # Large params: reduce_scatter
                 assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
                 grad_slice = torch.empty_like(grad[:rank_size])
-                future = self._waitable(dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
-                param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
+                future = self._waitable(dist.reduce_scatter_tensor(grad_slice, grad, op=op, async_op=True))
+                param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False, reduce_input=grad)
         return dict(param_infos=param_infos)
 
     def _reduce_muon(self, group: dict, world_size: int) -> dict:
@@ -836,11 +961,14 @@ class MuonAdamW(torch.optim.Optimizer):
         p = params[0]
         shape, device, dtype = p.shape, p.device, p.dtype
 
-        # Stack grads and zero-pad to padded_num_params
-        grad_stack = torch.stack([p.grad for p in params])
-        stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
-        stacked_grads[:len(params)].copy_(grad_stack)
-        if len(params) < padded_num_params:
+        # Step preflight checked every grad's shape, dtype and device. Stack
+        # directly into the collective input, keeping p.grad independent.
+        grads = [p.grad for p in params]
+        if len(params) == padded_num_params:
+            stacked_grads = torch.stack(grads)
+        else:
+            stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
+            torch.stack(grads, out=stacked_grads[:len(params)])
             stacked_grads[len(params):].zero_()
 
         # Reduce_scatter to get this rank's chunk
@@ -870,6 +998,12 @@ class MuonAdamW(torch.optim.Optimizer):
                 state_dtype = torch.float32 if group.get('state_dtype', 'param') == 'float32' else p_slice.dtype
                 state['exp_avg'] = torch.zeros_like(p_slice, dtype=state_dtype)
                 state['exp_avg_sq'] = torch.zeros_like(p_slice, dtype=state_dtype)
+            # Keep the fractional update across steps. For sharded AdamW the
+            # master belongs only to this rank's slice, like its moments.
+            if p_slice.dtype in (torch.float16, torch.bfloat16) and 'master_weight' not in state:
+                state['master_weight'] = p_slice.detach().float()
+                state['master_version'] = 1
+                state['master_dtype'] = p_slice.dtype
             state['step'] += 1
 
             # Fill 0-D tensors and run fused kernel
@@ -883,12 +1017,16 @@ class MuonAdamW(torch.optim.Optimizer):
             adam_step = adamw_step_fused
             if p_slice.device.type == "cpu":
                 adam_step = getattr(adam_step, "__wrapped__", adam_step)
+            weight = state.get('master_weight', p_slice)
             adam_step(
-                p_slice, grad_slice, state['exp_avg'], state['exp_avg_sq'],
+                weight, grad_slice, state['exp_avg'], state['exp_avg_sq'],
                 self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
                 self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t,
                 norm_checked=True,
             )
+
+            if weight is not p_slice:
+                p_slice.copy_(weight)
 
             # Large params need all_gather
             if not pinfo['is_small']:
@@ -978,17 +1116,23 @@ class MuonAdamW(torch.optim.Optimizer):
             gather_list.append(dict(future=None, stacked_params=stacked_owned, params=params))
             return
 
-        # Build the input buffer for all_gather
-        updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        if num_owned > 0:
-            updated_params[:num_owned].copy_(stacked_owned)
-        if num_owned < chunk_size:
+        # A full owner already has a contiguous stack. For a partial or empty
+        # owner, the private reduced gradient is now free for padded staging.
+        if num_owned == chunk_size:
+            updated_params = stacked_owned
+        else:
+            updated_params = grad_chunk
+            if num_owned:
+                updated_params[:num_owned].copy_(stacked_owned)
             updated_params[num_owned:].zero_()
 
-        # Reuse stacked_grads buffer for all_gather output
+        # The reduction was waited before clipping. Release its references and
+        # keep the separate gather input alive until _finish_gathers waits.
+        info["future"] = info["grad_chunk"] = None
         stacked_params = info["stacked_grads"]
         future = self._waitable(dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True))
-        gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
+        gather_list.append(dict(future=future, stacked_params=stacked_params, params=params,
+                                gather_input=updated_params))
 
     def _finish_gathers(self, gather_list: list) -> None:
         """Wait for all gathers and copy Muon params back."""
@@ -1000,8 +1144,12 @@ class MuonAdamW(torch.optim.Optimizer):
                 torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
 
     @torch.no_grad()
-    def step(self):
+    def step(self, closure=None):
         self.last_step_stats = None
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         # On a single rank (no multi-rank process group), all communication is skipped
         if dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()
@@ -1056,3 +1204,4 @@ class MuonAdamW(torch.optim.Optimizer):
         # Phase 4: wait for gathers, copy back.
         self._finish_gathers(gather_list)
         self.last_step_stats = stats
+        return loss

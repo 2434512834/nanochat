@@ -10,7 +10,7 @@ from time import perf_counter
 from data.reasoning_corpus import load_manifest, load_split
 from nanochat.assistant_response import AssistantResponseParser
 from eval.eval_protocol import renderer_record, context_band, summarize_bands
-from nanochat.checkpoint_manager import load_model, tokenizer_sha256
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, build_model, load_model, tokenizer_sha256
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init, get_dist_info, resolve_precision_policy
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine
@@ -262,14 +262,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_attention_backend_argument(parser)
     add_generation_arguments(parser)
-    parser.add_argument("--source", choices=("base", "sft", "rl"), default="sft")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--source", choices=tuple(CHECKPOINT_FAMILIES))
+    origin.add_argument("--checkpoint-dir", type=Path, help="Explicit checkpoint directory")
     parser.add_argument("--corpus-dir", type=Path, required=True)
     parser.add_argument("--corpus-manifest-sha256", help="Pin evaluation to this externally recorded corpus manifest digest")
     parser.add_argument("--split", choices=("dev", "test", "seen"), default="dev",
                         help="seen is a diagnostic over the arithmetic training rows")
     parser.add_argument("--mode", choices=("chat", "direct", "steps"), help="Evaluate only this output mode")
     parser.add_argument("--history", choices=("self",), default="self")
-    parser.add_argument("--model-tag", required=True)
+    parser.add_argument("--model-tag")
     parser.add_argument("--step", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-steps", type=int,
@@ -279,6 +281,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.step < 0:
         parser.error("--step must be nonnegative")
+    if args.checkpoint_dir is not None and args.model_tag is not None:
+        parser.error("--checkpoint-dir excludes --model-tag")
+    if args.checkpoint_dir is None and args.model_tag is None:
+        parser.error("--model-tag is required without --checkpoint-dir")
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("--max-steps must be positive")
     if args.output.exists():
@@ -306,9 +312,16 @@ def main(argv=None):
     _, _, _, _, device = compute_init(args.device_type or autodetect_device_type())
     try:
         precision = resolve_precision_policy(device, args.compute_dtype)
-        model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag,
-                                            step=args.step, attention_backend=args.attention_backend,
-                                            precision_policy=precision)
+        options = dict(attention_backend=args.attention_backend, precision_policy=precision)
+        if args.checkpoint_dir is not None:
+            checkpoint_dir = args.checkpoint_dir.resolve()
+            model, tokenizer, meta = build_model(checkpoint_dir, args.step, device, "eval", **options)
+            checkpoint_source = str(checkpoint_dir)
+        else:
+            checkpoint_source = args.source or "sft"
+            model, tokenizer, meta = load_model(
+                checkpoint_source, device, phase="eval", model_tag=args.model_tag, step=args.step, **options,
+            )
         context_policy = resolve_context_policy(model.config, meta)
         engine = Engine(model, tokenizer, context_policy)
         items = evaluate_cases(cases, engine, tokenizer, generation, history_mode=args.history, max_steps=args.max_steps)
@@ -333,7 +346,7 @@ def main(argv=None):
         )
         report = {**summarize(items), "protocol": protocol,
                   "by_context_band": summarize_bands(items, score="final_answer_correct"),
-                  "model": {"source": args.source, "tag": args.model_tag, "step": args.step,
+                  "model": {"source": checkpoint_source, "tag": args.model_tag, "step": args.step,
                             "checkpoint_id": meta["checkpoint_id"]}}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(args.output, report)

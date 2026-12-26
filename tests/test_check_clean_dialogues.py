@@ -10,8 +10,7 @@ from data.parquet.quality import normalized_hash
 from scripts.check_clean_dialogues import check, main
 
 
-def _write(root, split, turns, *, part=0, **overrides):
-    category = "zh_dialogue"
+def _write(root, split, turns, *, part=0, category="zh_dialogue", **overrides):
     folder = root / "accepted" / split / category
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"part-{part:03}.parquet"
@@ -50,6 +49,44 @@ def test_independent_scan_detects_broken_record(corpus, field, bad):
     report = check(corpus)
     assert report["status"] == "FAIL"
     assert report["errors"][f"train/{field}"] == 1
+
+
+@pytest.mark.parametrize("value,reason", [
+    ("\x00", "invalid_character"), ("\x85", "invalid_character"), ("\ufffd", "invalid_character"),
+    ("<|assistant_end|>", "chat_marker"), ("<|system_start|>", "chat_marker"),
+    ("<|python_start|>", "chat_marker"), ("<|output_end|>", "chat_marker"),
+])
+def test_scan_rejects_unsafe_text_even_with_correct_digest(corpus, value, reason):
+    _write(corpus, "train", ["提个问题", "回复", f"尾句{value}内容"])
+    report = check(corpus)
+    assert report["status"] == "FAIL"
+    assert report["errors"] == {f"train/{reason}": 1}
+
+
+def test_scan_accepts_code_whitespace_and_ordinary_punctuation(corpus):
+    _write(corpus, "train", ["举例，怎样判断？", "if a < b:\r\n\treturn a | b\n# <|custom|>"])
+    assert check(corpus)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("reason", "contact_spam"), ("hits", ["prompt_vs_test"]), ("odd_tail", True),
+    ("odd_tail", 0), ("language", "en"), ("topic", "code"), ("labels", ["zh", "multi_turn"]),
+])
+def test_scan_checks_published_classification_when_present(corpus, field, bad):
+    path = _write(corpus, "train", ["提示\u200b词", "👩\u200d💻"], reason="", hits=[], odd_tail=False,
+                  language="zh", topic="dialogue", labels=["zh", "single_turn"], category="zh_single_turn")
+    assert check(corpus)["status"] == "PASS"
+    row, = pq.read_table(path).to_pylist()
+    pq.write_table(pa.Table.from_pylist([row | {field: bad}]), path)
+    assert check(corpus)["errors"][f"train/{field}"] == 1
+
+
+@pytest.mark.parametrize("turns", [
+    ["\u200b", "回答"], ["问题", " \ufeff"], ["一问", "一答", "\u200c\u200d"],
+])
+def test_scan_rejects_invisible_turns(corpus, turns):
+    _write(corpus, "train", turns)
+    assert check(corpus)["errors"] == {"train/turns": 1}
 
 
 def test_heldout_collisions_are_separated_by_kind_and_split(corpus):

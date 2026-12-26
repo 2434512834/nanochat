@@ -6,11 +6,11 @@ import math
 from pathlib import Path
 
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint
-from nanochat.fixed_eval import compare_reports
+from eval.fixed_scoring import compare_reports
 from nanochat.training_routes.admission import parse_training_json
 from scripts.chat_rl_state import validate_resume_state
 from scripts.chat_sft_core import validate_training_rng_snapshot
-from tasks.gsm8k import GSM8K
+from eval.gsm8k import GSM8K
 
 
 def calibrate(cases):

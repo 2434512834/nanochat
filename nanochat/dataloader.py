@@ -13,8 +13,6 @@ import numbers
 import os
 import random
 import sys
-import sqlite3
-import tempfile
 import time
 from collections import OrderedDict, defaultdict
 from contextlib import ExitStack
@@ -25,12 +23,13 @@ import torch
 import torch.distributed as dist
 import pyarrow.parquet as pq
 from data.parquet.quality import (
-    listed_shards, normalized_hash, remaining_cross_split_count, sha256_file as _sha256_file,
+    listed_shards, remaining_cross_split_count, sha256_file as _sha256_file,
     verify_quality_report,
 )
 
 from nanochat.common import get_dist_info
-from nanochat.dataset import _dataset_directories, get_parquet_paths
+from nanochat.dataset import get_parquet_paths
+from nanochat.dataset_isolation import audit_split_isolation, shard_stat as _shard_stat
 
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
@@ -46,6 +45,8 @@ _TRAIN_DATA_IDENTITY_FIELDS = (
     "packing_algorithm",
     "context_overlap",
     "long_doc_fraction",
+    "fim_rate",
+    "fim_spm_rate",
     "batch_size",
     "sequence_length",
     "buffer_size",
@@ -110,6 +111,8 @@ def assert_distributed_train_loader_consistent(state):
     local.setdefault("row_group_cache_bytes", 0)
     local.setdefault("context_overlap", 0)
     local.setdefault("long_doc_fraction", None)
+    local.setdefault("fim_rate", 0.)
+    local.setdefault("fim_spm_rate", 0.)
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, local)
 
@@ -486,6 +489,8 @@ def _document_batches(
                 type(resume_state_dict.get(key)) is not int or resume_state_dict[key] < minimum
                 for key, minimum in (("pq_idx", 0), ("rg_idx", 0), ("epoch", 1), ("row_offset", 0))):
             raise ValueError("Invalid sequential cursor: expected pq_idx, rg_idx, epoch and row_offset")
+        if resume_state_dict["pq_idx"] >= len(parquet_paths):
+            raise ValueError("Sequential cursor is past the final Parquet shard")
     epoch = resume_state_dict["epoch"] if resume_state_dict is not None else 1
 
     while True:
@@ -500,6 +505,8 @@ def _document_batches(
                     if pq_idx < resume_state_dict["pq_idx"]:
                         continue
                     if pq_idx == resume_state_dict["pq_idx"]:
+                        if resume_state_dict["rg_idx"] >= pf.num_row_groups:
+                            raise ValueError("Sequential cursor is past the final row group in its shard")
                         resume_group = shard_offset + resume_state_dict["rg_idx"]
                 # Continue round-robin rank assignment across shard boundaries.
                 start = max(shard_offset, resume_group)
@@ -573,11 +580,6 @@ def _dataset_signature(parquet_paths):
     return hashlib.sha256(json.dumps(shards).encode()).hexdigest()
 
 
-def _shard_stat(path):
-    stat = Path(path).stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
 @lru_cache(maxsize=32768)
 def _manifest_shard_sha256(path, identity):
     """Reuse a byte check while the same file version remains in this process."""
@@ -600,47 +602,11 @@ def verified_parquet_sha256(path):
     return digest
 
 
-@lru_cache(maxsize=2)
-def _verify_combined_split_isolation(shards):
-    """Index held-out splits only. Stream train last, regardless of caller order."""
-    with tempfile.TemporaryDirectory(prefix="nanochat-split-union-") as temporary:
-        connection = sqlite3.connect(Path(temporary) / "texts.sqlite3")
-        try:
-            connection.execute("PRAGMA journal_mode=OFF")
-            connection.execute("PRAGMA synchronous=OFF")
-            connection.execute("CREATE TABLE seen (hash TEXT PRIMARY KEY, split TEXT) WITHOUT ROWID")
-            with connection:
-                for split, path, identity in sorted(shards, key=lambda row: row[0] == "train"):
-                    if _shard_stat(path) != identity:
-                        raise ValueError(f"Dataset shard changed during combined split audit: {path}")
-                    with pq.ParquetFile(path) as parquet:
-                        for batch in parquet.iter_batches(batch_size=4096, columns=["text"]):
-                            for text in batch.column(0).to_pylist():
-                                if not isinstance(text, str) or not text.strip():
-                                    continue
-                                fingerprint = normalized_hash(text)
-                                previous = connection.execute(
-                                    "SELECT split FROM seen WHERE hash = ?", (fingerprint,)
-                                ).fetchone()
-                                if previous and previous[0] != split:
-                                    raise ValueError(
-                                        f"Combined dataset has an exact duplicate across splits "
-                                        f"({previous[0]} and {split}): {path}"
-                                    )
-                                if not previous and split != "train":
-                                    connection.execute("INSERT INTO seen VALUES (?, ?)", (fingerprint, split))
-            for _, path, identity in shards:
-                if _shard_stat(path) != identity:
-                    raise ValueError(f"Dataset shard changed during combined split audit: {path}")
-        finally:
-            connection.close()
-
-
 def _verified_dataset_manifests(parquet_paths, data_dir, *,
-                                reject_cross_split_duplicates=False):
+                                reject_cross_split_duplicates=False, isolation_snapshot=None):
     """Verify manifest-backed corpus bytes once at stateful loader startup.
 
-    In strict mode, scan all splits if a verified duplicate report is unavailable.
+    Standalone strict loaders also scan all splits with BASE's normalization.
     A manifest and its shards are not an authenticity guarantee against an actor
     able to rewrite both, but bind resume to the exact converted corpus version.
     """
@@ -651,26 +617,26 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *,
     if not data_dir:
         return [], {}
 
-    need_scan = len(data_dir) > 1
     selected_paths = {Path(path).resolve() for path in parquet_paths}
     identities = []
     verified_hashes = {}
     for dataset_path in data_dir:
         directory = Path(dataset_path).expanduser().resolve()
         manifest_path = directory / "manifest.json"
-        if not manifest_path.is_file():
-            need_scan = True
+        manifest_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest() if manifest_bytes is not None else None
+        if (isolation_snapshot is not None
+                and isolation_snapshot["manifest_hashes"][manifest_path] != manifest_sha256):
+            raise DatasetChangedError(f"Dataset manifest changed after split isolation audit: {manifest_path}")
+        if manifest_bytes is None:
             continue
-        manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
         if manifest.get("schema_version") != 2:
             raise ValueError(f"Unsupported dataset manifest schema in {manifest_path}.")
         report = manifest.get("quality_report", {})
         exact = report.get("exact_duplicates", {})
         cross_split = remaining_cross_split_count(exact)
-        if "cross_split" not in exact or "audit_integrity" not in manifest:
-            need_scan = True
-        elif reject_cross_split_duplicates:
+        if reject_cross_split_duplicates and "cross_split" in exact and "audit_integrity" in manifest:
             verify_quality_report(directory, manifest)
         if cross_split:
             message = (
@@ -700,7 +666,8 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *,
             shard_identity = _shard_stat(candidate)
             if shard_identity[2] != metadata["size_bytes"]:
                 raise ValueError(f"Dataset manifest shard size mismatch: {candidate}")
-            actual_sha256 = verified_parquet_sha256(candidate)
+            actual_sha256 = (verified_parquet_sha256(candidate) if isolation_snapshot is None
+                             else isolation_snapshot["shard_hashes"][candidate])
             if _shard_stat(candidate) != shard_identity:
                 raise DatasetChangedError(f"Dataset shard changed during manifest verification: {candidate}")
             if actual_sha256 != metadata["sha256"]:
@@ -708,38 +675,61 @@ def _verified_dataset_manifests(parquet_paths, data_dir, *,
             verified_hashes[candidate] = actual_sha256
         identities.append({
             "directory": str(directory),
-            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "manifest_sha256": manifest_sha256,
             "normalization_version": manifest.get("normalization_version"),
             "cleaning_fingerprint": manifest.get("cleaning_fingerprint"),
             "source_fingerprint": manifest.get("source_fingerprint"),
         })
-    if reject_cross_split_duplicates and need_scan:
-        directories = list(_dataset_directories(data_dir))
-        union = tuple(
-            (split, str(Path(path).resolve()), _shard_stat(path))
-            for split in ("val", "test", "train")
-            for directory in directories
-            if split != "test" or (directory / split).is_dir()
-            for path in get_parquet_paths(split, directory)
-        )
-        _verify_combined_split_isolation(union)
+    if reject_cross_split_duplicates:
+        report = audit_split_isolation(data_dir)
+        if not report["passed"]:
+            raise ValueError(report["error"])
 
     return identities, verified_hashes
+
+
+def validate_read_epoch_progress(progress):
+    """Use the same read counter contract for checkpoint selection and replay."""
+    if (not isinstance(progress, dict)
+            or set(progress) != {"epoch", "accepted", "complete_from_start"}
+            or (progress["epoch"] is not None
+                and (type(progress["epoch"]) is not int or progress["epoch"] < 1))
+            or type(progress["accepted"]) is not int or progress["accepted"] < 0
+            or progress["complete_from_start"] is not True
+            or (progress["epoch"] is None and progress["accepted"] != 0)):
+        raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
+
+
+def validate_buffer_references(doc_refs):
+    """Physical indices must not wrap around. Epoch distinguishes valid later visits."""
+    if not isinstance(doc_refs, list):
+        raise ValueError("Invalid dataloader buffer references.")
+    seen = set()
+    for ref in doc_refs:
+        if (not isinstance(ref, (list, tuple)) or len(ref) != 4
+                or any(type(value) is not int or value < 0 for value in ref)
+                or ref[0] == 0 or tuple(ref) in seen):
+            raise ValueError("Invalid or duplicate dataloader buffer reference.")
+        seen.add(tuple(ref))
 
 
 def _restore_buffer_texts(parquet_paths, doc_refs):
     """Read each referenced row group once and preserve the best-fit buffer order."""
     positions_by_group = defaultdict(list)
     for position, ref in enumerate(doc_refs):
-        if len(ref) != 4:
-            raise ValueError("Invalid shuffled dataloader buffer reference.")
         _, pq_idx, rg_idx, row_idx = ref
         positions_by_group[pq_idx, rg_idx].append((position, row_idx))
     texts = [None] * len(doc_refs)
     for (pq_idx, rg_idx), positions in positions_by_group.items():
+        if pq_idx >= len(parquet_paths):
+            raise ValueError("Dataloader buffer reference exceeds shard count.")
         with pq.ParquetFile(parquet_paths[pq_idx]) as pf:
+            if rg_idx >= pf.num_row_groups:
+                raise ValueError("Dataloader buffer reference exceeds row group count.")
             rows = pf.read_row_group(rg_idx, columns=["text"]).column("text")
             for position, row_idx in positions:
+                if row_idx >= len(rows):
+                    raise ValueError("Dataloader buffer reference exceeds row count.")
                 texts[position] = rows[row_idx].as_py()
     return texts
 
@@ -757,8 +747,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     allow_empty_eval_rank=False,
     fair_packing=None,
     context_overlap=None, long_doc_fraction=None,
-    fim_rate=0.0,
+    fim_rate=0.0, fim_spm_rate=0.0,
     finite=None,
+    isolation_snapshot=None,
     _track_state=True,
     _resources=None,
 ):
@@ -781,11 +772,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     Callers using another CUDA stream must synchronize it before advancing.
     """
     fim = None
-    if fim_rate:
-        if split != "train" or not 0 < fim_rate <= 1 or not _track_state:
-            raise ValueError("FIM requires tracked training data and a rate in (0, 1]")
+    if fim_rate or fim_spm_rate:
+        if split != "train" or not _track_state:
+            raise ValueError("FIM requires tracked training data")
         from nanochat.training_routes.fim import FillMiddle
-        fim = FillMiddle(tokenizer, T, fim_rate)
+        fim = FillMiddle(tokenizer, T, fim_rate, fim_spm_rate)
 
     def prepare_document(tokens, ref):
         if fim is None:
@@ -813,6 +804,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("row_group_cache_bytes must be a nonnegative integer.")
     row_capacity = T + 1
     parquet_paths = get_parquet_paths(split, data_dir)
+    audited_hashes = None
+    if isolation_snapshot is not None:
+        records = isolation_snapshot["splits"][split]
+        if [os.path.abspath(path) for path in parquet_paths] != [row["path"] for row in records]:
+            raise DatasetChangedError(f"Dataset {split} inventory changed after split isolation audit.")
+        for record in records:
+            if _shard_stat(record["path"]) != record["stat"]:
+                raise DatasetChangedError(f"Dataset shard changed after split isolation audit: {record['path']}")
+        audited_hashes = isolation_snapshot["shard_hashes"]
     bos_token = tokenizer.get_bos_token_id()
     get_vocab_size = getattr(tokenizer, "get_vocab_size", None)
     vocab_size = get_vocab_size() if callable(get_vocab_size) else None
@@ -821,7 +821,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             or type(shuffle_active_groups) is not int or shuffle_active_groups < 1
             or type(shuffle_buffer_bytes) is not int or shuffle_buffer_bytes < 1):
         raise ValueError("Invalid shuffle window settings.")
-    if shuffle_enabled and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
+    # Both PSM and SPM use the per-document seed, even on a finite pass
+    # without shuffling. A seedless state cannot replay the buffered cuts.
+    uses_seed = shuffle_enabled or fim is not None
+    if uses_seed and (not isinstance(shuffle_seed, int) or isinstance(shuffle_seed, bool)):
         raise ValueError("shuffle_seed must be an integer for the train split.")
     row_groups = _training_row_groups(parquet_paths) if shuffle_enabled else None
     exact_resume = resume_state_dict is not None
@@ -866,13 +869,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     if (finite or reject_cross_split_duplicates) and not (_track_state or exact_resume):
         _, verified_hashes = _verified_dataset_manifests(
             parquet_paths, data_dir,
-            reject_cross_split_duplicates=reject_cross_split_duplicates,
+            reject_cross_split_duplicates=reject_cross_split_duplicates and isolation_snapshot is None,
+            isolation_snapshot=isolation_snapshot,
         )
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
             parquet_paths, data_dir,
-            reject_cross_split_duplicates=reject_cross_split_duplicates,
+            reject_cross_split_duplicates=reject_cross_split_duplicates and isolation_snapshot is None,
+            isolation_snapshot=isolation_snapshot,
         )
         if dataset_manifests:
             dataset_signature = hashlib.sha256(json.dumps(
@@ -883,7 +888,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             if Path(path).resolve() not in verified_hashes
         ]
         if legacy_paths:
-            shard_hashes = [(str(path), _sha256_file(path)) for path in legacy_paths]
+            shard_hashes = [(str(path), _sha256_file(path) if audited_hashes is None else audited_hashes[path])
+                            for path in legacy_paths]
             dataset_signature = hashlib.sha256(json.dumps(
                 [dataset_signature, shard_hashes], sort_keys=True,
             ).encode()).hexdigest()
@@ -898,7 +904,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "bos_token": bos_token,
             "dataset_signature": dataset_signature,
             "manifest_signature": _manifest_signature(row_groups) if shuffle_enabled else None,
-            "shuffle_seed": shuffle_seed if shuffle_enabled else None,
+            "shuffle_seed": shuffle_seed if uses_seed else None,
             "shuffle_algorithm": _SHUFFLE_ALGORITHM if shuffle_enabled else "sequential",
             "packing_algorithm": packing_algorithm,
             "finite": finite,
@@ -911,6 +917,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         }
         if fim:
             config["fim_rate"] = fim_rate
+            if fim_spm_rate:
+                config["fim_spm_rate"] = fim_spm_rate
         if context_overlap:
             config["context_overlap"] = context_overlap
         if length_mix:
@@ -938,6 +946,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     epoch_progress = None
     if exact_resume:
         saved_config = resume_state_dict["config"]
+        # JSON encodes true, 1 and 1.0 differently in _shuffle_seed even
+        # though they compare equal in Python. Old finite PSM states may
+        # have no seed at all, so their exact cuts cannot be recovered.
+        saved_seed = saved_config.get("shuffle_seed")
+        if fim is not None and (not isinstance(saved_seed, int) or isinstance(saved_seed, bool)):
+            raise ValueError("Exact FIM replay requires an integer shuffle_seed in the checkpoint.")
         for key, value in config.items():
             saved_value = saved_config.get(key)
             if key not in saved_config or saved_value != value:
@@ -952,32 +966,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             raise ValueError(f"Missing dataloader state fields: {sorted(missing)}")
         cursor = resume_state_dict["cursor"]
         pq_idx, rg_idx, epoch = (resume_state_dict[key] for key in ("pq_idx", "rg_idx", "epoch"))
+        validate_buffer_references(resume_state_dict["buffer"])
         doc_refs = [tuple(ref) for ref in resume_state_dict["buffer"]]
         empty_rank = resume_state_dict["empty_rank"]
         epoch_progress = resume_state_dict.get("read_epoch_progress")
-        if (not isinstance(epoch_progress, dict)
-                or set(epoch_progress) != {"epoch", "accepted", "complete_from_start"}
-                or (epoch_progress["epoch"] is not None
-                    and (type(epoch_progress["epoch"]) is not int or epoch_progress["epoch"] < 1))
-                or type(epoch_progress["accepted"]) is not int or epoch_progress["accepted"] < 0
-                or epoch_progress["complete_from_start"] is not True
-                or (epoch_progress["epoch"] is None and epoch_progress["accepted"] != 0)):
-            raise ValueError("Invalid dataloader read epoch progress in the checkpoint.")
+        validate_read_epoch_progress(epoch_progress)
         bad_sample_stats = json.loads(json.dumps(resume_state_dict["bad_sample_stats"]))
-        texts = _restore_buffer_texts(parquet_paths, doc_refs)
-        for i in range(0, len(texts), tokenizer_batch_size):
-            doc_buffer.extend(tokenizer.encode(
-                texts[i:i+tokenizer_batch_size], prepend=bos_token, num_threads=tokenizer_threads,
-            ))
-        del texts
-        if fim:
-            doc_buffer = [prepare_document(doc, ref) for doc, ref in zip(doc_buffer, doc_refs)]
-        doc_offsets = resume_state_dict.get("buffer_offsets")
-        if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
-                or any(type(offset) is not int or not 1 <= offset <= max(1, len(doc) - 1)
-                       for doc, offset in zip(doc_buffer, doc_offsets))):
-            raise ValueError("Invalid lossless packing buffer offsets in the checkpoint.")
-        doc_offsets = doc_offsets.copy()
     batches = _document_batches(
         split, cursor, tokenizer_batch_size, parquet_paths=parquet_paths, include_row_offset=True,
         shuffle_seed=shuffle_seed if shuffle_enabled else None, row_groups=row_groups,
@@ -1042,6 +1036,36 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             reject_sample(ref, "tokenizer_exception", error)
             return None
         return result[0] if validate_tokens(result[0], ref) else None
+
+    def encode_documents(texts, refs):
+        try:
+            result = tokenizer.encode(texts, prepend=bos_token, num_threads=tokenizer_threads)
+            if len(result) != len(refs):
+                raise ValueError("Tokenizer returned a different number of documents")
+        except Exception:
+            # Retry individually to locate an offending row on either read path.
+            return [encode_one(text, ref) for text, ref in zip(texts, refs)]
+        return [tokens if validate_tokens(tokens, ref) else None
+                for tokens, ref in zip(result, refs)]
+
+    if exact_resume:
+        texts = _restore_buffer_texts(parquet_paths, doc_refs)
+        for i in range(0, len(texts), tokenizer_batch_size):
+            batch = slice(i, i + tokenizer_batch_size)
+            doc_buffer.extend(encode_documents(texts[batch], doc_refs[batch]))
+        del texts
+        # These rows were accepted before saving. Even a skip policy must
+        # reject the resume if one can no longer be reconstructed.
+        if any(doc is None for doc in doc_buffer):
+            raise ValueError("Cannot restore a previously accepted dataloader buffer document.")
+        if fim:
+            doc_buffer = [prepare_document(doc, ref) for doc, ref in zip(doc_buffer, doc_refs)]
+        doc_offsets = resume_state_dict.get("buffer_offsets")
+        if (not isinstance(doc_offsets, list) or len(doc_offsets) != len(doc_buffer)
+                or any(type(offset) is not int or not 1 <= offset <= max(1, len(doc) - 1)
+                       for doc, offset in zip(doc_buffer, doc_offsets))):
+            raise ValueError("Invalid lossless packing buffer offsets in the checkpoint.")
+        doc_offsets = doc_offsets.copy()
 
     read_epoch = epoch_progress["epoch"] if epoch_progress is not None else None
     accepted_in_epoch = epoch_progress["accepted"] if epoch_progress is not None else 0
@@ -1124,22 +1148,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 else:
                     valid_texts.append(text_value)
                     valid_refs.append(ref)
-            token_lists = []
-            if valid_texts:
-                try:
-                    token_lists = tokenizer.encode(
-                        valid_texts, prepend=bos_token, num_threads=tokenizer_threads,
-                    )
-                    if len(token_lists) != len(valid_refs):
-                        raise ValueError("Tokenizer returned a different number of documents")
-                except Exception:
-                    # A batch failure has no row identity; retry one row at
-                    # a time only on this rare path to isolate the source.
-                    token_lists = [encode_one(text_value, ref)
-                                   for text_value, ref in zip(valid_texts, valid_refs)]
-                else:
-                    token_lists = [tokens if validate_tokens(tokens, ref) else None
-                                   for tokens, ref in zip(token_lists, valid_refs)]
+            token_lists = encode_documents(valid_texts, valid_refs) if valid_texts else []
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
                     doc_buffer.append(prepare_document(tokens, ref))

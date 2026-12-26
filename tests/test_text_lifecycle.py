@@ -28,12 +28,17 @@ def test_cycle_sft_fresh_resume_and_pending_report(tmp_path, monkeypatch):
                         lambda module, args: calls.append(sft_parser().parse_args(args)))
     training_cycle.train_direct(stage, out, parent)
     assert (calls[-1].init_source, calls[-1].model_step, calls[-1].resume_step) == ("cpt", 7, None)
-    (out / "meta_000001.json").touch()
+    run_id = "1" * 32
+    monkeypatch.setattr(training_cycle, "_read_metadata",
+                        lambda directory, step: dict(run_identity=dict(run_id=run_id)))
     monkeypatch.setattr(training_cycle, "find_last_step", lambda *a, **kw: step)
     monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint",
                         lambda *a, **kw: dict(sft_final_eval_required=True, checkpoint_id="A"))
     for step in (1, 2, 3):
+        (out / f"meta_{step:06d}.json").touch()
         training_cycle.train_direct(stage, out, parent)
+        if step < 3:
+            assert calls[-1].resume and calls[-1].run_id == run_id
         assert calls[-1].model_tag == "stage1"
         assert (calls[-1].resume_step, calls[-1].model_step) == (step, None)
     path = out / "sft_eval_000003.json"

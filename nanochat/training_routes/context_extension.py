@@ -52,7 +52,7 @@ class CorpusWindows:
             labels = example[0][1]
             stats["chunks"] += 1
             chunks += 1
-            stats["targets"] += sum(t != -100 for t in labels)
+            stats["targets"] += len(labels) - labels.count(-100)
             stats["full_chunks"] += int(len(labels) == size)
             yield example
         if self.documents is not None and not validation:

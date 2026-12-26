@@ -1,4 +1,8 @@
-"""Explicit native inference kernel choices for matched-checkpoint A/B runs."""
+"""Experimental inference kernels for explicit matched-checkpoint A/B runs.
+
+Import directly for experiments. Production QSA does not dispatch here.
+Keep optional dependencies lazy so standard inference works without FlashInfer.
+"""
 from dataclasses import dataclass
 
 import torch

@@ -238,7 +238,8 @@ def compile_plan(options):
             evaluations.append([*general, "--checkpoint-dir", source["dir"], "--step", str(source["step"]),
                                 "--output", str(root/"general_before.json")])
         evaluations.append([*general, "--checkpoint-dir", previous["dir"], "--step", str(previous["step"]),
-                            "--output", str(root/"general.json")])
+                            "--output", str(root/"general.json"),
+                            *(["--compare-with", str(root/"general_before.json")] if stages else [])])
     if needs_agent and fingerprint(dataset/"manifest.json") != manifest_sha:
         raise ValueError("Dataset manifest changed during planning")
     plan = dict(version=1, source=source, profile="formal", stages=stages)

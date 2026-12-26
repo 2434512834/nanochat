@@ -19,11 +19,10 @@ def test_short_muon_ramp_meets_decay_without_a_second_transition(steps):
         assert values[i] - values[i - 1] == pytest.approx(expected)
 
 
-def test_muon_long_run_and_legacy_resume_keep_fixed_ramp():
-    for i in (0, 399, 400, 1750, 4999):
-        assert base_muon_momentum(i, 5000, 0.65) == base_muon_momentum(i, 5000, 0.65, legacy=True)
-    assert base_muon_momentum(399, 401, 0.65, legacy=True) == pytest.approx(0.9697)
-    assert base_muon_momentum(400, 401, 0.65, legacy=True) == pytest.approx(0.90 + 0.07 / 261)
+def test_muon_long_run_keeps_400_step_ramp():
+    expected = {0: 0.85, 399: 0.9697, 400: 0.97, 1750: 0.97, 4999: 0.90 + 0.07 / 3250}
+    for step, momentum in expected.items():
+        assert base_muon_momentum(step, 5000, 0.65) == pytest.approx(momentum)
     assert base_muon_momentum(400, 5000, 0.0) == 0.97
 
 

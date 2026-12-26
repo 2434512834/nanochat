@@ -21,6 +21,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--qwen"]:
     raise SystemExit(0)
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+# Strict replay also applies to direct CLI launches without the validation
+# supervisor. Configure cuBLAS before Torch can create the first CUDA handle.
+strict_replay = os.getenv("NANOCHAT_STRICT_REPLAY") == "1"
+if strict_replay:
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import gc
 import copy
 import random
@@ -52,7 +57,8 @@ from nanochat.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
-from nanochat.dataset import BASE_VALIDATION_PROTOCOL, fingerprint_base_validation
+from nanochat.dataset import BASE_VALIDATION_PROTOCOL
+from nanochat.dataset_isolation import admit_base_dataset, dataset_identity, verify_continual_snapshot
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow, is_ddp_initialized)
@@ -67,8 +73,8 @@ from nanochat.checkpoint_manager import (
     save_checkpoint,
     tokenizer_sha256,
 )
-from nanochat.loss_eval import evaluate_bpb
-from nanochat.training_stats import CompileTimer, TrainingStepWindow, training_snapshot
+from eval.loss_eval import evaluate_bpb
+from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
 from nanochat.training_config import (
     BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, accumulation_plan, align_base_batch_size,
     base_batch_lr_scale, flops_budget_steps, head_layout,
@@ -91,25 +97,30 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.recompute import configure_memory
 from nanochat.training_routes.architecture import profile_attention, DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
+from nanochat.training_routes.fim import check_fim_rates
 from nanochat.training_routes.decay import (
     base_lr_multiplier, base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
 )
 from nanochat.training_routes.update_watch import watch_updates
-from scripts.training_cli import cli_supplied, base_parser, DEFAULT_TRAIN_ATTENTION, GQA_KV_HEADS
-from nanochat.attention import BUDGETED, RECURRENT, VARIANTS
+from scripts.training_cli import cli_supplied, base_parser
+from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, RECURRENT, REFERENCE, VARIANTS
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, validate_mode
 from nanochat.gpu_profiles import attention as gpu_attention, detect, memory, runtime
 from nanochat.gpu_profiles.precision import check_fp8
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.attention_report import configure_training_attention
-from scripts.base_eval import evaluate_core
+from eval.base_eval import evaluate_core
 print_banner()
 
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = base_parser()
 parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
+parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
+parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
 args = parser.parse_args()
+if args.run_id is not None and not args.resume:
+    parser.error("--run-id requires --resume")
 from nanochat.training_ops.runtime import Controls, operations, activation_sampling
 ops_config = operations()
 parallel_path = vars(args).pop("parallel_config")
@@ -123,10 +134,9 @@ if parallel_path is not None:
     except (OSError, ValueError) as error:
         parser.error(str(error))
 cpu_distributed = args.expert_parallel or parallel_config is not None
-strict_replay = os.getenv("NANOCHAT_STRICT_REPLAY") == "1"
 if strict_replay:
     torch.use_deterministic_algorithms(True)
-if args.resume_from_step == -1:
+if args.resume_from_step == -1 and not args.resume:
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"))
 if args.timing_warmup_steps < 0:
     parser.error("--timing-warmup-steps must be nonnegative")
@@ -163,7 +173,7 @@ for option in ("depth", "aspect_ratio", "head_dim", "device_batch_size"):
         parser.error(f"--{option.replace('_', '-')} must be positive")
 if args.max_seq_len < 2:
     parser.error("--max-seq-len must be at least 2 for Base training")
-if args.total_batch_size != -1 and args.total_batch_size <= 0:
+if args.total_batch_size not in (None, -1) and args.total_batch_size <= 0:
     parser.error("--total-batch-size must be -1 (automatic) or positive")
 if args.resume_from_step < -1:
     parser.error("--resume-from-step must be -1 or nonnegative")
@@ -187,19 +197,21 @@ if not args.window_pattern or any(letter not in "SL" for letter in args.window_p
     parser.error("--window-pattern must be a nonempty sequence of S and L")
 if args.long_window is not None and args.long_window <= 0:
     parser.error("--long-window must be positive")
-if args.long_window is not None and args.resume_from_step == -1 and args.long_window < args.max_seq_len:
+if args.long_window is not None and not args.resume and args.resume_from_step == -1 and args.long_window < args.max_seq_len:
     parser.error("--long-window must cover --max-seq-len")
 if args.short_window is not None and args.short_window <= 0:
     parser.error("--short-window must be positive")
-if (args.short_window is not None and args.resume_from_step == -1
+if (args.short_window is not None and not args.resume and args.resume_from_step == -1
         and args.short_window > (args.long_window or args.max_seq_len)):
     parser.error("--short-window must be between 1 and the long window")
-if args.resume_from_step == -1:
+if args.resume_from_step == -1 and not args.resume:
     try:
+        if args.mtp_block_attention and not args.mtp_attention:
+            parser.error("--mtp-block-attention requires --mtp-attention")
         if args.mtp_attention and not resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth")):
             parser.error("--mtp-attention requires --mtp or a positive --mtp-depth")
         head_layout(args.depth, args.aspect_ratio, args.head_dim,
-                    GQA_KV_HEADS.get(args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)))
+                    ATTENTION_KV_HEADS.get(args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)))
     except ValueError as error:
         parser.error(str(error))
 # -----------------------------------------------------------------------------
@@ -252,9 +264,21 @@ def check_offline_resources():
         parser.error("Offline resources are missing:\n" + "\n".join(missing))
 
 
-if args.resume_from_step < 0:
+if args.resume_from_step < 0 and not args.resume:
     check_offline_resources()
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=cpu_distributed)
+from nanochat.run_manager import prepare_training_run, record_lock_owner, validate_selected_checkpoint
+selected_run, selection_error, training_lock = prepare_training_run(
+    Path(get_base_dir()) / "base_checkpoints", "base", rank=ddp_rank,
+    distributed=is_ddp_initialized() and ddp_world_size > 1, resume=args.resume,
+    run_id=args.run_id, step=None if args.resume_from_step < 0 else args.resume_from_step,
+    model_tag=args.model_tag, default_tag=f"d{args.depth}",
+)
+if selection_error:
+    parser.error(selection_error)
+if selected_run:
+    args.model_tag = selected_run["model_tag"]
+    args.resume_from_step = selected_run["checkpoint_step"]
 gpu_profile = detect.select(args, device, parser)
 if args.expert_parallel:
     # Rank-varying routes cannot use the static single-device graph or grouped kernels.
@@ -284,6 +308,7 @@ gpu_peak_flops = None
 
 resuming = args.resume_from_step != -1
 saved_schedule = None
+strict_eager_model = strict_replay and not resuming
 muon_schedule = "bounded_warmup"
 if not resuming and args.num_iterations > 0 and args.target_flops > 0:
     parser.error("Choose either --num-iterations or --target-flops for a fresh run")
@@ -306,12 +331,8 @@ max_across_ranks = partial(rank_max, distributed=distributed, device=device)
 
 
 def report_timings(step, phases):
-    timings = dict(zip(phases, max_across_ranks(list(phases.values()))))
-    details = " | ".join(f"{name}: {seconds:.3f}s" for name, seconds in timings.items())
-    print0(f"Timing ({timing_mode}, step {step}): {details}")
-    metrics = {f"timing/{timing_mode}/{name}_s": seconds for name, seconds in timings.items()}
-    wandb_run.log({"step": step, **metrics})
-    log_run_event("timing", step=step, phases_s=timings)
+    report_phase_timings(step, phases, mode=timing_mode, reduce_max=max_across_ranks,
+                         print0=print0, run=wandb_run, record=log_run_event)
 
 
 # PyTorch invokes these callbacks for the outermost compiler or graph capture event.
@@ -326,7 +347,7 @@ base_dir = get_base_dir()
 if ops_config:
     from nanochat.training_ops.runtime import install_failure_recorder
     install_failure_recorder(base_dir, "base", ddp_rank, micro_batch=args.device_batch_size,
-                             sequence_len=args.max_seq_len, global_batch_tokens=max(args.total_batch_size, 0),
+                             sequence_len=args.max_seq_len, global_batch_tokens=max(args.total_batch_size or 0, 0),
                              world_size=ddp_world_size)
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
@@ -334,10 +355,16 @@ if parallel_config is not None:
     parallel_runtime.admit_workers(parallel_config, args, device, checkpoint_dir)
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
+    checkpoint_load_error = None
     with measure_phase("checkpoint_load"):
-        model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
-            checkpoint_dir, args.resume_from_step, device if parallel_config is None else torch.device("cpu"),
-        )
+        try:
+            model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
+                checkpoint_dir, args.resume_from_step, device if parallel_config is None else torch.device("cpu"),
+            )
+            validate_selected_checkpoint(selected_run, meta_data)
+        except Exception as error:
+            checkpoint_load_error = f"{type(error).__name__}: {error}"
+        raise_if_distributed_loader_error(checkpoint_load_error, "BASE checkpoint load failed")
     if meta_data.get("parallel") != (parallel_config.contract() if parallel_config is not None else None):
         parser.error("checkpoint requires its original parallel contract and world size")
     if parallel_config is not None:
@@ -365,7 +392,7 @@ if resuming:
         restore_switches(args, saved_user_options, cli_supplied)
     except ValueError as error:
         parser.error(str(error))
-    for option in ("length_warmup", "gap_every"):
+    for option in ("length_warmup", "gap_every", "fim_spm_rate", "mtp_block_attention"):
         if option in saved_user_options:
             frozen_options += (option,)
         elif getattr(args, option):
@@ -398,13 +425,19 @@ if resuming:
     if (not isinstance(saved_schedule, dict) or saved_schedule.get("lr_update_endpoint") is not True
             or saved_schedule.get("weight_decay_scaled") is None):
         parser.error("BASE resume requires the current learning rate and weight decay schedule")
+    from nanochat.checkpoint_resume import validate_base_lr_schedule
+    try:
+        validate_base_lr_schedule(saved_user_options, saved_schedule)
+    except ValueError as error:
+        parser.error(str(error))
     if bool(saved_schedule.get("strict_replay", False)) != strict_replay:
         parser.error("NANOCHAT_STRICT_REPLAY must match the checkpoint optimizer execution policy")
+    strict_eager_model = saved_schedule.get("strict_eager_model", False)
+    if type(strict_eager_model) is not bool or (strict_eager_model and not strict_replay):
+        parser.error("Invalid BASE checkpoint model execution policy")
     if saved_schedule.get("matrix_optimizer") != args.matrix_optimizer:
         parser.error("Checkpoint matrix optimizer differs from the training schedule")
-    # Checkpoints predating the bounded ramp must retain their exact trajectory.
-    muon_schedule = saved_schedule.get("muon_momentum_schedule", "fixed_400")
-    if muon_schedule not in ("fixed_400", "bounded_warmup"):
+    if args.matrix_optimizer == "muon" and saved_schedule.get("muon_momentum_schedule") != muon_schedule:
         parser.error("Unsupported BASE Muon momentum schedule")
     for option in ("num_iterations", "total_batch_size"):
         saved_value = saved_schedule[option]
@@ -437,6 +470,11 @@ else:
         if len(set(fingerprints)) != 1:
             raise ValueError("Training ranks loaded different tokenizers.")
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
+
+try:
+    check_fim_rates(args.fim_rate, args.fim_spm_rate)
+except ValueError as error:
+    parser.error(str(error))
 
 # Keep the data permutation independent from the model's global RNG state.
 # A checkpoint must provide the seed for every rank so the same data stream can be replayed.
@@ -487,6 +525,30 @@ if resuming:
         args.dataset_path = saved_user_config.get("dataset_path")
     check_offline_resources()
 
+
+def audit_training_data(resume_metadata=None):
+    report, snapshot = admit_base_dataset(
+        args.dataset_path, Path(base_dir) / "data_quality" / output_dirname,
+        continual_config=args.continual_config,
+    )
+    identity = dataset_identity(report)
+    validation_fingerprint = report["validation_data_fingerprint"]
+    if resume_metadata is not None:
+        saved_identity = resume_metadata.get("training_data_identity")
+        identity_error = None
+        if saved_identity is None:
+            identity_error = "BASE resume requires a checkpoint with verified Train/Val data identity."
+        elif (saved_identity != identity
+              or resume_metadata.get("validation_protocol") != BASE_VALIDATION_PROTOCOL
+              or resume_metadata.get("validation_data_fingerprint") != validation_fingerprint):
+            identity_error = "Dataset identity differs from the checkpoint (Train, Val, optional Test, or Manifest)."
+        raise_if_distributed_loader_error(identity_error, "BASE resume refused")
+    return snapshot, identity, validation_fingerprint
+
+
+if resuming:
+    isolation_snapshot, training_data_identity, validation_data_fingerprint = audit_training_data(meta_data)
+
 if resuming:
     saved_buffer_sizes = {state["config"].get("buffer_size") for state in saved_shuffle_states}
     if len(saved_buffer_sizes) != 1 or None in saved_buffer_sizes:
@@ -532,7 +594,7 @@ if args.packing_buffer_size <= 0:
     parser.error("--packing-buffer-size must be positive")
 for option, default in (("bad_sample_policy", "error"),
                         ("max_document_chars", None), ("max_document_tokens", None),
-                        ("track_packed_refs", False), ("reject_cross_split_duplicates", False)):
+                        ("track_packed_refs", False)):
     if resuming:
         saved_values = {state["config"].get(option, default) for state in saved_shuffle_states}
         if len(saved_values) != 1:
@@ -623,16 +685,21 @@ def resolve_training_batch(m):
     batch_size = args.total_batch_size
     if target_tokens == 0 and args.num_iterations == -1 and args.target_flops == -1:
         parser.error("--target-param-data-ratio gives zero target tokens; increase the ratio")
-    if batch_size == -1:
+    auto_microbatch = not resuming and not distributed and not cli_supplied("device_batch_size")
+    if batch_size is None:
+        # Resolve the device limit first, so reducing it cannot introduce accumulation.
+        if auto_microbatch and gpu_profile:
+            args.device_batch_size = min(gpu_profile.microbatch, args.device_batch_size)
+        batch_size = args.device_batch_size * args.max_seq_len * ddp_world_size
+    elif batch_size == -1:
         # Power Lines scaling, rounded to the nearest power of two.
         batch_size_ratio = target_tokens / d_ref if target_tokens else scaling_params / reference_params
         predicted_batch_size = b_ref * batch_size_ratio ** 0.383
-        auto_microbatch = not resuming and not distributed and not cli_supplied("device_batch_size")
         microbatch_tokens = args.max_seq_len * ddp_world_size * (1 if auto_microbatch else args.device_batch_size)
         batch_size = 2 ** round(math.log2(predicted_batch_size))
         batch_size = align_base_batch_size(batch_size, microbatch_tokens)
         print0(f"Auto-computed optimal batch size: {batch_size:,} tokens")
-    if not resuming and not distributed and not cli_supplied("device_batch_size"):
+    if auto_microbatch and args.total_batch_size is not None:
         args.device_batch_size = memory.select_microbatch(
             gpu_profile, batch_size, args.max_seq_len, ddp_world_size, args.device_batch_size)
     try:
@@ -706,7 +773,7 @@ if resuming:
             parser.error(f"--{option.replace('_', '-')}={requested} conflicts with checkpoint value {saved_value}.")
         setattr(args, option, saved_value)
     if args.attention is not None:
-        requested_kv_heads = GQA_KV_HEADS.get(args.attention, model_config.n_head)
+        requested_kv_heads = ATTENTION_KV_HEADS.get(args.attention, model_config.n_head)
         if (args.attention if args.attention in VARIANTS else None) != model_config.attention_variant:
             parser.error("--attention conflicts with checkpoint attention variant")
         if ((args.attention == "dsa") != (model_config.dsa_top_k is not None)
@@ -784,6 +851,7 @@ else:
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
+    isolation_snapshot, training_data_identity, validation_data_fingerprint = audit_training_data()
     with measure_phase("model_init"):
         model.to_empty(device=device)
         model.init_weights()
@@ -843,11 +911,23 @@ if (not resuming and not cli_supplied("full_sequence_backend")
         args.full_sequence_backend = "fla" if find_spec("fla") else "torch"
         if args.full_sequence_backend == "torch":
             print0("FLA is unavailable. Using the whole-sequence torch recurrent backend.")
-    elif args.attention in (*VARIANTS, "dsa"):
+    elif args.attention in (*VARIANTS, "dsa") and args.attention not in ("swa-gqa", *REFERENCE):
         args.full_sequence_backend = "torch"
 if args.full_sequence_backend:
-    if args.attention not in (*VARIANTS, "gdn+qsa", "dsa"):
+    if args.attention not in (*VARIANTS, "gdn+qsa", "dsa") or args.attention in ("swa-gqa", *REFERENCE):
         parser.error("--full-sequence-backend requires recurrent or sparse attention")
+    if args.full_sequence_backend in ("experimental-indexed", "experimental-compact"):
+        if (args.attention != "dsa" or model.config.dsa_index_pattern or model.config.dsa_mla
+                or device.type != "cuda" or precision.dtype != torch.bfloat16 or distributed
+                or args.fp8 or args.length_warmup or args.cuda_graph != "off" or args.compile_graph_model
+                or requested_backend != "sdpa" or torch.are_deterministic_algorithms_enabled()):
+            parser.error("Experimental DSA requires plain DSA, single CUDA BF16, SDPA, --cuda-graph=off, "
+                         "fixed length and no strict replay, FP8 or graph compilation")
+        from nanochat.attention.indexed_train import enable_experiment
+        try:
+            enable_experiment(model, args.full_sequence_backend, args.device_batch_size, args.max_seq_len)
+        except ValueError as error:
+            parser.error(str(error))
     if args.full_sequence_backend == "fla":
         if args.attention not in (*RECURRENT, "gdn+qsa") or device.type != "cuda" or precision.dtype != torch.bfloat16:
             parser.error("FLA requires a recurrent model with CUDA BF16")
@@ -855,6 +935,8 @@ if args.full_sequence_backend:
             from fla.ops.gated_delta_rule import chunk_gated_delta_rule
             from fla.ops.gated_delta_product import chunk_gated_delta_product
             from fla.ops.kda import chunk_kda
+            if not all(map(callable, (chunk_gated_delta_rule, chunk_gated_delta_product, chunk_kda))):
+                raise ImportError("FLA chunk operators must be callable")
         except ImportError as error:
             parser.error(f"Install fla-core==0.6.2 for --full-sequence-backend fla ({error})")
 try:
@@ -885,7 +967,7 @@ print0(f"Attention backend: {backend}")
 if backend == "fa2":
     print0(f"FA2 training mode: {args.fa2_mode}, backend: {attention_report['training_backend']}")
 elif args.independent_documents:
-    print0("Independent packed documents enabled: segmented attention uses SDPA; measure throughput for this policy.")
+    print0(f"Independent packed documents enabled. Training backend: {attention_report['training_backend']}")
 if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
     print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
 
@@ -903,9 +985,16 @@ if args.text_profile == "plain" and args.mtp:
     parser.error("plain text training does not support MTP")
 if model.mtp_layer is not None and not args.mtp:
     parser.error("A dedicated MTP decoder requires a positive MTP depth")
+if type(args.mtp_block_attention) is not bool or (args.mtp_block_attention and model.mtp_layer is None):
+    parser.error("--mtp-block-attention requires a dedicated MTP decoder")
+model.mtp_block_attention = args.mtp_block_attention
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 user_config = vars(args).copy()  # for logging
+if not args.mtp_block_attention:
+    user_config.pop("mtp_block_attention")
+if not args.fim_spm_rate:
+    user_config.pop("fim_spm_rate")
 if parallel_config is not None:
     user_config["parallel"] = parallel_config.contract()
 user_config["ffn_width_version"] = 2
@@ -945,6 +1034,8 @@ if device_type == "cuda":
 # Compile the model
 
 from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
+# Report the full architecture even when each rank retains only its local experts.
+param_counts = model.num_scaling_params()
 if args.expert_parallel:
     from types import SimpleNamespace
     if args.sample_every > 0 or args.core_metric_every > 0:
@@ -978,6 +1069,13 @@ if args.gap_every:
         parser.error("GAP sampling requires positive frequency and single-device BASE training")
     layer_monitor = LayerMonitor(orig_model, meta_data["loop_state"]["gap_history"] if resuming else None)
 remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
+if strict_eager_model:
+    if args.compile_graph_model or args.compile_projection == "on" or args.compile_rmsnorm == "on":
+        parser.error("Strict replay requires eager model execution. Disable model compilation options.")
+    args.compile_projection = args.compile_rmsnorm = "off"
+    # Apply to nested compiled functions as well as the training model wrapper.
+    torch.compiler.set_stance("force_eager")
+    print0("Strict replay: eager model execution")
 try:
     gpu_report = runtime.configure(model, args, device, distributed, gpu_profile,
                                    remaining_microsteps=remaining_microsteps)
@@ -987,7 +1085,8 @@ if args.attention == "dsa" and not model.config.dsa_index_pattern:
     # Shape policy for plain DSA. Length warmup can use shorter sequences.
     dsa = model.transformer.h[0].attn
     gpu_report["full_sequence_backend"] = dsa.full_sequence_backend or "standard"
-    gpu_report["dsa_full_at_max_len"] = dsa.use_full_sequence(args.device_batch_size, args.max_seq_len)
+    gpu_report["dsa_full_at_max_len"] = (not hasattr(dsa, "indexed_training")
+                                         and dsa.use_full_sequence(args.device_batch_size, args.max_seq_len))
 user_config["gpu_optimization"] = gpu_report
 print0(f"GPU optimization: {json.dumps(gpu_report, ensure_ascii=False)}")
 graph_reason = gpu_report["graph_blocker"]
@@ -1008,15 +1107,13 @@ if args.compile_graph_model:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
     model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
-elif (parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
+elif (not strict_eager_model and parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
       and not orig_model.config.mx_qat and not activation_sampling(ops_config)):
     model = torch.compile(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
 
-# Get the parameter counts of our model
-param_counts = model.num_scaling_params()
 print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
@@ -1073,9 +1170,13 @@ if parallel_config is not None:
 ddp_reducer = train_model is not model
 scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if resuming:
-    with measure_phase("optimizer_restore"), optimizer_restore_guard("Base"):
-        optimizer_data = load_optimizer_checkpoint(meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank)
-        optimizer.load_state_dict(optimizer_data, require_initialized=meta_data["step"] > 0)
+    with measure_phase("optimizer_restore"), optimizer_restore_guard("Base", checkpoint_id=meta_data["checkpoint_id"]):
+        optimizer_data = load_optimizer_checkpoint(
+            meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank,
+            expected_checkpoint_id=meta_data["checkpoint_id"],
+        )
+    with optimizer_restore_guard("Base"):
+        optimizer.load_state_dict(optimizer_data, require_initialized=meta_data["step"] > 0, synchronize=distributed)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("Base resume optimizer is missing its initial learning rates")
@@ -1119,7 +1220,17 @@ if not resuming:
     for group in optimizer.param_groups:
         if is_matrix_group(group):
             group["weight_decay"] = effective_matrix_decay
-graph_step = GraphedTrainStep(model, mtp_options, scaler) if not graph_reason else None
+graph_step = None
+if not graph_reason:
+    # A length plan can split even one microbatch into multiple backwards.
+    single_backward = (grad_accum_steps == 1 and length_plan is None
+                       and precision.dtype == torch.bfloat16 and not args.compile_graph_model)
+    isolated_warmup = resuming and 0 < remaining_microsteps <= 3
+    if isolated_warmup:
+        print0("CUDA Graph: isolated resume warmup on the first batch, then replay")
+    graph_step = GraphedTrainStep(model, mtp_options, scaler, single_backward=single_backward,
+                                  preserve_none=True, isolated_warmup=isolated_warmup)
+    print0(f"CUDA Graph single backward: {single_backward}")
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = {"version": 2, "smear_scalar_lr_ratio": 0.4}
 if resuming and meta_data.get("optimizer_lr_policy") != optimizer_lr_policy:
@@ -1169,13 +1280,14 @@ with measure_phase("data_init"):
             shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
             shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
             shuffle_buffer_bytes=args.shuffle_buffer_bytes,
-            buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate,
+            buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate, fim_spm_rate=args.fim_spm_rate,
             fair_packing=args.fair_packing,
             context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
             row_group_cache_bytes=args.row_group_cache_bytes,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+            isolation_snapshot=isolation_snapshot,
         )
 
     train_loader = make_train_loader(dataloader_resume_state_dict, max(0, args.resume_from_step))
@@ -1213,23 +1325,8 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
     max_document_tokens=args.max_document_tokens,
     reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+    isolation_snapshot=isolation_snapshot,
 )
-
-validation_status = [None]
-if master_process:
-    try:
-        validation_status[0] = (fingerprint_base_validation(
-            args.dataset_path, checkpoint_metadata=meta_data if resuming else None,
-        ), None)
-    except Exception as error:
-        validation_status[0] = (None, f"{type(error).__name__}: {error}")
-if distributed:
-    dist.broadcast_object_list(validation_status, src=0)
-validation_data_fingerprint, validation_error = validation_status[0]
-if validation_error:
-    raise ValueError(f"Cannot fingerprint Base validation data: {validation_error}")
-if resuming and meta_data.get("validation_data_fingerprint") is None:
-    raise ValueError("BASE resume requires a validation-data fingerprint.")
 
 exposure_audit = None
 if args.exposure_audit_dir:
@@ -1303,7 +1400,7 @@ def get_lr_multiplier(it):
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
-    return base_muon_momentum(it, num_iterations, args.warmdown_ratio, legacy=muon_schedule == "fixed_400")
+    return base_muon_momentum(it, num_iterations, args.warmdown_ratio)
 
 # Both matrix optimizers share the cosine weight decay schedule.
 def get_weight_decay(it):
@@ -1357,6 +1454,13 @@ DATA_METRIC_NAMES = (
 
 from nanochat.training_routes.continual import create as create_continual
 continual = create_continual(args.continual_config, orig_model, tokenizer, "base", resume=meta_data if resuming else None)
+if continual is not None:
+    replay_error = None
+    try:
+        verify_continual_snapshot(continual.contract, args.continual_config, isolation_snapshot)
+    except Exception as error:
+        replay_error = f"{type(error).__name__}: {error}"
+    raise_if_distributed_loader_error(replay_error, "BASE continual data initialization failed")
 first_step = step
 resume_quality_work = bool(
     resuming
@@ -1438,9 +1542,11 @@ if master_process:
         )
         if resuming:
             run_recorder.log("resumed", step=step,
-                             source_checkpoint=meta_data.get("checkpoint_id"))
+                             source_checkpoint=meta_data.get("checkpoint_id"),
+                             run_identity_verified=selected_run is not None)
         run_identity_status[0] = ({"run_id": run_recorder.run_id,
                                    "attempt_id": run_recorder.attempt_id}, None)
+        record_lock_owner(checkpoint_dir, run_identity_status[0][0])
     except Exception as error:
         run_identity_status[0] = (None, f"{type(error).__name__}: {error}")
 if distributed:
@@ -1758,6 +1864,7 @@ while True:
                    if parallel_config is not None else {}),
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
+                "training_data_identity": training_data_identity,
                 "validation_data_fingerprint": validation_data_fingerprint,
                 "validation_protocol": validation_protocol,
                 "validation_details": validation_details,
@@ -1776,6 +1883,7 @@ while True:
                 },
                 "training_schedule": {
                     **({"strict_replay": True} if strict_replay else {}),
+                    **({"strict_eager_model": True} if strict_eager_model else {}),
                     "num_iterations": num_iterations,
                     "total_batch_size": total_batch_size,
                     "grad_accum_steps": grad_accum_steps,
@@ -1951,7 +2059,7 @@ while True:
     if (length_plan and graph_step is not None and step > first_step
             and length_plan.active(step) != length_plan.active(step-1)):
         torch.cuda.synchronize(device)
-        graph_step = GraphedTrainStep(model, mtp_options, scaler)
+        graph_step = GraphedTrainStep(model, mtp_options, scaler, preserve_none=True)
     probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
     gate_stats = None
     for attempt in range(max_window_retries + 1):
@@ -2529,5 +2637,7 @@ if run_recorder is not None:
     run_recorder.close()
 stop_signals.restore()
 compute_cleanup()
+if training_lock is not None:
+    training_lock.close()
 if ops_config and run_status in ("budget_stopped", "signal_stopped"):
     raise SystemExit(130)

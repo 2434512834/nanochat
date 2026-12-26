@@ -39,7 +39,18 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
     if not has_header and names is None:
         raise ValueError('column_names are required for CSV files without headers')
 
-    reader = csv.reader(stream, delimiter=delimiter, quotechar=quotechar, strict=True)
+    # A strict parser error at EOF means a quoted field consumed the remaining
+    # physical lines. There is no reliable next record boundary in that case.
+    exhausted = False
+
+    def lines():
+        nonlocal exhausted
+        # Do not forward close() to a caller-owned stream during sampling.
+        for line in stream:  # noqa: UP028
+            yield line
+        exhausted = True
+
+    reader = csv.reader(lines(), delimiter=delimiter, quotechar=quotechar, strict=True)
     if has_header:
         try:
             header = _read_row(reader)
@@ -65,6 +76,9 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
         try:
             row = _read_row(reader)
         except csv.Error:
+            if exhausted:
+                yield ReaderItem(None, error=f'CSV row starting at line {line_number} has an unterminated field')
+                return
             yield ReaderItem(line_number, error='Invalid CSV row')
             if reader.line_num < line_number:
                 return
@@ -80,11 +94,11 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
 
 
 def _valid_names(names) -> bool:
-    return bool(names) and all(isinstance(name, str) and name for name in names) and len(set(names)) == len(names)
+    return bool(names) and all(isinstance(name, str) and name.strip() for name in names) and len(set(names)) == len(names)
 
 
 def _character_option(source: Mapping[str, Any], key: str, default: str) -> str:
     value = source.get(key, default)
-    if not isinstance(value, str) or len(value) != 1 or value in '\r\n':
-        raise ValueError(f'CSV {key} must be one character other than a newline')
+    if not isinstance(value, str) or len(value) != 1 or value in '\r\n\x00':
+        raise ValueError(f'CSV {key} must be one character other than a newline or NUL')
     return value

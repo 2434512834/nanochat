@@ -26,8 +26,18 @@ def digest(value):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def read_recipe(path):
-    return parse_training_row(Path(path).read_bytes()) if path else {}
+def read_recipe(path, *, snapshot=None):
+    if not path:
+        return {}
+    raw = Path(path).read_bytes()
+    if snapshot is not None and snapshot:
+        if raw != snapshot["raw"]:
+            raise ValueError("SFT recipe changed after offline preflight")
+        return snapshot["recipe"]
+    recipe = parse_training_row(raw)
+    if snapshot is not None:
+        snapshot.update(raw=raw, recipe=recipe)
+    return recipe
 
 
 def _source(source, split):
@@ -43,7 +53,7 @@ def _source(source, split):
         return training_rows(source, split)
     if kind == "lccc":
         from tasks.lccc import LCCC
-        return LCCC(root, "val" if split == "dev" else split)
+        return LCCC(root, "val" if split == "dev" else split, include_identity=True)
     if kind == "reasoning":
         from data.reasoning_corpus import load_split
         return load_split(root, split)
@@ -89,7 +99,9 @@ def _records(spec, split, tok, capacity, rendered, aliases):
                 raise ValueError(f"ambiguous normalized and rendered content at {src['id']}:{i}")
             label = row.get("task", src.get("task", "conversation"))
             domain = row.get("domain", src.get("domain", src["id"]))
-            identity = [src["id"], str(row.get("sample_id", i))]
+            # Reserve an integer ordinal for a split-local fallback. Explicit
+            # identifiers, including numeric IDs, remain cross-split strings.
+            identity = [src["id"], str(row["sample_id"]) if "sample_id" in row else i]
             if "allocation" in spec:
                 row = dict(row, quality_bucket=row.get("quality_bucket", src.get("quality_bucket", "UNKNOWN")),
                            training_stage=src.get("training_stage", "sft"),

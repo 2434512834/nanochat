@@ -24,6 +24,12 @@ ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
 class AttentionBackend:
     name: str
     implementation: ModuleType | None = None
+    fa2_single_split: bool = False
+
+    def __post_init__(self):
+        if type(self.fa2_single_split) is not bool or (
+                self.fa2_single_split and (self.name != "fa2" or self.implementation is None)):
+            raise ValueError("Single-split KV requires an external FA2 implementation")
 
 
 SDPA = AttentionBackend("sdpa")
@@ -169,7 +175,7 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
         if report is not None:
             report.update(stage=stage, current_window=list(window))
         try:
-            with torch.enable_grad():
+            with torch.inference_mode(False), torch.enable_grad():
                 q, k, v = [
                     torch.randn(batch_size, sequence_len, heads, head_dim, device=device,
                                 dtype=dtype, generator=generator, requires_grad=True)
@@ -186,11 +192,14 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
                 del grads, out
             with torch.no_grad():
                 stage = "KV 缓存预填充"
-                size = min(sequence_len - 1, 8)
-                kc = k.new_zeros((1, size + 1, n_kv_head, head_dim))
+                # A one-token context has room for prefill only.
+                total = min(sequence_len, 9)
+                size = max(1, total - 1)
+                kc = k.new_zeros((1, total, n_kv_head, head_dim))
                 vc = torch.zeros_like(kc)
                 lengths = torch.zeros(1, device=device, dtype=torch.int32)
-                for start, end in ((0, size), (size, size + 1)):
+                for start in range(0, total, size):
+                    end = min(start + size, total)
                     if start:
                         stage = "KV 缓存单步解码"
                         lengths.fill_(start)
@@ -206,7 +215,7 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
             if report is not None:
                 report.setdefault("checks", []).append(
                     dict(window=list(window), forward=True, backward=True,
-                         kv_prefill=size, kv_decode=1, cache_batch=1)
+                         kv_prefill=size, kv_decode=total - size, cache_batch=1)
                 )
                 report.pop("current_window")
         except Exception as error:
@@ -225,6 +234,12 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
 # =============================================================================
 # SDPA helpers
 # =============================================================================
+def _enable_gqa(q, k):
+    # SDPA requires a Python bool, not a SymBool. Guard the head relationship
+    # while allowing sequence lengths to stay dynamic.
+    return True if q.size(1) != k.size(1) else False
+
+
 def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
     """
     SDPA attention with sliding window support.
@@ -244,9 +259,8 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
 
     # A single query is aligned to the last key, so no future key exists.
     if Tq == 1:
-        if left >= 0 and left < Tk:
-            # window is "left" tokens we need to include (window + 1) keys total
-            start = max(0, Tk - (left + 1))
+        if 0 <= left < Tk - 1:
+            start = Tk - (left + 1)
             k = k[:, :, start:, :]
             v = v[:, :, start:, :]
         return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
@@ -255,14 +269,14 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
     device = q.device
     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
     col_idx = torch.arange(Tk, device=device).unsqueeze(0)
-    mask = torch.ones((Tq, Tk), dtype=torch.bool, device=device)
-
-    if causal:
-        mask = mask & (col_idx <= row_idx)
-    if left >= 0:
-        mask = mask & (col_idx >= row_idx - left)
-    if right >= 0:
-        mask = mask & (col_idx <= row_idx + right)
+    # Causality already implies the right bound for every nonnegative right.
+    # Start with a comparison instead of materializing an all-true mask.
+    if not causal and right < 0:
+        mask = col_idx >= row_idx - left
+    else:
+        mask = col_idx <= (row_idx if causal or right == 0 else row_idx + right)
+        if 0 <= left < Tk - 1:
+            mask &= col_idx >= row_idx - left
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
@@ -302,7 +316,7 @@ def _document_block(q, k, v, positions, segments, start, end, left, dropout_p=0.
     same = segments[:, start:end, None] == segments[:, None, first:end]
     return F.scaled_dot_product_attention(
         q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
-        attn_mask=(same & visible).unsqueeze(1), enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
+        attn_mask=(same & visible).unsqueeze(1), enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
     )
 
 
@@ -338,7 +352,7 @@ def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
         output = torch.cat(blocks, dim=2)
     else:
         output = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, enable_gqa=q.size(1) != k.size(1), dropout_p=dropout_p,
+            q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
         )
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
@@ -365,13 +379,69 @@ def _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
 
+def _gqa_inference_block(q, k, v, window_size, tf32):
+    if not tf32:
+        return _sdpa_attention(q.float(), k.float(), v.float(), True, window_size, True).to(q.dtype)
+    # With TF32 enabled, the GQA math kernel can round full and cached scores
+    # differently. Fold KV heads into batch and broadcast, never repeat the cache.
+    # This lets ordinary FP32 SDPA use its efficient kernel without global flags.
+    if torch.backends.cuda.mem_efficient_sdp_enabled() and v.size(-1) == q.size(-1):
+        batch, heads, length, dim = q.shape
+        groups = heads // k.size(1)
+        query = q.reshape(batch * k.size(1), groups, length, dim).float()
+        key, value = (t.reshape(-1, 1, t.size(2), dim).float().expand(-1, groups, -1, -1)
+                      for t in (k, v))
+        params = torch.backends.cuda.SDPAParams(query, key, value, None, 0., True, False)
+        if torch.backends.cuda.can_use_efficient_attention(params):
+            out = _sdpa_attention(query, key, value, True, window_size, False)
+            return out.reshape_as(q).to(q.dtype)
+    # An explicitly selected math kernel must also respect the user's TF32
+    # policy elsewhere. Widen only this bounded block, retaining the same mask.
+    return _sdpa_attention(q.double(), k.double(), v.double(), True, window_size, True).to(q.dtype)
+
+
+def _causal_gqa_inference(q, k, v, window_size, *, score_budget=8 * 1024 * 1024):
+    """Accumulate in at least FP32 for both full-prefix and cached masks."""
+    # PyTorch can dispatch BF16 GQA to different kernels for the two forms.
+    # Bound temporary score matrices if FP32 GQA dispatches to the math kernel.
+    batch, heads, queries, _ = q.shape
+    keys = k.size(2)
+    tf32 = q.is_cuda and torch.backends.cuda.matmul.allow_tf32
+    if tf32:
+        score_budget //= 2  # retain the score-byte ceiling if FP64 math is needed
+    chunk = max(1, score_budget // max(1, batch * heads * keys))
+    left, _ = window_size
+    parts = []
+    with torch.autocast(device_type="cuda", enabled=False):
+        # The cache reader already trimmed the prefix. Most decode and short
+        # prefill requests fit in one block and need no additional slicing.
+        if queries <= chunk and (left < 0 or keys - queries <= left):
+            return _gqa_inference_block(q, k, v, window_size, tf32)
+        for start in range(0, queries, chunk):
+            stop = min(queries, start + chunk)
+            # Lower-right alignment: the block's last query sees through end-1.
+            end = keys - queries + stop
+            begin = max(0, keys - queries + start - left) if left >= 0 else 0
+            parts.append(_gqa_inference_block(
+                q[:, :, start:stop], k[:, :, begin:end], v[:, :, begin:end], window_size, tf32,
+            ))
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+
+
 def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    enable_gqa = q.size(1) != k.size(1)
+    enable_gqa = _enable_gqa(q, k)
     if backend == TORCH_FA2:
         output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
     elif _cpu_bf16(q, k, v):
         output = _sdpa_attention(q.float(), k.float(), v.float(), causal, window_size, enable_gqa, dropout_p).bfloat16()
+    elif (causal and enable_gqa and not dropout_p and q.is_cuda
+          and q.dtype == k.dtype == v.dtype == torch.bfloat16 and 0 < q.size(2) <= k.size(2)
+          # Dynamo cannot trace the inference-mode query. Keep it out of
+          # gradient-enabled training graphs without changing eager dispatch.
+          and not (torch.compiler.is_compiling() and torch.is_grad_enabled())
+          and torch.is_inference_mode_enabled()):
+        output = _causal_gqa_inference(q, k, v, window_size)
     else:
         output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
     return output.transpose(1, 2)
@@ -440,7 +510,7 @@ def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
 # Public API: Same interface as FA3
 # =============================================================================
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None,
-                    document_ids=None, _document_mask=None, dropout_p=0.0):
+                    document_ids=None, _document_mask=None, dropout_p=0.0, _softmax_scale=None):
     """
     Flash Attention for training (no KV cache).
 
@@ -455,7 +525,16 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
     Returns:
         Output tensor of shape (B, T, H, D)
     """
+    # SDPA otherwise broadcasts singleton batch/head axes, silently pairing
+    # one row's keys with another row's values. GQA shares *both* K and V.
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or 0 in q.shape or 0 in k.shape or 0 in v.shape:
+        raise ValueError("Q, K and V must be non-empty four-dimensional tensors")
+    if (q.size(0) != k.size(0) or k.shape[:3] != v.shape[:3]
+            or q.size(-1) != k.size(-1) or q.size(2) % k.size(2)):
+        raise ValueError("Incompatible Q, K and V batch, length or head dimensions")
     if document_ids is not None or _document_mask is not None:
+        if _softmax_scale is not None:
+            raise ValueError("Custom attention scaling requires an unpacked sequence")
         if not causal:
             raise ValueError("Document-isolated attention currently requires causal=True.")
         if document_ids is not None:
@@ -473,19 +552,31 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if backend.implementation is not None:
+        options = {}
         if dropout_p:
             if backend.name != "fa2":
                 raise ValueError("Attention dropout requires SDPA or FA2")
-            return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size,
-                                                          dropout_p=dropout_p)
-        return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+            options["dropout_p"] = dropout_p
+        if _softmax_scale is not None:
+            options["softmax_scale"] = _softmax_scale
+        return backend.implementation.flash_attn_func(q, k, v, causal=causal, window_size=window_size, **options)
+
+    if _softmax_scale is not None:
+        # Dense GQA training uses the same explicit score scale as external FA2.
+        if (backend != SDPA or not causal or q.size(1) != k.size(1)
+                or 0 <= window_size[0] < k.size(1) - 1):
+            raise ValueError("Custom SDPA scaling requires full causal self-attention")
+        return F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            is_causal=True, enable_gqa=q.size(2) != k.size(2), dropout_p=dropout_p, scale=_softmax_scale,
+        ).transpose(1, 2)
 
     return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p)
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
                             causal=True, window_size=(-1, 0), *, backend=None,
-                            _validated_pos=None):
+                            _validated_pos=None, _store_only=False):
     """
     Flash Attention with KV cache for inference.
 
@@ -498,6 +589,8 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         cache_seqlens: Current position in cache, shape (B,) int32
         causal: Whether to use causal masking
         window_size: (left, right) sliding window. -1 means unlimited.
+        _store_only: Validate and append SDPA keys/values for a discarded final
+            layer output. Returns None without reading the prefix.
 
     Returns:
         Output tensor of shape (B, T_new, H, D)
@@ -508,10 +601,14 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size, backend,
         _validated_pos=_validated_pos,
     )
+    if _store_only and (backend != SDPA or k is None):
+        raise ValueError("Store-only prefill requires an SDPA cache append")
     if backend.implementation is not None:
+        # The external FA2 API accepts num_splits=1 to disable cross-split KV reduction.
+        options = {"num_splits": 1} if backend.fa2_single_split else {}
         return backend.implementation.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
-            causal=causal, window_size=window_size
+            causal=causal, window_size=window_size, **options
         )
 
     # The PyTorch implementations manage the KV cache explicitly.
@@ -519,12 +616,15 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     if k is not None and v is not None:
         k_cache[:, pos:end_pos, :, :] = k
         v_cache[:, pos:end_pos, :, :] = v
+        if _store_only:
+            return None
 
-    # Get full cache up to current position + new tokens
-    k_full = k_cache[:, :end_pos, :, :]
-    v_full = v_cache[:, :end_pos, :, :]
-
-    return _pytorch_attention(q, k_full, v_full, causal, window_size, backend)
+    # The first query is aligned to end_pos - Tq, also for read-only decode.
+    # Exclude expired history before casts and matmuls: a mask cannot undo NaN * 0.
+    left = window_size[0]
+    start = max(0, end_pos - q.size(1) - left) if left >= 0 else 0
+    return _pytorch_attention(q, k_cache[:, start:end_pos], v_cache[:, start:end_pos],
+                              causal, window_size, backend)
 
 
 # =============================================================================

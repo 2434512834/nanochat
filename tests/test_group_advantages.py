@@ -173,3 +173,18 @@ def test_stage_rejects_flat_reward_before_optimizer_or_publication(
     with pytest.raises(ValueError, match="No reward variation"):
         main("rlvr")
     assert not list(output.rglob("*.pt"))
+
+
+@pytest.mark.parametrize("method", ["center", "rloo", "grpo"])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_adjacent_rewards_keep_both_signals(method, sign):
+    rewards = sign * torch.tensor([1., 1. - 2**-24])
+    for pair in (rewards, rewards.flip(0)):
+        reference = pair.double() - pair.double().mean()
+        if method == "rloo":
+            reference *= 2
+        elif method == "grpo":
+            reference /= 1e-6
+        actual = group_advantages(pair, method)
+        assert torch.equal(actual, reference.float())
+        assert actual.sum() == 0 and actual[pair.argmax()] > 0

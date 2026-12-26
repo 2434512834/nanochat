@@ -19,6 +19,9 @@ from nanochat.training_routes.admission import read_jsonl_snapshot
 ROOT = Path(__file__).resolve().parents[1]
 CASES = (
     "tests/test_agent_protocol_v2.py",
+    "tests/test_agent_phase12.py::test_extended_views",
+    "tests/test_agent_phase12.py::test_dev_only_and_formal_recipes",
+    "tests/test_agent_phase12.py::test_free_prefetch_exact[cpu]",
     "tests/test_agent_dataset.py",
     "tests/test_agent_evaluation.py",
     "tests/test_agent_training.py",

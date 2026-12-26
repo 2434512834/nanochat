@@ -14,6 +14,18 @@ from test_checkpoint_manager import make_tokenizer
 from test_quality_routes import DEVICES
 
 
+@pytest.fixture(autouse=True)
+def _strict_fp32():
+    # CUDA checkpoint loads can enable TF32. Keep the FP32 cache oracle
+    # independent of test order and restore the caller's policy afterwards.
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
 def config():
     return GPTConfig(sequence_len=32, n_layer=3, n_head=4, n_kv_head=2, n_embd=64,
                      vocab_size=make_tokenizer().get_vocab_size(), compute_dtype="float32",

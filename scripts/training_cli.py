@@ -5,7 +5,10 @@ import os
 import sys
 from pathlib import Path
 
-from nanochat.attention import VENDORS
+from nanochat.attention.config import (
+    ATTENTION_CHOICES, DEFAULT_TRAIN_ATTENTION as DEFAULT_TRAIN_ATTENTION,
+    GQA_KV_HEADS as GQA_KV_HEADS, VENDORS,
+)
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
@@ -13,6 +16,7 @@ from nanochat.ffn import parse_expansion
 from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
+from nanochat.training_routes.fim import fim_options
 from nanochat.training_routes.recompute import memory_options
 from nanochat.training_routes.decay import lr_number
 
@@ -76,10 +80,6 @@ def validate_base_lr(args, steps, rates):
         raise ValueError("BASE learning rate is unsafe on an actual update in an active group") from error
 
 
-GQA_KV_HEADS = {"gqa-2": 2, "gqa-4": 4}
-DEFAULT_TRAIN_ATTENTION = "gqa-2"
-
-
 def cli_supplied(name):
     option = "--" + name.replace("_", "-")
     return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
@@ -124,10 +124,12 @@ def base_parser():
                         help="Default full FA2. For continuous sequences (--no-independent-documents), "
                              "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
     parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
-    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla"),
+    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla",
+                                                           "experimental-indexed", "experimental-compact"),
                         help="Select standard or whole-sequence execution. Fresh continuous BF16 "
                              "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
-                             "FLA requires fla-core. Resume inherits the checkpoint policy.")
+                        "FLA requires fla-core. Experimental DSA modes require single-GPU BF16 eager "
+                        "execution and non-deterministic training. Resume inherits the checkpoint policy.")
     add_dataset_path_argument(parser)
     # Runtime
     parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
@@ -164,8 +166,8 @@ def base_parser():
                         help="record physical document references and per-source supervised tokens in checkpoints")
     parser.add_argument("--exposure-audit-dir", type=str, default=None,
                         help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
-    parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=None,
-                        help="fail when a verified dataset manifest reports exact normalized duplicates across splits")
+    parser.add_argument("--reject-cross-split-duplicates", action="store_true", default=True,
+                        help="require the mandatory BASE split isolation audit (enabled by default)")
     parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
                         help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: on for new runs; checkpoint policy on resume)")
     parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
@@ -177,10 +179,11 @@ def base_parser():
     parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
     parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
     parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
-    parser.add_argument("--attention", choices=("mha", "mla", *VENDORS, *GQA_KV_HEADS),
+    parser.add_argument("--attention", choices=ATTENTION_CHOICES,
                         help=f"Default {DEFAULT_TRAIN_ATTENTION}, inherit on resume. Experimental references: "
                         + ", ".join(f"{key} ({name})" for key, name in VENDORS.items()))
-    parser.add_argument("--sparse-budget", type=int, help="Selected tokens or CSA2 compressed entries (default 128)")
+    parser.add_argument("--sparse-budget", type=int,
+                        help="Selected tokens, blocks or compressed entries by attention family (default 128)")
     parser.add_argument("--qsa-budget", type=int, help="GDN+QSA completed-block token budget (multiple of 4, default 128)")
     parser.add_argument("--dsa-top-k", type=int, help="Keys per query for DSA (default 128, minimum 2)")
     parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
@@ -198,7 +201,7 @@ def base_parser():
     parser.add_argument("--target-param-data-ratio", type=float, default=BASE_DEFAULT_DATA_RATIO, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
     # Optimization
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
-    parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
+    parser.add_argument("--total-batch-size", type=int, default=None, help="global tokens per update (default: one global microbatch, -1: opt into automatic scaling)")
     parser.add_argument("--embedding-lr", type=lr_number, default=0.3, help="learning rate for embedding parameters (Adam)")
     parser.add_argument("--unembedding-lr", type=lr_number, default=0.008, help="learning rate for unembedding parameters (Adam)")
     parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default="muon",
@@ -243,7 +246,9 @@ def base_parser():
                         help="Enable multi-token prediction (one extra horizon by default, off for new runs)")
     parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
-    parser.add_argument("--fim-rate", type=float, default=0., help="Reorder eligible documents for code infilling")
+    parser.add_argument("--mtp-block-attention", action="store_true",
+                        help="Use bounded query blocks and recompute packed SDPA masks for --mtp-attention")
+    fim_options(parser)
     parser.add_argument("--compile-graph-model", action="store_true",
                         help="Compile the Base model before explicit forward/backward CUDA Graph capture")
     parser.add_argument("--keep-python-gc", action="store_true",
@@ -254,6 +259,8 @@ def base_parser():
 
 def sft_parser():
     parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model", allow_abbrev=False)
+    parser.add_argument("--resume", action="store_true", help="Recover exactly one verified SFT run")
+    parser.add_argument("--run-id", help="Select a specific SFT run when using --resume")
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
@@ -295,7 +302,7 @@ def sft_parser():
     # Batch sizes (default: inherit from pretrained checkpoint)
     parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain)")
     parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
-    parser.add_argument("--total-batch-size", type=int, default=None, help="total batch size in tokens (default: inherit from pretrain)")
+    parser.add_argument("--total-batch-size", type=int, default=None, help="global tokens per update (default: one global microbatch, resume: saved batch)")
     # Optimization (default: inherit from pretrained checkpoint)
     parser.add_argument("--embedding-lr", type=lr_number, default=None,
                         help="embedding LR before width scaling, bypassing Base batch scaling (default: inherit Base group LR)")
@@ -306,7 +313,8 @@ def sft_parser():
     parser.add_argument("--adamw-weight-decay", type=float, default=None,
                         help="AdamW weight decay for fresh SFT (default: 0)")
     parser.add_argument("--sparse-lm-head-capacity", type=int, default=None,
-                        help="maximum supervised positions per sparse projection (default: 0, disabled)")
+                        help="maximum supervised positions per sparse microbatch (0 disables). "
+                             "Use --loss-chunk-size to bound each projection after row selection.")
     parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
                         help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
     parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
@@ -330,6 +338,10 @@ def sft_parser():
     parser.add_argument("--min-val-task-examples", type=int, default=None,
                         help="minimum distinct examples of each validation task")
     parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
+    parser.add_argument("--sft-eval-chunk-size", type=int, default=0,
+                        help="Project at most N supervised positions at once for validation/test (0 = dense)")
+    parser.add_argument("--sft-eval-trim-padding", action=argparse.BooleanOptionalAction, default=None,
+                        help="Trim empty rows and common trailing padding before eager dense validation/test")
     parser.add_argument("--sft-content-accuracy", action="store_true",
                         help="Report teacher-forced text token and span-initial accuracy on validation and test")
     parser.add_argument("--sft-task-diagnostics", action="store_true",

@@ -27,6 +27,9 @@ class FairSampler:
         self.restore(state or {})
 
     def restore(self, state):
+        # Derived locally from the seed and committed draw count. A producer
+        # may be several windows ahead of the consumer at checkpoint time.
+        self._passes = {}
         self.counts = dict(state.get("counts", {}))
         self.credit = dict(state.get("credit", {}))
         self.last = dict(state.get("last", {}))
@@ -62,7 +65,11 @@ class FairSampler:
             raise ValueError("Invalid dataset size or sampler rank")
         count = self.counts.get(name, 0)
         epoch, offset = divmod(count * world_size + rank, size)
-        start, stride = self.permutation(name, size, epoch)
+        key = (self.seed, size, epoch)
+        cached = self._passes.get(name)
+        if cached is None or cached[0] != key:
+            cached = self._passes[name] = (key, self.permutation(name, size, epoch))
+        start, stride = cached[1]
         self.counts[name] = count + 1
         self.max_gap[name] = max(self.max_gap.get(name, 0), self.turn - self.last.get(name, 0))
         self.turn += 1

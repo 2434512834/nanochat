@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import io
 import json
 import os
@@ -15,7 +16,7 @@ from nanochat import common
 from nanochat.disk_preflight import check_free_space
 from nanochat.offline import configure_offline_environment, offline_enabled
 from nanochat import offline
-from scripts.base_eval import ensure_core_bundle
+from eval.base_eval import ensure_core_bundle
 from tasks.common import load_hub_dataset
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat import flash_attention
@@ -34,7 +35,61 @@ def isolate_offline_settings(monkeypatch):
             monkeypatch.delenv(key)
 
 
-def test_offline_switch_configures_library_network_guards(monkeypatch):
+@pytest.mark.parametrize("complete_part", [False, True])
+def test_hf_range_retries_from_committed_offset_or_reuses_complete_part(tmp_path, monkeypatch, complete_part):
+    from scripts import qwen4_download_official_ranges as download
+
+    body = b"0123456789"
+    row = {"name": "fixture.safetensors", "bytes": len(body),
+           "declared_sha256": hashlib.sha256(body).hexdigest()}
+    parts = tmp_path / "range_parts"
+    parts.mkdir()
+    part = parts / "fixture.safetensors.part"
+    part.write_bytes(body if complete_part else body[:2])
+    final = tmp_path / row["name"]
+    monkeypatch.setattr(download, "DESTINATION", tmp_path)
+    monkeypatch.setattr(download, "PARTS", parts)
+    retries = []
+    monkeypatch.setattr(download.time, "sleep", retries.append)
+    offsets = []
+
+    class Response(io.BytesIO):
+        status = 206
+
+        def __init__(self, offset, fail):
+            super().__init__(body[offset:])
+            self.headers = {"Content-Range": f"bytes {offset}-{len(body) - 1}/{len(body)}"}
+            self.fail = fail
+
+        def read(self, size=-1):
+            if self.fail and self.tell():
+                raise TimeoutError("simulated download interruption")
+            return super().read(3 if self.fail else size)
+
+    def open_range(request, *, timeout):
+        offset = int(request.get_header("Range").removeprefix("bytes=").removesuffix("-"))
+        assert not final.exists()
+        assert part.read_bytes() == body[:offset]
+        offsets.append(offset)
+        return Response(offset, fail=len(offsets) == 1)
+
+    monkeypatch.setattr(download.urllib.request, "urlopen", open_range)
+    result = download.download_shard(row, max_attempts=2)
+
+    assert offsets == ([] if complete_part else [2, 5])
+    assert retries == ([] if complete_part else [5])
+    assert result["sha256"] == row["declared_sha256"]
+    assert final.read_bytes() == body and not part.exists()
+    assert download.download_shard(row, max_attempts=1)["reused"]
+
+
+@pytest.mark.parametrize("initial,expected", [(None, "offline"), ("online", "offline"),
+                                              ("offline", "offline"), ("disabled", "disabled")])
+def test_offline_switch_configures_library_network_guards(monkeypatch, initial, expected):
+    if initial is None:
+        monkeypatch.delenv("WANDB_MODE", raising=False)
+    else:
+        monkeypatch.setenv("WANDB_MODE", initial)
     assert not offline_enabled({"NANOCHAT_OFFLINE": "0"})
     assert offline_enabled({"NANOCHAT_OFFLINE": "TRUE"})
     with pytest.raises(ValueError, match="NANOCHAT_OFFLINE"):
@@ -43,7 +98,7 @@ def test_offline_switch_configures_library_network_guards(monkeypatch):
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     assert configure_offline_environment()
     assert common.os.environ["HF_HUB_OFFLINE"] == "1"
-    assert common.os.environ["WANDB_MODE"] == "offline"
+    assert common.os.environ["WANDB_MODE"] == expected
 
 
 def test_offline_download_uses_cache_and_fails_before_network(monkeypatch, tmp_path):
@@ -93,6 +148,10 @@ def test_offline_task_cache_checks_identity_and_missing_shards(monkeypatch, tmp_
     dataset.mkdir(parents=True)
     shard = dataset / "00000.parquet"
     pq.write_table(pa.table({"answer": ["yes"]}), shard)
+    (dataset / "manifest.json").write_text(json.dumps([shard.name]), encoding="utf-8")
+    with pytest.raises(ValueError, match="identity mismatch"):
+        load_hub_dataset("org/toy")
+    assert "identity mismatch" in offline._task_cache_issues(tmp_path, "org/toy", "default", "train")[0]
     manifest = {"cache_version": 1, "repo_id": "org/toy", "subset": "default",
                 "split": "train", "files": [shard.name]}
     (dataset / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -122,7 +181,16 @@ def test_online_task_download_commits_manifest_after_shards(monkeypatch, tmp_pat
     directory = tmp_path / "task_data" / "org--toy" / "default" / "train"
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["cache_version"] == 1 and manifest["files"] == ["00000.parquet"]
+    assert manifest["integrity"]["00000.parquet"]["size"] == len(sink.getvalue())
+    assert len(manifest["integrity"]["00000.parquet"]["sha256"]) == 64
     assert not list(directory.glob(".*.tmp"))
+
+    # A valid Parquet replacement must not silently change training/evaluation data.
+    pq.write_table(pa.table({"answer": ["no"]}), directory / "00000.parquet")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        load_hub_dataset("org/toy")
+    assert "SHA256 mismatch" in offline._task_cache_issues(
+        tmp_path, "org/toy", "default", "train")[0]
 
 
 def test_cached_eval_archive_extracts_without_network(monkeypatch, tmp_path):

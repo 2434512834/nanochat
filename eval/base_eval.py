@@ -11,10 +11,10 @@ Default is all three: --eval core,bpb,sample
 Examples:
 
     # Evaluate a nanochat model (e.g. d24) using 8 GPUs
-    torchrun --nproc_per_node=8 -m scripts.base_eval --model-tag d24 --device-batch-size=16
+    torchrun --nproc_per_node=8 -m eval.base_eval --model-tag d24 --device-batch-size=16
 
     # Quick/approximate evaluation using a single GPU
-    python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
+    python -m eval.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
 """
 import os
 import hashlib
@@ -27,6 +27,7 @@ import zipfile
 import tempfile
 import argparse
 import math
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 import torch.distributed as dist
@@ -34,7 +35,8 @@ from filelock import FileLock
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import load_model
+from nanochat.checkpoint_manager import build_model, load_model
+from nanochat.gpt import GPT
 from eval.core_eval import evaluate_task
 from nanochat.dataloader import (tokenizing_distributed_data_loader_bos_bestfit,
                                  tokenizing_distributed_data_loader_with_state_bos_bestfit,
@@ -48,6 +50,8 @@ from eval.eval_buckets import (DEFAULT_LENGTH_EDGES_BYTES, evaluate_grouped_bpb,
                                    validate_length_edges)
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.generation_config import GenerationConfig
+from nanochat.training_generation import preview_kwargs
 from nanochat.disk_preflight import check_free_space
 from nanochat.training_routes.admission import parse_training_row
 
@@ -100,7 +104,7 @@ def ensure_core_bundle():
     return eval_bundle_dir
 
 
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
+def evaluate_core(model, tokenizer, device, max_per_task=-1, *, project_scored=False):
     """
     Evaluate a base model on the CORE benchmark.
     Returns dict with results, centered_results, and core_metric.
@@ -177,6 +181,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         accuracy = evaluate_task(
             model, tokenizer, data, device, task_meta,
             max_examples=max_per_task if max_per_task > 0 else None,
+            project_scored=project_scored,
         )
         if not math.isfinite(accuracy):
             raise ValueError(f"CORE task {label!r} produced a nonfinite accuracy")
@@ -197,6 +202,50 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     }
     return out
 
+@contextmanager
+def _bpb_loss_chunks(model, size):
+    """Bound the native LM head projection without splitting the attention context."""
+    if not size:
+        yield
+        return
+    # GPT normally inherits this setting from its class. Restore that distinction
+    # as well as any explicit per-model override, even when scoring fails.
+    had_override = 'loss_chunk_size' in vars(model)
+    previous = model.loss_chunk_size
+    model.loss_chunk_size = size
+    try:
+        yield
+    finally:
+        if had_override:
+            model.loss_chunk_size = previous
+        else:
+            del model.loss_chunk_size
+
+
+def _preview(engine, tokenizer, prompt, settings):
+    tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
+    options = preview_kwargs(settings, engine.context_policy, len(tokens))
+    if options is None:
+        print0(f"Skipping preview: prompt fills the sample context ({len(tokens)} tokens)")
+        return []
+    sequences, _ = engine.generate_batch(tokens, **options)
+    return [tokenizer.decode(sample) for sample in sequences]
+
+
+def _report_slug(args, meta, step_slug):
+    directory = args.checkpoint_dir or meta.get("checkpoint_dir")
+    checkpoint_id = meta.get("checkpoint_id", "")
+    if directory:
+        origin = Path(directory).resolve()
+    elif args.source or args.model_tag or checkpoint_id:
+        origin = f"{args.source or 'base'}/{args.model_tag or ''}"
+    else:
+        # Legacy loaders without a checkpoint identity use the step-only name.
+        return step_slug
+    identity = f"{origin}\n{checkpoint_id}"
+    return step_slug + "_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 # -----------------------------------------------------------------------------
 # Main
 
@@ -207,10 +256,17 @@ def main():
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--split', choices=DATASET_SPLITS, help='Evaluate only this BPB split (default: train and val)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
-    parser.add_argument('--source', choices=('base', 'cpt'), default='base')
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument('--source', choices=('base', 'cpt'))
+    origin.add_argument('--checkpoint-dir', type=Path, help='Explicit checkpoint directory')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
+    parser.add_argument('--core-project-scored', action='store_true',
+                        help='Experimental CORE scoring with the native LM head only at continuation positions')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
+    parser.add_argument('--bpb-loss-chunk-size', type=int, default=0,
+                        help='Maximum token positions per native GPT output projection for BPB, '
+                             'including breakdowns (0 keeps the model default)')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
     parser.add_argument('--bpb-breakdown', action='store_true',
                         help='Report BPB by original text byte length, language, and domain')
@@ -234,6 +290,8 @@ def main():
                         help='experimental BPB RoPE position policy (default: saved training policy)')
     parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
     args = parser.parse_args()
+    if args.checkpoint_dir is not None and (args.step is None or args.step < 0 or args.model_tag is not None):
+        parser.error('--checkpoint-dir requires a nonnegative --step and excludes --model-tag')
 
     # Parse evaluation modes
     eval_modes = set(mode.strip() for mode in args.eval.split(','))
@@ -241,8 +299,14 @@ def main():
     invalid = eval_modes - valid_modes
     if invalid:
         parser.error(f"Invalid eval modes: {invalid}. Valid: {valid_modes}")
+    if args.core_project_scored and 'core' not in eval_modes:
+        parser.error('--core-project-scored requires CORE evaluation')
     if args.split and 'bpb' not in eval_modes:
         parser.error('--split requires BPB evaluation')
+    if args.bpb_loss_chunk_size < 0:
+        parser.error('--bpb-loss-chunk-size must be nonnegative')
+    if args.bpb_loss_chunk_size and 'bpb' not in eval_modes:
+        parser.error('--bpb-loss-chunk-size requires BPB evaluation')
     if args.bpb_breakdown and 'bpb' not in eval_modes:
         parser.error('--bpb-breakdown requires BPB evaluation')
     if args.bpb_language_map and not args.bpb_breakdown:
@@ -263,10 +327,15 @@ def main():
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
-    model, tokenizer, meta = load_model(
-        args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
-        attention_backend=args.attention_backend,
-    )
+    options = dict(attention_backend=args.attention_backend)
+    if args.checkpoint_dir is not None:
+        model, tokenizer, meta = build_model(args.checkpoint_dir, args.step, device, "eval", **options)
+    else:
+        model, tokenizer, meta = load_model(
+            args.source or "base", device, phase="eval", model_tag=args.model_tag, step=args.step, **options,
+        )
+    if args.bpb_loss_chunk_size and not isinstance(model, GPT):
+        parser.error('--bpb-loss-chunk-size requires a native nanochat GPT checkpoint')
     sequence_len = meta["model_config"]["sequence_len"]
     if args.independent_documents is None:
         args.independent_documents = bool(meta.get("training_policy", {}).get(
@@ -288,7 +357,8 @@ def main():
         if value is not None and value <= 0:
             parser.error(f'--{option.replace("_", "-")} must be positive')
     model_name = f"base_model (step {meta['step']})"
-    model_slug = f"base_model_{meta['step']:06d}"
+    step_slug = f"base_model_{meta['step']:06d}"
+    model_slug = _report_slug(args, meta, step_slug)
 
     print0(f"Evaluating model: {model_name}")
     print0(f"Eval modes: {', '.join(sorted(eval_modes))}")
@@ -316,19 +386,16 @@ def main():
             ]
             engine = Engine(model, tokenizer)
             print0("\nConditioned samples:")
+            conditioned = GenerationConfig(0.0, None, 16, enable_tools=True)
             for prompt in prompts:
-                tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
-                sample_str = tokenizer.decode(sample[0])
-                print0("-" * 80)
-                print0(sample_str)
-                samples.append(sample_str)
+                for sample_str in _preview(engine, tokenizer, prompt, conditioned):
+                    print0("-" * 80)
+                    print0(sample_str)
+                    samples.append(sample_str)
 
             print0("\nUnconditioned samples:")
-            tokens = tokenizer("", prepend=tokenizer.get_bos_token_id())
-            uncond, _ = engine.generate_batch(tokens, num_samples=8, max_tokens=128, temperature=1.0)
-            for sample in uncond:
-                sample_str = tokenizer.decode(sample)
+            unconditioned = GenerationConfig(1.0, None, 128, enable_tools=True, num_samples=8)
+            for sample_str in _preview(engine, tokenizer, "", unconditioned):
                 print0("-" * 80)
                 print0(sample_str)
                 unconditioned_samples.append(sample_str)
@@ -376,6 +443,8 @@ def main():
         print0(f"BPB document policy: {'independent' if args.independent_documents else 'legacy causal'}")
         print0(f"BPB RoPE position policy: {'reset per document' if args.reset_document_positions else 'continuous'}")
         print0(f"BPB packing buffer: {args.packing_buffer_size}")
+        if args.bpb_loss_chunk_size:
+            print0(f"BPB loss chunk size: {args.bpb_loss_chunk_size} token positions")
 
         splits = (args.split,) if args.split else ("train", "val")
         for split_name in splits:
@@ -411,11 +480,12 @@ def main():
                    if args.bpb_breakdown else {'report_eval_stats': True}),
             )
             if args.bpb_breakdown:
-                breakdown = evaluate_grouped_bpb(
-                    model, loader, steps, token_bytes,
-                    reset_document_positions=args.reset_document_positions,
-                    language_map=language_map, length_edges=length_edges,
-                )
+                with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
+                    breakdown = evaluate_grouped_bpb(
+                        model, loader, steps, token_bytes,
+                        reset_document_positions=args.reset_document_positions,
+                        language_map=language_map, length_edges=length_edges,
+                    )
                 bpb = breakdown['overall']['bpb']
                 unique_documents = breakdown['overall']['documents_started']
                 scored_bytes = breakdown['overall']['scored_bytes']
@@ -428,7 +498,9 @@ def main():
                         output_dir = Path(get_base_dir()) / 'base_eval'
                         output_dir.mkdir(parents=True, exist_ok=True)
                         evaluation_id = uuid4().hex
-                        output_path = output_dir / f'{model_slug}_{split_name}_bpb_{evaluation_id}.json'
+                        # BPB already uses a unique evaluation ID. Preserve its public filename prefix.
+                        bpb_slug = model_slug if args.checkpoint_dir is not None else step_slug
+                        output_path = output_dir / f'{bpb_slug}_{split_name}_bpb_{evaluation_id}.json'
                         staged_path = output_path.with_suffix('.json.tmp')
                         artifact = {
                             **breakdown,
@@ -446,6 +518,7 @@ def main():
                                 'tokenizer_sha256': (meta.get('tokenizer') or {}).get('sha256'),
                                 'language_map_sha256': language_map_sha256,
                                 'device_batch_size': args.device_batch_size,
+                                'bpb_loss_chunk_size': args.bpb_loss_chunk_size,
                                 'sequence_len': sequence_len,
                                 'steps': steps,
                                 'observed_batch_steps': breakdown['max_batches'],
@@ -473,9 +546,10 @@ def main():
                     raise RuntimeError(f'Cannot publish BPB breakdown: {artifact_error}')
                 print0(f'{split_name} BPB breakdown: {output_path}')
             else:
-                details = evaluate_bpb(model, loader, steps, token_bytes,
-                                       reset_document_positions=args.reset_document_positions,
-                                       return_details=True)
+                with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
+                    details = evaluate_bpb(model, loader, steps, token_bytes,
+                                           reset_document_positions=args.reset_document_positions,
+                                           return_details=True)
                 bpb = details['bpb']
                 unique_documents = details['unique_documents']
                 scored_bytes = details['scored_bytes']
@@ -487,12 +561,16 @@ def main():
         print0("\n" + "="*80)
         print0("CORE Evaluation")
         print0("="*80)
-        core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task)
+        if args.core_project_scored:
+            print0("CORE projection: scored positions only (experimental)")
+        core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task,
+                                     project_scored=args.core_project_scored)
 
         # Write CSV output
         if ddp_rank == 0:
             base_dir = get_base_dir()
-            output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
+            suffix = "_core_project_scored" if args.core_project_scored else ""
+            output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}{suffix}.csv")
             os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
             # Keep the stable filename without truncating a linked checkpoint or
             # publishing a partially formatted report.

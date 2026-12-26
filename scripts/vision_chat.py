@@ -13,6 +13,7 @@ from nanochat.assistant_response import AssistantResponseParser
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.engine import Engine
 from nanochat.model_config import bind_model_config
+from nanochat.training_routes.experts import finish_routing
 from nanochat.vision import VisionEncoder, image_prompt, load_image
 
 
@@ -83,6 +84,9 @@ def train(args, model, tokenizer, meta):
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
                 optimizer.step()
+                if model.config.experts:
+                    # Visual gradients still cross the router when text weights are frozen.
+                    finish_routing(model, discard=args.freeze_text)
                 step += 1
                 print(json.dumps({"step": step, "loss": loss.item()}), flush=True)
         if step == 0:

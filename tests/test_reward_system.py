@@ -5,9 +5,9 @@ import sys
 import pytest
 import torch
 
-from nanochat.fixed_eval import score_case, score_completion
+from eval.fixed_scoring import score_case, score_completion
 from nanochat.rewards import NAMES, VERIFIERS, score, suspicious
-from nanochat.training_routes.episodes import specification
+from nanochat.rollout import specification
 from nanochat.training_routes.policy import adapt, clipped
 
 

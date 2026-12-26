@@ -1,0 +1,31 @@
+{"case":"prose","doc":{"body":"春潮漫过石阶，渡船晚来了两分钟。"}}
+{"case":"poem","doc":{"body":"　雨打芭蕉叶，\r\n　灯摇旧纸窗。\r\n"}}
+{"case":"markdown","doc":{"body":"|折扣|实付|\n|---|---:|\n|八折|¥12.80|"}}
+{"case":"formula","doc":{"body":"设 x = -0.25，比较 1+1、1-1 和 1.1。"}}
+{"case":"json_literal","doc":{"body":"样例 {\"title\":\"第1行\\n第2行\",\"ok\":false}"}}
+{"case":"code_tabs","doc":{"body":"def add(a, b):\n\treturn a + b\n"}}
+{"case":"code_spaces","doc":{"body":"def add(a, b):\n    return a + b\n"}}
+{"case":"multilingual","doc":{"body":"你好，世界。 Hello, café! こんにちは。 مرحبا"}}
+{"case":"joiner","doc":{"body":"参与者 👩🏽‍💻、👨‍👩‍👧 和 🇨🇳，编号 ①。"}}
+{"case":"han_extension","doc":{"body":"𠮷野"}}
+{"case":"traditional","doc":{"body":"繁體字與简体字，ＡＢＣ　１２３。"}}
+{"case":"case_upper","doc":{"body":"变量 DataID 不等于 dataID。"}}
+{"case":"case_lower","doc":{"body":"变量 dataID 不等于 dataID。"}}
+{"case":"literal_marker","doc":{"body":"文档示例用 <|python_start|> 表示边界。"}}
+{"case":"escaped_nul","doc":{"body":"字符串中的六个字符 \\u0000"}}
+{"case":"nfc_first","doc":{"body":"Cafe\u0301 的读音"}}
+{"case":"nfc_repeat","doc":{"body":"Café 的读音"}}
+{"case":"newline_repeat","doc":{"body":"　雨打芭蕉叶，\n　灯摇旧纸窗。\n"}}
+{"case":"heldout_copy","doc":{"body":"保留集中的完整句子。"}}
+{"case":"one","doc":{"body":"好"}}
+{"case":"two","doc":{"body":"好的"}}
+{"case":"max","doc":{"body":"1234567890123456789012345678901234567890123456789012345678901234"}}
+{"case":"over","doc":{"body":"12345678901234567890123456789012345678901234567890123456789012345"}}
+{"case":"empty","doc":{"body":""}}
+{"case":"space","doc":{"body":"\t　 \r\n\u00a0"}}
+{"case":"at_ratio","doc":{"body":"一二三四五六七八九\ufffd"}}
+{"case":"over_ratio","doc":{"body":"一二三四五六七八\ufffd"}}
+{"case":"nul","doc":{"body":"真实\u0000空字符"}}
+{"case":"c1","doc":{"body":"控制\u0081字符"}}
+{"case":"multi_reason","doc":{"body":"\ufffd\u0007"}}
+{"case":"nested_not_prompt","prompt":"这不是正文","response":"摘要","doc":{"body":"真正需要保留的内容。"}}

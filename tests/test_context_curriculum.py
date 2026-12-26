@@ -9,7 +9,7 @@ import torch
 from test_checkpoint_manager import make_tokenizer, small_config
 
 from nanochat.checkpoint_manager import build_model, save_checkpoint
-from nanochat.context_curriculum import (
+from eval.context_curriculum import (
     LEVELS,
     POSITIONS,
     evaluate_checkpoint,

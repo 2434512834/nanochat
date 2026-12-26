@@ -1,89 +1,123 @@
 """Run with python -m scripts.bench_moe_speed on one CUDA GPU.
 
-Alternates backends on a continuing training run. Each round uses the same
-batches per backend, with one warmup round discarded. The benchmark overrides
-NANOCHAT_MOE_GROUPED, NANOCHAT_MOE_FUSED and NANOCHAT_FUSED_CE. The graph
-mode captures a complete fixed-shape optimizer step with all fusions enabled.
+Each mode gets five eager setup steps and one discarded warmup round.
+Timed rounds restart from identical weights, AdamW state, RNG and batches.
+Modes override NANOCHAT_MOE_GROUPED, NANOCHAT_MOE_FUSED and NANOCHAT_FUSED_CE.
+Graph replay includes copying the next batch and a full optimizer update.
 """
 import os
 from statistics import median
 from time import perf_counter
+from types import SimpleNamespace
 
 import torch
 
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_routes.experts import SparseExperts
+from nanochat.gpu_profiles import loss, moe
+
+
+def _configure_mode(model, mode, batch_size, device):
+    routed = model.config.experts > 0
+    options = SimpleNamespace(
+        device_batch_size=batch_size, tune_gemm="off",
+        grouped_gemm="on" if routed and mode != "local" else "off",
+        moe_fusion="on" if routed and mode in ("fused", "ce", "graph") else "off",
+        fused_ce="on" if mode in ("ce", "graph") else "off",
+    )
+    # Use the same strict availability checks and runtime guards as BASE.
+    moe.configure(model, options, profile=None, device=device, distributed=False)
+    loss.configure(model, options, device)
+
+
+def _capture_step(step, sample):
+    static = sample.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_loss = step(static)
+
+    def replay(batch):
+        static.copy_(batch)
+        graph.replay()
+        return captured_loss
+
+    return replay
+
+
+def _measure(model, mode, data, initial, rng, steps, rounds):
+    _configure_mode(model, mode, data.size(1), data.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True, capturable=True)
+
+    def rewind():
+        # Preserve captured addresses, including AdamW step counters and both moments.
+        model.load_state_dict(initial)
+        for state in optimizer.state.values():
+            for tensor in state.values():
+                tensor.zero_()
+        torch.set_rng_state(rng[0])
+        torch.cuda.set_rng_state(rng[1])
+
+    def step(batch):
+        optimizer.zero_grad(set_to_none=True)
+        value = model(batch[:, :-1], targets=batch[:, 1:])
+        value.backward()
+        optimizer.step()
+        return value.detach()
+
+    rewind()
+    for batch in data[:5]:
+        step(batch)
+    run = _capture_step(step, data[0]) if mode == "graph" else step
+    samples = []
+    peak = 0
+    for i in range(rounds):
+        if i == 1:
+            rewind()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        for j in range(steps):
+            value = run(data[(steps * i + j) % len(data)])
+        torch.cuda.synchronize()
+        elapsed = (perf_counter() - start) * 1000 / steps
+        if not torch.isfinite(value).item():
+            raise FloatingPointError(f"Nonfinite loss for {mode} in round {i}")
+        if i:
+            samples.append(elapsed)
+            peak = max(peak, torch.cuda.max_memory_allocated())
+    optimizer.zero_grad(set_to_none=True)
+    return samples, peak
 
 
 def benchmark(experts, k, width):
+    modes = (os.getenv("MOE_MODES", "local grouped fused ce graph") if experts
+             else os.getenv("DENSE_MODES", "dense ce graph")).split()
+    allowed = {"local", "grouped", "fused", "ce", "graph"} if experts else {"dense", "ce", "graph"}
+    if not modes or set(modes) - allowed:
+        raise ValueError(f"Choose benchmark modes from {sorted(allowed)}")
+    bs = int(os.getenv("MOE_BATCH", "2"))
+    steps = int(os.getenv("MOE_STEPS", "50"))
+    rounds = int(os.getenv("MOE_ROUNDS", "6"))
+    if bs < 1 or steps < 1 or rounds < 2:
+        raise ValueError("Need positive MOE_BATCH and MOE_STEPS, and MOE_ROUNDS >= 2 including warmup")
+
     torch.manual_seed(2026)
     cfg = GPTConfig(sequence_len=1024, vocab_size=8192, n_layer=4, n_embd=512,
                     n_head=8, n_kv_head=8, compute_dtype="bfloat16",
                     experts=experts, expert_top_k=k, expert_hidden_dim=width)
-    bs = int(os.getenv("MOE_BATCH", "2"))
     data = torch.randint(8192, (32, bs, 1025), device="cuda")
     with torch.device("cuda"):
         model = GPT(cfg)
         model.init_weights()
     model.configure_attention_backend("cuda", "sdpa")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True, capturable=True)
-    layers = [m for m in model.modules() if isinstance(m, SparseExperts)]
-    if layers:
-        probe = torch.empty((1, cfg.n_embd), dtype=torch.bfloat16, device="cuda")
-        for layer in layers:
-            layer.grouped = True
-            if not layer._can_group(probe):
-                raise RuntimeError("This GPU or expert configuration cannot run grouped dispatch")
-    modes = (os.getenv("MOE_MODES", "local grouped fused ce graph") if layers
-             else os.getenv("DENSE_MODES", "dense ce graph")).split()
-    allowed = {"local", "grouped", "fused", "ce", "graph"} if layers else {"dense", "ce", "graph"}
-    if not modes or set(modes) - allowed:
-        raise ValueError(f"Choose benchmark modes from {sorted(allowed)}")
-    static = data[0].clone()
-    graph = None
-
-    def step(batch):
-        optimizer.zero_grad(set_to_none=True)
-        loss = model(batch[:, :-1], targets=batch[:, 1:])
-        loss.backward()
-        optimizer.step()
-        return loss.detach()
-
-    times = {mode: [] for mode in modes}
-    peaks = {}
-    steps = int(os.getenv("MOE_STEPS", "50"))
-    for i in range(int(os.getenv("MOE_ROUNDS", "6")) * len(modes)):
-        mode = modes[i % len(modes)]
-        model.fused_softcap_ce = mode in ("ce", "graph")
-        for layer in layers:
-            layer.grouped = mode != "local"
-            layer.fused = mode in ("fused", "ce", "graph")
-        if mode == "graph" and graph is None:
-            for batch in data[:5]:
-                step(batch)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                captured_loss = step(static)
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        start = perf_counter()
-        for j in range(steps):
-            batch = data[(steps*(i // len(modes))+j) % len(data)]
-            if mode == "graph":
-                static.copy_(batch)
-                graph.replay()
-                loss = captured_loss
-            else:
-                loss = step(batch)
-        torch.cuda.synchronize()
-        times[mode].append((perf_counter() - start) * 1000 / steps)
-        peaks[mode] = torch.cuda.max_memory_allocated()
-        assert torch.isfinite(loss).item()
-    for mode, samples in times.items():
-        ms = median(samples[1:])
-        print(mode, experts, k, width, sum(p.numel() for p in model.parameters()),
-              round(ms, 2), round(bs*1024000/ms), round(peaks[mode]/2**20) if mode != "graph" else "-",
-              [round(t, 2) for t in samples[1:]], flush=True)
+    initial = {key: value.to("cpu", copy=True) for key, value in model.state_dict().items()}
+    rng = torch.get_rng_state(), torch.cuda.get_rng_state()
+    params = sum(p.numel() for p in model.parameters())
+    for mode in modes:
+        samples, peak = _measure(model, mode, data, initial, rng, steps, rounds)
+        ms = median(samples)
+        print(mode, experts, k, width, params, round(ms, 2), round(bs*1024000/ms),
+              round(peak/2**20) if mode != "graph" else "-",
+              [round(t, 2) for t in samples], flush=True)
 
 
 if __name__ == "__main__":

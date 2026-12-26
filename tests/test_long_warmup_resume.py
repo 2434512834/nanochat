@@ -18,6 +18,8 @@ def test_real_context_resume(tmp_path, monkeypatch):
     tok = Path(os.environ["NANOCHAT_WARMUP_TOKENIZER"])
     assert os.environ["NANOCHAT_TOKENIZER_SHA256"]
     monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
+    # The direct BASE launcher must work without an outer supervisor.
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
     monkeypatch.setattr(base, "_RUN_BASE", base._RUN_BASE.replace(
         "import torch\n", "import torch\n" + trajectory._OBSERVE, 1))
     for key in ("EXIT_AT_TWO", "NANOCHAT_TEST_BPB"):

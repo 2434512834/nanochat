@@ -11,6 +11,7 @@ import sys
 
 import yaml
 
+from data.corpus_config import load_corpus_config
 from data.dataset_reader import detect_format, iter_records
 from data.parquet.convert_to_parquet import DatasetFormatError, convert_datasets, iter_dataset_sources
 from data.parquet.quality import (
@@ -18,6 +19,7 @@ from data.parquet.quality import (
     sample_quality_review, summarize_quality,
     summarize_quality_review_labels, verify_manifest,
 )
+from nanochat.training_ops.quality import audit_sources
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "parquet" / "datasets.example.yaml"
@@ -29,7 +31,7 @@ MAX_PREVIEW_CHARS = 200
 
 def _load_config(path):
     with path.expanduser().open(encoding="utf-8") as stream:
-        config = yaml.safe_load(stream)
+        config = load_corpus_config(stream)
     if not isinstance(config, Mapping):
         raise ValueError(f"Expected a YAML mapping in {path}")
     return config
@@ -142,6 +144,12 @@ def main(argv=None):
         help=f"Directory to scan recursively or root for relative YAML paths (default: {DEFAULT_DATASET_PATH})",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    clean_parser = commands.add_parser("clean", help="Audit and publish isolated training views")
+    clean_parser.add_argument("--config", required=True, type=Path, help="Cleaning YAML with sources and options")
+    clean_parser.add_argument("--output-dir", type=Path, help="New immutable report and training-view directory")
+    clean_parser.add_argument("--profile", help="Named options profile from the YAML")
+    clean_parser.add_argument("--dry-run", action="store_true", help="Audit without publishing files")
+    clean_parser.add_argument("--audit-only", action="store_true", help="Publish findings without training views")
     inspect_parser = commands.add_parser("inspect", parents=[common], help="Show structure and sample records")
     inspect_parser.add_argument("--sample-size", type=_positive_int, default=3, help="Records to sample per file")
     commands.add_parser("validate", parents=[common], help="Check every source record and report errors")
@@ -193,6 +201,42 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "clean":
+            spec = _load_config(args.config)
+            if set(spec) - {"sources", "options", "profiles", "output_dir"}:
+                raise ValueError("Unknown cleaning configuration keys")
+            sources = spec.get("sources")
+            if not isinstance(sources, list) or not sources:
+                raise ValueError("Cleaning configuration needs a nonempty sources list")
+            profiles = spec.get("profiles", {})
+            if not isinstance(profiles, Mapping):
+                raise ValueError("profiles must be a mapping")
+            options = spec.get("options", {})
+            if not isinstance(options, Mapping):
+                raise ValueError("options must be a mapping")
+            if args.profile:
+                selected = profiles.get(args.profile)
+                if not isinstance(selected, Mapping):
+                    raise ValueError(f"Unknown cleaning profile {args.profile}")
+                options = dict(options) | dict(selected)
+            if args.audit_only or args.dry_run:
+                options = dict(options) | {"policy": "report_only"}
+            resolved = []
+            for source in sources:
+                if not isinstance(source, Mapping) or not isinstance(source.get("path"), str):
+                    raise ValueError("Each cleaning source needs a path string")
+                path = Path(source["path"])
+                resolved.append(dict(source, path=path if path.is_absolute() else args.config.parent / path))
+            output = args.output_dir or spec.get("output_dir")
+            if output is not None:
+                output = Path(output)
+                if not output.is_absolute():
+                    output = args.config.parent / output
+            if not args.dry_run and output is None:
+                raise ValueError("clean needs --output-dir or output_dir in YAML")
+            report = audit_sources(resolved, options=dict(options), output=None if args.dry_run else output)
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return 2 if report["status"] == "BLOCKED" else 0
         if args.command == "verify":
             report = verify_manifest(args.dataset_dir, reject_cross_split=args.reject_cross_split)
             print(json.dumps(report, ensure_ascii=False, indent=2))

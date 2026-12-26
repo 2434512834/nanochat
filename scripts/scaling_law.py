@@ -53,6 +53,8 @@ def _trial_flags(options):
 def plan(spec, ablation=False):
     if not isinstance(spec.get("base"), dict):
         raise ValueError("Experiment base must be an object")
+    if type(spec.get("verify_training_data", False)) is not bool:
+        raise ValueError("verify_training_data must be a boolean")
     common = dict(spec["base"])
     if "modules" in spec and (not ablation or "variants" in spec or "matched_pairs" in spec):
         raise ValueError("Module experiments are independent ablations without variant overrides")
@@ -367,6 +369,29 @@ def write_record(path, data):
     temporary.replace(path)
 
 
+def _training_data_contract(meta, options, workers):
+    """Recover the byte-bound input and packing policy from each training rank."""
+    dataloader = meta.get("dataloader")
+    states = dataloader.get("states") if isinstance(dataloader, dict) else None
+    if not isinstance(states, list) or len(states) != workers:
+        raise ValueError("Unexpected number of training ranks in the checkpoint data contract")
+    training_data = None
+    for rank, state in enumerate(states):
+        config = state.get("config") if isinstance(state, dict) else None
+        if not isinstance(config, dict):
+            raise ValueError(f"Missing training data contract for rank {rank}")
+        loader = dict(config)
+        signature = loader.get("dataset_signature")
+        if (loader.pop("rank", None) != rank or loader.get("world_size") != workers
+                or loader.get("split") != "train"
+                or loader.pop("shuffle_seed", None) != options.data_shuffle_seed
+                or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature)
+                or (training_data is not None and loader != training_data)):
+            raise ValueError(f"Inconsistent training data or seed on rank {rank}")
+        training_data = loader
+    return training_data
+
+
 def _verify_matched_trial(row, meta, options, workers):
     """Bind a new or resumed trial to its planned model, data, seeds and schedule."""
     from nanochat.model_config import bind_model_config, parse_model_config
@@ -392,20 +417,7 @@ def _verify_matched_trial(row, meta, options, workers):
         if type(row.get(key)) is not int or row[key] != value:
             raise ValueError(f"Trial {key} differs from the bound model")
 
-    states = meta["dataloader"]["states"]
-    if len(states) != workers:
-        raise ValueError("Unexpected number of training ranks")
-    # Compare the complete packing and byte-verified shard configuration. The
-    # planned shuffle seed varies across repeats and is checked independently.
-    training_data = None
-    for rank, state in enumerate(states):
-        loader = dict(state["config"])
-        if (loader.pop("rank") != rank or loader["world_size"] != workers or loader["split"] != "train"
-                or loader.pop("shuffle_seed") != options.data_shuffle_seed
-                or not re.fullmatch("[0-9a-f]{64}", loader.get("dataset_signature", ""))
-                or (training_data is not None and loader != training_data)):
-            raise ValueError(f"Inconsistent training data or seed on rank {rank}")
-        training_data = loader
+    training_data = _training_data_contract(meta, options, workers)
     supervised = meta["loop_state"]["cumulative_data_metrics"]["supervised_tokens"]
     if type(supervised) is not int or not 0 < supervised <= row["tokens"]:
         raise ValueError("Invalid supervised token count")
@@ -450,6 +462,8 @@ def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None, *, tria
         binding.write_text(json.dumps(identity, indent=2))
     rows = {}
     protocol = None
+    verify_data = config.get("verify_training_data", False)
+    training_contract = None
     for name, command in jobs.items():
         result = root / (name + ".result.json")
         tag = command[-1].split("=",1)[1]
@@ -498,6 +512,15 @@ def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None, *, tria
                 raise ValueError("Trial step does not match checkpoint")
             if "matched_pairs" in config or "modules" in config:
                 current += _verify_matched_trial(row, meta, trial_options[name], workers)
+            elif verify_data:
+                loader = _training_data_contract(meta, trial_options[name], workers)
+                if training_contract is not None and loader != training_contract:
+                    raise ValueError(f"Training data or packing changed between trials at {name}")
+                training_contract = loader
+                signature = loader["dataset_signature"]
+                if row.get("train_dataset_signature", signature) != signature:
+                    raise ValueError("Saved trial train_dataset_signature differs from checkpoint")
+                row["train_dataset_signature"] = signature
             if "modules" in config:
                 from scripts.research_modules import verify_module_schedule
                 current += (verify_module_schedule(row, meta, trial_options[name]),)

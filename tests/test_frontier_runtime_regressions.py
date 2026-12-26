@@ -12,7 +12,7 @@ import torch
 
 from nanochat import checkpoint_manager as checkpoints, flash_attention
 from nanochat.agent import sandbox
-from nanochat.fixed_eval import score_case
+from eval.fixed_scoring import score_case
 from test_checkpoint_manager import make_tokenizer, save
 
 

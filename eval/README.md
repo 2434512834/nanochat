@@ -17,6 +17,32 @@
 
 检查命令只校验配置与本地数据。运行时将路径和步数变量替换为实际值，每次使用新的报告名。独立评测未达标返回 2。默认 CPU，示例要求上下文至少 2048。代码执行题使用项目的隔离运行环境。
 
+## 模型阶段覆盖
+
+| 阶段 | 训练期验证 | 独立检查点评测 |
+|---|---|---|
+| BASE | 验证集 BPB，可选 CORE 和生成诊断 | `eval.base_eval` |
+| MID / CPT | 目标域与回放验证损失 | `eval.base_eval` 可测普通文本 BPB、CORE 和续写 |
+| SFT | 助手目标 BPB，可选对话基准 | `eval.chat_eval`、`eval.reasoning_eval` |
+| 蒸馏 | 蒸馏目标验证损失 | 对话模型可用 `eval.chat_eval`、`eval.reasoning_eval` |
+| DPO | 偏好准确率、胜率、平局率及偏好间隔 | `eval.chat_eval`、`eval.reasoning_eval` |
+| RL | GSM8K pass@k | `eval.chat_eval`、`eval.reasoning_eval` |
+| RLVR | 验证器准确率及目标损失，按配置分域或分验证器 | `eval.chat_eval`、`eval.reasoning_eval` |
+| 奖励模型 | 留出验证对上的排序与校准指标 | `eval.reward_eval`，使用独立偏好测试对 |
+
+任意训练输出目录可直接传入以下入口。每次使用明确的检查点步数和新报告路径。对话和推理入口使用对话模板。比较阶段前后效果时，应固定题集、模板和生成参数，同时报告各阶段适用的训练目标指标。
+
+```bash
+.venv/bin/python -m eval.base_eval --checkpoint-dir "$MID_CKPT" --step "$MID_STEP" \
+  --eval bpb --dataset-path "$TEXT_DATA" --split test
+.venv/bin/python -m eval.chat_eval --checkpoint-dir "$POST_CKPT" --step "$POST_STEP" \
+  --task-name GSM8K --output reports/post-chat.json
+.venv/bin/python -m eval.reasoning_eval --checkpoint-dir "$POST_CKPT" --step "$POST_STEP" \
+  --corpus-dir "$REASONING_CORPUS" --split dev --output reports/post-reasoning.json
+```
+
+`eval.fixed_eval` 和本页的统一能力入口也可用于检查跨阶段的保留能力。正式开发集和终测集仍按 [STRICT.md](STRICT.md) 独立管理。
+
 ## 训练晋级
 
 训练清单顶层设置 `"capabilities_file": "eval/capabilities.example.json"`，或直接内嵌 capabilities 对象。新版示例 runs/training_cycle.example.json 已启用。旧清单不设置时沿用原有门槛。路径相对工作目录。

@@ -39,7 +39,9 @@ class PackedProjection(nn.Module):
         if self.mode == "int8":
             # The packed GEMV kernel is intended for decode. Prefill needs GEMM.
             if a.size(0) == 1:
-                y = torch.ops.aten._weight_int8pack_mm(a, self.weight, self.scale)
+                # Some CUDA builds return FP32 accumulators. Match the prefill
+                # output dtype before adding bias and entering the residual path.
+                y = torch.ops.aten._weight_int8pack_mm(a, self.weight, self.scale).to(a.dtype)
             else:
                 weight = self.weight.to(a.dtype) * self.scale[:, None]
                 y = torch.nn.functional.linear(a, weight)

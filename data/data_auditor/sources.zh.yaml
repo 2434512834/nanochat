@@ -1,0 +1,13 @@
+# Paths are relative to data/. Run with --structure to inspect without writing reports.
+sources:
+  - source_id: daily_zh
+    path: daily_zh.tsv
+    format: tsv
+    field_mapping: {text: text}
+    required_fields: [split, scene, intent]
+  - source_id: dialogue_zh
+    path: dialogue_zh.tsv
+    format: tsv
+    field_mapping: {prompt: question, chosen: answer}
+    required_fields: [split, group_id, domain, rejected]
+    audit_rules: [dialogue_pair]

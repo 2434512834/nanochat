@@ -5,6 +5,7 @@ from pathlib import Path
 from filelock import FileLock
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.budgets import integer as _integer
+from nanochat.training_routes.fim import check_fim_rates
 from scripts.training_cycle import publish
 from scripts.stage_pipeline import run_pipeline
 
@@ -159,11 +160,21 @@ def compile_plan(spec, root, *, source_context=None):
         publish(schedule, [dict(start_step=1, weights=weights)])
         args.extend(["--sampling-schedule", str(schedule)])
         objective = stage["objective"]
+        kd_chunk = stage.get("kd_chunk_size", 0)
+        if type(kd_chunk) is not int or kd_chunk < 0 or (kd_chunk and objective != "kd"):
+            raise ValueError("kd_chunk_size must be a nonnegative integer and requires the kd objective")
+        fim_rate = stage.get("fim_rate", .5) if objective == "fim" else 0.
+        spm_rate = stage.get("fim_spm_rate", 0.)
+        check_fim_rates(fim_rate, spm_rate)
         if objective == "fim":
-            args.extend(["--fim-rate", str(stage.get("fim_rate", .5))])
+            args.extend(["--fim-rate", str(fim_rate)])
+            if spm_rate:
+                args.extend(["--fim-spm-rate", str(spm_rate)])
         elif objective == "kd":
             args.extend(["--teacher-dir", stage["teacher"]["dir"], "--teacher-step",
                          str(stage["teacher"]["step"]), "--soft-weight", str(stage.get("soft_weight", .5))])
+            if kd_chunk:
+                args.extend(["--kd-active-only", "--kd-chunk-size", str(kd_chunk)])
         elif objective != "ce":
             raise ValueError("Choose ce, fim or kd")
         if stage.get("extend"):

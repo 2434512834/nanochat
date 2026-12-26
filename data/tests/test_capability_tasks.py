@@ -8,7 +8,7 @@ import pytest
 
 from data.capability_tasks import ATOMICS, COMPOSITIONS, SPLITS, UNKNOWN, generate_split, operation_result, write_dataset
 from data.verifiable_tasks import load_split
-from nanochat.fixed_eval import load_suite, scan_unseen_train_hashes, summarize_results
+from eval.fixed_scoring import load_suite, scan_unseen_train_hashes, summarize_results
 
 
 def test_binding_evidence_splits_and_sft_reconstruction(tmp_path):
@@ -153,7 +153,7 @@ def test_binding_mixed_digits_and_leading_zeros():
 
 
 def test_everyday_training_and_structured_eval(tmp_path):
-    from nanochat.fixed_eval import score_case
+    from eval.fixed_scoring import score_case
 
     root = tmp_path / "daily"
     manifest = write_dataset(root, train_count=6, dev_count=3, test_count=30, everyday=True)

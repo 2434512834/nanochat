@@ -12,25 +12,18 @@ from pathlib import Path
 
 import pytest
 from nanochat.checkpoint_retention import plan_checkpoint_retention
-import tiktoken
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from nanochat import checkpoint_manager
 from nanochat.gpt import GPTConfig
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 from test_checkpoint_manager import base_resume_metadata, optimizer_fixture
 
 
 def _tokenizer():
-    ranks = {bytes([byte]): byte for byte in range(256)}
-    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
-    encoding = tiktoken.Encoding(
-        "checkpoint-fault-test", pat_str=SPLIT_PATTERN,
-        mergeable_ranks=ranks, special_tokens=specials,
-    )
-    return RustBPETokenizer(encoding, "<|bos|>")
+    return make_tokenizer(merges=False)
 
 
 def _metadata(tokenizer, world_size):
@@ -48,6 +41,48 @@ def _save(directory, step, tokenizer, *, rank=0, world_size=1):
         directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(rank=rank, step=step),
         _metadata(tokenizer, world_size), rank=rank, tokenizer=tokenizer,
     )
+
+
+def test_optimizer_restore_rejects_republished_checkpoint(tmp_path):
+    tokenizer = _tokenizer()
+    directory = tmp_path / "active"
+    replacement = tmp_path / "replacement"
+    _save(directory, 1, tokenizer)
+    _, _, original = checkpoint_manager.load_checkpoint(directory, 1, "cpu")
+    _save(replacement, 1, tokenizer)
+    for name in ("model_000001.pt", "optim_000001_rank0.pt", "meta_000001.json"):
+        os.replace(replacement / name, directory / name)
+
+    _, _, current = checkpoint_manager.load_checkpoint(directory, 1, "cpu")
+    assert original["checkpoint_id"] != current["checkpoint_id"]
+    assert checkpoint_manager.load_optimizer_checkpoint(
+        directory, 1, "cpu", expected_checkpoint_id=current["checkpoint_id"],
+    ) == optimizer_fixture(rank=0, step=1)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="replaced after loading model weights"):
+        checkpoint_manager.load_optimizer_checkpoint(
+            directory, 1, "cpu", expected_checkpoint_id=original["checkpoint_id"],
+        )
+
+
+def _restore_rank_identity(rank, store_uri):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        with checkpoint_manager.optimizer_restore_guard("Base", checkpoint_id="a" * 32):
+            pass
+        with pytest.raises(ValueError, match="ranks loaded different checkpoints"):
+            with checkpoint_manager.optimizer_restore_guard("Base", checkpoint_id=str(rank) * 32):
+                pass
+        with pytest.raises(ValueError, match="rank 1.*checkpoint was replaced"):
+            with checkpoint_manager.optimizer_restore_guard("Base", checkpoint_id="a" * 32):
+                if rank == 1:
+                    raise checkpoint_manager.CheckpointError("checkpoint was replaced")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_optimizer_restore_guard_requires_same_checkpoint_on_each_rank(tmp_path):
+    mp.spawn(_restore_rank_identity, args=((tmp_path / "restore_store").as_uri(),), nprocs=2)
 
 
 @pytest.mark.parametrize("failure_point", ["optimizer", "metadata"])
@@ -350,3 +385,58 @@ def test_rank_preflight_and_abrupt_exit_do_not_publish(tmp_path):
     assert (tmp_path / "peer-exit-detected").exists()
     assert not list(tmp_path.glob("meta_*.json"))
     assert not list(tmp_path.glob("*.pt"))
+
+
+@pytest.mark.parametrize("bad", ["model", "optimizer"])
+def test_default_publication_rejects_nonfinite_state(tmp_path, bad):
+    tokenizer = _tokenizer()
+    _save(tmp_path, 1, tokenizer)
+    weights = {"weight": torch.ones(1)}
+    optimizer = optimizer_fixture()
+    (weights["weight"] if bad == "model" else optimizer["state"][0]["exp_avg"]).fill_(torch.inf)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="Nonfinite"):
+        checkpoint_manager.save_checkpoint(tmp_path, 2, weights, optimizer,
+                                           _metadata(tokenizer, 1), tokenizer=tokenizer)
+    assert not list(tmp_path.glob("*_000002*.pt"))
+    assert not (tmp_path / "meta_000002.json").exists()
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    _save(tmp_path, 2, tokenizer)
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
+
+
+@pytest.mark.parametrize("damage", ["model", "variance", "overflow", "missing", "duplicate"])
+def test_invalid_numeric_candidate_falls_back(tmp_path, monkeypatch, damage):
+    tokenizer = _tokenizer()
+    _save(tmp_path, 1, tokenizer)
+    optimizer = optimizer_fixture()
+    weights = {"weight": torch.ones(1)}
+    if damage == "model":
+        weights["weight"].fill_(torch.nan)
+    elif damage == "variance":
+        optimizer["state"][0]["exp_avg_sq"].fill_(-1)
+    elif damage == "overflow":
+        optimizer["state"][0]["exp_avg"] = torch.tensor([1e39], dtype=torch.float64)
+    elif damage == "missing":
+        optimizer["param_groups"][0]["params"].append(1)
+    else:
+        optimizer["param_groups"][0]["params"].append(0)
+    # Emulate an older writer with a valid manifest but malformed contents.
+    with monkeypatch.context() as legacy:
+        legacy.setattr("nanochat.training_ops.health.require_finite_state", lambda *args: None)
+        checkpoint_manager.save_checkpoint(tmp_path, 2, weights, optimizer,
+                                           _metadata(tokenizer, 1), tokenizer=tokenizer)
+    selected, rejected = checkpoint_manager.find_last_step(tmp_path, purpose="resume", return_details=True)
+    assert selected == 1 and [row["step"] for row in rejected] == [2]
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == (1 if damage == "model" else 2)
+
+
+def test_unrepresentable_moment_never_publishes_metadata(tmp_path):
+    tokenizer = _tokenizer()
+    _save(tmp_path, 1, tokenizer)
+    optimizer = optimizer_fixture()
+    optimizer["state"][0]["exp_avg"] = torch.tensor([1e39], dtype=torch.float64)
+    with pytest.raises(checkpoint_manager.CheckpointError, match="exp_avg"):
+        checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, optimizer,
+                                           _metadata(tokenizer, 1), tokenizer=tokenizer)
+    assert not (tmp_path / "meta_000002.json").exists()
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1

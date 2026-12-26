@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from nanochat import core_eval
+from eval import core_eval
 
 
 _META = {"task_type": "multiple_choice", "num_fewshot": 0,
@@ -128,7 +128,7 @@ def test_core_remote_rank_failure_is_reported_before_score_reduction(monkeypatch
 
 
 def test_core_bundle_rejects_empty_task_list(tmp_path, monkeypatch):
-    from scripts import base_eval
+    from eval import base_eval
 
     (tmp_path / "core.yaml").write_text("icl_tasks: []\n", encoding="utf-8")
     monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: str(tmp_path))
@@ -137,7 +137,7 @@ def test_core_bundle_rejects_empty_task_list(tmp_path, monkeypatch):
 
 
 def test_core_subsample_excludes_test_demonstrations(tmp_path, monkeypatch):
-    from scripts import base_eval
+    from eval import base_eval
 
     (tmp_path / "eval_data").mkdir()
     (tmp_path / "core.yaml").write_text(json.dumps({"icl_tasks": [{

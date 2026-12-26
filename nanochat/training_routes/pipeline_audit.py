@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from data.session_identity import SESSION_VERSION
-from .admission import SplitGuard, parse_training_row
+from .admission import SplitGuard, document_ids, parse_training_row
 
 
 def imported_reward(stage, *, session_isolation=False):
@@ -89,7 +89,7 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
     for case in dev_cases:
         entry = dict(prompt=case["messages"], group_id=case.get("family_id"),
                      sample_id=case.get("sample_id"), parent_id=case.get("parent_id"),
-                     semantic_cluster=case.get("semantic_cluster"))
+                     semantic_cluster=case.get("semantic_cluster"), source_document=list(document_ids(case)))
         if session_isolation:
             entry = dict(case, prompt=case["messages"], group_id=case.get("group_id", case.get("family_id")))
         guard.check(entry, True)
@@ -118,6 +118,8 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                 entry = {k: row[k] for k in fields if k in row}
                 if session_isolation:
                     entry.update({k: v for k, v in row.items() if k not in ("prompt", "response")})
+                else:
+                    entry["source_document"] = list(document_ids(row))
                 local.check(entry, validation)
         if not validation and any(("prompt", bytes.fromhex(k)) in held_out or
                                   (session_isolation and ("compact_prompt", k) in held_out)

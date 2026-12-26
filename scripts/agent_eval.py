@@ -24,7 +24,7 @@ def main(argv=None):
         if args.source_dir is None or args.source_step is None:
             parser.error("Provide both --source-dir and --source-step for generation")
     elif args.source_dir is not None or args.source_step is not None:
-        parser.error("Only model, constrained and generalization modes take model options")
+        parser.error("Only native, model, constrained and generalization modes take model options")
     if args.script and args.mode != "scripted":
         parser.error("--script requires scripted mode")
     if args.mode == "updates" and args.trace:

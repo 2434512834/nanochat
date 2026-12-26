@@ -46,6 +46,7 @@ class StageGroup:
         dist.all_reduce(result)
         return result.item()
 
+    @torch.no_grad()
     def sync_gradients(self, model):
         if self.size > 1:
             private = getattr(model, "expert_parallel", False)
@@ -55,7 +56,13 @@ class StageGroup:
             if self.total(int(missing is not None)):
                 raise RuntimeError(f"Missing stage gradient: {missing or 'on a peer rank'}")
             for _, p in params:
-                dist.all_reduce(p.grad)
+                # Dense collectives sum storage positions. Ranks may use different
+                # strides, and gaps in a view can belong to unrelated gradients.
+                grad = p.grad
+                reduced = grad.contiguous() if grad.layout == torch.strided else grad
+                dist.all_reduce(reduced)
+                if reduced is not grad:
+                    grad.copy_(reduced)
 
     @contextmanager
     def lock(self, directory):
@@ -164,34 +171,38 @@ def partition_experts(model, state, group):
 
 @torch.no_grad()
 def clip_expert_gradients(model, max_norm):
-    # Shared gradients were already summed. Only private squared norms
-    # participate in the second collective.
-    private, shared = [], []
+    # Shared gradients were already summed. Count them once but let every
+    # replica veto a nonfinite update in the same collective as the experts.
+    rank = dist.get_rank()
+    owned, replicas = [], []
     for name, p in model.named_parameters():
         if p.grad is not None:
-            target = private if ".mlp.experts." in name else shared
-            target.append(p.grad.float().norm().square())
-    total = torch.stack(private).sum()
+            target = owned if rank == 0 or ".mlp.experts." in name else replicas
+            target.append(p.grad)
+    if owned or replicas:
+        # Even a representable FP32 norm can overflow when squared.
+        norms = torch.stack(torch._foreach_norm(owned + replicas, 2, dtype=torch.float64))
+        total = norms[:len(owned)].square().sum()
+        if replicas:
+            total.masked_fill_(~norms[len(owned):].isfinite().all(), torch.inf)
+    else:
+        total = next(model.parameters()).new_zeros((), dtype=torch.float64)
     dist.all_reduce(total)
-    norm = (total + torch.stack(shared).sum()).sqrt()
-    if not norm.isfinite():
-        raise ValueError("Nonfinite distributed gradient norm")
+    norm = total.sqrt().float()
     scale = (max_norm / (norm + 1e-6)).clamp_max(1.)
-    for p in model.parameters():
-        if p.grad is not None:
-            p.grad.mul_(scale)
+    if not (norm.isfinite() & (scale >= torch.finfo(torch.float32).tiny)):
+        raise ValueError("Nonfinite distributed gradient norm or unsafe clip coefficient")
+    for grad in owned + replicas:
+        grad.mul_(scale)
     return norm
 
 
 @torch.no_grad()
-def rollout_model(model):
-    """Read-only policy for independent decoding. Never create optimizer slots for remote experts."""
-    if not getattr(model, "expert_parallel", False):
-        return model
-    from nanochat.gpt import GPT
-    with torch.device("meta"):
-        policy = GPT(model.config)
+def rollout_weights(model, *, host_experts=False):
+    """Reconstruct global expert keys on every sampling rank, in collective order."""
     state = model.state_dict()
+    if not getattr(model, "expert_parallel", False):
+        return state
     world = dist.get_world_size()
     width = model.config.experts // world
     for key in list(state):
@@ -202,9 +213,24 @@ def rollout_model(model):
         local = state.pop(key).contiguous()
         pieces = [torch.empty_like(local) for _ in range(world)]
         dist.all_gather(pieces, local)
-        for owner,tensor in enumerate(pieces):
-            state[f"{stem}.experts.{owner*width+int(index)}.{suffix}"] = tensor
-    policy.load_state_dict(state, assign=True)
+        for owner in range(world):
+            # A queue snapshot is serialized on the host. Finish each transfer
+            # before reusing device memory for the next expert tensor.
+            global_key = f"{stem}.experts.{owner*width+int(index)}.{suffix}"
+            state[global_key] = pieces[owner].cpu() if host_experts else pieces[owner]
+        del pieces
+    return state
+
+
+@torch.no_grad()
+def rollout_model(model):
+    """Read-only policy for independent decoding. Never create optimizer slots for remote experts."""
+    if not getattr(model, "expert_parallel", False):
+        return model
+    from nanochat.gpt import GPT
+    with torch.device("meta"):
+        policy = GPT(model.config)
+    policy.load_state_dict(rollout_weights(model), assign=True)
     policy.init_rotary_embeddings()
     policy.configure_attention_backend(model.get_device(), model.attention_backend)
     return policy.requires_grad_(False).eval()

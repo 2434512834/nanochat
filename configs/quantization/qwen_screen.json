@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "bpb_relative": 0.01,
+  "accuracy_drop": 0.01,
+  "eos_drop": 0.01,
+  "repeat_increase": 0.01,
+  "min_questions": 300,
+  "min_runs": 10,
+  "min_steps": 100,
+  "max_cv": 0.05,
+  "min_speed_gain": 0.1,
+  "max_prefill_drop": 0.05,
+  "min_peak_saving": 0.2,
+  "max_decode_drop": 0.05
+}

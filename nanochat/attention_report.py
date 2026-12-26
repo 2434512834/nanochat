@@ -6,6 +6,8 @@ from uuid import uuid4
 
 import torch
 
+from nanochat.attention.config import BLOCKS, LINEAR, LINEAR_HYBRIDS
+
 
 def package_version(package):
     try:
@@ -40,7 +42,13 @@ def configure_training_attention(model, device, requested, batch_size, independe
         selected = model.configure_attention_backend(
             device, requested, preflight_batch_size=batch_size, report=report,
         )
-        report.update(training_backend=("fa2-varlen" if selected == "fa2" else "sdpa") if independent else selected,
+        training = ("fa2-varlen" if selected == "fa2" else "sdpa") if independent else selected
+        variant = getattr(config, "attention_variant", None)
+        if variant in (*LINEAR, *BLOCKS):
+            training = "torch+sdpa" if variant in LINEAR_HYBRIDS else "torch"
+        if variant is not None:
+            report["attention_layers"] = [type(block.attn).__name__ for block in model.transformer.h]
+        report.update(training_backend=training,
                       status="passed" if report["checks"] else "not_applicable", stage="完成")
     except Exception as error:
         report.update(status="failed", error_type=type(error).__name__, error=str(error))

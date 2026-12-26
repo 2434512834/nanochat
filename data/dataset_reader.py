@@ -10,13 +10,14 @@ from typing import Any, Iterator, Mapping
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
-from .data_auditor.data_reader.readers import ReaderItem
+from .data_auditor.data_reader.readers import JSON_RECORD_TOO_DEEP, ReaderItem
 from .data_auditor.data_reader.readers.csv_reader import read_csv
 from .data_auditor.data_reader.readers.json_reader import read_json
 from .data_auditor.data_reader.readers.jsonl_reader import read_jsonl
 from .data_auditor.data_reader.readers.parquet_reader import read_parquet
 from .data_auditor.data_reader.readers.txt_reader import read_txt
-
+from .text_fields import join_text_fields, lookup_field, text_fields, valid_names
+from .text_signals import has_visible_text
 
 SUPPORTED_FORMATS = frozenset({"csv", "tsv", "json", "jsonl", "ndjson", "txt", "parquet", "xlsx", "xls"})
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
@@ -54,19 +55,19 @@ def iter_records(path: str | Path, options: Mapping[str, Any] | None = None) -> 
     source_format = detect_format(path, options.get("format"))
     if source_format == "txt" and options.get("text_mode") == "full":
         options["text_mode"] = "file"
-    text_fields = _text_fields(options)
+    fields = text_fields(options)
+    require_object = source_format in ("json", "jsonl") and ("text_field" in options or "text_columns" in options)
     record_type = options.get("record_type", "text")
     if record_type not in ("text", "dialogue_turns"):
         raise ValueError("record_type must be text or dialogue_turns")
-    if record_type == "dialogue_turns" and len(text_fields) != 1:
-        raise ValueError("dialogue_turns requires a single text_field when the turns are inside an object")
 
     try:
         with closing(_read_file(path, source_format, options)) as items:
             for item in items:
                 if item.error is not None:
                     fatal = item.position is None or source_format == "parquet"
-                    if source_format == "json" and item.error != "JSON record contains a duplicate object key":
+                    if (source_format == "json" and options.get("json_layout") != "lines"
+                            and item.error not in ("JSON record contains a duplicate object key", JSON_RECORD_TOO_DEEP)):
                         fatal = True
                     yield DatasetRecord(path, item.position, item.raw, error=item.error, fatal=fatal)
                     continue
@@ -74,7 +75,9 @@ def iter_records(path: str | Path, options: Mapping[str, Any] | None = None) -> 
                 if source_format == "txt" and options.get("text_mode", "line") == "line":
                     raw = raw.rstrip("\r\n")
                 try:
-                    text, turns = _normalize_record(raw, text_fields, record_type)
+                    if require_object and not isinstance(raw, Mapping):
+                        raise ValueError("Expected a JSON object with the configured text fields")
+                    text, turns = _normalize_record(raw, fields, record_type)
                 except ValueError as exc:
                     yield DatasetRecord(path, item.position, item.raw, error=str(exc))
                 else:
@@ -117,63 +120,31 @@ def _select_encoding(binary, encoding):
             return "utf-32"
         if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             return "utf-16"
-        return "utf-8-sig"
+        return "utf-8-sig" if prefix.startswith(codecs.BOM_UTF8) else "utf-8"
     try:
         with io.TextIOWrapper(io.BytesIO(), encoding=encoding) as stream:
-            return "utf-8-sig" if codecs.lookup(stream.encoding).name == "utf-8" else stream.encoding
+            # The utf-8-sig decoder silently swallows a partial BOM at EOF.
+            if codecs.lookup(stream.encoding).name in ("utf-8", "utf-8-sig"):
+                return "utf-8-sig" if binary.peek(3).startswith(codecs.BOM_UTF8) else "utf-8"
+            return stream.encoding
     except LookupError:
         raise ValueError(f"Unknown text encoding: {encoding}") from None
-
-
-def _text_fields(options):
-    if "text_columns" not in options:
-        field = options.get("text_field", "text")
-        if not isinstance(field, str) or not field.strip():
-            raise ValueError("text_field must be a non-empty string")
-        return (field,)
-    if "text_field" in options:
-        raise ValueError("Choose one of text_field and text_columns")
-    fields = options["text_columns"]
-    if not _valid_names(fields):
-        raise ValueError("text_columns must contain distinct, non-empty field names")
-    return fields
-
-
-def _valid_names(names):
-    return (
-        isinstance(names, (list, tuple)) and bool(names)
-        and all(isinstance(name, str) and name.strip() for name in names)
-        and len(set(names)) == len(names)
-    )
-
-
-def _field(raw, field):
-    if field in raw:
-        return raw[field]
-    for part in field.split("."):
-        if not isinstance(raw, Mapping) or part not in raw:
-            raise ValueError(f"Missing text field: {field}")
-        raw = raw[part]
-    return raw
 
 
 def _normalize_record(raw, fields, record_type):
     turns = None
     if record_type == "dialogue_turns":
-        turns = _field(raw, fields[0]) if isinstance(raw, Mapping) else raw
+        turns = lookup_field(raw, fields[0]) if isinstance(raw, Mapping) else raw
         if not isinstance(turns, (list, tuple)) or not all(isinstance(turn, str) for turn in turns):
             raise ValueError("Dialogue turns must be a list of strings")
         text = "\n".join(turns)
     elif isinstance(raw, Mapping):
-        parts = [_field(raw, field) for field in fields]
-        if any(part is not None and not isinstance(part, str) for part in parts):
-            raise ValueError("Text fields must contain strings")
-        text = "\n".join(part for part in parts if part is not None and part.strip())
+        text = join_text_fields(raw, fields)
     elif isinstance(raw, str):
         text = raw
     else:
         raise ValueError("Expected text or a record containing text fields")
-    if not text.strip():
+    if not has_visible_text(text):
         raise ValueError("Record has no non-empty text")
     if _SURROGATES.search(text):
         raise ValueError("Text contains invalid Unicode characters")
@@ -196,7 +167,7 @@ def _read_excel(path, source_format, options):
     columns = options.get("column_names")
     if type(has_header) is not bool:
         raise ValueError("has_header must be a boolean")
-    if columns is not None and not _valid_names(columns):
+    if columns is not None and not valid_names(columns):
         raise ValueError("column_names must contain distinct, non-empty strings")
     if not has_header and columns is None:
         raise ValueError("column_names are required for Excel sheets without a header")
@@ -258,7 +229,7 @@ def _excel_items(rows, has_header, columns):
         while header and not header[-1].strip():
             header.pop()
         if columns is None:
-            if not _valid_names(header):
+            if not valid_names(header):
                 yield ReaderItem(None, error="Excel header contains an empty or duplicate column name")
                 return
             columns = header

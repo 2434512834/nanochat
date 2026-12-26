@@ -20,11 +20,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
-from data.text_signals import count_control_characters
+from data.text_fields import lookup_field, valid_names
+from data.text_signals import count_control_characters, has_visible_text
+from nanochat.training_routes.admission import parse_training_row
 
 NORMALIZATION_VERSION = "nfc-newlines-v1"
 RULESET_VERSION = "explicit-thresholds-v1"
-RULE_KEYS = frozenset({"min_chars", "max_chars", "max_replacement_ratio", "max_control_ratio"})
+RULE_KEYS = frozenset({"min_chars", "max_chars", "max_replacement_ratio", "max_control_ratio",
+                       "required_text_columns"})
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -102,7 +105,10 @@ def validate_quality_rules(rules: object) -> dict:
         raise ValueError(f"quality_rules must contain only {', '.join(sorted(RULE_KEYS))}")
     checked = dict(rules)
     for key, value in checked.items():
-        if key in ("min_chars", "max_chars"):
+        if key == "required_text_columns":
+            if not valid_names(value):
+                raise ValueError("quality_rules.required_text_columns must contain distinct, non-empty column names")
+        elif key in ("min_chars", "max_chars"):
             if type(value) is not int or value < 0:
                 raise ValueError(f"quality_rules.{key} must be a nonnegative integer")
         elif type(value) not in (float, int) or not 0 <= value <= 1:
@@ -112,9 +118,18 @@ def validate_quality_rules(rules: object) -> dict:
     return checked
 
 
-def evaluate_quality(text: str, rules: Mapping) -> list[dict]:
+def evaluate_quality(text: str, rules: Mapping, *, raw=None) -> list[dict]:
     """Return every triggered reason, rather than the first matching reason."""
     reasons = []
+    if "required_text_columns" in rules:
+        # The reader has already rejected absent and non-string fields. A
+        # remaining null or blank can otherwise disappear during joining.
+        if not isinstance(raw, Mapping):
+            raise ValueError("required_text_columns needs a record with named fields")
+        empty = [name for name in rules["required_text_columns"]
+                 if not has_visible_text(lookup_field(raw, name) or "")]
+        if empty:
+            reasons.append({"rule_id": "required_text_columns", "empty_columns": empty})
     length = len(text)
     if "min_chars" in rules and length < rules["min_chars"]:
         reasons.append({"rule_id": "min_chars", "observed": length, "threshold": rules["min_chars"]})
@@ -133,8 +148,12 @@ def evaluate_quality(text: str, rules: Mapping) -> list[dict]:
 
 def listed_shards(splits):
     """Reject repeated or misplaced paths before comparing the inventory as a set."""
+    if not isinstance(splits, dict) or not splits:
+        raise ValueError("manifest has invalid splits")
     listed = set()
     for split, info in splits.items():
+        if not split or not isinstance(info, dict) or not isinstance(info.get("shards"), list):
+            raise ValueError(f"manifest has invalid shard list for {split}")
         for shard in info["shards"]:
             if not isinstance(shard, str) or shard in listed or not shard.startswith(split + "/"):
                 raise ValueError(f"Duplicate or misplaced shard in {split}: {shard}")
@@ -142,16 +161,64 @@ def listed_shards(splits):
     return listed
 
 
+def _verify_file_integrity(path, metadata, label, *, hash_file=sha256_file, raw=None):
+    size = path.stat().st_size if raw is None else len(raw)
+    if (not isinstance(metadata, dict) or type(metadata.get("size_bytes")) is not int
+            or metadata["size_bytes"] != size
+            or metadata.get("sha256") != (hash_file(path) if raw is None else sha256_bytes(raw))):
+        raise ValueError(f"{label} integrity mismatch: {path}")
+
+
 def verify_quality_report(directory, manifest):
     path = directory / "quality_report.json"
-    expected = manifest["audit_integrity"].get(path.name, {})
+    audits = manifest.get("audit_integrity")
+    if not isinstance(audits, dict) or path.name not in audits:
+        raise ValueError("manifest has no audit_integrity index")
     if not path.resolve().is_relative_to(directory):
         raise ValueError("Invalid quality report path")
     raw = path.read_bytes()
-    if len(raw) != expected.get("size_bytes") or sha256_bytes(raw) != expected.get("sha256"):
-        raise ValueError("audit integrity mismatch: quality_report.json")
-    if json.loads(raw) != manifest.get("quality_report"):
+    _verify_file_integrity(path, audits[path.name], "audit", raw=raw)
+    report = parse_training_row(raw)
+    # Python equality treats true, 1 and 1.0 as equal, even inside nested maps.
+    if json.dumps(report, sort_keys=True) != json.dumps(manifest.get("quality_report"), sort_keys=True):
         raise ValueError("Manifest quality_report differs from verified quality_report.json")
+
+
+def _verify_row_counts(manifest, shard_rows):
+    """Compare the published row counts against the verified Parquet footers."""
+    report = manifest["quality_report"]
+    by_split = report.get("by_split", {})
+    if not isinstance(by_split, dict) or set(by_split) - set(manifest["splits"]) - {"unassigned"}:
+        raise ValueError("invalid quality_report/by_split")
+
+    def require(count, expected, label):
+        if type(count) is not int or count != expected:
+            raise ValueError(f"row count mismatch: {label}")
+
+    rejected_total = 0
+    for split, counts in by_split.items():
+        n = counts.get("rows_rejected") if isinstance(counts, dict) else None
+        if type(n) is not int or n < 0:
+            raise ValueError(f"invalid row count: {split}/rows_rejected")
+        rejected_total += n
+        if split == "unassigned":
+            require(counts.get("rows_accepted"), 0, split)
+    for split, info in manifest["splits"].items():
+        count = sum(shard_rows[path] for path in info["shards"])
+        require(info.get("rows"), count, split)
+        counts = by_split.get(split, {})
+        require(counts.get("rows_accepted"), count, f"quality_report/{split}")
+        if "rows_read" in counts:
+            require(counts["rows_read"], count + counts["rows_rejected"], f"{split}/rows_read")
+    total = sum(shard_rows.values())
+    require(report.get("rows_accepted"), total, "rows_accepted")
+    rejected = report.get("rows_rejected")
+    if type(rejected) is not int or rejected < 0:
+        raise ValueError("invalid row count: rows_rejected")
+    require(rejected, rejected_total, "by_split/rows_rejected")
+    require(manifest.get("rows_skipped"), rejected, "rows_skipped")
+    require(report.get("rows_read"), total + rejected, "quality_report/rows_read")
+    require(manifest.get("rows_read"), total + rejected, "rows_read")
 
 
 def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False,
@@ -161,42 +228,50 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
     This detects accidental mutation; SHA256 does not authenticate a manifest
     against a malicious actor who can rewrite both it and the data.
     """
+    import pyarrow.parquet as pq
+
     directory = Path(dataset_dir).resolve()
     shard_sha256 = sha256_file if shard_sha256 is None else shard_sha256
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_training_row((directory / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest.get("name"), str) or not manifest["name"]:
+        raise ValueError("manifest has no dataset name")
     expected = manifest.get("shard_integrity")
     if not isinstance(expected, dict):
         raise ValueError("manifest has no shard_integrity index")
-    listed = listed_shards(manifest["splits"])
+    listed = listed_shards(manifest.get("splits"))
     if set(expected) != listed:
         raise ValueError("shard_integrity does not match listed shards")
     actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")}
     if actual != listed:
         raise ValueError("Parquet files on disk do not match listed shards")
+    shard_rows = {}
     for relative, metadata in expected.items():
         candidate = (directory / relative).resolve()
         if not candidate.is_relative_to(directory) or candidate.suffix != ".parquet":
             raise ValueError(f"invalid shard path: {relative}")
-        if candidate.stat().st_size != metadata["size_bytes"] or shard_sha256(candidate) != metadata["sha256"]:
-            raise ValueError(f"shard integrity mismatch: {relative}")
+        _verify_file_integrity(candidate, metadata, "shard", hash_file=shard_sha256)
+        count = pq.read_metadata(candidate).num_rows
+        if "rows" in metadata and (type(metadata["rows"]) is not int or metadata["rows"] != count):
+            raise ValueError(f"row count mismatch: {relative}")
+        shard_rows[relative] = count
     audit_integrity = manifest.get("audit_integrity")
     if not isinstance(audit_integrity, dict) or set(audit_integrity) != {
         "rejections.jsonl", "exact_duplicates.jsonl", "quality_report.json",
     }:
         raise ValueError("manifest has an incomplete audit_integrity index")
     verify_quality_report(directory, manifest)
+    _verify_row_counts(manifest, shard_rows)
     for relative, metadata in audit_integrity.items():
         if relative == "quality_report.json":
             continue
         candidate = (directory / relative).resolve()
         if not candidate.is_relative_to(directory) or candidate.suffix not in (".json", ".jsonl"):
             raise ValueError(f"invalid audit path: {relative}")
-        if candidate.stat().st_size != metadata["size_bytes"] or sha256_file(candidate) != metadata["sha256"]:
-            raise ValueError(f"audit integrity mismatch: {relative}")
+        _verify_file_integrity(candidate, metadata, "audit")
     exact = manifest["quality_report"].get("exact_duplicates", {})
+    cross_split = remaining_cross_split_count(exact)
     if reject_cross_split and "cross_split" not in exact:
         raise ValueError("Missing exact cross-split audit")
-    cross_split = remaining_cross_split_count(exact)
     if reject_cross_split and cross_split:
         raise ValueError(f"{cross_split} exact duplicates cross dataset splits")
     return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
@@ -221,7 +296,7 @@ def near_duplicate_review(
         raise ValueError("pilot limits are max_docs <= 5000 and max_chars <= 100000")
     directory = Path(dataset_dir).resolve()
     verify_manifest(directory)
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_training_row((directory / "manifest.json").read_text(encoding="utf-8"))
     documents = []
     skipped_short = skipped_long = 0
     for split, info in manifest["splits"].items():
@@ -313,7 +388,7 @@ def near_duplicate_full_scan(
     directory = Path(dataset_dir).resolve()
     verify_manifest(directory)
     manifest_path = directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = parse_training_row(manifest_path.read_text(encoding="utf-8"))
     if not {"train", "val", "test"}.issubset(manifest["splits"]):
         raise ValueError("full-scan requires train, val and test splits")
     candidate_path = directory / "near_duplicate_review.jsonl"
@@ -443,7 +518,7 @@ def audit_split_contamination(
     directory = Path(dataset_dir).resolve()
     verify_manifest(directory)
     manifest_path = directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = parse_training_row(manifest_path.read_text(encoding="utf-8"))
     fingerprint = sha256_file(manifest_path)
     exact_report = manifest.get("quality_report", {}).get("exact_duplicates", {})
     exact = remaining_cross_split_count(exact_report)
@@ -493,8 +568,8 @@ def audit_split_contamination(
     near_report = None
     review_file_rows = 0
     if near_available:
-        near_report = json.loads(near_report_path.read_text(encoding="utf-8"))
-        if not isinstance(near_report, dict) or near_report.get("review_file") != "near_duplicate_review.jsonl":
+        near_report = parse_training_row(near_report_path.read_text(encoding="utf-8"))
+        if near_report.get("review_file") != "near_duplicate_review.jsonl":
             raise ValueError("near-duplicate report has an invalid candidate file")
         if near_report.get("source_manifest_sha256") != fingerprint:
             raise ValueError("near-duplicate report is stale for this dataset manifest")
@@ -504,10 +579,16 @@ def audit_split_contamination(
         with candidate_path.open("r", encoding="utf-8") as candidate_stream:
             for line in candidate_stream:
                 review_file_rows += 1
-                candidate = json.loads(line)
+                candidate = parse_training_row(line)
+                first, second = candidate.get("first_split"), candidate.get("second_split")
+                if (not all(isinstance(s, str) and s in manifest["splits"] for s in (first, second))
+                        or candidate.get("cross_split") is not (first != second)):
+                    raise ValueError("invalid near-duplicate candidate split")
                 if not candidate["cross_split"]:
                     continue
-                key = (candidate["first_sample_id"], candidate["second_sample_id"])
+                key = (candidate.get("first_sample_id"), candidate.get("second_sample_id"))
+                if not all(isinstance(s, str) and s for s in key) or key[0] == key[1]:
+                    raise ValueError("invalid near-duplicate candidate identifiers")
                 if key in candidates:
                     raise ValueError("near-duplicate report repeats a candidate pair")
                 candidates[key] = candidate
@@ -525,10 +606,10 @@ def audit_split_contamination(
             for line in review_stream:
                 if not line.strip():
                     continue
-                row = json.loads(line)
+                row = parse_training_row(line)
                 key = (row.get("first_sample_id"), row.get("second_sample_id"))
-                if key not in candidates or key in decisions:
-                    raise ValueError(f"unknown or duplicate near-duplicate review pair: {key}")
+                if not all(isinstance(s, str) for s in key) or key not in candidates or key in decisions:
+                    raise ValueError("unknown or duplicate near-duplicate review pair")
                 decision = row.get("decision")
                 if decision not in ("distinct", "leakage"):
                     raise ValueError("review decision must be 'distinct' or 'leakage'")
@@ -586,9 +667,9 @@ def audit_split_contamination(
         and near_report.get("compared_documents") == sum(
             info["rows"] for info in manifest["splits"].values())
         and near_report["candidate_pairs"] == near_report["review_pairs"]
-        and not near_report.get("review_truncated")
-        and near_report.get("skipped_short") == 0
-        and near_report.get("skipped_long") == 0
+        and near_report.get("review_truncated") is False
+        and all(type(near_report.get(k)) is int and near_report[k] == 0
+                for k in ("skipped_short", "skipped_long"))
     )
     failed = bool(exact or group_conflicts_count or reviewed_leakage)
     status = "fail" if failed else ("pass" if near_scope_complete and group_audit_available and pending == 0 else "needs_review")
@@ -623,7 +704,8 @@ def sample_quality_review(
 
     Rejected rows retain a source position and hashes, but the converter does
     not store their text. Reviewers can find the original record by source
-    file and position. No error rate is inferred before human labels exist.
+    file and position.
+    No error rate is inferred before human labels exist.
     """
     import pyarrow.parquet as pq
 
@@ -633,7 +715,8 @@ def sample_quality_review(
         raise ValueError("seed must be an integer")
     directory = Path(dataset_dir).resolve()
     output = Path(output_file).resolve()
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    verify_manifest(directory)
+    manifest = parse_training_row((directory / "manifest.json").read_text(encoding="utf-8"))
     protected = {
         directory / "manifest.json", directory / "rejections.jsonl",
         directory / "exact_duplicates.jsonl", directory / "quality_report.json",
@@ -644,8 +727,6 @@ def sample_quality_review(
         raise ValueError("review output cannot overwrite a converted dataset or audit file")
     if output.exists():
         raise FileExistsError(f"review output already exists: {output}")
-    verify_manifest(directory)
-
     rng = random.Random(seed)
     strata: dict[tuple[str, str], dict] = {}
 
@@ -683,11 +764,18 @@ def sample_quality_review(
                     if include_accepted_text:
                         row["text"] = source["text"]
                     consider(row)
+    required = {"sample_id", "source_id", "source_file", "source_position", "domain", "split",
+                "reason_codes", "raw_sha256", "normalized_sha256"}
+    rejected = 0
     with (directory / "rejections.jsonl").open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 continue
-            source = json.loads(line)
+            source = parse_training_row(line)
+            if (not required.issubset(source) or type(source["source_position"]) is not int
+                    or not isinstance(source["domain"], str) or not isinstance(source["reason_codes"], list)):
+                raise ValueError("invalid rejection record")
+            rejected += 1
             consider({
                 "sample_id": source["sample_id"], "source_id": source["source_id"],
                 "source_file": source["source_file"],
@@ -699,8 +787,10 @@ def sample_quality_review(
                 "should_keep": None,
             })
 
+    if rejected != manifest["rows_skipped"]:
+        raise ValueError("rejection log row count mismatch")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("w", encoding="utf-8") as stream:
+    with output.open("x", encoding="utf-8") as stream:
         for key, stratum in sorted(strata.items()):
             for row in sorted(stratum["selected"], key=lambda item: item["sample_id"]):
                 row["stratum_population"] = stratum["population"]
@@ -731,7 +821,7 @@ def summarize_quality_review_labels(review_file: str | Path) -> dict:
         for line_number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            row = parse_training_row(line)
             domain, decision = row.get("domain"), row.get("decision")
             if not isinstance(domain, str) or not domain or decision not in ("accepted", "rejected"):
                 raise ValueError(f"review row {line_number} has invalid domain or decision")
@@ -764,16 +854,37 @@ def summarize_quality(output_dir: str | Path) -> dict:
     domains = {}
     datasets = []
     for path in manifests:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = parse_training_row(path.read_text(encoding="utf-8"))
+        verify_quality_report(path.parent, manifest)
+        if not all(isinstance(manifest.get(k), str) and manifest[k] for k in ("name", "cleaning_fingerprint")):
+            raise ValueError("invalid dataset name or cleaning fingerprint")
         quality = manifest["quality_report"]
-        domain = quality["domain"]
-        row = domains.setdefault(domain, {
-            "rows_before_filter": 0, "rows_after_quality_rules": 0, "rows_after_exact_dedup": 0,
-        })
-        row["rows_before_filter"] += quality["rows_read"]
-        row["rows_after_quality_rules"] += quality["rows_after_quality_rules"]
-        row["rows_after_exact_dedup"] += quality["rows_after_exact_dedup"]
-        datasets.append({"name": manifest["name"], "domain": domain, "cleaning_fingerprint": manifest["cleaning_fingerprint"]})
+        groups = quality.get("by_domain")
+        if groups is None and isinstance(quality.get("domain"), str):
+            groups = {quality["domain"]: quality}
+        if not isinstance(groups, dict) or not groups:
+            raise ValueError("missing domain counts")
+        fields = ("rows_read", "rows_after_quality_rules", "rows_accepted", "rows_rejected")
+        for domain, counts in groups.items():
+            if (not domain or not isinstance(counts, dict)
+                    or any(type(counts.get(k)) is not int or counts[k] < 0 for k in fields)
+                    or not counts["rows_accepted"] <= counts["rows_after_quality_rules"] <= counts["rows_read"]
+                    or counts["rows_accepted"] + counts["rows_rejected"] != counts["rows_read"]):
+                raise ValueError("invalid domain counts")
+            row = domains.setdefault(domain, {
+                "rows_before_filter": 0, "rows_after_quality_rules": 0, "rows_after_exact_dedup": 0,
+            })
+            row["rows_before_filter"] += counts["rows_read"]
+            row["rows_after_quality_rules"] += counts["rows_after_quality_rules"]
+            row["rows_after_exact_dedup"] += counts["rows_accepted"]
+            datasets.append({"name": manifest["name"], "domain": domain,
+                             "cleaning_fingerprint": manifest["cleaning_fingerprint"]})
+        for key in fields:
+            if type(quality.get(key)) is not int or sum(c[key] for c in groups.values()) != quality[key]:
+                raise ValueError(f"domain totals differ from {key}")
+        if (type(quality.get("rows_after_exact_dedup")) is not int
+                or quality["rows_after_exact_dedup"] != quality["rows_accepted"]):
+            raise ValueError("invalid rows_after_exact_dedup")
     totals = {
         key: sum(row[key] for row in domains.values())
         for key in ("rows_before_filter", "rows_after_quality_rules", "rows_after_exact_dedup")

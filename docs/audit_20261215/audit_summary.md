@@ -14,4 +14,4 @@
 
 ## 报告索引
 
-[缺陷](bug_report.md) · [配置](training_config_audit.md) · [数值](numerical_stability_report.md) · [性能](performance_report.md) · [推理](inference_report.md) · [修复方案](fix_plan.md) · [验收与限制](acceptance.md)
+[缺陷](bug_report.md) · [配置](training_config_audit.md) · [数值](numerical_stability_report.md) · [性能](../../实验报告/专项测试/performance_report.md) · [推理](inference_report.md) · [修复方案](fix_plan.md) · [验收与限制](acceptance.md)

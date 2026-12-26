@@ -8,7 +8,7 @@ import torch
 from test_checkpoint_manager import make_tokenizer, small_config
 
 from nanochat.gpt import GPT
-from nanochat.rollout.trajectories import verified_episode
+from nanochat.agent.trajectories import verified_episode
 from nanochat.training_routes.parallel import checkpoint_weights, shard_ffns
 from scripts.scaling_law import plan, summarize
 

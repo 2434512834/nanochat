@@ -22,17 +22,23 @@ def terminal_gae(values, reward, gamma, gae_lambda):
 def group_advantages(rewards, method):
     if not rewards.numel():
         raise ValueError("Empty reward group")
-    # A floating mean may differ from every element of a constant group.
-    # Translate only exact ties before reduction. Keep Inf - Inf nonfinite
-    # and avoid a host-side decision for CUDA rollouts.
-    first = rewards.reshape(-1)[0]
-    offset = torch.where((rewards == first).all(), first, 0)
+    # Policy rollouts use detached scores. Reduce these small groups in
+    # double precision, rounding only the final advantage. Preserve the
+    # native differentiable loss and gradient contract for trainable rewards.
+    dtype = rewards.dtype
+    if not rewards.requires_grad and rewards.device.type in ("cpu", "cuda") and rewards.is_floating_point():
+        rewards = rewards.double()
+    # When rewards are close, rounding the mean can erase one side of the
+    # signal. Subtraction is exact for same-sign values within a factor of two.
+    # Translate before both reductions, without a CUDA host-side decision.
+    lo, hi = torch.aminmax(rewards.detach())
+    offset = torch.where((lo >= hi * 0.5) | (hi <= lo * 0.5), lo, 0)
     rewards = rewards - offset
     centered = rewards - rewards.mean()
-    if method == "center":
-        return centered
     if method == "grpo":
-        return centered / rewards.std(unbiased=False).clamp_min(1e-6)
-    if method == "rloo" and rewards.numel() > 1:
-        return centered * (rewards.numel() / (rewards.numel() - 1))
-    raise ValueError(f"Invalid method or group size: {method}")
+        centered = centered / rewards.std(unbiased=False).clamp_min(1e-6)
+    elif method == "rloo" and rewards.numel() > 1:
+        centered = centered * (rewards.numel() / (rewards.numel() - 1))
+    elif method != "center":
+        raise ValueError(f"Invalid method or group size: {method}")
+    return centered.to(dtype)

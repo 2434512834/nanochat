@@ -5,7 +5,8 @@ from torch.nn import functional as F
 
 from .admission import distill_messages, required_text
 from .agent_examples import StageExample
-from .teachers import project_positions
+from .recompute import recompute
+from .teachers import selected_states
 
 
 def byte_buckets(tokenizer, specials, device):
@@ -70,14 +71,36 @@ class ByteTeacher:
         return [StageExample(((ids, labels),), info)]
 
     def loss(self, model, x, positions, info, args):
+        # Teacher and student token indices may differ, but their ordered byte
+        # offsets (including the final EOS prediction) must pair one to one.
+        count = len(info["teacher_positions"])
+        if not count or positions is None or positions.shape != (count,):
+            raise ValueError("Expected matching nonempty shared byte boundaries")
+        size = getattr(args, "kd_chunk_size", 0)
+        temperature = args.temperature
+        reverse = args.kd_loss == "reverse"
         with torch.no_grad():
             teacher_ids = torch.tensor([info["teacher_ids"]], device=x.device)
             teacher_pos = torch.tensor(info["teacher_positions"], device=x.device)
-            logits = project_positions(self.teacher, teacher_ids, teacher_pos)
-            q = bucket_log_probs(logits, self.teacher_buckets, self.size, args.temperature)
-            del logits
-        logits = project_positions(model, x, positions)
-        p = bucket_log_probs(logits, self.student_buckets, self.size, args.temperature)
-        if args.kd_loss == "reverse":
-            p, q = q, p
-        return F.kl_div(p, q, reduction="batchmean", log_target=True) * args.temperature**2
+            fixed = selected_states(self.teacher, teacher_ids, teacher_pos)
+            # Keep only byte/control distributions. The teacher projection and
+            # its hidden rows need not survive into student forward or replay.
+            targets = tuple(bucket_log_probs(self.teacher._project_logits(rows), self.teacher_buckets,
+                                             self.size, temperature) for rows in fixed.split(size or count))
+            del fixed
+
+        def evaluate(rows, q):
+            p = bucket_log_probs(model._project_logits(rows), self.student_buckets, self.size, temperature)
+            if reverse:
+                p, q = q, p
+            return F.kl_div(p, q, reduction="sum", log_target=True)
+
+        states = selected_states(model, x, positions)
+        if not size:
+            total = evaluate(states, targets[0])
+        else:
+            parts = []
+            for rows, q in zip(states.split(size), targets, strict=True):
+                parts.append(recompute(evaluate, rows, q) if torch.is_grad_enabled() else evaluate(rows, q))
+            total = torch.stack(parts).sum()
+        return (total / count) * temperature**2

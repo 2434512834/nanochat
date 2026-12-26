@@ -9,17 +9,21 @@ import pyarrow.parquet as pq
 import torch
 
 from nanochat.checkpoint_manager import build_model
-from nanochat.fixed_eval import sha256_file
+from eval.fixed_scoring import sha256_file
 from scripts.stage_pipeline import run_pipeline
 from scripts.training_cycle import publish
 
 
 def fixture(root):
-    def row(name, **fields):
+    def rows_file(name, records):
         path = root / (name + ".jsonl")
         with path.open("x", encoding="utf8") as stream:
-            print(json.dumps(fields, ensure_ascii=False), file=stream)
+            for fields in records:
+                print(json.dumps(fields, ensure_ascii=False), file=stream)
         return str(path)
+
+    def row(name, **fields):
+        return rows_file(name, [fields])
 
     for split in ("train", "val"):
         path = root / "data" / split
@@ -66,10 +70,15 @@ def fixture(root):
         args = ["--device=cpu"]
         for split in ("train", "validation"):
             prompt = mode + " " + split
-            fields = (dict(chosen="yes", rejected="no") if mode == "dpo" else
-                      dict(teacher="fixture", response="yes", verifier="exact", answer="yes",
-                           skill="direct", budget=8))
-            args.extend(["--"+split, row(mode+split, prompt=prompt, **fields)])
+            if mode == "dpo":
+                # Exercise the real decisive-pair gate on distinct held-out inputs.
+                prompts = (["Is two even?"] if split == "train" else
+                           ["Is ice cold?", "Is a week seven days?", "Is ten greater than one?"])
+                path = rows_file(mode+split, (dict(prompt=q, chosen="yes", rejected="no") for q in prompts))
+            else:
+                path = row(mode+split, prompt=prompt, teacher="fixture", response="yes",
+                           verifier="exact", answer="yes", skill="direct", budget=8)
+            args.extend(["--"+split, path])
         stages.append(dict(mode=mode, args=args, steps=1,
                            gates=[dict(split="validation", metric="loss", op="max", value=100)]))
     return dict(version=2, run_dir=str(root/"run"), stages=stages, mid_training=mid,

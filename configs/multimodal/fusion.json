@@ -1,0 +1,6 @@
+{
+  "image": {"task": "classification", "size": 32, "patch_size": 8, "width": 32},
+  "vision": {"task": "vqa", "size": 32, "patch_size": 8, "width": 32},
+  "audio": {"task": "asr", "width": 32},
+  "video": {"task": "temporal", "size": 32, "patch_size": 8, "width": 32, "max_frames": 16}
+}

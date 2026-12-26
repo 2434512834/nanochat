@@ -279,7 +279,7 @@ def test_multiturn_rlvr_and_holdout(tiny):
 
 
 def test_quality_ranking_and_independent_eval(tiny, tmp_path, monkeypatch, capsys):
-    from scripts import reward_eval
+    from eval import reward_eval
     model, tok = tiny
     src, head = tmp_path / "src", tmp_path / "quality.pt"
     save_checkpoint(src, 0, model.state_dict(), None, bind_model_config(model.config), tokenizer=tok)

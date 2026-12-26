@@ -10,7 +10,7 @@ import torch
 from nanochat.checkpoint_manager import build_model
 from nanochat.model_eligibility import require_eligible
 from nanochat.rewards import score, suspicious, validate
-from .admission import SplitGuard, preference_prompt, questions, read_jsonl_snapshot, required_text
+from .admission import DOCUMENT_FIELDS, SplitGuard, preference_prompt, questions, read_jsonl_snapshot, required_text
 from .budgets import positive
 
 
@@ -167,7 +167,7 @@ def predict(source, rows, cfg, *, iteration=None):
 def _target(row, chosen, rejected=None):
     # Preserve provenance for split checks, never include reference/rubric in the model input.
     keep = {"group_id", "parent_id", "sample_id", "family_id", "semantic_cluster", "domain",
-            "document_id", "conversation_id", "session_id"}
+            *DOCUMENT_FIELDS, "conversation_id", "session_id"}
     item = {key: value for key, value in row.items() if key in keep}
     if rejected is None:
         return dict(item, messages=[*row["prompt"], dict(role="assistant", content=chosen)],

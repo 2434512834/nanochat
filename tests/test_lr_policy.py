@@ -10,12 +10,11 @@ import sqlite3
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tiktoken
 import torch
 
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint_with_tokenizer
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 from nanochat.training_config import base_batch_lr_scale
 from scripts.chat_sft_core import ConversationPacker, lr_multiplier
 from scripts.sft_admission import combine_admission_plans, prepare_examples
@@ -213,11 +212,7 @@ def test_admission_never_reads_wal_rows_outside_verified_main_database(tmp_path)
 
 
 def _tokenizer():
-    ranks = {bytes([value]): value for value in range(256)}
-    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
-    return RustBPETokenizer(tiktoken.Encoding(
-        "lr-policy", pat_str=SPLIT_PATTERN, mergeable_ranks=ranks, special_tokens=specials,
-    ), "<|bos|>")
+    return make_tokenizer(merges=False)
 
 
 def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path):
@@ -237,7 +232,8 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
     for split in ("train", "val"):
         folder = dataset / split
         folder.mkdir(parents=True)
-        rows = [{"text": f"row {index}", "turns": ["question-long", f"answer {index}"]}
+        question = "question-long" if split == "train" else "held-out test!"
+        rows = [{"text": f"row {index}", "turns": [question, f"answer {index}"]}
                 for index in range(4)]
         if split == "train":
             rows += [{"text": f"bad {index}", "turns": ["q", ""]} for index in range(6)]

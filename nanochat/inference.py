@@ -6,12 +6,15 @@ import os
 import torch
 
 from nanochat import checkpoint_manager
+from nanochat.attention_common import CausalSelfAttention
 from nanochat.common import resolve_precision_policy
 from nanochat.gpt import Linear
 from nanochat.mx_quant import PackedMXLinear, pack_inference_weights
 
 
 def add_inference_weight_arguments(parser):
+    parser.add_argument("--prepack-qkv", action="store_true",
+                        help="Cache a combined QKV projection for native dense generation (extra memory)")
     parser.add_argument("--context-validation-report",
                         help="Trusted candidate report bound to this checkpoint, backend and tokenizer")
     parser.add_argument("--inference-context-len", type=int,
@@ -31,19 +34,21 @@ def add_inference_weight_arguments(parser):
 def load_inference_model(source, device, *, resident_weights=True, model_tag=None, step=None,
                          attention_backend=None,
                          inference_context_len=None, inference_dtype=None, context_validation_report=None,
-                         packed_mx=False, moe_skip_empty=False):
+                         packed_mx=False, moe_skip_empty=False, prepack_qkv=False):
     """Load a fresh eval checkpoint. The only conversion site is inside this loader."""
-    precision = resolve_precision_policy(device, inference_dtype or os.getenv("NANOCHAT_INFER_DTYPE"))
+    precision = resolve_precision_policy(device, inference_dtype or os.getenv("NANOCHAT_INFER_DTYPE", "auto"))
     model, tokenizer, meta = checkpoint_manager.load_model(
         source, device, phase="eval", model_tag=model_tag, step=step,
-        attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND"),
+        attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND", "auto"),
         precision_policy=precision,
     )
     if model.training:
         raise RuntimeError("Inference loader requires an eval model")
+    if prepack_qkv and not resident_weights:
+        raise ValueError("QKV prepacking conflicts with --no-resident-weights")
     if context_validation_report is not None:
         import json
-        from nanochat.context_validation import apply_validation_report
+        from eval.context_validation import apply_validation_report
         with open(context_validation_report, encoding="utf-8") as stream:
             model.context_policy = apply_validation_report(model, tokenizer, meta, json.load(stream))
     if inference_context_len is not None:
@@ -90,4 +95,10 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
         report.update(mx_packed_layers=packed_layers, mx_packed_buffer_bytes=packed_bytes)
     if moe_skip_empty:
         report["moe_skip_empty"] = True
+    if prepack_qkv:
+        layers = [b.attn for b in model.transformer.h]
+        if not layers or any(type(a) is not CausalSelfAttention for a in layers):
+            raise ValueError("QKV prepacking requires native dense MHA, GQA or MQA throughout")
+        report["prepacked_qkv_bytes"] = sum(a.prepack_inference_qkv(dtype) for a in layers)
+        report["prepacked_qkv_layers"] = len(layers)
     return model, tokenizer, {**meta, "inference_weights": report}

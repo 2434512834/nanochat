@@ -5,7 +5,7 @@ import torch
 
 from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig
-from scripts import infer_bench
+from eval import infer_bench
 
 
 def _model_and_cache(**route):

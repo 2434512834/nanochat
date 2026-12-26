@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import sys
@@ -19,8 +20,11 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "data_auditor"
 
+from data.corpus_config import DuplicateConfigKey, load_corpus_config
+
 from .auditor.audit_results import FindingWriter
 from .auditor.statistics import AuditStatistics, write_report, write_statistics
+from .auditor.structure import SourceStructure
 from .data_reader.loader import SUPPORTED_FORMATS, SourcePathConflict, iter_records, source_extensions
 from .data_reader.normalizer import normalize_record, validate_normalizer_config
 from .data_reader.schemas import NormalizedSample, RuleFinding
@@ -42,11 +46,12 @@ class AuditConfigError(ValueError):
 def load_sources(config_path: Path) -> list[dict[str, Any]]:
     try:
         with config_path.open(encoding="utf-8-sig") as stream:
-            config = yaml.safe_load(stream)
+            config = load_corpus_config(stream)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         position = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark else ""
-        raise AuditConfigError(f"无法解析数据源配置 {config_path}{position}") from None
+        reason = "数据源配置键重复" if isinstance(exc, DuplicateConfigKey) else "无法解析数据源配置"
+        raise AuditConfigError(f"{reason} {config_path}{position}") from None
     except UnicodeError:
         raise AuditConfigError(f"数据源配置必须使用 UTF-8 编码：{config_path}") from None
     if not isinstance(config, dict) or not isinstance(config.get("sources"), list):
@@ -198,6 +203,7 @@ def run_audit(
     batch_size: int | None = None,
     stop_on_rule_error: bool = False,
     write_reports: bool = True,
+    collect_structure: bool = False,
 ) -> dict[str, Any]:
     started_at = perf_counter()
     if batch_size is not None and batch_size < 1:
@@ -213,6 +219,7 @@ def run_audit(
 
     run_id = uuid4().hex
     stats = AuditStatistics(run_id)
+    structures = {source['source_id']: SourceStructure() for source in sources} if collect_structure else {}
     aborted = False
 
     for source in sources:
@@ -229,7 +236,7 @@ def run_audit(
             for source in sources:
                 aborted = _audit_source(
                     source, project_root, protected_paths, batch_size, rules, rule_ids,
-                    stop_on_rule_error, stats, writer, run_id,
+                    stop_on_rule_error, stats, writer, run_id, structures.get(source['source_id']),
                 )
                 if aborted:
                     break
@@ -237,6 +244,8 @@ def run_audit(
         stats.add_elapsed("total", perf_counter() - started_at)
         result = stats.to_dict()
         result["aborted"] = aborted
+        for source_id, structure in structures.items():
+            result["sources"][source_id].update(structure.to_dict())
         if staging is not None:
             write_statistics(staging / "statistics.json", result)
             write_report(staging / "report.xlsx", result)
@@ -255,6 +264,7 @@ def _audit_source(
     stats: AuditStatistics,
     writer: FindingWriter | None,
     run_id: str,
+    structure: SourceStructure | None,
 ) -> bool:
     source_id = source["source_id"]
     configured_path = source.get("path")
@@ -322,6 +332,8 @@ def _audit_source(
             stats.record_read(source_id)
             normalization_started = perf_counter()
             normalized = normalize_record(record, source)
+            if structure is not None:
+                structure.observe(normalized, source)
             stats.add_elapsed("normalization", perf_counter() - normalization_started)
             sample = normalized.sample
             if not normalized.success or sample is None:
@@ -338,6 +350,8 @@ def _audit_source(
             findings = []
             for rule in rules_by_type[sample.sample_type]:
                 finding = _evaluate(rule, sample, run_id)
+                if structure is not None and finding.status == "hit":
+                    structure.rule_hits[rule.rule_id] += 1
                 if writer is not None:
                     writer.write(finding)
                 findings.append(finding)
@@ -352,13 +366,14 @@ def _audit_source(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="流式读取语料并生成文本审计报告")
+    parser = argparse.ArgumentParser(description="流式检查语料结构和文本规则")
     parser.add_argument("--config", type=Path, default=AUDITOR_DIR / "sources.yaml", help="数据源配置文件")
     parser.add_argument("--output-dir", type=Path, default=AUDITOR_DIR / "outputs", help="报告输出目录")
     parser.add_argument("--batch-size", type=int, help="覆盖 Parquet 批次及结果刷新大小")
     parser.add_argument("--rules", nargs="+", metavar="RULE_ID", help="仅执行指定规则，默认执行已注册规则")
     parser.add_argument("--on-rule-error", choices=("continue", "stop"), default="continue", help="规则异常处理方式")
     parser.add_argument("--no-reports", action="store_true", help="执行审计但不生成报告文件")
+    parser.add_argument("--structure", action="store_true", help="在终端显示各来源的字段类型、角色、轮次与规则命中，不写报告")
     args = parser.parse_args(argv)
     started_at = perf_counter()
     try:
@@ -368,7 +383,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             rule_ids=args.rules,
             batch_size=args.batch_size,
             stop_on_rule_error=args.on_rule_error == "stop",
-            write_reports=not args.no_reports,
+            write_reports=not (args.no_reports or args.structure),
+            collect_structure=args.structure,
         )
     except (AuditConfigError, OSError) as exc:
         parser.exit(2, f"审计无法完成：{exc}\n")
@@ -376,7 +392,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = result["records"]
     source_errors = sum(source["source_errors"] for source in result["sources"].values())
     elapsed = perf_counter() - started_at
-    if not args.no_reports:
+    if args.structure:
+        summary = json.dumps(result["sources"], ensure_ascii=False, indent=2)
+        print(summary.encode("utf-8", errors="backslashreplace").decode("utf-8"))
+    elif not args.no_reports:
         print(
             f"总样本 {records['total']}，成功 {records['processed']}，失败 {records['failed']}，"
             f"未执行规则 {result['samples']['no_rules']}，来源错误 {source_errors}，耗时 {elapsed:.2f} 秒"

@@ -5,7 +5,7 @@ and peak memory alongside the full-vocabulary numerical diagnostics. This is
 a measurement report, not a model quality acceptance gate.
 
 Example (WSL):
-    .venv/bin/python -m scripts.precision_compare --source sft \
+    .venv/bin/python -m eval.precision_compare --source sft \
       --model-tag my-run --step 200 --suite eval/zh_capability_dev_v1.jsonl \
       --suite-sha256 SHA256 --candidate bfloat16 --candidate fp8_tensorwise \
       --paired-max-new-tokens 64 \

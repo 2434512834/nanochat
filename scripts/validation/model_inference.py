@@ -211,12 +211,19 @@ def run(ctx):
     batch_bad = [row for row in batch if row["generated_token_ids"] != expected or row["finish_reason"] != "length"]
     near = sum(row["close_but_different"] for row in parity.values())
     near += sum(row["close_but_different"] for row in sampled)
-    failed = bool(near or independent or batch_bad or len(batch) != 2)
+    errors = []
+    if near:
+        errors.append(f"Cached/full-prefix token disagreements: {near}")
+    if independent:
+        errors.append(f"Continuous batching mismatches: {len(independent)}")
+    if batch_bad or len(batch) != 2:
+        errors.append(f"Batch size {len(batch)}, mismatched rows: {len(batch_bad)}")
+    failed = bool(errors)
     return dict(status="FAIL" if failed else "PASS", metrics=dict(close_but_different=near,
                 generation_cases=len(sampled), continuous_mismatches=len(independent),
                 batch_mismatches=len(batch_bad)), cached=parity, generation=sampled,
                 continuous_failures=independent, batch=batch, boundaries=boundaries,
                 repetition_penalty=repetition,
-                reason=repetition.get("reason", ""),
+                reason="; ".join(errors) if failed else repetition.get("reason", ""),
                 pending_integration=["repetition_penalty"] if repetition["status"] != "PASS" else [],
                 scope="implemented Engine paths")

@@ -18,9 +18,38 @@ from nanochat.reasoning.protocol import REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import valid_region_ids
 
 
+def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None):
+    """Index held-out token sequences, then stream this rank's training rows."""
+    def signatures(packer, start, stride):
+        for index in range(start, len(packer.dataset), stride):
+            record, _ = packer.prepare_example(index)
+            if record is not None:
+                payload = json.dumps(record[0], separators=(",", ":")).encode()
+                yield index, hashlib.sha256(payload).digest()
+
+    held_out = {digest: ("val", i) for i, digest in signatures(validation, 0, 1)}
+    if test is not None:
+        for index, digest in signatures(test, 0, 1):
+            split, other = held_out.setdefault(digest, ("test", index))
+            if split == "val":
+                raise ValueError(f"rendered SFT overlap: test[{index}] and val[{other}]")
+    for index, digest in signatures(train, rank, world_size):
+        if digest in held_out:
+            split, other = held_out[digest]
+            raise ValueError(f"rendered SFT overlap: train[{index}] and {split}[{other}]")
+
+
 ADMISSION_VERSION = 2
 ADMITTED_LR_POLICY = "admitted-examples-v1"
 STEP_LR_POLICY = "optimizer-steps-v1"
+
+
+def validate_lr_progress_policy(policy, iterations):
+    if policy not in (STEP_LR_POLICY, ADMITTED_LR_POLICY):
+        raise ValueError("Unsupported SFT learning-rate progress policy")
+    if (type(iterations) is not int or iterations == 0 or iterations < -1
+            or (policy == STEP_LR_POLICY) != (iterations > 0)):
+        raise ValueError("SFT learning-rate progress policy differs from its training horizon")
 
 
 def _json(value):

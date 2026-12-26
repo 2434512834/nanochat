@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from nanochat.assistant_response import ToolEvent
-from scripts.chat_eval import _tool_summary, run_categorical_eval, run_generative_eval
+from eval.chat_eval import _tool_summary, run_categorical_eval, run_generative_eval
 from eval.gsm8k import run_gsm8k_eval
 
 
@@ -88,7 +88,7 @@ class _CountingTokenizer(_Tokenizer):
 
 @pytest.mark.parametrize("actual", [0, 1, 3])
 def test_evaluators_reject_incorrect_candidate_count(monkeypatch, actual):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
 
     class Engine:
         context_policy = _Policy()
@@ -149,8 +149,110 @@ def test_core_replaces_report_without_modifying_linked_checkpoint(tmp_path, monk
     assert list(output.parent.iterdir()) == [output]
 
 
+def test_base_eval_explicit_stage_directories_keep_same_step_reports_separate(tmp_path, monkeypatch):
+    import sys
+    from dataclasses import asdict
+
+    from eval import base_eval
+    from nanochat.checkpoint_manager import save_checkpoint
+    from nanochat.gpt import GPT, GPTConfig
+    from nanochat.tokenizer import RustBPETokenizer
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: None)
+    tokenizer = RustBPETokenizer.train_from_iterator(iter(["Hi A\n"] * 4), vocab_size=265)
+    config = GPTConfig(sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+                       n_head=1, n_kv_head=1, n_embd=32, window_pattern="L", compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    for stage, score in (("mid", 0.25), ("cpt", 0.75)):
+        checkpoint = tmp_path / "pipeline" / stage
+        save_checkpoint(checkpoint, 1, model.state_dict(), None, {"model_config": asdict(config)},
+                        tokenizer=tokenizer)
+        monkeypatch.setattr(base_eval, "evaluate_core", lambda *args, **kwargs: {
+            "results": {}, "core_metric": score,
+        })
+        monkeypatch.setattr(sys, "argv", [
+            "base_eval", "--eval=core", "--device-type=cpu", "--attention-backend=sdpa",
+            "--checkpoint-dir", str(checkpoint), "--step=1",
+        ])
+        base_eval.main()
+
+    reports = list((tmp_path / "base_eval").glob("*.csv"))
+    assert len(reports) == 2
+    assert sorted(report.read_text().strip().split()[-1] for report in reports) == ["0.250000", "0.750000"]
+
+
+def test_base_eval_named_models_keep_same_step_reports_separate(tmp_path, monkeypatch):
+    import sys
+    from eval import base_eval
+    from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, save_checkpoint
+    from nanochat.gpt import GPT
+    from nanochat.model_config import bind_model_config
+    from test_checkpoint_manager import make_tokenizer, small_config
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(base_eval, "ensure_core_bundle", lambda: None)
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.compute_dtype = "float32"
+    for family, tag, score in [("base", "d2", .25), ("base", "d4", .5), ("cpt", "d4", .75)]:
+        model = GPT(config)
+        model.init_weights()
+        directory = tmp_path / CHECKPOINT_FAMILIES[family] / tag
+        save_checkpoint(directory, 2, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+        monkeypatch.setattr(base_eval, "evaluate_core", lambda *a, **kw: {"results": {}, "core_metric": score})
+        monkeypatch.setattr(sys, "argv", [
+            "base_eval", "--eval=core", "--device-type=cpu", "--attention-backend=sdpa",
+            "--source", family, "--model-tag", tag, "--step=2",
+        ])
+        base_eval.main()
+    base_eval.main()  # Re-evaluation of the same checkpoint keeps a stable name.
+    reports = list((tmp_path / "base_eval").glob("*.csv"))
+    assert sorted(report.read_text().split()[-1] for report in reports) == ["0.250000", "0.500000", "0.750000"]
+
+
+@pytest.mark.parametrize("length", [1, 32, 128, 129])
+def test_base_eval_sample_only_feeds_remaining_context(tmp_path, monkeypatch, capsys, length):
+    import sys
+    from eval import base_eval
+    from nanochat.checkpoint_manager import save_checkpoint
+    from nanochat.gpt import GPT
+    from nanochat.model_config import bind_model_config
+    from test_checkpoint_manager import make_tokenizer, small_config
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.compute_dtype = "float32"
+    config.sequence_len = length
+    model = GPT(config)
+    model.init_weights()
+    save_checkpoint(tmp_path, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    monkeypatch.setattr(sys, "argv", [
+        "base_eval", "--eval=sample", "--device-type=cpu", "--attention-backend=sdpa",
+        "--checkpoint-dir", str(tmp_path), "--step=0",
+    ])
+    calls = []
+    generate = base_eval.Engine.generate_batch
+
+    def inspect(self, tokens, **options):
+        calls.append((len(tokens), options["max_tokens"]))
+        return generate(self, tokens, **options)
+
+    monkeypatch.setattr(base_eval.Engine, "generate_batch", inspect)
+    base_eval.main()
+    output = capsys.readouterr().out
+    assert output.count("Skipping preview") + len(calls) == 8
+    if length == 1:
+        assert not calls
+    else:
+        assert calls[-1] == (1, min(128, length - 1))
+        assert all(budget == min(16, length - n) for n, budget in calls[:-1])
+
+
 def test_generative_item_report_keeps_real_stop_and_tool_mode(monkeypatch):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
 
     class Engine:
         context_policy = _Policy()
@@ -178,7 +280,7 @@ def test_generative_item_report_keeps_real_stop_and_tool_mode(monkeypatch):
 
 
 def test_generative_tool_report_scores_only_assistant_text(monkeypatch):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
     names = ("<|python_start|>", "<|python_end|>", "<|output_start|>", "<|output_end|>")
     control = dict(zip(names, range(256, 260), strict=True))
     expression = (49, 43, 49)
@@ -215,7 +317,7 @@ def test_generative_tool_report_scores_only_assistant_text(monkeypatch):
 
 
 def test_categorical_item_report_and_nonfinite_gate(monkeypatch):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
     task, tokenizer, policy = _Task(), _Tokenizer(), _Policy()
     accuracy, items = run_categorical_eval(task, tokenizer, _Model(), 1,
                                            context_policy=policy, report_items=True)
@@ -231,8 +333,8 @@ def test_categorical_item_report_and_nonfinite_gate(monkeypatch):
     (64 * 1024 * 1024, 1), (0, 2),
 ])
 def test_generative_preflight_reuses_bounded_local_examples(monkeypatch, cache_bytes, expected_reads):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
-    monkeypatch.setattr("scripts.chat_eval._PREFLIGHT_CACHE_BYTES", cache_bytes)
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval._PREFLIGHT_CACHE_BYTES", cache_bytes)
     task, tokenizer = _CountingTask(), _CountingTokenizer()
 
     class Engine:
@@ -250,7 +352,7 @@ def test_generative_preflight_reuses_bounded_local_examples(monkeypatch, cache_b
 
 
 def test_categorical_preflight_reuses_batched_examples(monkeypatch):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
     task, tokenizer = _CountingTask(), _CountingTokenizer()
     accuracy, items = run_categorical_eval(task, tokenizer, _Model(), 2,
                                            context_policy=_Policy(), report_items=True)
@@ -262,7 +364,7 @@ def test_categorical_preflight_reuses_batched_examples(monkeypatch):
 
 @pytest.mark.parametrize("evaluation", ["generative", "categorical"])
 def test_full_prompt_is_rejected_before_scoring(monkeypatch, evaluation):
-    monkeypatch.setattr("scripts.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
+    monkeypatch.setattr("eval.chat_eval.get_dist_info", lambda: (False, 0, 0, 1))
 
     class TruncatingTokenizer(_Tokenizer):
         def render_for_completion(self, conversation, *, max_tokens=4):

@@ -55,7 +55,7 @@ def test_interactive():
     env = dict(initial="home", goal="end", max_steps=3, interactive=True,
                transitions={"home":{"direct":"end","left":"other"}, "other":{"right":"end"}})
     spec = specification(dict(environment=env, prompt="finish"), "agent", gold)
-    from nanochat.rollout.trajectories import verified_episode
+    from nanochat.agent.trajectories import verified_episode
     result = verified_episode("finish", [], lambda msgs, i: ["left", "right"][i], "agent", gold, env)
     assert [m["content"] for m in result] == ["finish", "left", "other", "right"]
     prefix = tok.render_next_turn("finish")

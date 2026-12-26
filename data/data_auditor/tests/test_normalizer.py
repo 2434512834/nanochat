@@ -114,6 +114,65 @@ def test_explicit_message_mapping_precedes_generic_mapping():
     assert result.sample.messages[0].role == 'developer'
 
 
+@pytest.mark.parametrize('raw,mapping,expected', [
+    ({'body': '正文\ufffd', 'prompt': '标签', 'response': '摘要'}, {'body': 'text'},
+     [('unknown', '正文\ufffd')]),
+    ({'messages': None, 'q': '问', 'answer': '答'}, {'q': 'question'},
+     [('user', '问'), ('assistant', '答')]),
+    ({'messages': [{'role': 'user', 'content': '无关'}], 'q': '问', 'a': '答'},
+     {'q': 'question', 'a': 'answer'}, [('user', '问'), ('assistant', '答')]),
+    ({'messages': None, 'question': None, 'answer': None, 'text': '原文'}, {},
+     [('unknown', '原文')]),
+    ({'messages': None, 'conversations': [
+        {'role': None, 'from': 'human', 'text': None, 'value': '请问'},
+        {'from': 'gpt', 'value': '请讲'},
+    ]}, {}, [('user', '请问'), ('assistant', '请讲')]),
+])
+def test_content_selection_respects_mapping_and_nullable_columns(raw, mapping, expected):
+    result = _normalize(raw, field_mapping=mapping)
+    assert result.success
+    assert [(m.role, m.text) for m in result.sample.messages] == expected
+
+
+@pytest.mark.parametrize('raw', [{'body': None}, {}])
+def test_missing_explicit_content_does_not_audit_unrelated_metadata(raw):
+    result = _normalize({**raw, 'prompt': '标签', 'response': '摘要'}, field_mapping={'body': 'text'})
+    assert not result.success
+
+
+def test_string_lists_require_explicit_turn_order_and_preserve_unanswered_tail():
+    turns = ['一问', '一答', '新问题\n  保留缩进']
+    assert all(m.role == 'unknown' for m in _normalize(turns).sample.messages)
+    for raw in (turns, {'turns': turns, 'text': '扁平文本'}):
+        result = _normalize(raw, record_type='dialogue_turns', field_mapping={'turns': 'messages'})
+        assert [(m.role, m.text) for m in result.sample.messages] == list(zip(
+            ['user', 'assistant', 'user'], turns, strict=True))
+        assert result.issues == ('missing_reply',)
+
+
+@pytest.mark.parametrize('roles,issues', [
+    (['assistant', 'user'], ('missing_question', 'missing_reply')),
+    (['user', 'user', 'assistant'], ('missing_reply',)),
+    (['user', 'assistant', 'user'], ('missing_reply',)),
+    (['user', 'assistant', 'assistant'], ('missing_question',)),
+    (['system', 'user', 'assistant', 'tool', 'assistant'], ()),
+    (['developer', 'user', 'assistant', 'user', 'assistant'], ()),
+])
+def test_pair_rule_uses_boundaries_not_just_role_presence(roles, issues):
+    from data_auditor.rules.dataset import DIALOGUE_PAIR
+
+    result = _normalize({'messages': [{'role': role, 'content': '句子'} for role in roles]})
+    assert result.issues == issues
+    assert DIALOGUE_PAIR.evaluate(result.sample).status == ('hit' if issues else 'pass')
+
+
+def test_blank_answer_is_not_an_inferred_pair():
+    result = _normalize({'question': '原问题', 'answer': ' \t　'})
+    assert result.sample.sample_type == 'unknown'
+    assert result.sample.messages[-1].text == ' \t　'
+    assert 'missing_reply' in result.issues
+
+
 def test_explicit_qa_fields_define_roles_and_keep_raw_sample_id_internal():
     result = _normalize({'question': '原文', 'answer': '答复', 'original_id': 'corpus-secret-0001'},
                         field_mapping={'original_id': 'sample_id'}, role_mapping={'user': 'custom'})

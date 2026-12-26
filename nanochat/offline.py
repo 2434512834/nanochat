@@ -87,6 +87,7 @@ def _base_dir(base_dir: str | Path | None) -> Path:
 
 
 def _task_cache_issues(base: Path, repo_id: str, subset: str, split: str) -> list[str]:
+    from nanochat.task_cache_integrity import shard_issue
     directory = base / "task_data" / repo_id.replace("/", "--") / subset / split
     manifest_path = directory / "manifest.json"
     if not manifest_path.is_file():
@@ -95,19 +96,17 @@ def _task_cache_issues(base: Path, repo_id: str, subset: str, split: str) -> lis
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         return [f"task {repo_id}/{subset}/{split}: unreadable manifest {manifest_path}: {error}"]
-    if isinstance(manifest, dict):
-        if (manifest.get("cache_version") != 1 or manifest.get("repo_id") != repo_id
-                or manifest.get("subset") != subset or manifest.get("split") != split):
-            return [f"task {repo_id}/{subset}/{split}: cache version or identity mismatch at {manifest_path}"]
-        files = manifest.get("files")
-    else:
-        files = manifest  # Legacy list manifests remain readable.
+    if (not isinstance(manifest, dict) or manifest.get("cache_version") != 1
+            or manifest.get("repo_id") != repo_id or manifest.get("subset") != subset
+            or manifest.get("split") != split):
+        return [f"task {repo_id}/{subset}/{split}: cache version or identity mismatch at {manifest_path}"]
+    files = manifest.get("files")
     if (not isinstance(files, list) or not files or len(files) != len(set(map(str, files)))
             or any(not isinstance(name, str) or Path(name).name != name
                    or "/" in name or "\\" in name or not name.endswith(".parquet") for name in files)):
         return [f"task {repo_id}/{subset}/{split}: invalid shard list in {manifest_path}"]
-    return [f"task {repo_id}/{subset}/{split}: missing or empty {directory / name}" for name in files
-            if not (directory / name).is_file() or (directory / name).stat().st_size == 0]
+    return [f"task {repo_id}/{subset}/{split}: {issue}" for name in files
+            if (issue := shard_issue(directory, name, manifest.get("integrity"))) is not None]
 
 
 def _eval_bundle_issues(base: Path) -> list[str]:

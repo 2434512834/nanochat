@@ -1,0 +1,3 @@
+{"case":"val_package","turns":["编号为Ａ７的包裹到哪了？","正在分拣。"]}
+{"case":"val_tea","turns":["茶好了吗？","还要等两分钟。"]}
+{"case":"val_test_overlap","turns":["备用钥匙放哪里？","工具箱里。"]}

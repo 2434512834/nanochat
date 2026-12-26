@@ -1,0 +1,6 @@
+{"case":"py_ok","snippet":"def square(x):\n    return x ** 2\n"}
+{"case":"py_bad","snippet":"def broken(:\n    return 0"}
+{"case":"py_not_executed","snippet":"raise RuntimeError('仅解析，禁止执行')"}
+{"case":"py_bom","snippet":"\ufeff# 中文注释\r\ndef 数据():\r\n\treturn '🍵'\r\n"}
+{"case":"py_nul","snippet":"answer = '\u0000'"}
+{"case":"py_spaces","snippet":"  \t\n"}

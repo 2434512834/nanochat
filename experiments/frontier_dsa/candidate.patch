@@ -1,7 +1,7 @@
 diff --git a/nanochat/attention/dsa.py b/nanochat/attention/dsa.py
 --- a/nanochat/attention/dsa.py
 +++ b/nanochat/attention/dsa.py
-@@ -107,7 +107,19 @@
+@@ -115,7 +115,19 @@
          return ids, scores
  
      def _attend(self, q, k, v, iq, ik, weights, visible):
@@ -19,8 +19,8 @@ diff --git a/nanochat/attention/dsa.py b/nanochat/attention/dsa.py
 +            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
 +            attn_mask=mask[:, None]).transpose(1, 2)
 +
-     def _gather(self, q, k, v, ids, selected):
-         batch = torch.arange(q.size(0), device=q.device)[:, None, None]
+     def use_full_sequence(self, batch, length):
+         """Bound score/mask allocations for uncached DSA, including wider index layouts."""
 @@ -182,9 +194,18 @@
          if shared is not None and self.latent_projection:
              full = False
@@ -33,7 +33,7 @@ diff --git a/nanochat/attention/dsa.py b/nanochat/attention/dsa.py
 +            if shared is not None or self.latent_projection or self.reuse or getattr(self, "dense_warmup", False):
 +                raise ValueError("dsa-block requires native DSA without index sharing or dense warmup")
 +            # Bound both selector and per-attention-head rectangular workspaces.
-+            rows = min(256, (8 << 20) // (b * t * index_heads), (32 << 20) // (b * t * self.n_head))
++            rows = min(256, (8 << 20) // (b * t * self.selector_heads), (32 << 20) // (b * t * self.n_head))
 +            if not rows:
 +                raise ValueError("dsa-block cannot fit one query row within the temporary element budget")
 +            chunk = 1 << (rows.bit_length() - 1)
@@ -46,22 +46,18 @@ diff --git a/nanochat/attention/dsa.py b/nanochat/attention/dsa.py
 diff --git a/scripts/training_cli.py b/scripts/training_cli.py
 --- a/scripts/training_cli.py
 +++ b/scripts/training_cli.py
-@@ -125,8 +125,9 @@
+@@ -126,6 +126,6 @@
                               "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
      parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
--    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla"),
-+    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla", "dsa-block"),
+-    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla",
++    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla", "dsa-block",
+                                                            "experimental-indexed", "experimental-compact"),
                          help="Select standard or whole-sequence execution. Fresh continuous BF16 "
                               "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
--                             "FLA requires fla-core. Resume inherits the checkpoint policy.")
-+                             "FLA requires fla-core. Experimental dsa-block shares KV across bounded "
-+                             "query blocks above the native DSA full limit. Resume inherits the checkpoint policy.")
-     add_dataset_path_argument(parser)
-     # Runtime
 diff --git a/scripts/base_train.py b/scripts/base_train.py
 --- a/scripts/base_train.py
 +++ b/scripts/base_train.py
-@@ -833,6 +833,10 @@
+@@ -858,5 +858,9 @@
      elif args.attention in (*VARIANTS, "dsa"):
          args.full_sequence_backend = "torch"
  if args.full_sequence_backend:
@@ -71,4 +67,3 @@ diff --git a/scripts/base_train.py b/scripts/base_train.py
 +        parser.error("dsa-block requires single-device native DSA and --cuda-graph=off")
      if args.attention not in (*VARIANTS, "gdn+qsa", "dsa"):
          parser.error("--full-sequence-backend requires recurrent or sparse attention")
-     if args.full_sequence_backend == "fla":

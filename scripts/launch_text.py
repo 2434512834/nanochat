@@ -129,11 +129,12 @@ def build_plan(options, gpu):
     base = stages[1]
     mid = spec["mid_training"]
     if architecture == "plain":
-        base["args"] = [a for a in base["args"] if not a.startswith("--fim-rate=")]
+        base["args"] = [a for a in base["args"] if not a.startswith(("--fim-rate=", "--fim-spm-rate="))]
         base["args"].extend(["--text-profile=plain", "--no-mtp", "--fim-rate=0"])
         for stage in mid["stages"]:
             if stage["objective"] == "fim":
                 stage["objective"] = "ce"
+                stage.pop("fim_spm_rate", None)
     sft = next(s for s in stages if s["mode"] == "sft")
     if experiment:
         # Keep the seven MID contexts and all qualification gates. No DSA indexer on GQA.

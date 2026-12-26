@@ -17,6 +17,7 @@ def run(name, optimized, warmup, steps):
     gc.collect()
     torch.cuda.empty_cache()
     model, tokens, _, base = build_case(name, 2048)
+    name = base["name"]
     backend = "sdpa"
     if name in ("mha", "gqa-2", "gqa-4", "mla"):
         model.configure_attention_backend("cuda", "fa2")

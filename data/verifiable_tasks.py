@@ -151,24 +151,33 @@ def write_dataset(output_dir: str | Path, *, train_per_task: int = 1000,
 
 def load_split(dataset_dir: str | Path, split: str, *, for_training: bool = False) -> list[dict]:
     """Read a bound task split; callers must opt into train-only usage."""
+    if split not in SPLITS or (for_training and split != "train"):
+        raise ValueError("training may only read the train split")
+    return _load_splits(dataset_dir, (split,))[split]
+
+
+def load_sft_splits(dataset_dir, *, include_test=False):
+    """Verify all files once per phase. Only train is eligible for optimization."""
+    return _load_splits(dataset_dir, ("train", "dev", "test") if include_test else ("train", "dev"))
+
+
+def _load_splits(dataset_dir, requested):
     from nanochat.chat_protocol import UnsupportedChatFieldError, validate_chat_fields
     from nanochat.training_routes.admission import parse_training_row
     from data.capability_tasks import VERSION as CAPABILITY_VERSION, load_rows as load_capability_rows
 
-    if split not in SPLITS or (for_training and split != "train"):
-        raise ValueError("training may only read the train split")
     directory = Path(dataset_dir).resolve()
     manifest = parse_training_row((directory / "manifest.json").read_text(encoding="utf-8"))
     version = manifest.get("generator_version")
     if version not in (VERSION, CAPABILITY_VERSION) or set(manifest.get("files", {})) != set(SPLITS):
         raise ValueError("invalid or unsupported verifiable task manifest")
-    rows = []
+    result = {}
     for name in SPLITS:
         path = directory / f"{name}.jsonl"
         payload = path.read_bytes()
         if hashlib.sha256(payload).hexdigest() != manifest["files"][name]["sha256"]:
             raise ValueError(f"verifiable task split hash mismatch: {name}")
-        if name == split:
+        if name in requested:
             rows = (load_capability_rows(payload, name, manifest) if version == CAPABILITY_VERSION
                     else [parse_training_row(line) for line in payload.decode("utf-8").splitlines()])
             if len(rows) != manifest["files"][name]["rows"]:
@@ -183,7 +192,8 @@ def load_split(dataset_dir: str | Path, split: str, *, for_training: bool = Fals
                     validate_chat_fields(row)
                 except UnsupportedChatFieldError as error:
                     raise ValueError(f"{name} sample_id={row.get('sample_id')}: {error}") from error
-    return rows
+            result[name] = rows
+    return result
 
 
 def main(argv=None) -> int:

@@ -9,6 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 import nanochat.campaign as campaign_module
+from nanochat.checkpoint_manager import CHECKPOINT_FORMAT_VERSION
+from nanochat.model_config import GPTConfig, bind_model_config
+from nanochat.chat_protocol import SFT_RESUME_VERSION
 from nanochat.campaign import Campaign, CampaignError
 from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 import scripts.campaign as campaign_script
@@ -17,6 +20,20 @@ from scripts.campaign import _run_charged
 
 HASH = "a" * 64
 TOKENIZER = "b" * 64
+BASE_ID = "b" * 32
+
+
+def _boundary(step):
+    """Metadata for the real reader. Only shard discovery is stubbed here."""
+    return {
+        **bind_model_config(GPTConfig()),
+        "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
+        "step": step, "optimizer_ranks": [0],
+        "checkpoint_manifest": {"version": 2, "files": [
+            {"path": name, "size": 1, "sha256": HASH}
+            for name in (f"model_{step:06d}.pt", f"optim_{step:06d}_rank0.pt")
+        ]},
+    }
 
 
 def _campaign(tmp_path, monkeypatch, *, cap=600.0, used=100.0, sidecar=None):
@@ -34,7 +51,7 @@ def _campaign(tmp_path, monkeypatch, *, cap=600.0, used=100.0, sidecar=None):
     folder = campaign.root / "base_checkpoints" / "d1"
     folder.mkdir(parents=True)
     metadata = {
-        "step": 2, "checkpoint_id": "base2",
+        **_boundary(2), "checkpoint_id": BASE_ID,
         "tokenizer": {"sha256": TOKENIZER}, "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
         "optimization_run": {"status": "complete", "budget": (
@@ -51,7 +68,7 @@ def _campaign(tmp_path, monkeypatch, *, cap=600.0, used=100.0, sidecar=None):
 def _record_base_report(campaign):
     report = campaign.root / "base_report.json"
     report.write_text(json.dumps({
-        "checkpoint": {"checkpoint_id": "base2",
+        "checkpoint": {"checkpoint_id": BASE_ID,
                        "run_identity": {"run_id": campaign.manifest["run_id"]}},
         "overall": {"bpb": 1.0, "scored_bytes": 10, "target_count": 2,
                     "sample_count": 1},
@@ -124,7 +141,7 @@ def test_sft_evaluation_does_not_double_charge_base_and_catches_late_base_charge
     folder = campaign.root / "chatsft_checkpoints" / "d1"
     folder.mkdir(parents=True)
     (folder / "meta_000002.json").write_text(json.dumps({
-        "step": 2, "checkpoint_id": "sft2", "source_checkpoint_id": "base2",
+        **_boundary(2), "checkpoint_id": "2" * 32, "source_checkpoint_id": BASE_ID,
         "tokenizer": {"sha256": TOKENIZER}, "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
         "sft_budget": {"total_gpu_seconds": 500, "used_gpu_seconds": 200},
@@ -168,11 +185,11 @@ def test_sft_failure_before_first_checkpoint_is_carried_into_retry_and_resume(
     folder = campaign.root / "chatsft_checkpoints" / "d1"
     folder.mkdir(parents=True)
     (folder / "meta_000001.json").write_text(json.dumps({
-        "step": 1, "checkpoint_id": "sft1", "source_checkpoint_id": "base2",
+        **_boundary(1), "checkpoint_id": "1" * 32, "source_checkpoint_id": BASE_ID,
         "tokenizer": {"sha256": TOKENIZER}, "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
         "chat_protocol": chat_protocol_record(),
-        "sft_resume": {"chat_binding": chat_resume_binding(TOKENIZER)},
+        "sft_resume": {"format_version": SFT_RESUME_VERSION, "chat_binding": chat_resume_binding(TOKENIZER)},
         "sft_budget": {"total_gpu_seconds": 1000, "used_gpu_seconds": 110},
     }), encoding="utf-8")
     with recovered.locked():
@@ -208,7 +225,7 @@ def test_base_failure_before_first_checkpoint_is_charged_on_retry(tmp_path, monk
     folder = campaign.root / "base_checkpoints" / "d1"
     folder.mkdir(parents=True)
     (folder / "meta_000002.json").write_text(json.dumps({
-        "step": 2, "checkpoint_id": "base2", "tokenizer": {"sha256": TOKENIZER},
+        **_boundary(2), "checkpoint_id": BASE_ID, "tokenizer": {"sha256": TOKENIZER},
         "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
         "optimization_run": {"status": "complete", "budget": {

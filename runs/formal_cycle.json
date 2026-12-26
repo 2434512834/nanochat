@@ -120,7 +120,7 @@
         "--normalize-tasks",
         "--reply-budget=256",
         "--rollout-workers=2",
-        "--prefetch-groups=2",
+        "--prefetch-groups=0",
         "--group-size=8",
         "--accumulation-steps=4",
         "--joint-policy",

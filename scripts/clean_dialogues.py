@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from filelock import FileLock
 
+from data import text_signals
 from data.corpus_tags import classify
 from data.parquet.quality import NORMALIZATION_VERSION, normalized_hash, raw_hash, sha256_file, verify_manifest
 from tasks.lccc import classify_lccc_turns
@@ -25,20 +26,26 @@ SCHEMA = pa.schema([("language", pa.string()), ("form", pa.string()), ("topic", 
                     ("pairs", pa.int32()), ("category", pa.string()), ("labels", pa.list_(pa.string())),
                     ("odd_tail", pa.bool_()), ("reason", pa.string()), ("hits", pa.list_(pa.string())),
                     ("dedup", pa.binary(32))])
-_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
-_MARKERS = re.compile(r"<\|(?:bos|user_start|user_end|assistant_start|assistant_end|system_start|system_end)\|>")
-_AD = re.compile(r"(?:加微[信芯]|加[Qq]{2}|联系微信|加群|微信号)[:：号]?[a-zA-Z0-9_-]{6,}")
+_AD = re.compile(
+    r"(?:加微[信芯]|加[Qq]{2}|联系微信|加群|微信号)[:：号]?"
+    r"(?=[_-]*[a-zA-Z0-9])[a-zA-Z0-9_-]{6,}"  # Exclude blank form lines like 微信号：______.
+)
 _HAN_SPACE = re.compile(r"(?<=[\u3400-\u9fff])[ \u3000]+(?=[\u3400-\u9fff])")
 
 
-def _keys(turns):
-    compact = tuple("".join(unicodedata.normalize("NFKC", s).split()) for s in turns)
+def _compact_turns(turns):
+    return tuple("".join(unicodedata.normalize("NFKC", s).split()) for s in turns)
+
+
+def _keys(compact):
     complete = compact[:len(compact) // 2 * 2]
     yield "flat", "".join(compact)
     yield "turns", compact
     yield "sft", complete
-    for end in range(1, len(complete), 2):
-        yield "prompt", complete[:end]
+    # Every longer prompt starts with the same first question. Its matches
+    # are a subset of these IDs, so indexing all prefixes adds no hits.
+    if complete:
+        yield "prompt", complete[0]
 
 
 def _index(paths):
@@ -48,7 +55,7 @@ def _index(paths):
             for batch in pf.iter_batches(columns=["turns", "sample_id"], use_threads=False):
                 for turns, sid in zip(*[c.to_pylist() for c in batch.columns], strict=True):
                     if isinstance(turns, list) and len(turns) >= 2 and all(isinstance(s, str) for s in turns):
-                        for kind, key in _keys(turns):
+                        for kind, key in _keys(_compact_turns(turns)):
                             index[kind][key].append(sid)
     return index
 
@@ -59,11 +66,11 @@ def _assess(text, turns, domain, digest, held, matched):
     decision = classify_lccc_turns(turns)
     if decision["status"] != "accepted":
         return invalid | {"reason": decision["reason_code"]}
-    if not all(isinstance(t, str) and t.strip() for t in turns):
+    n = decision["retained_turns"]
+    if n < len(turns) and (not isinstance(turns[n], str) or not text_signals.has_visible_text(turns[n])):
         return invalid | {"reason": "invalid_tail"}
     if text != "\n".join(turns) or normalized_hash(text) != digest:
         raise ValueError("text/turns or normalized_sha256 mismatch")
-    n = decision["retained_turns"]
     tags = classify(turns[:n], domain=domain or "", pairs=n // 2)
     # LCCC is conversational by construction. A topic mention is never
     # evidence that a chat is a verified programming exercise or math QA.
@@ -73,7 +80,8 @@ def _assess(text, turns, domain, digest, held, matched):
     ]
     tags["topic"] = "dialogue"
     hits = set()
-    for kind, key in _keys(turns):
+    compact_turns = _compact_turns(turns)
+    for kind, key in _keys(compact_turns):
         for split, index in held.items():
             ids = index[kind].get(key)
             if ids:
@@ -81,16 +89,17 @@ def _assess(text, turns, domain, digest, held, matched):
                 hits.add(label)
                 matched[label].update(ids)
     reason = ""
-    if _FORBIDDEN.search(text):
+    if text_signals.INVALID_DIALOGUE_CHARACTER.search(text):
         reason = "invalid_character"
-    elif _MARKERS.search(text):
+    elif text_signals.CHAT_MARKER.search(text):
         reason = "chat_marker"
     elif hits:
         reason = "heldout_overlap"
     elif held.keys() == {"test", "val"}:
         # Training-only heuristic filters, never select easier benchmark examples.
         compact = "".join(text.split())
-        if _AD.search(compact):
+        # A prompt ending in 加群 and an English reply do not form one contact.
+        if any(_AD.search(turn.replace("\u200b", "").replace("\ufeff", "")) for turn in compact_turns):
             reason = "contact_spam"
         elif not any(c.isalnum() for c in compact):
             reason = "symbols_only"
@@ -189,7 +198,8 @@ def _training_manifest(root, catalog):
                         shards[p.relative_to(directory).as_posix()] = dict(meta, size_bytes=p.stat().st_size)
                     with pq.ParquetFile(p) as pf:
                         cols = ["source_file", "domain", "normalized_sha256"] if kept else [
-                            "source_file", "domain", "source_id", "source_position", "sample_id", "reason", "hits"]
+                            "source_file", "domain", "source_id", "source_position", "sample_id", "reason", "hits",
+                            "raw_sha256", "normalized_sha256"]
                         for batch in pf.iter_batches(columns=cols, batch_size=8192):
                             counts[kept] += batch.num_rows
                             for field, counter in (("source_file", by_source), ("domain", by_domain)):
@@ -222,12 +232,13 @@ def _training_manifest(root, catalog):
             c.update(rows_accepted=0, rows_rejected=0)
             c["rows_after_quality_rules"] = c["rows_accepted"]
     total = sum(r["rows"] for r in splits.values())
-    policy = raw_hash({p.name: sha256_file(p) for p in (Path(__file__), Path(classify.__code__.co_filename),
-                                                        Path(classify_lccc_turns.__code__.co_filename))})
+    policy_files = (Path(__file__), Path(text_signals.__file__), Path(classify.__code__.co_filename),
+                    Path(classify_lccc_turns.__code__.co_filename))
+    policy = raw_hash({p.name: sha256_file(p) for p in policy_files})
     report = dict(rows_read=total + rejected.total(), rows_accepted=total, rows_rejected=rejected.total(),
                   rows_after_quality_rules=total, rows_after_exact_dedup=total, by_source=by_source,
                   by_split=by_split, by_domain=by_domain, rejection_counts=rejected,
-                  rejections_file="rejections.jsonl", cleaning_fingerprint=policy,
+                  rejections_file="rejections.jsonl", rejections_include_hashes=True, cleaning_fingerprint=policy,
                   exact_duplicates=dict(policy="report", total=repeats.total(), cross_split=0,
                                         within_split=repeats.total(), dropped=0, by_split=dict(repeats),
                                         records_file="exact_duplicates.jsonl"))

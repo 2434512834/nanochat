@@ -7,10 +7,11 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
+from decimal import Decimal
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +23,8 @@ from nanochat.disk_preflight import check_free_space
 
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
 from data.session_identity import SESSION_FIELDS, SESSION_VERSION, compact_hash, session_hash
+from data.text_fields import text_fields
+from data.text_signals import has_visible_text
 from data.parquet.quality import (
     NORMALIZATION_VERSION, RULESET_VERSION, evaluate_quality, normalized_hash,
     raw_hash, sample_identity, sha256_file, source_identity, validate_quality_rules, verify_manifest,
@@ -51,7 +54,7 @@ def _session_policy():
         "version": SESSION_VERSION, "unicode_version": unicodedata.unidata_version,
         "priority": list(HOLDOUT_FIRST), "group_id": "source_or_complete_pairs",
         "group_fields": ["group_id", *SESSION_FIELDS],
-        "within_split": ["normalized_text", "complete_pairs"],
+        "within_split": ["complete_pairs"],
         "cross_split": ["normalized_text", "complete_pairs", "compact_text", "source_group"],
     }
 
@@ -244,7 +247,17 @@ def _plan_datasets(config, dataset_path):
         domain_rules = config.get("domain_quality_rules", {})
         if not isinstance(domain_rules, Mapping):
             raise ValueError("domain_quality_rules must be a mapping")
-        quality_rules = validate_quality_rules(options.get("quality_rules", domain_rules.get(domain)))
+        # An omitted or null YAML section inherits the domain. Only an
+        # explicit mapping (including {}) replaces those thresholds.
+        overrides = options.get("quality_rules")
+        quality_rules = validate_quality_rules(domain_rules.get(domain) if overrides is None else overrides)
+        required = quality_rules.get("required_text_columns")
+        if required and (
+            "text_columns" not in options or options.get("record_type", "text") != "text"
+            or detect_format(files[0][1], options.get("format")) == "txt"
+            or not set(required).issubset(text_fields(options))
+        ):
+            raise ValueError(f"{name}: required_text_columns must select columns from structured text_columns")
         duplicate_policy = options.get("duplicate_policy", config.get("duplicate_policy", "audit"))
         if duplicate_policy not in ("audit", "drop", "error_cross_split"):
             raise ValueError(f"{name}: duplicate_policy must be audit, drop, or error_cross_split")
@@ -290,8 +303,10 @@ def _source_fingerprint_for_plan(plan) -> str:
 
 
 def _conversion_fingerprint(plan, preserve_turns: bool) -> str:
+    # Older readers could accept invisible-only text and ambiguous groups
+    # even with byte-identical input and unchanged thresholds.
     settings = {
-        "version": 1, "name": plan.name, "options": plan.options,
+        "version": 3, "name": plan.name, "options": plan.options,
         "files": [(split, path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name)
                   for split, path in plan.files],
         "seed": plan.seed, "boundaries": plan.boundaries,
@@ -377,6 +392,17 @@ def _complete_pairs_hash(turns):
     return session_hash(list(turns[:-1] if len(turns) % 2 else turns))
 
 
+def _valid_group_type(value, session_isolation):
+    if session_isolation:
+        return type(value) in (str, int)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    # Stringifying containers would make group identity depend on key order.
+    return isinstance(value, (str, bytes)) or not isinstance(value, Collection)
+
+
 def _convert_file(job):
     source_sha256 = sha256_file(job.path)
     seed_key = hashlib.sha256(str(job.seed).encode("ascii")).digest()
@@ -403,7 +429,7 @@ def _convert_file(job):
             raw_sha256 = raw_hash(record.raw)
             group_field = job.options.get("group_field")
             if job.session_isolation:
-                if not record.turns or len(record.turns) < 2 or not all(t.strip() for t in record.turns):
+                if not record.turns or len(record.turns) < 2 or not all(map(has_visible_text, record.turns)):
                     raise ValueError(f"{job.path}:{record.position}: invalid session turns")
                 if group_field is None and isinstance(record.raw, Mapping):
                     present = [key for key in ("group_id", *SESSION_FIELDS) if key in record.raw]
@@ -412,9 +438,9 @@ def _convert_file(job):
                     group_field = present[0] if present else None
             if group_field is not None:
                 raw_group = record.raw.get(group_field) if isinstance(record.raw, Mapping) else None
-                if job.session_isolation and type(raw_group) not in (str, int):
+                if not _valid_group_type(raw_group, job.session_isolation):
                     raise ValueError(f"{job.path}:{record.position}: invalid group_field {group_field!r}")
-                if raw_group is None or not str(raw_group).strip():
+                if raw_group is None or not has_visible_text(str(raw_group)):
                     if not record.error and record.text:
                         raise ValueError(f"{job.path}:{record.position}: missing group_field {group_field!r}")
                     group_id = None
@@ -433,7 +459,7 @@ def _convert_file(job):
             elif not record.text:
                 reasons.append({"rule_id": "empty_text", "detail": "No training text to export"})
             else:
-                reasons.extend(evaluate_quality(record.text, job.quality_rules))
+                reasons.extend(evaluate_quality(record.text, job.quality_rules, raw=record.raw))
             if reasons:
                 skipped += 1
                 rejection_counts.update(reason["rule_id"] for reason in reasons)
@@ -532,41 +558,39 @@ def _session_duplicate(connection, row, split):
     group = bytes.fromhex(row["group_id"])
     row.update(compact_sha256=compact.hex(), complete_pairs_sha256=complete.hex())
 
-    # Distinct role boundaries can flatten to the same string. This coarser
-    # key is for protecting other splits, never for merging two training rows.
+    # Resolve the structured match first: two different conversations can
+    # flatten to the same text when a turn itself contains a newline.
+    session = connection.execute(
+        "SELECT sample_id, split, raw_digest, digest FROM seen WHERE complete = ?", (complete,),
+    ).fetchone()
+
+    # Prefer a held-out session, then a held-out text/group conflict, then
+    # a repeat in the current split. Never merge by flattened text alone.
     protected = [(b"t" + compact, "compact_text_overlap")]
     if group != complete:
         protected.append((b"g" + group, "source_group_overlap"))
-    if split != HOLDOUT_FIRST[0]:
+    if split != HOLDOUT_FIRST[0] and (session is None or session[1] == split):
         for key, reason in protected:
             first = connection.execute(
-                "SELECT sample_id, split, raw_digest, seen.digest, complete FROM held "
-                "JOIN seen ON seen.digest = held.digest WHERE held.key = ? AND split != ?",
+                "SELECT sample_id, split, raw_digest, digest FROM held "
+                "JOIN seen USING (complete) WHERE held.key = ? AND split != ?",
                 (key, split),
             ).fetchone()
             if first:
                 if first[3] == digest:
                     reason = "normalized_exact_duplicate"
-                elif first[4] == complete:
-                    reason = "complete_session_duplicate"
                 return (*first[:3], reason)
+    if session:
+        reason = "normalized_exact_duplicate" if session[3] == digest else "complete_session_duplicate"
+        return (*session[:3], reason)
 
-    inserted = connection.execute(
-        "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?)",
+    connection.execute(
+        "INSERT INTO seen VALUES (?, ?, ?, ?, ?)",
         (digest, row["sample_id"], split, row["raw_sha256"], complete),
-    ).rowcount
-    if not inserted:
-        first = connection.execute(
-            "SELECT sample_id, split, raw_digest, digest FROM seen "
-            "WHERE digest = ? OR complete = ? ORDER BY rowid LIMIT 1", (digest, complete),
-        ).fetchone()
-        if first is None:
-            raise ValueError("Session duplicate has no representative")
-        reason = "normalized_exact_duplicate" if first[3] == digest else "complete_session_duplicate"
-        return (*first[:3], reason)
+    )
     if split != "train":
         for key, _ in protected:
-            connection.execute("INSERT OR IGNORE INTO held VALUES (?, ?)", (key, digest))
+            connection.execute("INSERT OR IGNORE INTO held VALUES (?, ?)", (key, complete))
     return None
 
 
@@ -601,9 +625,9 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
         connection.execute("PRAGMA journal_mode=OFF")
         connection.execute("PRAGMA synchronous=OFF")
         if session_isolation:
-            connection.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY, sample_id TEXT, split TEXT, "
-                               "raw_digest TEXT, complete BLOB UNIQUE)")
-            connection.execute("CREATE TABLE held (key BLOB PRIMARY KEY, digest BLOB) WITHOUT ROWID")
+            connection.execute("CREATE TABLE seen (digest BLOB, sample_id TEXT, split TEXT, "
+                               "raw_digest TEXT, complete BLOB PRIMARY KEY) WITHOUT ROWID")
+            connection.execute("CREATE TABLE held (key BLOB PRIMARY KEY, complete BLOB) WITHOUT ROWID")
         else:
             connection.execute("CREATE TABLE seen (digest TEXT PRIMARY KEY, sample_id TEXT, split TEXT, raw_digest TEXT)")
         connection.execute("CREATE TABLE drops (sample_id TEXT PRIMARY KEY, shard TEXT)")

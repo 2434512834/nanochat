@@ -9,8 +9,8 @@ from .fairness import checked_weight_total
 def _weights(raw, label, levels=False):
     if not isinstance(raw, dict) or not raw:
         raise ValueError(f"Expected nonempty {label} weights")
-    if levels and raw.keys() - set("0123456"):
-        raise ValueError("Agent levels are 0..6")
+    if levels and raw.keys() - set("0123456789"):
+        raise ValueError("Agent levels are 0..9")
     checked_weight_total(tuple(raw.values()))
     return {int(k) if levels else k: v for k, v in raw.items() if v}
 
@@ -41,7 +41,7 @@ def read_curriculum(path, steps, mode):
         if (mode != "rlvr" or len(phases) != 1 or set(dev) != {"every", "threshold", "initial_level"}
                 or type(dev["every"]) is not int or dev["every"] < 1
                 or type(dev["threshold"]) not in (int, float) or not 0 <= dev["threshold"] <= 1
-                or type(dev["initial_level"]) is not int or dev["initial_level"] not in range(7)):
+                or type(dev["initial_level"]) is not int or dev["initial_level"] not in range(10)):
             raise ValueError("Dev promotion needs one RLVR phase, every, threshold and initial_level")
     return config
 
@@ -62,7 +62,8 @@ class AgentCurriculum:
         self.dev = config.get("dev")
         self.bins = {}
         self.weights = _weights(config["family_weights"], "family") if "family_weights" in config else {}
-        self.state = dict(level=self.dev["initial_level"] if self.dev else 6,
+        self.ceiling = max(6, max(int(k) for phase in config["phases"] for k in phase["levels"]))
+        self.state = dict(level=self.dev["initial_level"] if self.dev else self.ceiling,
                           tokens={}, hard={}, promotions=[])
         for split, data in datasets.items():
             bins = defaultdict(lambda: defaultdict(list))
@@ -108,7 +109,7 @@ class AgentCurriculum:
                 del self.state["hard"][key]
 
     def promote(self, update, evaluate):
-        if self.dev and update % self.dev["every"] == 0 and self.state["level"] < 6:
+        if self.dev and update % self.dev["every"] == 0 and self.state["level"] < self.ceiling:
             accuracy = evaluate()["validation"]["verified_accuracy"]
             if accuracy >= self.dev["threshold"]:
                 self.state["level"] += 1

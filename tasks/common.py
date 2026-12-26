@@ -7,7 +7,6 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 
 import os
 import json
-import logging
 import random
 import urllib.request
 import tempfile
@@ -23,8 +22,8 @@ from filelock import FileLock
 from nanochat.common import get_base_dir
 from nanochat.offline import offline_enabled
 from nanochat.disk_preflight import check_free_space
+from nanochat.task_cache_integrity import file_sha256, shard_issue
 
-logger = logging.getLogger(__name__)
 
 
 class HubDataset:
@@ -78,6 +77,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                 with urllib.request.urlopen(listing_url) as response:
                     shard_urls = json.loads(response.read())
                 filenames = []
+                integrity = {}
                 for shard_index, shard_url in enumerate(shard_urls):
                     filename = f"{shard_index:05d}.parquet"
                     print(f"Downloading {shard_url} ...")
@@ -104,12 +104,14 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                         if staged_path is not None and os.path.exists(staged_path):
                             os.unlink(staged_path)
                     filenames.append(filename)
+                    integrity[filename] = {"size": os.path.getsize(destination),
+                                           "sha256": file_sha256(destination)}
                 staged_manifest = manifest_path + ".tmp"
                 try:
                     with open(staged_manifest, "w", encoding="utf-8") as stream:
                         json.dump({
                             "cache_version": 1, "repo_id": repo_id, "subset": subset,
-                            "split": split, "files": filenames,
+                            "split": split, "files": filenames, "integrity": integrity,
                         }, stream)
                         stream.flush()
                         os.fsync(stream.fileno())
@@ -119,24 +121,24 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                         os.unlink(staged_manifest)
     with open(manifest_path, "r") as f:
         manifest = json.load(f)
-    if isinstance(manifest, dict):
-        if (manifest.get("cache_version") != 1 or manifest.get("repo_id") != repo_id
-                or manifest.get("subset") != subset or manifest.get("split") != split):
-            raise ValueError(f"Task dataset cache version or identity mismatch at {manifest_path}")
-        filenames = manifest.get("files")
-    else:
-        logger.warning("Task dataset %s uses a legacy cache manifest without version or source identity", manifest_path)
-        filenames = manifest
+    if (not isinstance(manifest, dict) or manifest.get("cache_version") != 1
+            or manifest.get("repo_id") != repo_id or manifest.get("subset") != subset
+            or manifest.get("split") != split):
+        raise ValueError(f"Task dataset cache version or identity mismatch at {manifest_path}")
+    filenames = manifest.get("files")
     if (not isinstance(filenames, list) or not filenames
             or any(not isinstance(name, str) or Path(name).name != name or not name.endswith(".parquet")
                    or "/" in name or "\\" in name for name in filenames)
             or len(filenames) != len(set(filenames))):
         raise ValueError(f"Invalid task dataset manifest at {manifest_path}")
     shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
-    missing = [path for path in shard_paths if not os.path.isfile(path) or os.path.getsize(path) == 0]
-    if missing:
+    issues = [issue for filename in filenames
+              if (issue := shard_issue(shards_dir, filename, manifest.get("integrity"))) is not None]
+    if issues:
         mode = "NANOCHAT_OFFLINE=1" if offline_enabled() else "cache is incomplete"
-        raise FileNotFoundError(f"Task dataset {repo_id}/{subset}/{split} is missing cached shard(s): {missing}; {mode}")
+        if any(issue.startswith("missing") for issue in issues):
+            raise FileNotFoundError(f"Task dataset {repo_id}/{subset}/{split}: {issues}; {mode}")
+        raise ValueError(f"Task dataset {repo_id}/{subset}/{split}: {issues}; {mode}")
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)
     return HubDataset(table)
@@ -268,7 +270,7 @@ def render_mc(question, letters, choices):
 
 if __name__ == "__main__":
     # very lightweight test of slicing
-    from tasks.mmlu import MMLU
+    from eval.mmlu import MMLU
 
     ds = MMLU(subset="all", split="auxiliary_train")
     print("Length of MMLU: ", len(ds))

@@ -74,6 +74,24 @@ def audit(directory, tokenizer, context, sample_size=256, seed=42):
     return report
 
 
+def check_lccc_splits(directory, tokenizer, context):
+    from nanochat.chat_protocol import render_complete_supervised_prefix
+    from scripts.chat_sft_core import ConversationPacker
+    from scripts.sft_admission import reject_rendered_overlap
+    from tasks.lccc import LCCC
+
+    end = tokenizer.encode_special("<|assistant_end|>")
+
+    def render(row):
+        return render_complete_supervised_prefix(tokenizer, row, context + 1, end)
+
+    def pack(split):
+        return ConversationPacker(LCCC(directory, split), render, tokenizer.get_bos_token_id(),
+                                  context + 1, 1)
+
+    reject_rendered_overlap(pack("train"), pack("val"), test=pack("test"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
@@ -81,8 +99,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--context", type=int, required=True)
     parser.add_argument("--sample-size", type=int, default=256)
+    parser.add_argument("--check-lccc-splits", action="store_true")
     args = parser.parse_args()
-    report = audit(args.dataset, RustBPETokenizer.from_directory(args.tokenizer), args.context, args.sample_size)
+    tokenizer = RustBPETokenizer.from_directory(args.tokenizer)
+    report = audit(args.dataset, tokenizer, args.context, args.sample_size)
+    if args.check_lccc_splits:
+        check_lccc_splits(args.dataset, tokenizer, args.context)
+        report["rendered_split_check"] = "train-val-test-v1"
     content = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     if args.output.exists():
         if args.output.read_text(encoding="utf8") != content:

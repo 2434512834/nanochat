@@ -4,12 +4,14 @@ import argparse
 import json
 import random
 import tempfile
+from itertools import islice
 from pathlib import Path
 
 import torch
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
+from experiments.arithmetic.check_window_sum import read
 from experiments.arithmetic.window_sum import WIDTH, pair, question, reference
 
 ROOT = Path("dev-ignore/4060")
@@ -21,8 +23,30 @@ def expand(rows):
         for b in r["terms"][1:]:
             yield a, b
             a = str(int(a) + int(b))
-        if not (a == r["answer"]):
+        if a != r["answer"]:
             raise ValueError("Incorrect reference sum")
+
+
+def _training_pairs(validation, size, original=None):
+    blocked = {pair(a, b) for a, b in validation}
+    if original is not None:
+        with original.open(encoding="utf-8") as stream:
+            train = [json.loads(line)["terms"] for line in islice(stream, size)]
+        if len(train) != size:
+            raise ValueError(f"Requested {size} training pairs, found {len(train)} in {original}")
+        if not blocked.isdisjoint(pair(a, b) for a, b in train):
+            raise ValueError("Training and validation operands overlap")
+        return train
+
+    rng = random.Random(770)
+    train = []
+    while len(train) < size:
+        a, b = [str(rng.randrange(10**WIDTH)) for _ in range(2)]
+        key = pair(a, b)
+        if key not in blocked:
+            train.append((a, b))
+            blocked.add(key)
+    return train
 
 
 def main():
@@ -36,11 +60,18 @@ def main():
     p.add_argument("--data-dir", required=True)
     p.add_argument("--tokenizer", default=str(ROOT / "regular/tokenizer"))
     args = p.parse_args()
+    if min(args.sizes) <= 0 or args.steps <= 0:
+        p.error("Training sizes and steps must be positive")
     data = Path(args.data_dir)
     if not Path(args.init).is_file() or not Path(args.tokenizer).is_dir():
         p.error("Supply an existing --init checkpoint and --tokenizer directory")
     if not (data / "val.jsonl").is_file() or (args.original and not (data / "train.jsonl").is_file()):
         p.error("Missing dataset files in --data-dir")
+    val = read(data / "val.jsonl")
+    if not val or any(len(row["terms"]) < 2 for row in val):
+        p.error("Each validation example must contain at least one addition")
+    validation_pairs = list(expand(val))
+    train = _training_pairs(validation_pairs, max(args.sizes), data / "train.jsonl" if args.original else None)
     ROOT.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="sweep-", dir=ROOT))
     print(out, vars(args), flush=True)
@@ -52,27 +83,6 @@ def main():
     tok = RustBPETokenizer.from_directory(
         args.tokenizer, expected_sha256=state["sha256"]
     )
-    val = [
-        json.loads(line)
-        for line in (data / "val.jsonl").read_text().splitlines()
-    ]
-    blocked = {pair(a, b) for a, b in expand(val)}
-    rng = random.Random(770)
-    train = []
-    while len(train) < max(args.sizes):
-        a, b = [str(rng.randrange(10**WIDTH)) for _ in range(2)]
-        if pair(a, b) not in blocked:
-            train.append((a, b))
-            blocked.add(pair(a, b))
-    if args.original:
-        train = [
-            json.loads(line)["terms"]
-            for line in (data / "train.jsonl")
-            .read_text()
-            .splitlines()[: max(args.sizes)]
-        ]
-        if not (not {pair(a, b) for a, b in train} & {pair(a, b) for a, b in expand(val)}):
-            raise ValueError("Training and validation operands overlap")
 
     def encode(rows):
         return torch.tensor(
@@ -87,7 +97,7 @@ def main():
         )
 
     data = encode(train)
-    validation = encode(expand(val))
+    validation = encode(validation_pairs)
     start = WIDTH * 4 + 2
     for n in args.sizes:
         torch.manual_seed(args.seed)

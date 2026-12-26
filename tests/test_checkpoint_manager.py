@@ -10,35 +10,18 @@ from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 
 import pytest
 from nanochat.checkpoint_retention import plan_checkpoint_retention
-import tiktoken
 import torch
 
 from nanochat import checkpoint_manager
 from nanochat.dataset import BASE_VALIDATION_PROTOCOL
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from nanochat.tokenizer import RustBPETokenizer
+from tokenizer_test_helpers import make_tokenizer
 
 
 def write_legacy_checkpoint(directory, step, weights, metadata):
     torch.save(weights, directory / f"model_{step:06d}.pt")
     (directory / f"meta_{step:06d}.json").write_text(json.dumps(metadata), encoding="utf-8")
-
-
-def make_tokenizer(change=None):
-    ranks = {bytes([byte]): byte for byte in range(256)}
-    ranks.update({b"aa": 256, b"bb": 257})
-    specials = {name: len(ranks) + index for index, name in enumerate(SPECIAL_TOKENS)}
-    pattern = SPLIT_PATTERN
-    if change == "rank":
-        ranks[b"aa"], ranks[b"bb"] = ranks[b"bb"], ranks[b"aa"]
-    if change == "regex":
-        pattern = r"(?s).+"
-    if change == "special":
-        start, end = "<|user_start|>", "<|user_end|>"
-        specials[start], specials[end] = specials[end], specials[start]
-    bos_token = "<|user_start|>" if change == "bos" else "<|bos|>"
-    return RustBPETokenizer(tiktoken.Encoding("test", pat_str=pattern, mergeable_ranks=ranks,
-                                              special_tokens=specials), bos_token)
 
 
 def small_config(tokenizer):
@@ -50,7 +33,7 @@ def base_resume_metadata(world_size=1, *, total=8):
     """Small but resumable boundaries for storage and fault-injection tests."""
     return {
         "precision_policy": {"device": "cpu", "compute_dtype": "float32"},
-        "user_config": {"matrix_optimizer": "muon"},
+        "user_config": {"matrix_optimizer": "muon", "warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1},
         "optimizer_lr_policy": {"matrix_optimizer": "muon"},
         "training_schedule": {
             "num_iterations": total, "total_batch_size": 8 * world_size, "grad_accum_steps": 1,
@@ -79,6 +62,7 @@ def base_resume_metadata(world_size=1, *, total=8):
 
 def sft_resume_metadata(tokenizer, step, parent_id):
     from scripts.chat_sft_core import ConversationPacker, capture_training_rng
+    from scripts.sft_admission import STEP_LR_POLICY
 
     chat = chat_resume_binding(checkpoint_manager.tokenizer_sha256(tokenizer))
     binding = {"chat": chat, "data_fingerprint": "a" * 64, "split": "train"}
@@ -90,7 +74,7 @@ def sft_resume_metadata(tokenizer, step, parent_id):
             "format_version": 3, "step": step, "chat_binding": chat,
             "data_fingerprint": binding["data_fingerprint"], "rng_lineage_verified": True,
             "config": {"world_size": 1, "device_type": "cpu", "compute_dtype": "torch.float32",
-                       "lr_progress_policy": "steps"},
+                       "lr_progress_policy": STEP_LR_POLICY, "num_iterations": 4},
             "optimizer_groups": [{"kind": "adamw", "initial_lr": 0.01}],
             "committed_examples": step, "committed_targets": step, "processed_input_tokens": 8 * step,
             "skipped_empty_windows": 0, "epoch_exhausted": False, "smooth_train_loss": 1.0,
@@ -333,16 +317,31 @@ def test_checkpoints_share_snapshot_and_transfer_between_stages(tmp_path, monkey
 @pytest.mark.parametrize("change", ["rank", "regex", "special", "bos"])
 def test_weights_reject_compatible_size_with_different_tokenizer(tmp_path, change):
     tokenizer = make_tokenizer()
-    other = make_tokenizer(change)
-    assert tokenizer.get_vocab_size() == other.get_vocab_size()
+    if change in ("special", "bos"):
+        snapshot = json.loads(tokenizer.to_snapshot_bytes())
+        if change == "special":
+            first, second = snapshot["special_tokens"][:2]
+            first[1], second[1] = second[1], first[1]
+        else:
+            snapshot["bos_token"] = "<|user_start|>"
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    else:
+        other = make_tokenizer(change)
+        assert tokenizer.get_vocab_size() == other.get_vocab_size()
+        data = other.to_snapshot_bytes()
     save(tmp_path, 1, tokenizer)
     meta_path = tmp_path / "meta_000001.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    digest = checkpoint_manager.tokenizer_sha256(other)
-    (tmp_path / "tokenizers" / f"{digest}.json").write_bytes(other.to_snapshot_bytes())
+    digest = hashlib.sha256(data).hexdigest()
+    (tmp_path / "tokenizers" / f"{digest}.json").write_bytes(data)
     meta["tokenizer"]["sha256"] = digest
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
-    error = "Unapproved tokenizer" if change == "regex" else "model tokenizer SHA-256 mismatch"
+    error = {
+        "regex": "Unapproved tokenizer",
+        "special": "Tokenizer special IDs do not match",
+        "bos": "Tokenizer snapshot must declare BOS",
+        "rank": "model tokenizer SHA-256 mismatch",
+    }[change]
     with pytest.raises(checkpoint_manager.CheckpointError, match=error):
         checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
 
@@ -442,6 +441,8 @@ def test_unsupported_format_rejected_before_deserialization(tmp_path, monkeypatc
     else:
         meta["checkpoint_format_version"] = version
     path.write_text(json.dumps(meta))
+    before = {file.relative_to(tmp_path): file.read_bytes()
+              for file in tmp_path.rglob("*") if file.is_file()}
     monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *a, **kw: pytest.fail("loaded weights"))
     calls = {
         "model": lambda: checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu"),
@@ -452,6 +453,8 @@ def test_unsupported_format_rejected_before_deserialization(tmp_path, monkeypatc
     }
     with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="unsupported checkpoint"):
         calls[reader]()
+    assert {file.relative_to(tmp_path): file.read_bytes()
+            for file in tmp_path.rglob("*") if file.is_file()} == before
 
 
 @pytest.mark.parametrize("damage,expected", [
@@ -517,6 +520,36 @@ def test_v2_manifest_rejects_unsafe_inventory(tmp_path, damage, expected):
     meta_path.write_text(json.dumps(metadata), encoding="utf-8")
     with pytest.raises(checkpoint_manager.CheckpointError, match=expected):
         checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+
+
+def test_sft_packer_binding_covers_peer_ranks_and_normalizes_json_keys():
+    packers = [{"rank": rank, "packer": {"cursor": 5, "buffer": [[0, 1, [7], [1], [0]]],
+                                        "read_counts": {2: 1, 10: 3}, "packed_counts": {10: 2, 2: 1}}}
+               for rank in range(2)]
+    metadata = {"sft_resume": {"rank_states": packers}}
+    digest = checkpoint_manager._sft_packers_sha256(metadata)
+    assert digest == checkpoint_manager._sft_packers_sha256(json.loads(json.dumps(metadata)))
+    assert list(packers[0]["packer"]["read_counts"]) == [2, 10]
+    packers[1]["packer"]["buffer"][0][3][0] = 0
+    assert digest != checkpoint_manager._sft_packers_sha256(metadata)
+
+
+def test_sft_legacy_v2_without_replay_binding_still_loads(tmp_path):
+    tokenizer = make_tokenizer()
+    meta = {"model_config": asdict(small_config(tokenizer)), **sft_resume_metadata(tokenizer, 1, "b" * 32)}
+    checkpoint_manager.save_checkpoint(tmp_path, 1, {"weight": torch.ones(1)}, optimizer_fixture(),
+                                       meta, tokenizer=tokenizer)
+    model_path = tmp_path / "model_000001.pt"
+    payload = torch.load(model_path, map_location="cpu", weights_only=True)
+    del payload["sft_packers_sha256"]
+    torch.save(payload, model_path)
+    path = tmp_path / "meta_000001.json"
+    saved = json.loads(path.read_bytes())
+    entry = next(row for row in saved["checkpoint_manifest"]["files"] if row["path"] == model_path.name)
+    entry.update(checkpoint_manager._file_record(model_path))
+    path.write_text(json.dumps(saved))
+    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
+    checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu")
 
 
 def test_v2_selector_distinguishes_model_use_and_exact_resume(tmp_path):
@@ -782,7 +815,7 @@ def test_replayed_validation_commits_monitor_and_rng_together(tmp_path):
     assert TrainingHealth(model, None, policy, step=2, state=saved["monitor_state"]).lr_factor == 0.5
 
 
-def test_unvalidated_base_is_strict_json_and_legacy_minimum_remains_read_only(tmp_path):
+def test_unvalidated_base_uses_null_and_old_nonfinite_metadata_is_rejected(tmp_path):
     tokenizer = make_tokenizer()
     base = tmp_path / "base_checkpoints" / "small"
     other = tmp_path / "base_checkpoints" / "other"
@@ -794,12 +827,17 @@ def test_unvalidated_base_is_strict_json_and_legacy_minimum_remains_read_only(tm
     path = base / "meta_000001.json"
     metadata = json.loads(path.read_text(), parse_constant=pytest.fail)
     assert metadata["loop_state"]["min_val_bpb"] is None
+    assert checkpoint_manager.load_checkpoint(base, 1, "cpu")[2]["loop_state"]["min_val_bpb"] is None
+    assert plan_checkpoint_retention(other, run_root=tmp_path)["last_healthy_step"] == 1
     metadata["loop_state"]["min_val_bpb"] = float("inf")
     path.write_text(json.dumps(metadata))
     legacy = path.read_bytes()
-    assert checkpoint_manager.load_checkpoint(base, 1, "cpu")[2]["loop_state"]["min_val_bpb"] is None
-    assert plan_checkpoint_retention(other, run_root=tmp_path)["last_healthy_step"] == 1
+    with pytest.raises(checkpoint_manager.CheckpointError, match="cannot read checkpoint metadata"):
+        checkpoint_manager.load_checkpoint(base, 1, "cpu")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="retention reference"):
+        plan_checkpoint_retention(other, run_root=tmp_path)
     assert path.read_bytes() == legacy
+    metadata["loop_state"]["min_val_bpb"] = None
     metadata["loop_state"]["smooth_train_loss"] = float("inf")
     path.write_text(json.dumps(metadata))
     with pytest.raises(checkpoint_manager.CheckpointError, match="retention reference"):
@@ -808,8 +846,10 @@ def test_unvalidated_base_is_strict_json_and_legacy_minimum_remains_read_only(tm
 
 @pytest.mark.parametrize("stage,damage", [
     ("base", "loop_state"), ("base", "training_schedule"), ("base", "cursor"),
+    ("base", "warmup_steps"), ("base", "warmdown_ratio"), ("base", "final_lr_frac"),
     ("base", "scaler"), ("base", "optimizer"), ("sft", "scaler"), ("sft", "rng"),
     ("sft", "packer"), ("sft", "rng_lineage_verified"), ("sft", "optimizer_groups"),
+    ("sft", "unknown_policy"), ("sft", "wrong_horizon"), ("sft", "missing_admission"),
 ])
 def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_path, stage, damage):
     tokenizer = make_tokenizer()
@@ -828,6 +868,16 @@ def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_p
         saved["precision_policy"]["compute_dtype"] = "float16"
         if stage == "sft":
             saved["sft_resume"]["config"]["compute_dtype"] = "torch.float16"
+    elif damage == "unknown_policy":
+        saved["sft_resume"]["config"]["lr_progress_policy"] = "unsupported-v9"
+    elif damage == "wrong_horizon":
+        saved["sft_resume"]["config"]["num_iterations"] = -1
+    elif damage == "missing_admission":
+        from scripts.sft_admission import ADMITTED_LR_POLICY
+        saved["sft_resume"]["config"].update(lr_progress_policy=ADMITTED_LR_POLICY, num_iterations=-1)
+    elif damage in ("warmup_steps", "warmdown_ratio", "final_lr_frac"):
+        # Both copies are independently valid but disagree about future updates.
+        saved["user_config"][damage] = 1 if damage == "warmup_steps" else 0.25
     elif damage == "cursor":
         del saved["dataloader"]["states"][0]["cursor"]
     elif damage in ("rng", "packer"):

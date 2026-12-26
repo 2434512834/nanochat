@@ -6,6 +6,55 @@ import pytest
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, source_fingerprint
 
 
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_snapshot_rechecks_after_read(tmp_path, monkeypatch, change):
+    from nanochat import run_identity as identity
+
+    package = tmp_path / "nanochat"
+    package.mkdir()
+    src = package / "模块.py"
+    src.write_bytes(b"v1")
+    entries = source_fingerprint(tmp_path)["files"]
+    target = tmp_path / "source.tar.gz"
+    target.write_bytes(b"previous")
+    write = identity._write_source_tar
+
+    def race(*args):
+        write(*args)
+        if change == "remove":
+            src.unlink()
+        else:
+            (src if change == "edit" else package / "extra.py").write_bytes(b"v2")
+
+    monkeypatch.setattr(identity, "_write_source_tar", race)
+    with pytest.raises(ValueError, match="source changed"):
+        identity._source_snapshot(tmp_path, target, entries)
+    assert target.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".snapshot-*"))
+
+
+def test_concurrent_snapshot_writers(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+    from hashlib import sha256
+    from multiprocessing import get_context
+    from nanochat.run_identity import _source_snapshot
+
+    (tmp_path / "nanochat").mkdir()
+    (tmp_path / "nanochat/model.py").write_bytes(b"dirty worktree")
+    entries = source_fingerprint(tmp_path)["files"]
+    target = tmp_path / "shared.tar.gz"
+    with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
+        jobs = [pool.submit(_source_snapshot, tmp_path, target, entries) for _ in range(4)]
+        for job in jobs:
+            job.result(timeout=60)
+    with tarfile.open(target) as archive:
+        assert archive.getnames() == ["nanochat/model.py"]
+        member = archive.extractfile("nanochat/model.py")
+        assert member is not None
+        assert sha256(member.read()).hexdigest() == entries[0]["sha256"]
+    assert not list(tmp_path.glob(".snapshot-*"))
+
+
 def test_source_snapshot_is_recoverable_and_excludes_data_and_secrets(tmp_path):
     root = tmp_path / "source"
     (root / "nanochat").mkdir(parents=True)
@@ -36,7 +85,9 @@ def test_source_snapshot_is_recoverable_and_excludes_data_and_secrets(tmp_path):
             names = snapshot.getnames()
             assert names == ["experiments/arithmetic/demo.py", "experiments/arithmetic/profiles.json",
                              "nanochat/model.py", "pyproject.toml"]
-            assert snapshot.extractfile("nanochat/model.py").read() == b"answer = 42\n"
+            member = snapshot.extractfile("nanochat/model.py")
+            assert member is not None
+            assert member.read() == b"answer = 42\n"
 
     assert manifest["source_fingerprint"] == original["sha256"]
     assert manifest["effective_config"] == {"device_type": "cpu", "max_seq_len": 32}

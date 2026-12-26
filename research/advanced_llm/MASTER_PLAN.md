@@ -2,7 +2,7 @@
 
 2026-12-24，WSL Linux。main 与新建 advanced-llm 的共同起点 f0e815ce9848344f1e67588c1712ff5cd92dbe56。另有 master 和 codex/pure-llm-governance。分支切换前后全量 porcelain 逐行相同。原有 78 项修改、2 项删除、105 个未跟踪项（目录折叠），暂存区空。只增加独立文件。原始语料、分词器、模型和 main 不动。依赖本机工作区与干净检出需分开验证。
 
-本机仅找到先前指定的不带 (1) 后缀的 Excel。SHA256 9a1df646e12424ddf74b4082431ce7a5d0d54589b39148d5673be1865760257d，工作表开源训练项目 A2:F197 共 196 行六列逐值一致。[研究清单](../PROJECT_CATALOG.md) 和 [源码数据库](../sources.json) 复用，初筛 130、专项 64、深审 2。逐项深审仍须继续。`FULL_REPOSITORY_AUDIT.md` 与 [回归](../REGRESSION_RESULTS.md) 仅供参考。核对规范 3.2 八份文档的范围，注意工具代答与纯生成分离。扫描 1321 个文件建立快照，清单 SHA256 ccb62e2d1361ccf259440c87049532acf3209d600eac0fa2d1dd1c5782efc7f4。解析 667 个 Python 文件中 4661 个类与函数定义，16 个 Shell 语法检查。旧交付清单内 3 个内容差异为 optim、training_stats、launch_text。环境 Python 3.12.3，torch 2.9.1+cu128，4060 Ti 16 GiB。
+本机仅找到先前指定的不带 (1) 后缀的 Excel。SHA256 9a1df646e12424ddf74b4082431ce7a5d0d54589b39148d5673be1865760257d，工作表开源训练项目 A2:F197 共 196 行六列逐值一致。[研究清单](../PROJECT_CATALOG.md) 和 [源码数据库](../sources.json) 复用，初筛 130、专项 64、深审 2。逐项深审仍须继续。`docs/审计/FULL_REPOSITORY_AUDIT.md` 与 [回归](../../实验报告/研究对照/REGRESSION_RESULTS.md) 仅供参考。核对规范 3.2 八份文档的范围，注意工具代答与纯生成分离。扫描 1321 个文件建立快照，清单 SHA256 ccb62e2d1361ccf259440c87049532acf3209d600eac0fa2d1dd1c5782efc7f4。解析 667 个 Python 文件中 4661 个类与函数定义，16 个 Shell 语法检查。旧交付清单内 3 个内容差异为 optim、training_stats、launch_text。环境 Python 3.12.3，torch 2.9.1+cu128，4060 Ti 16 GiB。
 
 ## 目标、根因及影响面
 

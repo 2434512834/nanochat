@@ -10,10 +10,7 @@ import pytest
 from data.zh_skills.curriculum import SPLITS, TASKS, generate_group
 from nanochat.agent.session import Session, validate_interactive
 from nanochat.training_routes.admission import reward_question_key
-
-
-def reply(row):
-    return row["messages"][-1]["content"]
+from zh_test_helpers import last_reply
 
 
 @pytest.mark.parametrize("task", TASKS)
@@ -59,7 +56,7 @@ def test_interventions_have_one_source_and_order_sensitive_answers(split):
     group = generate_group("instruction", split, 7, min_length=4, max_length=4)
     assert len({r["source"] for r in group}) == 1
     value = group[0]["source"]
-    answers = {r["skill"]: reply(r) for r in group}
+    answers = {r["skill"]: last_reply(r) for r in group}
     assert answers["copy"] == value
     assert answers["reverse"] == value[::-1]
     assert answers["digits"] == "".join(c for c in value if c.isdigit())
@@ -76,12 +73,12 @@ def test_literal_transformations_are_grounded_in_inputs():
     by_op = {row["skill"]: row for row in rows}
     assert len(by_op) == 19
     row = by_op["unique"]
-    assert reply(row) == "".join(dict.fromkeys(row["source"]))
-    assert len(reply(row)) < row["source_length"]
+    assert last_reply(row) == "".join(dict.fromkeys(row["source"]))
+    assert len(last_reply(row)) < row["source_length"]
     row = by_op["filter"]
-    assert reply(row) == "".join(c for c in row["source"] if c in "02468")
+    assert last_reply(row) == "".join(c for c in row["source"] if c in "02468")
     row = by_op["json"]
-    assert json.loads(reply(row)) == {
+    assert json.loads(last_reply(row)) == {
         "数字": "".join(re.findall("[0-9]", row["source"])),
         "字母": "".join(re.findall("[a-zA-Z]", row["source"])),
     }
@@ -90,14 +87,14 @@ def test_literal_transformations_are_grounded_in_inputs():
 @pytest.mark.parametrize("index", range(6))
 def test_counterfactual_never_points_to_the_reply(index):
     first, rephrased, swapped = generate_group("binding", "dev", index)
-    assert reply(first) == reply(rephrased) != reply(swapped)
+    assert last_reply(first) == last_reply(rephrased) != last_reply(swapped)
     record, query = first["messages"][0]["content"].split("\n")
     assert rephrased["messages"][0]["content"].split("\n")[0] == record
     assert swapped["messages"][0]["content"].split("\n")[1] == query
     for row in (first, rephrased, swapped):
         prompt = row["messages"][0]["content"]
         entity, answer = row["links"]
-        assert prompt[answer["start"]:answer["end"]] == reply(row)
+        assert prompt[answer["start"]:answer["end"]] == last_reply(row)
         assert answer["end"] < entity["start"] < entity["end"] <= len(prompt)
         assert entity["query"] is answer["query"] is None
 
@@ -107,11 +104,11 @@ def test_writing_control_changes_length_while_protecting_facts():
     for level, row in enumerate(rows[:4]):
         assert row["control_level"] == level and row["scoring"] == "review"
         assert row["messages"][0]["content"].startswith(f"精简等级 {level}，")
-        assert all(key in reply(row) for key in row["protected"] + row["negations"])
-        assert re.findall("[0-9]+", reply(row)) == row["numbers"]
-    lengths = [len(reply(row)) for row in rows[:4]]
+        assert all(key in last_reply(row) for key in row["protected"] + row["negations"])
+        assert re.findall("[0-9]+", last_reply(row)) == row["numbers"]
+    lengths = [len(last_reply(row)) for row in rows[:4]]
     assert lengths[0] > lengths[1] > lengths[2] > lengths[3]
-    assert len(reply(rows[-1])) <= rows[-1]["max_chars"]
+    assert len(last_reply(rows[-1])) <= rows[-1]["max_chars"]
     assert "control_level" not in rows[-1]
 
 
@@ -148,7 +145,7 @@ def test_reference_steps_recomputed_from_the_shuffled_records(level):
     for i in (1, 4, 7, 13):
         row = generate_group("reasoning", "ood", i, level=level)[0]
         prompt = row["messages"][0]["content"]
-        answer = json.loads(reply(row))
+        answer = json.loads(last_reply(row))
         value = int(re.search("初始值为([0-9]+)", prompt)[1])
         steps = []
         for step, op, arg in sorted(re.findall(r"第(\d+)步对当前值执行 (.) (\d+)", prompt)):
@@ -165,7 +162,7 @@ def test_reliability_abstentions_and_evidence_are_distinct():
     refs = {}
     for index in range(6):
         row, = generate_group("reliability", "dev", index)
-        gold = refs[row["skill"]] = json.loads(reply(row))
+        gold = refs[row["skill"]] = json.loads(last_reply(row))
         assert gold["confidence"] == int(row["answerable"])
         assert all(f"[{label}]" in row["messages"][0]["content"] for label in gold["evidence"])
     assert refs["known"]["answer"].isdigit()

@@ -1,4 +1,7 @@
-"""FlashInfer sparse forward with a differentiable selected-token replay."""
+"""Experimental FlashInfer sparse forward used by inference_kernels only.
+
+The selected-token replay supplies gradients for external experiments.
+"""
 import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable

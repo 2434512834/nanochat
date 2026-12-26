@@ -182,8 +182,31 @@ def forward_model(model, input_ids, score_from=0, predict=True):
     return losses, predictions
 
 
+def _project_scored_spans(model, input_ids, starts, ends, predict):
+    """Keep the full causal context and project only the rows predicting each continuation."""
+    project = getattr(model, "_project_logits", None)
+    if not callable(project):
+        raise TypeError("CORE scored projection requires logits_mode='hidden' and _project_logits")
+    states = model(input_ids, logits_mode="hidden")
+    if states.ndim != 3 or states.shape[:2] != input_ids.shape:
+        raise ValueError("CORE hidden states must cover the full input batch and sequence")
+    spans = list(zip(starts, ends))
+    selected = torch.cat([states[i, start-1:end-1] for i, (start, end) in enumerate(spans)])
+    del states
+    targets = torch.cat([input_ids[i, start:end] for i, (start, end) in enumerate(spans)])
+    logits = project(selected)
+    del selected
+    if logits.ndim != 2 or logits.size(0) != targets.numel():
+        raise ValueError("CORE scored projection requires one vocabulary row per target")
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    losses = torch.nn.functional.cross_entropy(logits, targets, reduction="none")
+    predictions = logits.argmax(dim=-1) if predict else None
+    return losses.split([end - start for start, end in spans]), predictions
+
+
 @torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+def evaluate_example(idx, model, tokenizer, data, device, task_meta, *, project_scored=False):
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
     task_type = task_meta['task_type']
@@ -246,14 +269,26 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     # Stack up all the sequences into a batch
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
     input_ids = stack_sequences(tokens, pad_token_id)
+    if project_scored:
+        # Reject invalid IDs on CPU before embedding or cross entropy (including
+        # the default -100 ignore index, which is never a valid CORE target).
+        vocab_size = getattr(getattr(model, "config", None), "vocab_size", None)
+        low, high = torch.aminmax(input_ids)
+        if low < 0 or (vocab_size is not None and high >= vocab_size):
+            raise ValueError(f"CORE example {idx} has an invalid token ID")
     input_ids = input_ids.to(device)
 
-    # Keep the original projection shape and its rounding. Skip the common
-    # unscored prefix before FP32 conversion and vocabulary-wide reductions.
-    offset = min(start_idxs) - 1
-    losses, predictions = forward_model(model, input_ids, offset, task_type == 'language_modeling')
-    scored_losses = [losses[i, start-1-offset:end-1-offset]
-                     for i, (start, end) in enumerate(zip(start_idxs, end_idxs))]
+    predict = task_type == 'language_modeling'
+    if project_scored:
+        scored_losses, predicted_tokens = _project_scored_spans(model, input_ids, start_idxs, end_idxs, predict)
+    else:
+        # Preserve the original projection shape and rounding by default.
+        offset = min(start_idxs) - 1
+        losses, predictions = forward_model(model, input_ids, offset, predict)
+        scored_losses = [losses[i, start-1-offset:end-1-offset]
+                         for i, (start, end) in enumerate(zip(start_idxs, end_idxs))]
+        if predict:
+            predicted_tokens = predictions[0, start_idxs[0]-1-offset:end_idxs[0]-1-offset]
 
     # See if the losses/predictions come out correctly
     if task_type == 'language_modeling':
@@ -263,7 +298,6 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         # predictions[i] predict input_ids[i+1] autoregressively
         if not torch.isfinite(scored_losses[0]).all().item():
             raise ValueError(f"CORE example {idx} has NaN or Inf at a scored position")
-        predicted_tokens = predictions[0, si-1-offset:ei-1-offset]
         actual_tokens = input_ids[0, si:ei]
         is_correct = torch.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
@@ -282,7 +316,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     return is_correct
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta, *, max_examples=None):
+def evaluate_task(model, tokenizer, data, device, task_meta, *, max_examples=None, project_scored=False):
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.
@@ -298,9 +332,10 @@ def evaluate_task(model, tokenizer, data, device, task_meta, *, max_examples=Non
     correct = torch.zeros(num_examples, dtype=torch.float32, device=device)
     # stride the examples to each rank
     local_error = None
+    options = {"project_scored": True} if project_scored else {}
     for idx in range(rank, num_examples, world_size):
         try:
-            is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
+            is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta, **options)
             correct[idx] = float(is_correct)
         except Exception as error:
             local_error = f"example {idx}: {type(error).__name__}: {error}"
@@ -309,9 +344,11 @@ def evaluate_task(model, tokenizer, data, device, task_meta, *, max_examples=Non
     if world_size > 1:
         statuses = [None] * world_size
         task_size = (len(data), num_examples)
+        if project_scored:
+            task_size += ("project_scored",)
         dist.all_gather_object(statuses, (task_size, local_error))
         if any(size != task_size for size, _ in statuses):
-            raise ValueError("CORE ranks disagree on task size")
+            raise ValueError("CORE ranks disagree on task size or projection mode")
         errors = [f"rank {i}: {error}" for i, (_, error) in enumerate(statuses) if error]
         if errors:
             raise ValueError("CORE scoring failed: " + "; ".join(errors))

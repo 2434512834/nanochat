@@ -1,0 +1,4 @@
+activation_dtype: int8
+enabled: true
+granularity: channel
+method: smoothquant

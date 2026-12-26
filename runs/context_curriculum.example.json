@@ -132,6 +132,50 @@
       "mode": "context",
       "steps": 100,
       "args": [
+        "--extend-context-to=12288",
+        "--train=data/long12288/train.jsonl",
+        "--validation=data/long12288/val.jsonl",
+        "--replay=data/short/train.jsonl",
+        "--replay-validation=data/short/val.jsonl",
+        "--replay-fraction=0.2",
+        "--corpus-context",
+        "train",
+        "12288",
+        "256",
+        "--corpus-context",
+        "validation",
+        "12288",
+        "256",
+        "--corpus-context",
+        "replay",
+        "2048",
+        "0",
+        "--corpus-context",
+        "replay_validation",
+        "2048",
+        "0",
+        "--loss-chunk-size=512",
+        "--example-storage=disk"
+      ],
+      "gates": [
+        {
+          "split": "validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        },
+        {
+          "split": "replay_validation",
+          "metric": "loss",
+          "op": "max_increase",
+          "value": 0.05
+        }
+      ]
+    },
+    {
+      "mode": "context",
+      "steps": 100,
+      "args": [
         "--extend-context-to=16384",
         "--train=data/long16384/train.jsonl",
         "--validation=data/long16384/val.jsonl",

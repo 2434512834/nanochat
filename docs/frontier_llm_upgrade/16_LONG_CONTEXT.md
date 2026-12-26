@@ -1,6 +1,6 @@
 # 16 长上下文与 DSA
 
-**正式路径保留，分块候选 FAIL。** [测量与误差](21_PERFORMANCE_BENCHMARK.md) · [隔离补丁](../../experiments/frontier_dsa/candidate.patch)。不能据此发布候选或直接启用 FA3。
+**正式路径保留，分块候选 FAIL。** [测量与误差](../../实验报告/专项测试/21_PERFORMANCE_BENCHMARK.md) · [隔离补丁](../../experiments/frontier_dsa/candidate.patch)。不能据此发布候选或直接启用 FA3。
 
 ## 路径与复杂度
 

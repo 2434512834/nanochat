@@ -20,8 +20,12 @@ def _combine(X, Inv, W, Y, DY, DX, DW, D: tl.constexpr, K: tl.constexpr,
         w = tl.load(W + i).to(x.dtype)
         if BACKWARD:
             tl.store(DX + row * D + c, dy * w, c < D)
-            dw = tl.sum((dy * x).to(tl.float32), 0)
-            tl.store(DW + i, dw.to(x.dtype))
+            if x.dtype == tl.float16:
+                # Match the FP32 routing gradient in weight_expert_output.
+                dw = tl.sum(dy.to(tl.float32) * x.to(tl.float32), 0)
+            else:
+                dw = tl.sum((dy * x).to(tl.float32), 0).to(x.dtype)
+            tl.store(DW + i, dw)
         else:
             y += (x * w).to(tl.float32)
     if not BACKWARD:

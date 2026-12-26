@@ -9,10 +9,10 @@ import pytest
 import torch
 
 from nanochat.checkpoint_manager import save_checkpoint
-from nanochat.fixed_eval import sha256_file
+from eval.fixed_scoring import sha256_file
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
-from scripts.precision_compare import compare_logits, run, summarize_pairs
+from eval.precision_compare import compare_logits, run, summarize_pairs
 
 
 def test_identical_full_vocabulary_distribution_has_zero_kl_and_no_flip():

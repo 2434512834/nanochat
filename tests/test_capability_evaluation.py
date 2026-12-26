@@ -1,7 +1,10 @@
 import pytest
+from types import SimpleNamespace
 
 from eval.capability_evaluation import compare, evaluate, score_text
+from nanochat.agent.inference import ModelResponder
 from nanochat.training_ops.learning import diagnose
+from tokenizer_test_helpers import make_tokenizer
 
 
 def test_malformed_json_wrong_type_and_numeric_boundary():
@@ -25,6 +28,31 @@ def test_unfinished_answer_and_missing_record():
     assert row["mean_score"] == 1 and row["complete_answer_score"] == 0
     with pytest.raises(ValueError):
         compare(report, dict(report, split="test"))
+
+
+@pytest.mark.parametrize("eos,expected", [(True, 1.0), (False, 0.0)])
+def test_rl_eval_counts_eos_after_removing_it_from_answer_text(eos, expected):
+    tokenizer = make_tokenizer()
+    answer = "春"
+    tokens = tokenizer.encode(answer)
+    if eos:
+        tokens.append(tokenizer.encode_special("<|assistant_end|>"))
+    model = SimpleNamespace(
+        context_policy=SimpleNamespace(runtime_max_len=64),
+        generate=lambda prefix, budget, **kwargs: iter(tokens[:budget]),
+    )
+    responder = ModelResponder(model, tokenizer, "checkpoint", reply_budget=len(tokens))
+    case = dict(id="1", split="dev", task="copy", rubric="exact", answer=answer,
+                messages=[dict(role="user", content="复制春")])
+    report = evaluate([case], dict(stages=["rl"], tasks=["copy"]), stage="rl",
+                      checkpoint_id="checkpoint", suite_sha256="suite", responder=responder)
+
+    assert responder.last["raw_text"] == answer
+    row, = report["groups"]
+    assert row["mean_score"] == 1.0
+    assert row["normal_stop_rate"] == expected
+    assert row["truncation_rate"] == 1.0 - expected
+    assert row["complete_answer_score"] == expected
 
 
 def test_diagnosis_is_not_a_gate():

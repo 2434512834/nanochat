@@ -3,6 +3,22 @@
 import torch
 
 
+def policy_logp(model, inputs, targets, *, sampled_tokens=None):
+    """Keep the full context and restore a logp for every input position.
+
+    sampled_tokens, when provided, is the exact host count from the same
+    validated masks that built this microbatch. Do not recount on the GPU.
+    """
+    if sampled_tokens is not None and 0 < sampled_tokens < targets.numel():
+        losses = model(inputs, targets, loss_reduction="none",
+                       sparse_lm_head_capacity=sampled_tokens,
+                       sparse_lm_head_targets_verified=True)
+    else:
+        # Preserve the connected zero loss for empty passes in a mixed group.
+        losses = model(inputs, targets, loss_reduction="none")
+    return -losses.view_as(inputs)
+
+
 def tensorize_rollouts(prompt_tokens, metadata, pad_token, device, *, transfer=None):
     """Include sampled terminal tokens and exclude prompt/tool/padding targets.
 

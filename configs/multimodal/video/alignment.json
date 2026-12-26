@@ -1,0 +1,7 @@
+{
+  "task": "alignment",
+  "width": 32,
+  "size": 32,
+  "patch_size": 8,
+  "max_frames": 16
+}

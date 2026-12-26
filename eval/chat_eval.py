@@ -4,8 +4,8 @@ All the generic code lives here, and all the evaluation-specific
 code lives in nanochat directory and is imported from here.
 
 Example runs:
-python -m scripts.chat_eval -i sft -a ARC-Easy
-torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
+python -m eval.chat_eval -i sft -a ARC-Easy
+torchrun --nproc_per_node=8 -m eval.chat_eval -- -i sft -a ARC-Easy
 """
 
 import argparse
@@ -23,7 +23,7 @@ import torch.distributed as dist
 from nanochat.assistant_response import parse_generation_metadata
 from eval.eval_protocol import renderer_record, context_band, summarize_bands, tool_outcomes
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, get_base_dir
-from nanochat.checkpoint_manager import load_model, tokenizer_sha256
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, build_model, load_model, tokenizer_sha256
 from nanochat.engine import Engine
 from nanochat.context_policy import render_completion_prompt, resolve_context_policy
 from nanochat.flash_attention import add_attention_backend_argument
@@ -32,10 +32,10 @@ from nanochat.generation_config import (
 )
 from nanochat.run_identity import source_fingerprint
 
-from tasks.humaneval import HumanEval
-from tasks.mmlu import MMLU
-from tasks.arc import ARC
-from tasks.gsm8k import GSM8K
+from eval.humaneval import HumanEval
+from eval.mmlu import MMLU
+from eval.arc import ARC
+from eval.gsm8k import GSM8K
 
 _PREFLIGHT_CACHE_BYTES = 64 * 1024 * 1024
 
@@ -45,6 +45,25 @@ _PREFLIGHT_CACHE_BYTES = 64 * 1024 * 1024
 def _sha256_json(value):
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _aggregate_counts(kind, num_passed, total, local_error, *, ddp, world_size, device):
+    """Make every rank reject a failed evaluation before either count reduction."""
+    failures = [None] * world_size
+    if ddp:
+        dist.all_gather_object(failures, local_error)
+    else:
+        failures[0] = local_error
+    if any(failures):
+        raise ValueError(f"{kind} evaluation failed: {failures}")
+
+    if not ddp:
+        return num_passed, total
+    num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
+    total_tensor = torch.tensor([total], dtype=torch.long, device=device)
+    dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
+    dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
+    return num_passed_tensor.item(), total_tensor.item()
 
 
 def _gather_item_results(local_items, expected):
@@ -121,7 +140,7 @@ def _preflight_task_context(task_object, tokenizer, model, context_policy, num_p
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k,
                         max_problems=None, *, report_items=False, enable_tools=True, seed=42):
 
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+    ddp, ddp_rank, _, ddp_world_size = get_dist_info()
     device = model.get_device()
 
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
@@ -208,22 +227,9 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     # Finish the in-place progress line with a newline before final summary
     print()
 
-    failures = [None] * ddp_world_size
-    if ddp:
-        dist.all_gather_object(failures, local_error)
-    else:
-        failures[0] = local_error
-    if any(failures):
-        raise ValueError(f"Generative evaluation failed: {failures}")
-
-    # Aggregate results across all ranks
-    if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
-        dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
-        dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
-        num_passed = num_passed_tensor.item()
-        total = total_tensor.item()
+    num_passed, total = _aggregate_counts(
+        "Generative", num_passed, total, local_error, ddp=ddp, world_size=ddp_world_size, device=device,
+    )
 
     print0("=" * 50)
     print0(f"Final: {num_passed}/{total} ({100*num_passed/total:.2f}%)")
@@ -247,7 +253,7 @@ def _tool_summary(items):
 def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None,
                          context_policy=None, *, report_items=False):
 
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+    ddp, ddp_rank, _, ddp_world_size = get_dist_info()
     device = model.get_device()
     bos = tokenizer.get_bos_token_id() # use BOS as pad token is ok, these positions are ignored
 
@@ -322,22 +328,9 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     except Exception as error:
         local_error = f"{type(error).__name__}: {error}"
 
-    failures = [None] * ddp_world_size
-    if ddp:
-        dist.all_gather_object(failures, local_error)
-    else:
-        failures[0] = local_error
-    if any(failures):
-        raise ValueError(f"Categorical evaluation failed: {failures}")
-
-    # Aggregate results across all ranks
-    if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
-        dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
-        dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
-        num_passed = num_passed_tensor.item()
-        total = total_tensor.item()
+    num_passed, total = _aggregate_counts(
+        "Categorical", num_passed, total, local_error, ddp=ddp, world_size=ddp_world_size, device=device,
+    )
 
     average = num_passed/total
     print0(f"Final: {num_passed}/{total} ({100*average:.2f}%)")
@@ -377,7 +370,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     add_attention_backend_argument(parser)
     add_generation_arguments(parser, short_flags=True, multiple_samples=True)
-    parser.add_argument('-i', '--source', type=str, required=True, help="Source of the model: sft|rl")
+    origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument('-i', '--source', choices=tuple(CHECKPOINT_FAMILIES))
+    origin.add_argument('--checkpoint-dir', type=Path, help='Explicit checkpoint directory')
     parser.add_argument('-a', '--task-name', type=str, default=None, help="Task name. Default = all tasks. Use | to split multiple tasks.")
     parser.add_argument('-b', '--batch-size', type=int, default=8, help='Batch size for categorical evaluation')
     parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
@@ -387,6 +382,8 @@ if __name__ == "__main__":
     parser.add_argument('--output', type=Path,
                         help='Item-level JSON report (default: unique path under cache/chat_eval)')
     args = parser.parse_args()
+    if args.checkpoint_dir is not None and (args.step is None or args.step < 0 or args.model_tag is not None):
+        parser.error('--checkpoint-dir requires a nonnegative --step and excludes --model-tag')
     try:
         generation = resolve_generation_config(
             args, defaults=CHAT_EVAL_GENERATION_DEFAULTS, allow_multiple_samples=True,
@@ -397,12 +394,18 @@ if __name__ == "__main__":
         parser.error('--max-problems must be positive')
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    _, ddp_rank, _, _, device = compute_init(device_type)
 
-    model, tokenizer, meta = load_model(
-        args.source, device, phase="eval", model_tag=args.model_tag, step=args.step,
-        attention_backend=args.attention_backend,
-    )
+    options = dict(attention_backend=args.attention_backend)
+    if args.checkpoint_dir is not None:
+        checkpoint_dir = args.checkpoint_dir.resolve()
+        model, tokenizer, meta = build_model(checkpoint_dir, args.step, device, "eval", **options)
+        checkpoint_source = str(checkpoint_dir)
+    else:
+        model, tokenizer, meta = load_model(
+            args.source, device, phase="eval", model_tag=args.model_tag, step=args.step, **options,
+        )
+        checkpoint_source = args.source
     engine = Engine(model, tokenizer, resolve_context_policy(model.config, meta))
 
     # Get the tasks to evaluate on
@@ -481,7 +484,7 @@ if __name__ == "__main__":
             'evaluation_run_id': evaluation_id,
             'protocol': {**protocol, 'protocol_sha256': _sha256_json(protocol)},
             'generation_config': generation.as_dict(),
-            'model': {'source': args.source, 'step': meta.get('step'),
+            'model': {'source': checkpoint_source, 'step': meta.get('step'),
                       'checkpoint_id': meta.get('checkpoint_id'),
                       'checkpoint_file_sha256': model_hashes[0] if len(model_hashes) == 1 else None,
                       'run_identity': meta.get('run_identity')},

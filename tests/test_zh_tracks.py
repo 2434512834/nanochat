@@ -12,17 +12,14 @@ from nanochat.rewards import score, validate
 from nanochat.training_routes.admission import parse_training_row
 from scripts.zh_curriculum import freeze, select_tracks
 from scripts.zh_post import compile_post
-from test_checkpoint_manager import make_tokenizer
+from tokenizer_test_helpers import make_tokenizer
+from zh_test_helpers import read_training_rows
 
 
 def recipe(*selected):
     cfg = parse_training_row(Path("runs/zh_tracks.json").read_bytes())
     cfg["data"]["groups"] = {s: 2 for s in cfg["data"]["groups"]}
     return select_tracks(cfg, selected)
-
-
-def read(path):
-    return [parse_training_row(line) for line in path.read_bytes().splitlines()]
 
 
 def test_catalog_formal_freeze_and_sealed_splits(tmp_path):
@@ -53,8 +50,8 @@ def test_applied_rewards_are_private_and_post_uses_mixed(tmp_path):
     root = tmp_path / "data"
     manifest = publish(cfg["data"], root)
     native = {r["id"]: r for r in load_rows(root / "dev.jsonl", manifest["files"]["dev.jsonl"])}
-    pairs = read(root / "preference/dev.jsonl")
-    rlvr = read(root / "rlvr/dev.jsonl")
+    pairs = read_training_rows(root / "preference/dev.jsonl")
+    rlvr = read_training_rows(root / "rlvr/dev.jsonl")
     assert {r["sample_id"] for r in pairs} == set(native)
     assert {r["sample_id"] for r in rlvr} == {k for k, r in native.items() if not r["review_required"]}
     for r in rlvr:

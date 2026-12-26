@@ -25,13 +25,13 @@ can consume the benchmark without parsing the pretty formatting:
 Examples:
 
     # benchmark a base model checkpoint on one GPU
-    python -m scripts.infer_bench -i base -g d12
+    python -m eval.infer_bench -i base -g d12
 
     # benchmark the SFT model, custom sweep
-    python -m scripts.infer_bench -i sft --batch-sizes 1,4,16,64 --decode-tokens 512
+    python -m eval.infer_bench -i sft --batch-sizes 1,4,16,64 --decode-tokens 512
 
     # machine-readable: grab the last line
-    python -m scripts.infer_bench -i base -g d12 | tail -1 | jq .sweep
+    python -m eval.infer_bench -i base -g d12 | tail -1 | jq .sweep
 """
 
 import argparse

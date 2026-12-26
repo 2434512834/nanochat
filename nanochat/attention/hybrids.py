@@ -4,8 +4,8 @@ from dataclasses import replace
 import torch
 import torch.nn.functional as F
 
-from nanochat.attention_common import Linear
-from nanochat.mla import MultiHeadLatentAttention
+from .dense import Linear
+from .mla import MultiHeadLatentAttention
 from .dsa import DeepSeekSparseAttention
 from .gdn import GatedDeltaNet
 
@@ -18,6 +18,19 @@ class KimiDeltaAttention(GatedDeltaNet):
 class GatedDeltaProduct(GatedDeltaNet):
     """Mistral GDP style: one convolution step and three delta updates per token."""
     updates = 3
+
+
+class DeltaProduct(GatedDeltaProduct):
+    """Three successive generalized Householder updates with no forget gate."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        self.rates = Linear(config.n_embd, self.heads * self.updates, bias=False)
+
+    def project_inputs(self, x):
+        beta = self.rates(x).float().sigmoid().unflatten(-1, (self.updates, self.heads))
+        log_decay = x.new_zeros(*x.shape[:2], self.heads, 1, dtype=torch.float32)
+        return self.qkv(x), self.taps, log_decay, beta
 
 
 class GatedOutput:
@@ -49,7 +62,5 @@ class SparseMQA(DeepSeekSparseAttention):
         # product rather than broadcasting KV over heads.
         batch = torch.arange(q.size(0), device=q.device)[:, None, None]
         keys, values = k[batch, ids, 0], v[batch, ids, 0]
-        valid = selected.isfinite()
-        proxy = selected.masked_fill(~valid, 0)
-        bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
-        return F.scaled_dot_product_attention(q, keys, values, attn_mask=bias[:, :, None].to(q.dtype))
+        bias = self._selected_bias(selected, q.dtype)
+        return F.scaled_dot_product_attention(q, keys, values, attn_mask=bias[:, :, None])

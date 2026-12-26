@@ -17,7 +17,7 @@
         "data/agent/train.jsonl",
         "--sampling-schedule=runs/joint_schedule.example.json",
         "--rollout-workers=2",
-        "--prefetch-groups=2",
+        "--prefetch-groups=0",
         "--group-size=8",
         "--accumulation-steps=4",
         "--joint-policy",

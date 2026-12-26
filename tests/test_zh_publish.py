@@ -17,15 +17,12 @@ from nanochat.training_routes.pipeline_audit import audit_stage_splits
 from scripts import sft_cycle
 from scripts.zh_curriculum import freeze, near_overlap, publish_file
 from scripts.zh_post import compile_post
-from test_checkpoint_manager import make_tokenizer
+from tokenizer_test_helpers import make_tokenizer
+from zh_test_helpers import read_training_rows
 
 
 def settings():
     return parse_training_row(Path("runs/zh_smoke.json").read_bytes())
-
-
-def read(path):
-    return [parse_training_row(line) for line in path.read_bytes().splitlines()]
 
 
 def test_sealed_and_reproducible(tmp_path):
@@ -34,10 +31,10 @@ def test_sealed_and_reproducible(tmp_path):
     assert publish(settings()["data"], b) == manifest
     for name, expected in manifest["files"].items():
         assert sha256((a / name).read_bytes()).hexdigest() == expected
-        assert len(read(a / name)) == manifest["counts"][name]
+        assert len(read_training_rows(a / name)) == manifest["counts"][name]
     users, groups = {}, {}
     for split in SPLITS:
-        for row in read(a / f"{split}.jsonl"):
+        for row in read_training_rows(a / f"{split}.jsonl"):
             assert groups.setdefault(row["group_id"], split) == split
             for question in questions(row["messages"]):
                 assert users.setdefault(question, split) == split
@@ -155,19 +152,19 @@ def test_auxiliary_routes_and_causal_positions(tmp_path):
         assert all(0 <= e.start < e.end <= e.query == len(x.prefix)-1 for e in links)
         assert labels[0, :len(x.prefix)-1].eq(-1).all()
         assert labels[0, len(x.prefix)-1:].tolist() == x.answer
-    for r in read(root / "agent/train.jsonl"):
+    for r in read_training_rows(root / "agent/train.jsonl"):
         assert verify_actions(json.loads(r["answer"]), r["environment"])
         assert "messages" not in r
-    for r in read(root / "preference/train.jsonl"):
+    for r in read_training_rows(root / "preference/train.jsonl"):
         assert r["chosen"] != r["rejected"]
-    assert all(row["split"] == "train" for row in read(root / "rlvr/train.jsonl"))
+    assert all(row["split"] == "train" for row in read_training_rows(root / "rlvr/train.jsonl"))
 
 
 def test_extra_train_near_overlap_is_reported(tmp_path):
     root = tmp_path / "data"
     publish(settings()["data"], root)
     external = tmp_path / "external.jsonl"
-    case = read(root / "dev.jsonl")[0]
+    case = read_training_rows(root / "dev.jsonl")[0]
     external.write_text(json.dumps({"messages": case["messages"]}) + "\n", encoding="utf8")
     audit = near_overlap(root, [external])
     assert audit["review_required"]

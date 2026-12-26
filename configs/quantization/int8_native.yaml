@@ -1,0 +1,5 @@
+activation_dtype: int8
+backend: native
+enabled: true
+granularity: channel
+method: rtn

@@ -16,8 +16,17 @@ def _unique(items):
     return result
 
 
+def parse_document(raw):
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    # Reject NaN/Infinity as well as floating-point overflow such as 1e999.
+    json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    return data
+
+
 @dataclass(frozen=True)
-class ParallelConfig:
+class ParallelLayout:
+    """Common dimension and policy checks. This class cannot launch workers."""
+
     data_parallel: int
     nodes: int = 1
     expert_parallel: int = 1
@@ -33,33 +42,24 @@ class ParallelConfig:
     sequence_parallel: int = 1
     context_parallel: int = 1
 
-    @classmethod
-    def read(cls, path):
-        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
-        if not isinstance(data, dict) or set(data) != {"parallel"} or not isinstance(data["parallel"], dict):
-            raise ValueError("expected one top-level 'parallel' object")
-        try:
-            return cls(**data["parallel"])
-        except TypeError as exc:
-            raise ValueError(f"invalid parallel fields: {exc}") from exc
-
     def __post_init__(self):
         for name, value in asdict(self).items():
             if name in ("fsdp", "distributed_checkpoint"):
                 if type(value) is not bool:
                     raise ValueError(f"{name} requires a boolean")
-            elif name not in ("reducer", "recompute"):
-                if type(value) is not int or value < (0 if name == "activation_mib" else 1):
-                    raise ValueError(f"invalid integer {name}={value!r}")
-        if self.data_parallel < 2 or self.data_parallel % self.nodes:
-            raise ValueError("use unwrapped BASE for one process, otherwise data_parallel must divide evenly over nodes")
+            elif name not in ("reducer", "recompute") and (
+                    type(value) is not int or value < (0 if name == "activation_mib" else 1)):
+                raise ValueError(f"invalid integer {name}={value!r}")
+        if self.world_size % self.nodes:
+            raise ValueError("world size must divide evenly over nodes")
+        if self.sequence_parallel not in (1, self.tensor_parallel):
+            raise ValueError("sequence_parallel must be 1 or share the tensor_parallel group")
         if self.reducer not in ("native", "ddp"):
             raise ValueError("reducer must be native or ddp")
         if self.recompute not in ("off", "block", "alternate", "mlp"):
             raise ValueError("unsupported activation recomputation mode")
-        if any(axis != 1 for axis in (
-                self.tensor_parallel, self.pipeline_parallel, self.sequence_parallel, self.context_parallel)):
-            raise ValueError("TP/PP/SP/CP require separate matrix ownership, attention and recovery contracts")
+        if self.data_parallel == 1 and (self.fsdp or self.reducer == "ddp"):
+            raise ValueError("FSDP2 and DDP need multiple data replicas")
         if self.fsdp and (self.reducer != "native" or self.expert_parallel != 1 or self.recompute != "off"):
             raise ValueError("block FSDP2 requires native optimizer, no expert parallelism and recompute=off")
         if self.expert_parallel not in (1, self.data_parallel):
@@ -72,8 +72,40 @@ class ParallelConfig:
             raise ValueError("per-rank optimizer, packer and RNG checkpointing is required")
 
     @property
+    def world_size(self):
+        # EP owns contiguous experts over DP. SP partitions activations within TP.
+        return self.data_parallel * self.tensor_parallel * self.pipeline_parallel * self.context_parallel
+
+    @property
     def local_size(self):
-        return self.data_parallel // self.nodes
+        return self.world_size // self.nodes
+
+    def check_experts(self, experts):
+        if self.expert_parallel > 1 and (not experts or experts % self.expert_parallel):
+            raise ValueError("expert count must be nonzero and divisible by expert_parallel")
+
+
+@dataclass(frozen=True)
+class ParallelConfig(ParallelLayout):
+    """Runtime-only contract. Static layouts never bypass this gate."""
+
+    @classmethod
+    def read(cls, path):
+        data = parse_document(Path(path).read_bytes())
+        if not isinstance(data, dict) or set(data) != {"parallel"} or not isinstance(data["parallel"], dict):
+            raise ValueError("expected one top-level 'parallel' object")
+        try:
+            return cls(**data["parallel"])
+        except TypeError as exc:
+            raise ValueError(f"invalid parallel fields: {exc}") from exc
+
+    def __post_init__(self):
+        super().__post_init__()
+        if any(axis != 1 for axis in (
+                self.tensor_parallel, self.pipeline_parallel, self.sequence_parallel, self.context_parallel)):
+            raise ValueError("TP/PP/SP/CP require separate matrix ownership, attention and recovery contracts")
+        if self.data_parallel < 2:
+            raise ValueError("use unwrapped BASE for one process")
 
     def contract(self):
         return {"format": "base-parallel-v1", "strict_replay": os.getenv("NANOCHAT_STRICT_REPLAY") == "1",
@@ -118,8 +150,7 @@ class ParallelConfig:
             raise ValueError("effective runtime switches differ from parallel config")
         if args.expert_parallel != (self.expert_parallel > 1):
             raise ValueError("effective expert placement differs from parallel config")
-        if args.expert_parallel and (not model.config.experts or model.config.experts % self.expert_parallel):
-            raise ValueError("expert count must be nonzero and divisible by expert_parallel")
+        self.check_experts(model.config.experts)
         if self.reducer == "ddp":
             if model.config.experts or args.length_warmup or args.gap_every or args.fp8:
                 raise ValueError("DDP requires a dense, fixed-shape BASE model without GAP or FP8")

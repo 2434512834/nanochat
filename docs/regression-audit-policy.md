@@ -84,14 +84,14 @@ https://github.com/2434512834/nanochat
 
 优先检查：
 
-- CALL_CHAIN_AUDIT.md
-- MODEL_BYPASS_AUDIT.md
-- NON_LLM_CODE_INVENTORY.md
-- TEST_REPORT.md
-- nanochat-optimization-review.md
-- docs/optimization_implementation.md
-- docs/optimization_audit_2026-12-13.md
-- docs/optimization_implementation_2026-12-13.md
+- docs/审计/CALL_CHAIN_AUDIT.md
+- docs/审计/MODEL_BYPASS_AUDIT.md
+- docs/审计/NON_LLM_CODE_INVENTORY.md
+- 实验报告/综合验收/TEST_REPORT.md
+- docs/审计/nanochat-optimization-review.md
+- docs/变更记录/optimization_implementation.md
+- docs/审计/optimization_audit_2026-12-13.md
+- docs/变更记录/optimization_implementation_2026-12-13.md
 
 如果文件已经发生变化，以当前代码和当前测试为准。
 

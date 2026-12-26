@@ -23,6 +23,7 @@ class SparseExperts(nn.Module):
         self.bias_rate = config.router_bias_rate
         self.pending_counts = None
         self.monitor = False
+        self.record_eval_routes = False
         if self.bias_rate:
             self.register_buffer("route_bias", torch.zeros(config.experts))
         dim = config.expert_latent_dim or config.n_embd
@@ -86,10 +87,13 @@ class SparseExperts(nn.Module):
         flat = x.flatten(0, -2)
         logits = self.router(flat.float())
         probabilities, indices = self.select(logits)
-        weights = probabilities.gather(-1, indices)
-        # Keep the router derivative for top-1 dispatch.
-        if self.k > 1:
-            weights = logits.float().gather(-1, indices).softmax(-1) if self.bias_rate else weights / weights.sum(-1, keepdim=True)
+        # Top-1 needs the full probability to train the router. For top-k,
+        # normalize only selected logits so unselected rows have exactly zero
+        # main-loss gradient, even before adaptive optimizer scaling.
+        if self.k == 1:
+            weights = probabilities.gather(-1, indices)
+        else:
+            weights = logits.float().gather(-1, indices).softmax(-1)
         result = self.shared(flat) if self.shared is not None else None
         if self.shared_gate is not None:
             result = result * self.shared_gate(flat).sigmoid()
@@ -98,7 +102,8 @@ class SparseExperts(nn.Module):
         order = assignments.argsort(stable=True)
         counts = assignments.new_zeros(self.total_experts).scatter_add_(
             0, assignments, torch.ones_like(assignments))
-        if (self.bias_rate or getattr(self, "monitor", False)) and self.training and logits.requires_grad:
+        if ((self.bias_rate or getattr(self, "monitor", False)) and logits.requires_grad
+                and (self.training or self.record_eval_routes)):
             logits.register_hook(lambda grad: self._record(grad, counts))
         rows = order // self.k
         sorted_tokens = self.down(flat).index_select(0, rows)
@@ -125,18 +130,50 @@ class SparseExperts(nn.Module):
         else:
             if result is None:
                 result = torch.zeros_like(flat)
-            weighted = output * weights.flatten().index_select(0, order)[:, None].to(output.dtype)
+            weighted = weight_expert_output(output, weights.flatten().index_select(0, order)[:, None])
             if isinstance(self.up, nn.Identity):
                 result = result.index_add(0, rows, weighted.to(result.dtype))
             else:
                 mixed = output.new_zeros(len(flat), output.size(-1)).index_add(0, rows, weighted)
                 result = result + self.up(mixed).to(result.dtype)
         if report:
+            if not indices.numel():
+                zero = logits.sum()
+                return result.view_as(x), zero, zero
             load = counts / indices.numel()
             balance = self.total_experts * (load * probabilities.mean(0)).sum()
-            z_loss = logits.logsumexp(-1).square().mean()
+            # Differentiate the centered logsumexp. Adding a large common offset
+            # inside logsumexp loses the normalizer in its backward on tied logits.
+            peak = logits.detach().amax(-1)
+            residual = (logits - peak[:, None]).logsumexp(-1)
+            # Keep the square and its reduction wide until GPT applies the weight.
+            if logits.device.type != "mps":
+                peak = peak.double()
+            z_loss = (peak + residual).square().mean()
             return result.view_as(x), balance, z_loss
         return result.view_as(x)
+
+
+class _FP16ExpertWeight(torch.autograd.Function):
+    """Keep FP16 gate rounding, but return the routing dot product in FP32."""
+
+    @staticmethod
+    def forward(ctx, values, weights):
+        ctx.save_for_backward(values, weights)
+        return values * weights.half()
+
+    @staticmethod
+    def backward(ctx, grad):
+        values, weights = ctx.saved_tensors
+        # Either a single product or the sum can exceed FP16 before softmax backward.
+        dweights = (grad.float() * values.float()).sum(-1, keepdim=True)
+        return grad * weights.half(), dweights
+
+
+def weight_expert_output(values, weights):
+    if values.dtype == torch.float16 and weights.requires_grad:
+        return _FP16ExpertWeight.apply(values, weights)
+    return values * weights.to(values.dtype)
 
 
 def local_dispatch(experts, tokens, sizes, *, skip_empty=False):
@@ -149,7 +186,20 @@ def local_dispatch(experts, tokens, sizes, *, skip_empty=False):
         if storage is None:
             storage = next(expert.buffers())
         device = storage.device
-        outputs.append(expert(batch.to(device)).to(tokens.device))
+        batch = batch.to(device)
+        if (len(batch) and not expert.training and not torch.is_grad_enabled()
+                and torch.are_deterministic_algorithms_enabled()):
+            # Suffix routes change each expert's GEMM shape and rounding. Use
+            # fixed-size tiles for deterministic inference without expanding
+            # every expert to the full sequence length.
+            # Pick the next 64-row boundary above the mean load, independent
+            # of actual assignments. Bound padding for heavily skewed routes.
+            tile = min(len(tokens), 2048, 64 * (1 + len(tokens) // (64 * len(experts))))
+            for block in batch.split(tile):
+                padded = block if len(block) == tile else nn.functional.pad(block, (0, 0, 0, tile - len(block)))
+                outputs.append(expert(padded)[:len(block)].to(tokens.device))
+        else:
+            outputs.append(expert(batch).to(tokens.device))
     if not outputs:
         return tokens.new_empty((0, experts[0].c_proj.out_features))
     return torch.cat(outputs)
@@ -195,22 +245,50 @@ def finish_routing(model, *, discard=False, report=False):
     """Update selection offsets once per successful optimizer step, across data ranks."""
     import torch.distributed as dist
 
-    summary = {}
+    pending = []
     for name, layer in model.named_modules():
         if not isinstance(layer, SparseExperts) or not (layer.bias_rate or getattr(layer, "monitor", False)):
             continue
         counts, layer.pending_counts = layer.pending_counts, None
         if discard or not (report or layer.bias_rate):
             continue
+        # A rank with no backward pass still contributes every active layer
+        # in model order, including all global experts of a sharded router.
         if counts is None:
             counts = layer.router.weight.new_zeros(layer.total_experts, dtype=torch.long)
-        if dist.is_initialized():
-            dist.all_reduce(counts)
-        load = counts.float()
-        if layer.bias_rate:
-            direction = (load.mean() - load).sign()
-            layer.route_bias.add_(direction - direction.mean(), alpha=layer.bias_rate).clamp_(-1., 1.)
+        pending.append((name, layer, counts))
+    if not pending:
+        return {}
+
+    # Only coalesce colocated routers. Preserve the original layer-by-layer
+    # order for models spanning devices, without copying counters between them.
+    distributed = dist.is_initialized()
+    colocated = all(counts.device == pending[0][2].device for _, _, counts in pending)
+    groups = (pending,) if colocated else ((entry,) for entry in pending)
+    summary = {}
+    for group in groups:
+        counters = [counts for _, _, counts in group]
+        if distributed or report:
+            widths = [counts.numel() for counts in counters]
+            packed = torch.cat(counters) if len(counters) > 1 else counters[0]
+            if distributed:
+                dist.all_reduce(packed)
+            counters = packed.split(widths)
+        ratios = []
+        for (_, layer, _), counts in zip(group, counters, strict=True):
+            load = counts.float()
+            mean = load.mean()
+            if layer.bias_rate:
+                direction = (mean - load).sign()
+                layer.route_bias.add_(direction - direction.mean(), alpha=layer.bias_rate).clamp_(-1., 1.)
+            if report:
+                ratios.append(load.max() / mean.clamp_min(1e-8))
         if report:
-            summary[name] = dict(counts=counts.tolist(), unused=int((counts == 0).sum()),
-                                 peak_to_mean=float(load.max()/load.mean().clamp_min(1e-8)))
+            # Two bulk reads per group. Keep exact int64 counts separate from
+            # the original per-layer FP32 peak-to-mean calculation.
+            peaks = torch.stack(ratios)
+            host_counts = packed.cpu().split(widths)
+            for (name, _, _), counts, peak in zip(group, host_counts, peaks.tolist(), strict=True):
+                values = counts.tolist()
+                summary[name] = dict(counts=values, unused=values.count(0), peak_to_mean=peak)
     return summary

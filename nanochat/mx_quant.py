@@ -81,8 +81,11 @@ class MXLinear(Linear):
 class PackedMXLinear(nn.Module):
     """Stores two E2M1 values per byte and one E8M0 scale per block."""
 
-    def __init__(self, projection):
+    def __init__(self, projection, *, tile_rows=0):
         super().__init__()
+        if type(tile_rows) is not int or tile_rows < 0:
+            raise ValueError("tile_rows must be a nonnegative integer")
+        self.tile_rows = tile_rows
         self.in_features = projection.in_features
         self.out_features = projection.out_features
         packed, scales = pack_fp4(projection.weight.detach())
@@ -91,6 +94,14 @@ class PackedMXLinear(nn.Module):
 
     def forward(self, x):
         inputs = _FakeMX.apply(x, False)
+        if self.tile_rows:
+            # Bound transient dequantization to one output tile in inference mode.
+            parts = []
+            for i in range(0, self.out_features, self.tile_rows):
+                rows = slice(i, i + self.tile_rows)
+                weights = unpack_fp4(self.packed[rows], self.scales[rows], self.in_features, torch.float32).to(x.dtype)
+                parts.append(F.linear(inputs, weights))
+            return torch.cat(parts, dim=-1)
         weights = unpack_fp4(self.packed, self.scales, self.in_features, torch.float32).to(x.dtype)
         return F.linear(inputs, weights)
 
@@ -112,7 +123,7 @@ def enable_ffn_quantization(model):
             setattr(module, name, quantized)
 
 
-def pack_inference_weights(model):
+def pack_inference_weights(model, *, tile_rows=0):
     """Replace FFN projections on a freshly loaded inference model."""
     if model.training:
         raise ValueError("Packing MX weights requires an eval model")
@@ -120,5 +131,5 @@ def pack_inference_weights(model):
     for path in paths:
         parent, _, name = path.rpartition(".")
         module = model.get_submodule(parent)
-        setattr(module, name, PackedMXLinear(getattr(module, name)))
+        setattr(module, name, PackedMXLinear(getattr(module, name), tile_rows=tile_rows))
     return paths

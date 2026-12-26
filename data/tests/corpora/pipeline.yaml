@@ -1,0 +1,41 @@
+# Synthetic fixtures only. Both CLIs resolve these paths from data/ when
+# data.cli receives --dataset-path data. Expected outcomes live in the tests.
+sources:
+  - source_id: articles
+    path: tests/corpora/articles
+    format: jsonl
+    field_mapping: {doc.body: text}
+    required_fields: [case]
+  - source_id: dialogue
+    path: tests/corpora/dialogue
+    format: jsonl
+    record_type: dialogue_turns
+    field_mapping: {turns: messages}
+    audit_rules: [dialogue_pair]
+  - source_id: messages
+    path: tests/corpora/messages.jsonl
+    format: jsonl
+    role_mapping: {读者: user, 馆员: assistant}
+    audit_rules: [dialogue_pair]
+  - source_id: python
+    path: tests/corpora/snippets.jsonl
+    format: jsonl
+    field_mapping: {snippet: text}
+    audit_rules: [python_syntax]
+
+rows_per_shard: 5
+row_group_size: 2
+datasets:
+  - name: articles
+    path: tests/corpora/articles
+    split_files: &files {train: train.jsonl, val: val.jsonl, test: test.jsonl}
+    text_field: doc.body
+    duplicate_policy: drop
+    quality_rules: {min_chars: 2, max_chars: 64, max_control_ratio: 0, max_replacement_ratio: 0.1}
+  - name: dialogue
+    path: tests/corpora/dialogue
+    split_files: *files
+    record_type: dialogue_turns
+    text_field: turns
+    # Leave the decisions to the downstream dialogue cleaner.
+    duplicate_policy: audit

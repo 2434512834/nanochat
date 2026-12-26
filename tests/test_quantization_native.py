@@ -1,0 +1,375 @@
+from dataclasses import replace
+import hashlib
+import pytest
+import torch
+from torch.nn.functional import linear
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.context_policy import resolve_context_policy
+from nanochat.quantization import (
+    QuantizationConfig as Policy,
+    artifact,
+    ptq,
+    validation,
+)
+from nanochat.quantization.codec import encode, decode, activation, NF4, pack4, unpack4
+from nanochat.quantization.linear import Packed, convert, selection
+from nanochat.quantization.cache import PackedCache
+from nanochat.quantization.qat import STE, FakeLinear
+from tokenizer_test_helpers import make_tokenizer
+
+C = Policy(enabled=True, method="rtn")
+
+
+@pytest.mark.parametrize("kind", ["int4", "int8", "nf4", "e4m3", "e5m2"])
+@pytest.mark.parametrize("gran", ["tensor", "channel", "group", "block"])
+def test_reference(kind, gran):
+    c = replace(C, weight_dtype=kind, granularity=gran)
+    x = torch.linspace(-4, 4, 111).reshape(37, 3).T
+    q, s, z = encode(x, c)
+    assert q.shape == (3, 19 if kind in ("int4", "nf4") else 37)
+    assert z is None and (s > 0).all()
+    y = decode(q, s, z, 37, c)
+    assert (x - y).abs().max() < dict(
+        int4=0.29, int8=0.016, nf4=0.62, e4m3=0.16, e5m2=0.29
+    )[kind]
+    for val in [0.0, 1.0, -1.0, 1e-38, torch.finfo(torch.float32).max]:
+        w = torch.full_like(x, val)
+        a = decode(*encode(w, c), 37, c)
+        assert a.isfinite().all()
+        if abs(val) <= 1:
+            torch.testing.assert_close(w, a)
+
+
+@pytest.mark.parametrize("kind", ["int4", "int8"])
+@pytest.mark.parametrize("mode", ["percentile", "mse", "minmax"])
+def test_affine(kind, mode):
+    c = replace(
+        C, weight_dtype=kind, symmetric=False, zero_point=True, calibration_method=mode
+    )
+    x = torch.tensor([[-1.0, 0, 2.0], [0.0, 0, 0]])
+    q, s, z = encode(x, c)
+    assert z[0].item() == (5 if kind == "int4" else 85)
+    assert (decode(q, s, z, 3, c) - x).abs().max() < 0.05
+    if mode == "minmax":
+        assert (unpack4(q, 3) if kind == "int4" else q)[0].tolist() == (
+            [0, 5, 15] if kind == "int4" else [0, 85, 255]
+        )
+
+
+def test_codes():
+    x = torch.arange(16, dtype=torch.uint8)
+    assert pack4(x).tolist() == list(range(16, 256, 34))
+    torch.testing.assert_close(unpack4(pack4(x), 16), x)
+    c = replace(C, weight_dtype="nf4")
+    torch.testing.assert_close(unpack4(encode(torch.tensor(NF4), c)[0], 16), x)
+    a, s = activation(torch.tensor([[-1.0, 1.0], [0.0, 2.0]]))
+    assert a.tolist() == [[-127, 127], [0, 127]]
+    torch.testing.assert_close(s.flatten(), torch.tensor([1.0, 2.0]) / 127)
+
+
+@pytest.mark.parametrize("val", [float("inf"), float("nan"), -float("inf")])
+def test_nonfinite(val):
+    with pytest.raises(ValueError):
+        encode(torch.tensor([val]), C)
+    with pytest.raises(ValueError):
+        activation(torch.tensor([val]))
+
+
+def model(kv=1):
+    torch.manual_seed(7)
+    tok = make_tokenizer()
+    cfg = GPTConfig(
+        sequence_len=128,
+        vocab_size=tok.get_vocab_size(),
+        n_layer=1,
+        n_head=2,
+        n_kv_head=kv,
+        n_embd=32,
+        window_pattern="L",
+        ffn_activation="swiglu",
+        ffn_hidden_dim=35,
+        compute_dtype="float32",
+    )
+    m = GPT(cfg)
+    m.init_weights()
+    with torch.no_grad():
+        for n, p in m.named_parameters():
+            if "c_proj" in n:
+                p.normal_(0, 0.02)
+    m.configure_attention_backend(torch.device("cpu"), "sdpa")
+    m.context_policy = resolve_context_policy(cfg)
+    return m.eval(), tok
+
+
+@pytest.mark.parametrize("kv", [1, 2])
+@pytest.mark.parametrize("kind", ["int4", "int8", "e4m3", "e5m2"])
+@torch.inference_mode()
+def test_cache(kv, kind):
+    m, _ = model(kv)
+    convert(m, C)
+    x = torch.arange(12)[None, :]
+    cache = PackedCache(m, 1, 12, kind, block=kv == 2)
+    expected = m(x, kv_cache=cache)
+    cache.reset()
+    m(x[:, :6], kv_cache=cache)
+    m(x[:, 6:-1], kv_cache=cache)
+    dest = PackedCache(m, 2, 12, kind, block=kv == 2)
+    dest.prefill(cache)
+    y = m(x[:, -1:].expand(2, -1), kv_cache=dest)
+    torch.testing.assert_close(y, expected[:, -1:].expand(2, -1, -1))
+    assert dest.validate_layout() == 12
+    with pytest.raises((ValueError, RuntimeError)):
+        m(x[:, :1].expand(2, -1), kv_cache=dest)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "tokenizer.json",
+        "packed_weights.bin",
+        "quantization_config.json",
+        "manifest.json",
+    ],
+)
+@torch.no_grad()
+def test_artifact(tmp_path, bad):
+    m, tok = model()
+    c = replace(
+        C,
+        target_modules=(*C.target_modules, "lm_head", "transformer.wte"),
+        weight_dtype="int4",
+    )
+    info = convert(m, c)
+    meta = dict(
+        tokenizer=dict(
+            sha256=hashlib.sha256(tok.to_snapshot_bytes()).hexdigest(),
+            versions=tok.get_encoding_versions(),
+        ),
+        checkpoint_id="a" * 64,
+        checkpoint_manifest={"files": [dict(path="model_x", sha256="b" * 64)]},
+    )
+    path = tmp_path / "new"
+    digest = artifact.publish(path, m, tok, meta, c, info)
+    loaded, _, _ = artifact.load(path, expected=digest)
+    x = torch.arange(8)[None, :]
+    assert torch.equal(m(x), loaded(x))
+    for k, v in m.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k])
+    with pytest.raises(FileExistsError):
+        artifact.publish(path, m, tok, meta, c, info)
+    with (path / bad).open("ab") as f:
+        f.write(b"X")
+    with pytest.raises(ValueError):
+        artifact.load(path, expected=digest)
+
+
+def test_alias():
+    m, _ = model()
+    m.lm_head.weight = m.transformer.wte.weight
+    assert not selection(m, Policy())
+    with pytest.raises(ValueError):
+        selection(m, replace(C, target_modules=("lm_head",)))
+
+
+def test_fake():
+    x = torch.tensor([1.0, 2.0], requires_grad=True)
+    STE.apply(x, x.detach(), torch.tensor([False, True])).sum().backward()
+    assert x.grad.tolist() == [0, 1]
+    layer = FakeLinear(33, 7, bias=False)
+    layer.policy, layer.update, layer.fixed = C, 1, None
+    w = layer.weight.detach().clone()
+    opt = torch.optim.AdamW(layer.parameters())
+    x = torch.randn(2, 33)
+    y = layer(x)
+    torch.testing.assert_close(y, linear(x, decode(*encode(w, C), 33, C)))
+    y.sum().backward()
+    opt.step()
+    assert layer.weight.dtype == torch.float32 and not torch.equal(layer.weight, w)
+
+
+def test_backend():
+    c = replace(C, weight_dtype="int4", backend="fused")
+    w = torch.randn(10, 35)
+    m = Packed(c, 35, encode(w, c)).eval()
+    x = torch.randn(1, 35)
+    with pytest.raises(ValueError):
+        m(x)
+    m.c = replace(c, allow_fallback=True)
+    torch.testing.assert_close(m(x), linear(x, m.unpack()))
+    assert m.reason and m.actual == "REFERENCE_DEQUANT"
+
+
+@pytest.mark.parametrize("backend", ["native", "fused"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda(backend):
+    c = replace(
+        C,
+        backend=backend,
+        **(
+            dict(weight_dtype="int4")
+            if backend == "fused"
+            else dict(activation_dtype="int8", granularity="channel")
+        ),
+    )
+    torch.manual_seed(8)
+    w = torch.randn(37, 65, device="cuda")
+    m = Packed(c, 65, encode(w, c)).eval()
+    x = torch.randn(2, 13, 65, device="cuda")
+    y = m(x)
+    assert m.actual != "REFERENCE_DEQUANT"
+    if backend == "native":
+        a, s = activation(x)
+        x = a.float() * s
+    torch.testing.assert_close(y, linear(x.double(), m.unpack().double()).float())
+
+
+@pytest.mark.parametrize("method", ["gptq", "awq", "smoothquant"])
+def test_ptq(method):
+    m, _ = model()
+    c = replace(
+        C, method=method, activation_dtype="int8" if method == "smoothquant" else "none"
+    )
+    with torch.no_grad():
+        rows = convert(m, c, ptq.capture(m, [list(range(9))]))
+        assert all(r["activation_mse"] >= 0 for r in rows.values())
+        assert m(torch.arange(9)[None, :]).isfinite().all()
+
+
+def test_search_and_gate():
+    r = dict(
+        protocol="a",
+        split="development",
+        bpb=1,
+        loss=1,
+        accuracy=1,
+        eos=1,
+        repeat=0,
+        bytes=100,
+        peak=50,
+        decode=10,
+    )
+    s = dict(r, bytes=50)
+    assert validation.pareto([r, s]) == [s]
+    t = dict(
+        bpb=0,
+        loss=0,
+        accuracy=0,
+        eos=0,
+        repeat=0,
+        min_savings=0.5,
+        max_peak=50,
+        min_decode=10,
+    )
+    assert all(validation.gates(r, s, t).values())
+    assert not all(validation.gates(r, dict(s, loss=2), t).values())
+    with pytest.raises(ValueError):
+        validation.gates(r, dict(s, protocol="b"), t)
+    with pytest.raises(ValueError):
+        validation.pareto([dict(s, split="final")])
+
+
+@pytest.mark.parametrize("group", [32, 64, 128, 256])
+def test_groups_and_frozen(group):
+    w = torch.randn(3, 259)
+    c = replace(C, group_size=group)
+    q, s, z = encode(w, c)
+    assert s.shape == (3, (259 + group - 1) // group, 1)
+    assert torch.equal(q, encode(w, c, (s, z))[0])
+    with pytest.raises(ValueError):
+        encode(w, c, (s * 0, z))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "method: none\nmethod: rtn",
+        "weight_dtype: bad",
+        "wrong: true",
+        "kv_cache_dtype: int8",
+        "qat_enabled: true",
+    ],
+)
+def test_bad_config(tmp_path, raw):
+    f = tmp_path / "c.yaml"
+    f.write_text(raw)
+    with pytest.raises(ValueError):
+        Policy.read(f)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["cuda_graph", "parallel", "attention_backend", "recompute", "ffn_sharding"],
+)
+def test_qat_protected(tmp_path, option):
+    from types import SimpleNamespace
+    from nanochat.quantization.qat import Schedule
+
+    f = tmp_path / "c.yaml"
+    f.write_text("enabled: true\nmethod: qat\nqat_enabled: true\nfreeze_from: 3")
+    m, _ = model()
+    a = SimpleNamespace(
+        quant_config=f,
+        parallel="single",
+        attention_backend="sdpa",
+        cuda_graph="off",
+        recompute="off",
+        ffn_sharding=False,
+        continual_config=None,
+    )
+    setattr(a, option, "on")
+    with pytest.raises(ValueError):
+        Schedule(m, a, "cpt", 1)
+
+
+def test_tiled_mx():
+    from nanochat.mx_quant import PackedMXLinear
+
+    layer = torch.nn.Linear(33, 65, bias=False)
+    x = torch.randn(2, 4, 33)
+    torch.testing.assert_close(
+        PackedMXLinear(layer)(x), PackedMXLinear(layer, tile_rows=16)(x)
+    )
+
+
+def test_compile_guard():
+    layer = FakeLinear(32, 32, bias=False)
+    layer.policy, layer.update, layer.fixed = C, 1, None
+    x = torch.ones(2, 32)
+    assert torch.equal(torch.compile(layer, backend="eager")(x), layer(x))
+    with pytest.raises(torch._dynamo.exc.Unsupported):
+        torch.compile(lambda v: layer(v) + 1, backend="eager", fullgraph=True)(x)
+
+
+def test_observer_restore(tmp_path):
+    from types import SimpleNamespace
+    from nanochat.quantization.qat import Schedule
+
+    f = tmp_path / "c.yaml"
+    f.write_text(
+        "enabled: true\nmethod: qat\nqat_enabled: true\nfreeze_from: 3\nzero_point: true\nsymmetric: false"
+    )
+    a = SimpleNamespace(
+        quant_config=f,
+        parallel="single",
+        attention_backend="sdpa",
+        cuda_graph="off",
+        recompute="off",
+        ffn_sharding=False,
+        continual_config=None,
+    )
+    m, _ = model()
+    t = Schedule(m, a, "cpt", 1)
+    t.begin(1)
+    t.begin(2)
+    state = t.state()
+    new_model, _ = model()
+    new = Schedule(new_model, a, "cpt", 1)
+    new.restore(state, 2)
+    new.begin(3)
+    t.begin(3)
+    assert torch.equal(m(torch.tensor([[1, 2]])), new_model(torch.tensor([[1, 2]])))
+    for name, layer in new.layers.items():
+        assert all(torch.equal(x, y) for x, y in zip(layer.fixed, t.layers[name].fixed))
+    next(iter(state["observers"].values()))["amax"] = []
+    with pytest.raises(ValueError):
+        new.restore(state, 2)

@@ -1,7 +1,10 @@
-import sys,unittest
-from pathlib import Path
-sys.path.insert(0,str(Path(__file__).parent))
-from paired import summarize
+import unittest
+
+if __name__ == "__main__" and not __package__:
+    from paired import summarize
+else:
+    from experiments.text_skills.compare.paired import summarize
+
 
 class TestCompare(unittest.TestCase):
     def setUp(self):

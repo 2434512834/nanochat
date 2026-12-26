@@ -15,8 +15,8 @@ from nanochat.dataloader import (
     tokenizing_distributed_data_loader_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
 )
-from nanochat.eval_buckets import evaluate_grouped_bpb, target_owners
-from nanochat.loss_eval import evaluate_bpb
+from eval.eval_buckets import evaluate_grouped_bpb, target_owners
+from eval.loss_eval import evaluate_bpb
 
 
 class _PositionLossModel:
@@ -113,7 +113,7 @@ def test_real_packed_parquet_grouped_overall_matches_existing_bpb(tmp_path, inde
 
 
 def test_base_eval_breakdown_cli_publishes_checkpoint_bound_artifact(tmp_path, monkeypatch):
-    from scripts import base_eval
+    from eval import base_eval
 
     val = tmp_path / "val"
     val.mkdir()
@@ -154,13 +154,13 @@ def test_base_eval_breakdown_cli_publishes_checkpoint_bound_artifact(tmp_path, m
 
 
 def test_remote_rank_failure_reaches_all_after_local_evaluation(monkeypatch):
-    monkeypatch.setattr("nanochat.eval_buckets.dist.is_initialized", lambda: True)
-    monkeypatch.setattr("nanochat.eval_buckets.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("eval.eval_buckets.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("eval.eval_buckets.dist.get_world_size", lambda: 2)
 
     def report_remote_failure(output, local):
         output[:] = [local, "FileNotFoundError: missing shard"]
 
-    monkeypatch.setattr("nanochat.eval_buckets.dist.all_gather_object", report_remote_failure)
+    monkeypatch.setattr("eval.eval_buckets.dist.all_gather_object", report_remote_failure)
     batch = [(torch.tensor([[0]]), torch.tensor([[-1]]), {"packed_refs": []})]
     with pytest.raises(ValueError, match="missing shard"):
         evaluate_grouped_bpb(_ConstantLossModel(), batch, 1, torch.tensor([0, 1]))

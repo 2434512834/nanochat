@@ -7,12 +7,12 @@ are independent. This module never transforms training ownership or RNG state.
 import ctypes
 import hashlib
 import json
-import math
+import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import tempfile
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -21,23 +21,29 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 
 from nanochat.checkpoint_manager import (
-    _file_record, _sync_directory, _verify_candidate_checkpoint,
+    _sync_directory,
+    _verify_candidate_checkpoint,
 )
-
+from nanochat.distributed.recovery import NATIVE_NAME, budget_record, validate_inventory
+from nanochat.distributed.recovery import _measure as _record
+from nanochat.distributed.recovery import windows as _windows
+from nanochat.distributed.topology import parse_document
 
 FORMAT = "nanochat-base-byte-dcp-v1"
-WINDOW = 128 << 20
-_NAME = re.compile(r"(?:model_[0-9]+\.pt|optim_[0-9]+_rank[0-9]+\.pt|meta_[0-9]+\.json"
-                   r"|tokenizers/[0-9a-f]{64}\.json|budget_ledger\.json)")
+logger = logging.getLogger(__name__)
+
+
+def _try_io(action):
+    """Defer local exceptions until peers have participated in the same status exchange."""
+    try:
+        return [action(), None]
+    except Exception as exc:
+        logger.exception("Checkpoint archive IO failed")
+        return [None, f"{type(exc).__name__}: {exc}"]
 
 
 def _root(action):
-    result = [None, None]
-    if dist.get_rank() == 0:
-        try:
-            result[0] = action()
-        except Exception as exc:
-            result[1] = f"{type(exc).__name__}: {exc}"
+    result = _try_io(action) if dist.get_rank() == 0 else [None, None]
     dist.broadcast_object_list(result, src=0)
     if result[1]:
         raise RuntimeError(result[1])
@@ -46,20 +52,13 @@ def _root(action):
 
 def _local(action):
     # All workers must reach the next DCP collective or fail together.
-    error = None
-    try:
-        action()
-    except Exception as exc:
-        error = f"rank {dist.get_rank()} {type(exc).__name__}: {exc}"
+    _, error = _try_io(action)
+    if error:
+        error = f"rank {dist.get_rank()} {error}"
     errors = [None] * dist.get_world_size()
     dist.all_gather_object(errors, error)
     if any(errors):
         raise RuntimeError(f"DCP local IO failed: {errors}")
-
-
-def _record(path):
-    info = _file_record(path)
-    return {"size": info["size"], "sha256": info["sha256"]}
 
 
 def _inventory(root, step):
@@ -86,24 +85,11 @@ def _inventory(root, step):
     budget = meta.get("optimization_run", {}).get("budget")
     if budget is not None:
         ledger = root / "budget_ledger.json"
-        records[ledger.name] = _record(ledger)
-        charges = json.loads(ledger.read_text(encoding="utf-8"))
-        used, cap = charges["used_gpu_seconds"], charges["total_gpu_seconds"]
-        if (not math.isfinite(used) or not math.isfinite(cap) or used < budget["used_gpu_seconds"]
-                or cap != budget["total_gpu_seconds"]):
-            raise ValueError("missing, stale or inconsistent GPU budget ledger")
-    return {"step": step, "checkpoint_id": meta["checkpoint_id"], "training_world": len(ranks),
-            "files": records}
-
-
-def _windows(files):
-    number = 0
-    for name, info in sorted(files.items()):
-        if not _NAME.fullmatch(name) or type(info["size"]) is not int or info["size"] < 1:
-            raise ValueError("invalid BASE archive path or length")
-        for offset in range(0, info["size"], WINDOW):
-            yield f"part-{number:08d}", name, offset, min(WINDOW, info["size"] - offset)
-            number += 1
+        records[ledger.name] = budget_record(ledger, budget)
+    native = {"step": step, "checkpoint_id": meta["checkpoint_id"], "training_world": len(ranks),
+              "files": records}
+    validate_inventory(native)
+    return native
 
 
 def _check_part(path):
@@ -128,15 +114,20 @@ def _read_archive(root, expected):
     raw = manifest.read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("archive inventory SHA-256 mismatch")
-    doc = json.loads(raw)
+    doc = parse_document(raw)
     if doc["format"] != FORMAT or doc["torch"] != str(torch.__version__):
         raise ValueError("unsupported archive format or PyTorch version")
     native, parts = doc["native"], doc["parts"]
-    expected_parts = {part for part, *_ in _windows(native["files"])}
-    if not expected_parts or set(parts) != expected_parts:
+    validate_inventory(native)
+    expected_parts = {p.name for p in root.iterdir()} - {"inventory.json"}
+    if not expected_parts or not isinstance(parts, dict) or set(parts) != expected_parts:
         raise ValueError("archive partition index mismatch")
-    if {p.name for p in root.iterdir()} != expected_parts | {"inventory.json"}:
-        raise ValueError("unexpected files or missing DCP partition")
+    for part, *_ in _windows(native["files"]):
+        if part not in expected_parts:
+            raise ValueError("missing DCP partition")
+        expected_parts.remove(part)
+    if expected_parts:
+        raise ValueError("unexpected DCP partition")
     # DCP metadata may contain pickled objects. Authenticate all file bytes
     # against the independently supplied digest before invoking its loader.
     for part, expected_files in parts.items():
@@ -157,7 +148,7 @@ def _allocate(destination, files, restore):
     if restore:
         (stage / "tokenizers").mkdir()
         for name, info in files.items():
-            if not _NAME.fullmatch(name):
+            if not NATIVE_NAME.fullmatch(name):
                 raise ValueError("unsupported output path")
             with (stage / name).open("xb") as stream:
                 stream.truncate(info["size"])
@@ -251,7 +242,7 @@ def transfer(source, destination, *, step=None, inventory_sha256=None):
         return _read_archive(source, inventory_sha256) if restore else _inventory(source, step)
 
     native = _root(inventory)
-    if dist.get_world_size() != int(os.environ.get("LOCAL_WORLD_SIZE", 0)):
+    if dist.get_world_size() != int(os.environ.get("LOCAL_WORLD_SIZE", "0")):
         # Cross-host path equality alone does not prove a shared mount. Refuse
         # inconsistent snapshots before distributed data or pickle reads.
         def check_mount():
@@ -268,8 +259,8 @@ def transfer(source, destination, *, step=None, inventory_sha256=None):
         checkpoint = (source if restore else stage) / part
         _transfer(mesh, path, checkpoint, offset, length, restore)
         if not restore:
-            parts[part] = _root(lambda: _check_part(checkpoint))
-            _root(lambda: _sync_directory(checkpoint))
+            parts[part] = _root(lambda path=checkpoint: _check_part(path))
+            _root(lambda path=checkpoint: _sync_directory(path))
 
     def finish():
         if restore:

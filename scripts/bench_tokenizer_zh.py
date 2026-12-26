@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from data.parquet.quality import sha256_file as digest
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN
 from scripts.tok_train import SAMPLED_TEXT_STREAM_PREFIX
 from tasks.lccc import classify_lccc_turns
@@ -28,14 +29,6 @@ PROBES = {
     "literal_controls": [f"中A7{symbol}。B" for symbol in SPECIAL_TOKEN_IDS_V1],
     "empty": [""],
 }
-
-
-def digest(path):
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for part in iter(lambda: stream.read(1 << 20), b""):
-            hasher.update(part)
-    return hasher.hexdigest()
 
 
 def key(text):

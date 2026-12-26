@@ -14,7 +14,7 @@ fi
 SERIES_NAME="${1:-${SERIES_NAME:-$(date +%b%d | tr '[:upper:]' '[:lower:]')}}"
 [[ $SERIES_NAME =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || { echo "Invalid series name" >&2; exit 2; }
 DEPTHS=(12 14 16 18 20 22 24 26)
-NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
+nanochat_sweep_workers
 WANDB_RUN="${WANDB_RUN:-${SERIES_NAME}_miniseries}"
 RESULTS_DIR="$NANOCHAT_BASE_DIR/${SERIES_NAME}_miniseries_results/verified"
 "$python" -m scripts.training_result sync "$RESULTS_DIR" series

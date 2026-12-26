@@ -1,0 +1,3 @@
+enabled: true
+kv_cache_dtype: int8
+method: rtn

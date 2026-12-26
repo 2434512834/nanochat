@@ -5,11 +5,11 @@
 |优先级和来源|原理、差异与适用条件|成本与风险|结论和证据|
 |---|---|---|---|
 |P0 · [nanochat](projects/002.md) 混合优化器|CPU 零维超参减少形状重编译。旧版 CUDA eager lerp 需要标量重载。本地先算完系数再读主机值|低。没有设备端 item 同步，必须保留编译图和二阶矩精度|A。修复，两版 PyTorch 实跑。没有改 LR、分组或主权重格式|
-|P0 · [OLMo](projects/009.md)、[DCLM](projects/042.md) 与 [Marin](projects/080.md)|分片和输入身份可重放。对话按完整监督签名去重，保留同问异答。验证按问题去污，精确分片重建 SQLite 索引|中。重复会改变样本权重，旧分片占磁盘。MinHash、SimHash 只作后续候选，未合入|C。新增 --exact-view，默认关闭。见 [故障和训练对照](DATA_EXPERIMENT.md) 与 [全量结果](benchmarks/exact_view_v2.json)|
+|P0 · [OLMo](projects/009.md)、[DCLM](projects/042.md) 与 [Marin](projects/080.md)|分片和输入身份可重放。对话按完整监督签名去重，保留同问异答。验证按问题去污，精确分片重建 SQLite 索引|中。重复会改变样本权重，旧分片占磁盘。MinHash、SimHash 只作后续候选，未合入|C。新增 --exact-view，默认关闭。见 [故障和训练对照](../实验报告/研究对照/DATA_EXPERIMENT.md) 与 [全量结果](benchmarks/exact_view_v2.json)|
 |P0 · [nanoGPT](projects/001.md) 与 [nanotron](projects/010.md)|有限窗口采样不等于恢复下一批。现有本地绑定 RNG、游标与检查点。按来源跨阶段累计消费仍待实现|中。重分片会改变来源边界。按同一数据 ID 先做单卡再做多 rank|E 当前精确续训，C 来源账本。见 [恢复试验](../tests/test_base_four_step_resume.py)|
 |P1 · [GQA](projects/004.md)、[SDPA](projects/001.md)|减少 KV 头可缩小缓存。内核支持、掩码和形状共同决定实际速度。Flash、Math、Efficient、cuDNN 逐个强制选择|中。GQA Efficient 本机不支持，cuDNN 严格确定性被拒绝。MHA 与 GQA 参数量不同，禁止跨模型归因|A。MHA cuDNN+Muon 190673±9409 token/s，370.5 MiB，验证 BPB 2.75458。GQA Flash+Muon 168091±12653，367.4 MiB，2.75416。只在各自模型内比较，未固定后端|
-|P1 · [混合优化器](projects/002.md) 与 [历史加速赛道](projects/099.md)|矩阵使用 Muon，词表和其他参数保留 AdamW。全 AdamW 用相同初始化与数据作预算对照|中。GQA Flash 全 AdamW 196067±2352 token/s，372.5 MiB，验证 BPB 2.79528。单个超参方案不能代表最优 AdamW|A。当前对照不支持换默认。详见 [42 轮基准](BENCHMARK_RESULTS.md)|
-|P1 · [中文分词实验](TOKENIZER_EXPERIMENT.md)|同来源、同抽样、正则 BPE 13000 对 32768，验证 145568 对 142975 token。分词边界与中文空格密度有关|低。大词表增加投影和输出层开销，不能从压缩率推断质量。若改变旧模型需重训或迁移|F。仅加入独立脚本，保留两档用途。未用未训练的 SentencePiece、Unigram、WordPiece 或 Jieba 结果作定量比较|
+|P1 · [混合优化器](projects/002.md) 与 [历史加速赛道](projects/099.md)|矩阵使用 Muon，词表和其他参数保留 AdamW。全 AdamW 用相同初始化与数据作预算对照|中。GQA Flash 全 AdamW 196067±2352 token/s，372.5 MiB，验证 BPB 2.79528。单个超参方案不能代表最优 AdamW|A。当前对照不支持换默认。详见 [42 轮基准](../实验报告/研究对照/BENCHMARK_RESULTS.md)|
+|P1 · [中文分词实验](../实验报告/研究对照/TOKENIZER_EXPERIMENT.md)|同来源、同抽样、正则 BPE 13000 对 32768，验证 145568 对 142975 token。分词边界与中文空格密度有关|低。大词表增加投影和输出层开销，不能从压缩率推断质量。若改变旧模型需重训或迁移|F。仅加入独立脚本，保留两档用途。未用未训练的 SentencePiece、Unigram、WordPiece 或 Jieba 结果作定量比较|
 |P1 · [SmolLM3](projects/121.md) 和 [Qwen4](projects/192.md)|先检原生高基数 RoPE 的短前缀一致、12K 分块预填充和缓存位置，再独立做 Partial、NTK、线性或 YaRN 对照|中。真实 2K 训练检查点经内存扩展，整段与分块末位 logits 最大绝对差 0.000977，显存峰值 1824.1 MiB。无长文能力结论|A 缓存路径，F 长度晋级。[12K 观测](benchmarks/context_12k.json)。128K、1M、NoPE、ALiBi 尚未验证|
 |P1 · [DPO](projects/109.md)|成对序列合并前向可减少调用，须对齐不同长度、共享前缀、pad 和旧策略分数。现有数学目标已独立对照|中。批量翻倍可能增加峰值显存，需非对称长度和极短回答反例|B 候选。尚未引入成对批处理，详见 [算法审查](ALGORITHM_REVIEW.md)|
 |P1 · [MiniLLM](projects/110.md)、[MiniPLM](projects/111.md)|在线采样校正与离线差分选样各有不同依赖。本地教师仅为已验证文本，不能推导同词表逐 token 分布|高。需经授权同样本双模型分数、来源、温度及独立能力集；避免重复引导验证答案|C、F。候选受分数数据不足限制。不得用 20 条教师回答代替独立能力评测|

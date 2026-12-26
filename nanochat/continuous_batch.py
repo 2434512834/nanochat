@@ -1,4 +1,4 @@
-"""Continuous greedy decoding for independent native requests at shared cache positions."""
+"""Continuous decoding for independent native requests at shared cache positions."""
 
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ import time
 import torch
 
 from nanochat.engine import KVCache, _sample_next_token
+from nanochat.request_sampling import Sampling
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,9 @@ class TokenEvent:
     finish_reason: str | None
     time_to_first_token: float
     elapsed_seconds: float
+    logprob: float | None = None
+    top_logprobs: dict = field(default_factory=dict)
+    queue_seconds: float = 0.0
 
 
 @dataclass
@@ -24,20 +28,36 @@ class _Request:
     tokens: tuple[int, ...]
     limit: int
     submitted: float
+    sampling: Sampling
+    deadline: float | None
+    wait: float = 0.0
     cache: KVCache | None = None
     prefilled: int = 0
     generated: int = 0
     last_token: int | None = None
-    time_to_first_token: float = field(default=0., init=False)
+    time_to_first_token: float = field(default=0.0, init=False)
 
 
 class ContinuousBatch:
     """Single-owner scheduler. Admit or cancel requests between GPU batches."""
 
-    def __init__(self, engine, batch_size, *, max_pending=None, prefill_chunk_size=None):
+    def __init__(
+        self,
+        engine,
+        batch_size,
+        *,
+        max_pending=None,
+        prefill_chunk_size=None,
+        pool_bytes=0,
+        cache_budget=None,
+        kv_dtype="none",
+        token_budget=None,
+    ):
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
-        if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+        if prefill_chunk_size is not None and (
+            type(prefill_chunk_size) is not int or prefill_chunk_size < 1
+        ):
             raise ValueError("prefill_chunk_size must be a positive integer or None")
         self.prefill_chunk_size = prefill_chunk_size
         self.batch_size = batch_size
@@ -48,103 +68,308 @@ class ContinuousBatch:
         self.model = engine.model
         config = self.model.config
         self.device = self.model.get_device()
-        self.cache_options = dict(num_heads=config.n_kv_head, num_layers=config.n_layer,
-                                  head_dim=config.attention_head_dim, dtype=self.model.compute_dtype,
-                                  device=self.device)
+        self.cache_options = dict(
+            num_heads=config.n_kv_head,
+            num_layers=config.n_layer,
+            head_dim=config.attention_head_dim,
+            dtype=self.model.compute_dtype,
+            device=self.device,
+        )
         if hasattr(self.model, "kv_cache_options"):
             self.cache_options.update(self.model.kv_cache_options())
         else:
             if hasattr(self.model, "kv_cache_layers"):
                 self.cache_options["kv_layers"] = self.model.kv_cache_layers()
-            self.cache_options["latent"] = getattr(config, "use_mla", False) or getattr(config, "dsa_mla", False)
+            self.cache_options["latent"] = getattr(config, "use_mla", False) or getattr(
+                config, "dsa_mla", False
+            )
         self.bos = engine.tokenizer.get_bos_token_id()
         self.eos = engine.tokenizer.encode_special("<|assistant_end|>")
         self.pending = {}
         self.active = {}
         self._ids = count()
+        if (
+            type(pool_bytes) is not int
+            or pool_bytes < 0
+            or any(
+                v is not None and (type(v) is not int or v < 1)
+                for v in (cache_budget, token_budget)
+            )
+        ):
+            raise ValueError("Invalid scheduler budget")
+        self.pool_bytes, self.cache_budget, self.token_budget = (
+            pool_bytes,
+            cache_budget,
+            token_budget,
+        )
+        self.free, self.errors = {}, {}
+        self.pooled_bytes = 0
+        self.stats = dict(allocations=0, copy_bytes=0, hits=0, oom=0)
+        template = KVCache(batch_size=1, seq_len=0, **self.cache_options)
+        template.max_seq_len = 1
+        import math
 
-    def submit(self, tokens, max_tokens, *, submitted_at=None):
+        self.row_bytes = (
+            sum(math.prod(s) for s in template._shapes())
+            * template.k_cache.element_size()
+        )
+
+        self.kv_dtype = kv_dtype
+        if kv_dtype != "none":
+            from nanochat.quantization.cache import row_bytes
+            self.row_bytes = row_bytes(config, kv_dtype, self.model.compute_dtype)
+
+    def submit(
+        self, tokens, max_tokens, *, submitted_at=None, timeout=None, **settings
+    ):
         tokens = tuple(tokens)
         from nanochat.generation_config import validate_prompt_tokens
+
         validate_prompt_tokens(tokens, self.model.config.vocab_size)
         if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError("max_tokens must be a positive integer")
-        self.engine.context_policy.check_request(len(tokens), max_tokens, model=self.model)
+        self.engine.context_policy.check_request(
+            len(tokens), max_tokens, model=self.model
+        )
         if len(self.pending) + len(self.active) >= self.max_pending:
             raise OverflowError("The generation queue is full")
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not 0 < timeout < float("inf")
+        ):
+            raise ValueError("Invalid timeout")
+        sampling = Sampling(**settings).bind(self.engine, max_tokens)
+        start = time.monotonic() if submitted_at is None else submitted_at
         request_id = next(self._ids)
-        self.pending[request_id] = _Request(tokens, max_tokens, time.monotonic() if submitted_at is None else submitted_at)
+        self.pending[request_id] = _Request(
+            tokens, max_tokens, start, sampling, start + timeout if timeout else None
+        )
         return request_id
 
     def cancel(self, request_id):
         if request_id in self.pending:
             del self.pending[request_id]
             return True
-        return self.active.pop(request_id, None) is not None
+        r = self.active.pop(request_id, None)
+        if r:
+            self._release(r.cache)
+        return r is not None
+
+    @torch.inference_mode()
+    def _release(self, cache):
+        if cache is None:
+            return
+        size = self._bytes(cache)
+        if size + self.pooled_bytes <= self.pool_bytes:
+            cache.reset()
+            self.free.setdefault((cache.batch_size, cache.max_seq_len), []).append(
+                cache
+            )
+            self.pooled_bytes += size
+
+    @staticmethod
+    def _bytes(cache):
+        size = cache.k_cache.nbytes + cache.v_cache.nbytes + cache.cache_seqlens.nbytes
+        if hasattr(cache, "ks"):
+            size += cache.ks.nbytes + cache.vs.nbytes
+        return size
+
+    def clear_pool(self):
+        self.free.clear()
+        self.pooled_bytes = 0
 
     def _cache(self, rows, capacity):
+        if self.pool_bytes:
+            # Bound padding for long prompts close to a power of two.
+            stride = min(64, 1 << (capacity - 1).bit_length())
+            rounded = min(
+                self.engine.context_policy.runtime_max_len,
+                ((capacity + stride - 1) // stride) * stride,
+            )
+            # Do not reject a request solely because of bucket padding.
+            if self.cache_budget is None:
+                capacity = rounded
+            # At the next prefill, reuse the previous decode scratch instead
+            # of retaining an extra larger buffer on every request wave.
+            if rows > 1 and self.cache_budget is None:
+                capacity = min(
+                    (n for b, n in self.free if b == rows and n >= capacity),
+                    default=capacity,
+                )
+            bucket = self.free.get((rows, capacity))
+            if bucket:
+                self.stats["hits"] += 1
+                cache = bucket.pop()
+                self.pooled_bytes -= self._bytes(cache)
+                if not bucket:
+                    del self.free[rows, capacity]
+                return cache
+            # A growing gather buffer supersedes its smaller buckets.
+            if rows > 1:
+                for key in list(self.free):
+                    if key[0] == rows and key[1] < capacity:
+                        self.pooled_bytes -= sum(self._bytes(c) for c in self.free.pop(key))
+        size = self.row_bytes * rows * capacity + 4 * rows
+        if self.cache_budget is not None:
+            live = sum(self._bytes(r.cache) for r in self.active.values())
+            if live + size + self.pooled_bytes > self.cache_budget:
+                self.clear_pool()
+            if live + size > self.cache_budget:
+                raise MemoryError("KV budget exhausted")
+        self.stats["allocations"] += 1
+        if self.kv_dtype != "none":
+            from nanochat.quantization.cache import make_cache
+            return make_cache(self.model, rows, capacity, self.kv_dtype)
         return KVCache(batch_size=rows, seq_len=capacity, **self.cache_options)
+
+    def _fail(self, key, error):
+        self.cancel(key)
+        if isinstance(error, torch.cuda.OutOfMemoryError):
+            self.stats["oom"] += 1
+            self.clear_pool()
+        self.errors[key] = str(error) or type(error).__name__
+
+    def take_errors(self):
+        errors, self.errors = self.errors, {}
+        return errors
 
     @torch.inference_mode()
     def tick(self):
-        """Advance each request by one chunk or decode step. Partial chunks emit no events."""
         groups = defaultdict(list)
-        vacant = self.batch_size - len(self.active)
-        for request_id in list(self.pending)[:vacant]:
-            request = self.pending.pop(request_id)
-            request.cache = self._cache(1, len(request.tokens) + request.limit - 1)
-            self.active[request_id] = request
-        for request_id, request in self.active.items():
-            if request.generated:
-                position = len(request.tokens) + request.generated - 1
-                key = ("decode", position, position + 1)
-            else:
-                length = len(request.tokens)
-                end = min(request.prefilled + (self.prefill_chunk_size or length), length)
-                # Equal spans can mix partial and final chunks. Only final chunks sample.
-                key = ("prefill" if end == length else "chunk", request.prefilled, end)
-            groups[key].append((request_id, request))
-
-        events = []
-        for (phase, position, end), requests in groups.items():
-            if phase == "decode":
-                inputs = [(request.last_token,) for _, request in requests]
-            else:
-                inputs = [request.tokens[position:end] for _, request in requests]
-            caches = [request.cache for _, request in requests]
-            if len(caches) == 1:
-                batch = caches[0]
-            else:
-                batch = self._cache(len(caches), end)
-                if position:
-                    _gather_cache(batch, caches, position)
-            ids = torch.tensor(inputs, dtype=torch.long, device=self.device)
-            if phase == "chunk":
-                self.model(ids, kv_cache=batch, logits_mode="none")
-                for row, (_, request) in enumerate(requests):
-                    if len(caches) > 1:
-                        _scatter_cache(batch, row, request.cache, position, end)
-                    request.prefilled = end
+        now = time.monotonic()
+        for key, r in [*self.pending.items(), *self.active.items()]:
+            if r.deadline is not None and now >= r.deadline:
+                self._fail(key, TimeoutError("Request timeout"))
+        for key in list(self.pending)[: self.batch_size - len(self.active)]:
+            r = self.pending[key]
+            try:
+                r.cache = self._cache(1, len(r.tokens) + r.limit - 1)
+            except MemoryError as exc:
+                if self.active:
+                    break
+                self._fail(key, exc)
                 continue
-            logits = self.model(ids, kv_cache=batch, logits_mode="last")[:, -1]
-            proposed = _sample_next_token(logits, None, 0, None).flatten().tolist()
-            finished_at = time.monotonic()
-            for row, ((request_id, request), token) in enumerate(zip(requests, proposed, strict=True)):
-                if phase == "prefill":
-                    request.prefilled = end
-                request.generated += 1
-                request.last_token = token
-                elapsed = finished_at - request.submitted
-                if request.generated == 1:
-                    request.time_to_first_token = elapsed
-                reason = ("eos" if token == self.eos else "bos" if token == self.bos
-                          else "length" if request.generated == request.limit else None)
-                if reason:
-                    del self.active[request_id]
-                elif len(caches) > 1:
-                    _scatter_cache(batch, row, request.cache, position, end)
-                events.append(TokenEvent(request_id, token, reason, request.time_to_first_token, elapsed))
+            except torch.cuda.OutOfMemoryError as exc:
+                self._fail(key, exc)
+                continue
+            self.active[key] = self.pending.pop(key)
+            r.wait = time.monotonic() - r.submitted
+        budget = self.token_budget
+        for key, r in list(self.active.items()):
+            if budget == 0:
+                break
+            if r.generated:
+                pos = len(r.tokens) + r.generated - 1
+                phase, end = "decode", pos + 1
+            else:
+                pos = r.prefilled
+                end = min(
+                    len(r.tokens),
+                    pos + (self.prefill_chunk_size or len(r.tokens)),
+                    pos + (budget or len(r.tokens)),
+                )
+                phase = "prefill" if end == len(r.tokens) else "chunk"
+            groups[phase, pos, end].append((key, r))
+            if budget is not None:
+                budget -= end - pos
+                self.active[key] = self.active.pop(key)
+        events = []
+        for bounds, requests in groups.items():
+            self._advance(bounds, requests, events)
         return events
+
+    def _advance(self, bounds, requests, events):
+        phase, pos, end = bounds
+        caches = [r.cache for _, r in requests]
+        shared = len(caches) > 1
+        batch = None
+        try:
+            batch = self._cache(len(caches), end) if shared else caches[0]
+            if shared and pos:
+                _gather_cache(batch, caches, pos)
+                self.stats["copy_bytes"] += self.row_bytes * pos * len(caches)
+            inputs = [
+                (r.last_token,) if phase == "decode" else r.tokens[pos:end]
+                for _, r in requests
+            ]
+            ids = torch.tensor(inputs, dtype=torch.long, device=self.device)
+            logits = self.model(
+                ids, kv_cache=batch, logits_mode="none" if phase == "chunk" else "last"
+            )
+        except (ValueError, MemoryError, torch.cuda.OutOfMemoryError) as exc:
+            if not shared:
+                self._fail(requests[0][0], exc)
+                return
+            # No individual cache or RNG has been committed. Retry each row once.
+            if isinstance(exc, torch.cuda.OutOfMemoryError):
+                self.stats["oom"] += 1
+            batch = None
+            self.clear_pool()
+        if batch is None:
+            for pair in requests:
+                self._advance(bounds, [pair], events)
+            return
+        fast = None
+        if phase != "chunk" and all(r.sampling.greedy for _, r in requests):
+            try:
+                fast = (
+                    _sample_next_token(logits[:, -1], None, 0, None).flatten().tolist()
+                )
+            except torch.cuda.OutOfMemoryError:
+                self.stats["oom"] += 1
+                self.clear_pool()
+            except ValueError:
+                # Recheck rows independently so that invalid logits affect only their owner.
+                pass
+        for row, (key, r) in enumerate(requests):
+            try:
+                if phase != "decode":
+                    r.prefilled = end
+                if phase != "chunk":
+                    if fast is None:
+                        token, stop, lp, top = r.sampling.draw(
+                            logits[row, -1], r.tokens, (self.eos, self.bos)
+                        )
+                    else:
+                        token, stop, lp, top = fast[row], False, None, {}
+                    r.generated += 1
+                    r.last_token = token
+                    elapsed = time.monotonic() - r.submitted
+                    if r.generated == 1:
+                        r.time_to_first_token = elapsed
+                    reason = (
+                        "eos"
+                        if token == self.eos
+                        else "bos"
+                        if token == self.bos
+                        else "stop"
+                        if stop
+                        else "length"
+                        if r.generated == r.limit
+                        else None
+                    )
+                    event = TokenEvent(
+                        key,
+                        token,
+                        reason,
+                        r.time_to_first_token,
+                        elapsed,
+                        lp,
+                        top,
+                        r.wait,
+                    )
+                    if reason:
+                        self.cancel(key)
+                        events.append(event)
+                        continue
+                if shared:
+                    _scatter_cache(batch, row, r.cache, pos, end)
+                    self.stats["copy_bytes"] += self.row_bytes * (end - pos)
+                if phase != "chunk":
+                    events.append(event)
+            except (ValueError, torch.cuda.OutOfMemoryError) as exc:
+                self._fail(key, exc)
+        if shared:
+            self._release(batch)
 
 
 def _gather_cache(batch, caches, position):
@@ -152,8 +377,11 @@ def _gather_cache(batch, caches, position):
         raise ValueError("Cannot batch caches from different models")
     batch.state_owner = caches[0].state_owner
     for row, cache in enumerate(caches):
-        batch.k_cache[:, row:row + 1, :position].copy_(cache.k_cache[:, :, :position])
-        batch.v_cache[:, row:row + 1, :position].copy_(cache.v_cache[:, :, :position])
+        batch.k_cache[:, row : row + 1, :position].copy_(cache.k_cache[:, :, :position])
+        batch.v_cache[:, row : row + 1, :position].copy_(cache.v_cache[:, :, :position])
+        if hasattr(batch, "ks"):
+            batch.ks[:, row : row + 1, :position].copy_(cache.ks[:, :, :position])
+            batch.vs[:, row : row + 1, :position].copy_(cache.vs[:, :, :position])
     batch.cache_seqlens.fill_(position)
     previous = [cache.prev_embedding for cache in caches]
     if any(v is None for v in previous) and not all(v is None for v in previous):
@@ -161,16 +389,31 @@ def _gather_cache(batch, caches, position):
     batch.prev_embedding = None if previous[0] is None else torch.cat(previous)
     if caches[0].prev_token is not None:
         batch.prev_token = torch.cat([cache.prev_token for cache in caches])
-    batch.hybrid = {layer: tuple(torch.cat(parts) for parts in zip(*(cache.hybrid[layer] for cache in caches), strict=True))
-                    for layer in caches[0].hybrid}
+    batch.hybrid = {
+        layer: tuple(
+            torch.cat(parts)
+            for parts in zip(*(cache.hybrid[layer] for cache in caches), strict=True)
+        )
+        for layer in caches[0].hybrid
+    }
 
 
 def _scatter_cache(batch, row, cache, start, end):
     rows = slice(row, row + 1)
     cache.k_cache[:, :, start:end].copy_(batch.k_cache[:, rows, start:end])
     cache.v_cache[:, :, start:end].copy_(batch.v_cache[:, rows, start:end])
+    if hasattr(batch, "ks"):
+        cache.ks[:, :, start:end].copy_(batch.ks[:, rows, start:end])
+        cache.vs[:, :, start:end].copy_(batch.vs[:, rows, start:end])
     cache.cache_seqlens.fill_(end)
     cache.state_owner = batch.state_owner
-    cache.prev_embedding = None if batch.prev_embedding is None else batch.prev_embedding[rows].clone()
-    cache.prev_token = None if batch.prev_token is None else batch.prev_token[rows].clone()
-    cache.hybrid = {layer: tuple(value[rows].clone() for value in state) for layer, state in batch.hybrid.items()}
+    cache.prev_embedding = (
+        None if batch.prev_embedding is None else batch.prev_embedding[rows].clone()
+    )
+    cache.prev_token = (
+        None if batch.prev_token is None else batch.prev_token[rows].clone()
+    )
+    cache.hybrid = {
+        layer: tuple(value[rows].clone() for value in state)
+        for layer, state in batch.hybrid.items()
+    }

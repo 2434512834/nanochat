@@ -1,5 +1,7 @@
 # 训练与评测回归用例索引
 
+后续问题索引见 [TEXT · 曾经出现过问题](../docs/审计/TEXT.md)，包含数值、数据隔离、恢复、研究工具与 23 项能力的复查入口。
+
 2026-12-25，main 基准 `ce3656fa8eedbbd4c56006c91279eadbd35d64ea`。本轮只改测试。保留工作区已有的 Muon、DSA、索引器及其他未提交修改。测试使用既有实验模块和测试夹具，需保留 `experiments/facts_ablation.py` 和 `experiments/facts_evidence.py`。
 
 ## 要防止的问题

@@ -11,6 +11,7 @@ from scripts.bench_full_sequence import gradient
 
 def run(name):
     model, _, train, base = build_case(name, 2048)
+    name = base["name"]
     if name == "gqa-2":
         model.configure_attention_backend("cuda", "fa2")
     for block in model.transformer.h:
@@ -33,7 +34,7 @@ def run(name):
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
             result = train()
 
-        def replay():
+        def replay(graph=graph, result=result):
             graph.replay()
             return result
 
@@ -46,7 +47,7 @@ def run(name):
               round(error, 5), flush=True)
         rows.append(row)
         model.zero_grad(set_to_none=True)
-        del graph, result
+        del replay, graph, result
     return rows
 
 

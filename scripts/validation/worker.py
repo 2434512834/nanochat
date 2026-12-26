@@ -39,9 +39,12 @@ def pytest_suite(ctx):
     elif ctx.module == "history":
         groups = read(PROFILES)["history"]
         files = [f"tests/test_{name}.py" for names in groups.values() for name in names]
+    elif ctx.module == "regression":
+        # With no explicit paths pytest discovers the repository's testpaths.
+        files = []
     else:
-        files = ["tests", "data/tests", "experiments"]
-    if not files:
+        raise ValueError(f"Unknown suite: {ctx.module}")
+    if not files and ctx.module != "regression":
         raise ValueError("Empty pytest selection")
     report = ctx.output / "junit.xml"
     args = [*files, "-q", "--disable-warnings", "-p", "no:cacheprovider", f"--junitxml={report}"]

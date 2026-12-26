@@ -1,18 +1,24 @@
 """Evaluate one checkpoint, split, decoding mode and history policy per immutable report."""
 import argparse
-from dataclasses import dataclass
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 from eval.eval_protocol import renderer_record
 from eval.fixed_scoring import fingerprint_protocol
-from eval.zh_generation import VERIFIER_VERSION, TextOnlyModel, evaluate_episode, validate_demonstration
+from eval.zh_factuality import factuality_report
+from eval.zh_generation import (
+    VERIFIER_VERSION,
+    TextOnlyModel,
+    evaluate_episode,
+    validate_demonstration,
+)
 from eval.zh_scoring import compare_reports, load_rows, summarize
 from nanochat.training_routes.admission import parse_training_row, required_text
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +43,8 @@ def options(argv):
     p.add_argument("--max-tool-calls", type=int, default=8, help="Includes invalid actions and finish")
     p.add_argument("--candidates", type=int, default=3)
     p.add_argument("--refinements", type=int, default=1)
+    p.add_argument("--fixed-search-budget", action="store_true",
+                   help="Disable early exit on verification success for matched candidate experiments")
     p.add_argument("--compare-with", type=Path)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args(argv)
@@ -52,6 +60,8 @@ def options(argv):
         p.error("Use 1..64 candidates, 0..64 refinements and 1..256 tool calls")
     if args.mode == "tool" and (args.history != "self" or args.control != "off" or args.sandbox_code):
         p.error("Tool sessions require self history with control and code execution off")
+    if args.fixed_search_budget and args.mode not in ("rerank", "verified"):
+        p.error("--fixed-search-budget requires rerank or verified")
     return args
 
 
@@ -88,8 +98,14 @@ def suite_for(args):
         for row in rows:
             if "code_suite" in row and not passes(row["messages"][-1]["content"], row["code_suite"]):
                 raise ValueError(f"Invalid reference code or tests in {row['id']}")
-    return rows, dict(split=split, manifest_sha256=manifest_sha256, suite_rows=len(suite), selected_rows=len(rows),
-                      excluded_by_mode=len(selected)-len(rows), sha256=digest)
+    return rows, {
+        "split": split,
+        "manifest_sha256": manifest_sha256,
+        "suite_rows": len(suite),
+        "selected_rows": len(rows),
+        "excluded_by_mode": len(selected) - len(rows),
+        "sha256": digest,
+    }
 
 
 def publish(path, report):
@@ -113,6 +129,7 @@ class Runtime:
 
 def load_runtime(args):
     import torch
+
     from nanochat.checkpoint_manager import build_model, tokenizer_sha256
     from nanochat.run_identity import source_fingerprint
 
@@ -121,6 +138,17 @@ def load_runtime(args):
                                     "eval", attention_backend=args.attention_backend)
     checkpoint = required_text(meta.get("checkpoint_id"), "checkpoint ID")
     return Runtime(model, tok, checkpoint, tokenizer_sha256(tok), source)
+
+
+def generation_cost(items):
+    """Count actual invocations including discarded drafts, hidden history and tool turns."""
+    generated = prefill = calls = 0
+    for item in items:
+        attempts = item.get("tool_trace") or item.get("search", {}).get("attempts") or [item]
+        calls += len(attempts) + item.get("context_calls", 0)
+        prefill += sum(g["prompt_tokens"] for g in attempts) + item.get("context_prefill_tokens", 0)
+        generated += sum(g["generated_tokens"] for g in attempts) + item.get("context_generated_tokens", 0)
+    return {"calls": calls, "generated_tokens": generated, "prefill_tokens": prefill}
 
 
 def run_job(args, runtime, rows, suite):
@@ -139,6 +167,8 @@ def run_job(args, runtime, rows, suite):
                     runtime_max_len=model.context_policy.runtime_max_len)
     if args.mode in ("verified", "rerank"):
         settings.update(candidates=args.candidates, refinements=args.refinements)
+        if getattr(args, "fixed_search_budget", False):
+            settings["fixed_search_budget"] = True
     if args.mode == "verified":
         settings["public_verifier"] = VERIFIER_VERSION
     if args.mode == "tool":
@@ -154,9 +184,20 @@ def run_job(args, runtime, rows, suite):
         if baseline["protocol"]["protocol_sha256"] != protocol["protocol_sha256"]:
             raise ValueError("Cannot compare reports under different protocols")
     engine = Engine(TextOnlyModel(model, tok) if args.mode == "constrained" else model, tok)
+    started = perf_counter()
     items = [item for row in rows for item in evaluate_episode(row, engine, args)]
-    report = dict(model=dict(checkpoint_id=checkpoint, step=args.step), protocol=protocol,
-                  suite=suite, summary=summarize(items), items=items)
+    cost = dict(generation_cost(items), wall_seconds=perf_counter() - started)
+    report = {
+        "model": {"checkpoint_id": checkpoint, "step": args.step},
+        "protocol": protocol,
+        "suite": suite,
+        "summary": summarize(items),
+        "items": items,
+        "cost": cost,
+    }
+    facts = factuality_report(rows, items)
+    if facts["n"]:
+        report["factuality"] = facts
     if baseline is not None:
         report["comparison"] = compare_reports(baseline, report)
         report["comparison"]["baseline_sha256"] = hashlib.sha256(snapshot).hexdigest()
@@ -168,10 +209,23 @@ def run_job(args, runtime, rows, suite):
             or hashlib.sha256(args.suite.read_bytes()).hexdigest() != suite["sha256"]):
         raise ValueError("Evaluation source or input changed during generation")
     publish(args.output, report)
-    print(json.dumps(dict(output=str(args.output), protocol=protocol["protocol_sha256"],
-                          suite=suite, summary=report["summary"]), ensure_ascii=False, allow_nan=False))
-    return dict(file=args.output.name, protocol_sha256=protocol["protocol_sha256"],
-                sha256=hashlib.sha256(args.output.read_bytes()).hexdigest())
+    print(
+        json.dumps(
+            {
+                "output": str(args.output),
+                "protocol": protocol["protocol_sha256"],
+                "suite": suite,
+                "summary": report["summary"],
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
+    return {
+        "file": args.output.name,
+        "protocol_sha256": protocol["protocol_sha256"],
+        "sha256": hashlib.sha256(args.output.read_bytes()).hexdigest(),
+    }
 
 
 def main(argv=None):

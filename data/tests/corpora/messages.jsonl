@@ -1,0 +1,15 @@
+{"case":"qa","question":"是谁把信放在桌上的？","answer":"小林。"}
+{"case":"prompt","prompt":"保留代码的空格","response":"  x = 3\n  y = 4"}
+{"case":"custom","messages":[{"role":"读者","content":"书在哪儿？"},{"role":"馆员","content":"二层北区。"}]}
+{"case":"sharegpt","conversations":[{"from":"human","value":"面积怎么算？"},{"from":"gpt","value":"长乘宽。"},{"from":"human","value":"长 3 宽 4 呢？"},{"from":"gpt","value":"12。"}]}
+{"case":"tool","messages":[{"role":"system","content":"按库存回答。"},{"role":"user","content":"库存还剩多少？"},{"role":"assistant","content":"查询库存"},{"role":"tool","content":"{\"stock\":0}"},{"role":"assistant","content":"已售罄。"}]}
+{"case":"orphan","messages":[{"role":"assistant","content":"稍等。"},{"role":"user","content":"好了吗？"}]}
+{"case":"null_role","messages":[{"role":null,"content":"不明发言人"},{"role":"assistant","content":"收到。"}]}
+{"case":"object_role","messages":[{"role":{"name":"访客"},"content":"角色类型异常"},{"role":"assistant","content":"收到。"}]}
+{"case":"list_role","messages":[{"role":["user"],"content":"角色列表"},{"role":"assistant","content":"收到。"}]}
+{"case":"multimodal","messages":[{"role":"user","content":[{"type":"image","url":"local:test"}]},{"role":"assistant","content":"请补充文字描述。"}]}
+{"case":"blank","question":"留空吗？","answer":"\u200b"}
+{"case":"null_answer","question":"回复还未生成","answer":null}
+{"case":"continued","messages":[{"role":"user","content":"第一次发言"},{"role":"user","content":"第二次发言"},{"role":"assistant","content":"收到。"}]}
+{"case":"final_user","messages":[{"role":"user","content":"能换货吗？"},{"role":"assistant","content":"可以。"},{"role":"user","content":"运费呢？"}]}
+{"case":"after_invalid","messages":[{"role":"USER","content":"正常吗？"},{"role":"ASSISTANT","content":"现在正常。"}]}

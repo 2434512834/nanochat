@@ -5,9 +5,9 @@ import pytest
 import torch
 
 from scripts import lccc_architecture_sweep as sweep
-from nanochat.context_eval import KINDS, POSITIONS, PROBE_VERSION, SCORING_RULES_VERSION, summarize_probes
+from eval.context_probes import KINDS, POSITIONS, PROBE_VERSION, SCORING_RULES_VERSION, summarize_probes
 from nanochat.context_policy import resolve_context_policy
-from nanochat.context_validation import apply_validation_report, validation_record
+from eval.context_validation import apply_validation_report, validation_record
 from nanochat.checkpoint_manager import tokenizer_sha256
 from test_checkpoint_manager import make_tokenizer
 
@@ -16,7 +16,7 @@ def test_candidate_cli_real_checkpoint_does_not_promote_untrained_model(tmp_path
     from dataclasses import asdict
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.checkpoint_manager import save_checkpoint
-    from scripts.context_eval import main
+    from eval.context_eval import main
 
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     tok = make_tokenizer()

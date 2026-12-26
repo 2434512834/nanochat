@@ -8,7 +8,7 @@ WSL2 Ubuntu，内核 6.18.58.1-microsoft-standard-WSL2，NVIDIA GeForce RTX 4060
 
 4 层，宽 512，8 查询头，BF16 计算，词表 8192，每步 2 条连续序列，训练目标为下一个 token。GQA 后缀表示 KV 头数。稀疏预算和各模块参数继承 scripts/bench_attention.py。按长度固定 token 和种子 2026，每个架构 A/B 从相同权重起步；架构间参数形状和参数量有别。每步 zero_grad、前向含 loss、反向、fused AdamW（lr 0.0003，capturable=True）。2 步预热，9 步 CUDA Events 取中位数，每步末同步。吞吐 = 2 × 长度 / 单步秒数。数据加载、首次编译、捕获、数值比较在计时之外。GPU 流上的事件间隔包含主机提交不及时产生的空档。各阶段分别取中位数，求和可与整步略有差异。
 
-[上次原始结果](../outputs/attention_update_ab.json) 的 10.93× 和 18.04× 算术成立。上次用项目 .venv 和同步墙钟，本轮使用同一带 FLA 的环境做 A/B，不能用两次绝对吞吐之差归因于优化。[历史报告](attention_ab_4060ti.md) 的 90,584 / 101,801 是 GDN + QSA 的前向加反向，历史对照的 fast_full=False 也已经设置 FLA；此外当前长序列 QSA 有 compact 路径。故历史“原速度”也不能当作上次基线。显存余量能排除本轮 OOM，无法排除带宽、GPU 计算或主机提交瓶颈。
+[上次原始结果](../outputs/attention_update_ab.json) 的 10.93× 和 18.04× 算术成立。上次用项目 .venv 和同步墙钟，本轮使用同一带 FLA 的环境做 A/B，不能用两次绝对吞吐之差归因于优化。[历史报告](../实验报告/注意力与推理/attention_ab_4060ti.md) 的 90,584 / 101,801 是 GDN + QSA 的前向加反向，历史对照的 fast_full=False 也已经设置 FLA；此外当前长序列 QSA 有 compact 路径。故历史“原速度”也不能当作上次基线。显存余量能排除本轮 OOM，无法排除带宽、GPU 计算或主机提交瓶颈。
 
 ## 完整训练步
 

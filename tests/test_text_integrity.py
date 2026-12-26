@@ -71,13 +71,18 @@ def test_strict_restart_rechecks_pool(tmp_path, monkeypatch):
     for name, value in [("plan", spec), ("training_candidates", pool), ("best", best), ("promoted", best)]:
         strict.publish(tmp_path / f"{name}.json", value)
     monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint", lambda *a, **kw: best)
+    # Before publication the pool itself must reject a substituted winner.
+    strict.publish(tmp_path / "best.json", dict(best, mean=1.))
+    with pytest.raises(ValueError, match="candidate list changed"):
+        training_cycle.run_cycle(spec, None, None, ValueError)
+    strict.publish(tmp_path / "best.json", best)
     assert training_cycle.run_cycle(spec, None, None, ValueError) == best
     monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint",
                         lambda *a, **kw: dict(checkpoint_id="changed"))
     with pytest.raises(ValueError, match="checkpoint changed"):
         training_cycle.run_cycle(spec, None, None, ValueError)
     strict.publish(tmp_path / "best.json", dict(best, mean=1.))
-    with pytest.raises(ValueError, match="candidate list changed"):
+    with pytest.raises(ValueError, match=r"Committed cycle artifact changed: .*best\.json"):
         training_cycle.run_cycle(spec, None, None, ValueError)
 
 

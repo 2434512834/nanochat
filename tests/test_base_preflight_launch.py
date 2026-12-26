@@ -82,13 +82,13 @@ def report(tmp_path, monkeypatch):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_legacy_report_keeps_unsegmented_attention(report):
+def test_report_must_explicitly_disable_document_isolation(report):
     gpu = report[0]["gpu_preflight"]
     args = gpu["recommendation"]["base_cli_args"]
     args.remove("--no-independent-documents")
     gpu["recommended_base_cli_args"] = args
-    command = build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
-    assert "--no-independent-documents" in command
+    with pytest.raises(ValueError, match="Base argv differs"):
+        build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
 
 
 def test_launch_pins_backend_batch_and_torchrun(report):

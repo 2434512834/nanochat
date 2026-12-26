@@ -113,11 +113,18 @@ def gpu_case(requested, forced, packed, fused, record, refs):
             record["rng_replay"] = torch.equal(a, b)
 
 
+def optional_version(package):
+    try:
+        return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     print(json.dumps(dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
-                          flash_attn=importlib.metadata.version("flash_attn"),
-                          triton=importlib.metadata.version("triton"))), flush=True)
+                          flash_attn=optional_version("flash_attn"),
+                          triton=optional_version("triton"))), flush=True)
     refs = {}
     failed = False
     for packed, kv in [(False, 2), (True, 2), (False, 4)]:

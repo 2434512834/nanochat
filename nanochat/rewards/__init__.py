@@ -258,7 +258,7 @@ NAMES = ("exact", "numeric_last", *VERIFIERS)
 
 def score(name, prompt, response, reference, environment):
     if name in ("exact", "numeric_last"):
-        from nanochat.fixed_eval import score_completion
+        from eval.fixed_scoring import score_completion
         return float(score_completion(name, reference, response))
     verifier = VERIFIERS[name]
     if not response.strip() or len(response) > 32768:

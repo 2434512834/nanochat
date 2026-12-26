@@ -11,12 +11,13 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tiktoken
 import torch
 
-from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint
+from nanochat.checkpoint_manager import (
+    CheckpointError, find_last_step, load_checkpoint_with_tokenizer, load_optimizer_checkpoint, save_checkpoint,
+)
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from tokenizer_test_helpers import make_tokenizer
 
 
 _RUN_SFT = """
@@ -97,12 +98,7 @@ def _assert_identical(actual, reference):
 
 
 def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0):
-    ranks = {bytes([value]): value for value in range(256)}
-    specials = {name: 256 + index for index, name in enumerate(SPECIAL_TOKENS)}
-    tokenizer = RustBPETokenizer(tiktoken.Encoding(
-        "sft-trajectory", pat_str=SPLIT_PATTERN,
-        mergeable_ranks=ranks, special_tokens=specials,
-    ), "<|bos|>")
+    tokenizer = make_tokenizer(merges=False)
     config = GPTConfig(
         sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
         n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
@@ -126,7 +122,7 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.
     for split in splits:
         folder = dataset / split
         folder.mkdir(parents=True)
-        prefix = "held out " if split == "test" else ""
+        prefix = {"train": "", "val": "v", "test": "held out "}[split]
         rows = [{"text": f"{split} text {index}",
                  "turns": [f"{prefix}question {index}", f"{prefix}answer {index} and enough words"]}
                 for index in range(16)]
@@ -145,10 +141,81 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.
     return args, reference_root, resumed_root
 
 
-def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path):
+@pytest.mark.parametrize("tail", [["why?"], ["why?", "long answer " * 10]],
+                         ids=["unanswered-user", "cropped-complete-pair"])
+def test_rendered_tail_cannot_leak_into_validation(tmp_path, tail):
+    from scripts.pretraining_audit import check_lccc_splits
+    args, root, _ = _prepare_run(tmp_path, False, ("train", "val", "test"))
+    directory = root / "base_checkpoints" / "trajectory"
+    tokenizer = load_checkpoint_with_tokenizer(directory, 0, torch.device("cpu"), load_optimizer=False)[3]
+    data = tmp_path / "data"
+    check_lccc_splits(data, tokenizer, 64)
+    shard = data / "train" / "tiny.parquet"
+    rows = pq.read_table(shard).to_pylist()
+    rows[0]["turns"] = ["vquestion 0", "vanswer 0 and enough words", *tail]
+    pq.write_table(pa.Table.from_pylist(rows), shard, row_group_size=4)
+    with pytest.raises(ValueError, match="rendered SFT overlap"):
+        check_lccc_splits(data, tokenizer, 64)
+    result = _run(args, root)
+    assert result.returncode != 0 and "rendered SFT overlap" in result.stderr
+    assert not list(root.glob("chatsft_checkpoints/*/model_*.pt"))
+
+
+@pytest.mark.parametrize("change", ["token", "mask", "region", "order"])
+def test_sft_changed_pending_token_rejects_resume_before_next_update(tmp_path, change):
+    from nanochat.supervised_loss import REGION_IDS, valid_region_ids
+
+    args, _, root = _prepare_run(tmp_path, False)
+    args = [arg for arg in args if not arg.startswith("--eval-every=")] + ["--eval-every=1"]
+    result = _run(args, root, crash=True)
+    assert result.returncode == 75, result.stdout + result.stderr
+    directory = root / "chatsft_checkpoints" / "trajectory"
+    assert find_last_step(directory, purpose="resume") == 1
+    path = directory / "meta_000001.json"
+    metadata = json.loads(path.read_text())
+    rows = metadata["sft_resume"]["rank_states"][0]["packer"]["buffer"]
+    # Keep every row locally valid and preserve target counts and the data fingerprint.
+    _, _, ids, mask, regions = max(rows, key=lambda entry: len(entry[2]))
+    supervised = mask.index(1)
+    if change == "token":
+        ids[supervised] ^= 1
+    elif change == "mask":
+        ignored = mask.index(0, 1)  # Keep BOS unsupervised.
+        for values in (mask, regions):
+            values[supervised], values[ignored] = values[ignored], values[supervised]
+    elif change == "region":
+        current = regions[supervised]
+        regions[supervised] = REGION_IDS["answer"] if current != REGION_IDS["answer"] else REGION_IDS["general"]
+    else:
+        assert rows[0][:2] != rows[1][:2]
+        rows[0], rows[1] = rows[1], rows[0]
+    assert valid_region_ids(mask, regions)
+    path.write_text(json.dumps(metadata))
+
+    assert find_last_step(directory, purpose="model") == 1
+    assert find_last_step(directory, purpose="resume") == 0
+    load_checkpoint_with_tokenizer(directory, 1, "cpu", load_optimizer=False)
+    with pytest.raises(CheckpointError, match="SFT packer replay"):
+        load_checkpoint_with_tokenizer(directory, 1, "cpu", load_optimizer=True)
+    with pytest.raises(CheckpointError, match="SFT packer replay"):
+        load_optimizer_checkpoint(directory, 1, "cpu")
+    resume = [arg for arg in args if not arg.startswith("--model-step=")]
+    before = _updates(root)
+    result = _run([*resume, "--resume-step=1"], root)
+    assert result.returncode != 0 and "SFT packer replay" in result.stderr, result.stdout + result.stderr
+    assert _updates(root) == before
+    assert not (directory / "meta_000002.json").exists()
+
+
+@pytest.mark.parametrize("trim,train_chunk", [(False, 0), (True, 0), (True, 7)])
+def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path, trim, train_chunk):
     args, continuous, resumed = _prepare_run(tmp_path, False, attention_dropout=0.2)
     args = [arg for arg in args if not arg.startswith(("--model-tag=", "--eval-every="))]
     args.append("--eval-every=1")  # First eligible validation publishes step zero.
+    if train_chunk:
+        args.append(f"--loss-chunk-size={train_chunk}")
+    if trim:
+        args.append("--sft-eval-trim-padding")
     result = _run(args, continuous)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -156,6 +223,8 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
     source, target = continuous / checkpoint, resumed / checkpoint
     boundary = json.loads((source / "meta_000000.json").read_text())
     assert boundary["user_config"]["model_tag"] == "trajectory"
+    assert boundary["sft_resume"]["config"].get("sft_eval_trim_padding", False) is trim
+    assert boundary["sft_resume"]["config"].get("sparse_loss_chunk_size", 0) == train_chunk
     rng = boundary["sft_resume"]["rank_states"][0]["rng"]
     seed = boundary["sft_resume"]["config"]["sft_shuffle_seed"]
     assert rng["torch_cpu"] == torch.Generator().manual_seed(seed).get_state().tolist()
@@ -164,7 +233,16 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
     shutil.copytree(source / "tokenizers", target / "tokenizers")
     for path in source.glob("*_000000*"):
         shutil.copy2(path, target / path.name)
-    resume_args = [arg for arg in args if not arg.startswith("--model-step=")]
+    resume_args = [arg for arg in args if not arg.startswith("--model-step=") and arg != "--sft-eval-trim-padding"]
+    if train_chunk:
+        resume_args = [arg for arg in resume_args if not arg.startswith("--loss-chunk-size=")]
+        conflict = _run([*resume_args, "--resume-step=0", "--loss-chunk-size=3"], resumed)
+        assert conflict.returncode != 0
+        assert "loss_chunk_size conflicts" in conflict.stdout + conflict.stderr
+    if trim:
+        conflict = _run([*resume_args, "--resume-step=0", "--no-sft-eval-trim-padding"], resumed)
+        assert conflict.returncode != 0
+        assert "--sft-eval-trim-padding conflicts" in conflict.stdout + conflict.stderr
     result = _run([*resume_args, "--resume-step=0"], resumed)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (resumed / "chatsft_checkpoints" / "d1").exists()
@@ -179,10 +257,16 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
         _assert_identical(actual[0], reference[0])
         _assert_identical(actual[1], reference[1])
         _assert_identical(actual[2]["sft_resume"]["rank_states"], reference[2]["sft_resume"]["rank_states"])
+        assert actual[2]["sft_eval_protocol"].get("trim_padding", False) is trim
 
 
-def test_token_weighted_final_test_scores_region_batches(tmp_path):
+@pytest.mark.parametrize("chunk_size,trim", [(0, False), (7, False), (7, True)])
+def test_token_weighted_final_test_scores_region_batches(tmp_path, chunk_size, trim):
     args, root, diagnostic = _prepare_run(tmp_path, False, ("train", "val", "test"))
+    if chunk_size:
+        args = [*args, f"--sft-eval-chunk-size={chunk_size}"]
+    if trim:
+        args = [*args, "--sft-eval-trim-padding", "--isolate-conversations=1", "--reset-conversation-positions=1"]
     result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
                           "--sft-test-tokens=64"], root)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -207,6 +291,9 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path):
     assert _updates(root) == _updates(diagnostic)
     states = [load_checkpoint_with_tokenizer(path, 2, torch.device("cpu"), load_optimizer=True)
               for path in (saved, other)]
+    for _, _, meta, _ in states:
+        assert meta["sft_resume"]["config"].get("sft_eval_chunk_size", 0) == chunk_size
+        assert meta["sft_resume"]["config"].get("sft_eval_trim_padding", False) is trim
     for index in (0, 1):
         _assert_identical(states[0][index], states[1][index])
 
@@ -247,7 +334,7 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         interrupted = _run(args, resumed_root, crash=True)
         assert interrupted.returncode == 75, interrupted.stdout + interrupted.stderr
     resume_args = [value for value in args if not value.startswith("--model-step=")]
-    continued = _run([*resume_args, "--resume-step=1"], resumed_root)
+    continued = _run([*resume_args, "--resume", "--resume-step=1"], resumed_root)
     assert continued.returncode == 0, continued.stdout + continued.stderr
 
 

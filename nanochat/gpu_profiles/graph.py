@@ -19,6 +19,17 @@ def _capture_stream():
     return streams[device]
 
 
+def _static_input(tensor):
+    # Preserve the row pitch of shifted token views. In particular, changing
+    # a strided float input to contiguous changes CUDA dropout's mask mapping
+    # even for the same generator state and number of random draws.
+    if (tensor.ndim == 2 and tensor.stride(1) == 1
+            and tensor.stride(0) > tensor.size(1)):
+        return torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype,
+                                   device=tensor.device).copy_(tensor)
+    return tensor.clone()
+
+
 def graph_blocker(model, args, device, distributed):
     """Only capture single-device static training. Keep the optimizer outside."""
     from nanochat.training_routes.experts import SparseExperts
@@ -47,14 +58,23 @@ def graph_blocker(model, args, device, distributed):
 class GraphedTrainStep:
     """Capture forward/backward only. Keep optimizer, metrics and data loading eager."""
 
-    def __init__(self, model, options, scaler=None):
+    def __init__(self, model, options, scaler=None, *, single_backward=False,
+                 preserve_none=False, isolated_warmup=False):
         self.model = model
         self.options = options
         self.scaler = scaler
+        self.single_backward = single_backward
+        self.preserve_none = preserve_none
+        self.isolated_warmup = isolated_warmup
+        self.inactive = set()
+        self.outputs = []
+        if single_backward:
+            self.trainable = tuple(p for p in model.parameters() if p.requires_grad)
         self.graph = None
         self.warmups = 0
         self.replays = 0
         self.fallbacks = 0
+        self.warmup_offset_count = 0
         self.routing = []
         self.stream = _capture_stream()
 
@@ -66,7 +86,17 @@ class GraphedTrainStep:
         loss.backward()
         return total.detach()
 
+    def _warmup(self, x, y, divisor, options):
+        self.warmups += 1
+        total = self._step(x, y, divisor, options)
+        if self.preserve_none and not self.single_backward and self.warmups == 3:
+            # A static graph can only reuse the dependency set it captured.
+            self.inactive = {p for p in self.model.parameters() if p.requires_grad and p.grad is None}
+        return total
+
     def __call__(self, x, y, divisor, documents=None, reset=False):
+        if self.single_backward and any(p.grad is not None for p in self.trainable):
+            raise RuntimeError("Single-backward replay requires zero_grad(set_to_none=True) before each call")
         options = dict(self.options)
         if documents is not None:
             options.update(document_ids=documents, reset_document_positions=reset)
@@ -79,13 +109,29 @@ class GraphedTrainStep:
                 offsets = packed_offsets(starts)
                 options["_packed_offsets"] = offsets
         if self.warmups < 3:
-            self.warmups += 1
+            if "_packed_offsets" in options:
+                self.warmup_offset_count = max(self.warmup_offset_count, offsets.numel())
             current = torch.cuda.current_stream()
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
-                total = self._step(x, y, divisor, options)
+                if self.isolated_warmup:
+                    # A short dense resume must replay its very first real batch.
+                    # Prime the side stream without consuming another batch or
+                    # committing a gradient, optimizer update or dropout draw.
+                    saved = [(p, p.grad) for p in self.model.parameters() if p.requires_grad]
+                    with torch.random.fork_rng(devices=[x.device]):
+                        try:
+                            for _ in range(3):
+                                self.model.zero_grad(set_to_none=True)
+                                self._warmup(x, y, divisor, options)
+                        finally:
+                            for p, grad in saved:
+                                p.grad = grad
+                else:
+                    total = self._warmup(x, y, divisor, options)
             current.wait_stream(self.stream)
-            return total
+            if not self.isolated_warmup:
+                return total
         if self.graph is None:
             from nanochat.training_routes.experts import SparseExperts
             self.documents = documents.clone() if documents is not None else None
@@ -93,7 +139,11 @@ class GraphedTrainStep:
             if documents is not None:
                 options["document_ids"] = self.documents
             if "_packed_offsets" in options:
-                self.offsets = offsets.new_full(((len(offsets) // 64 + 1) * 64 + 1,), documents.numel())
+                # Match the densest packing seen during warmup, even if the
+                # capture batch has fewer document boundaries.
+                observed = max(self.warmup_offset_count, offsets.numel())
+                capacity = min((observed // 64 + 1) * 64 + 1, documents.numel() + 1)
+                self.offsets = offsets.new_full((capacity,), documents.numel())
                 self.offsets[:len(offsets)].copy_(offsets)
                 options["_packed_offsets"] = self.offsets
             for layer in self.model.modules():
@@ -101,18 +151,32 @@ class GraphedTrainStep:
                     if layer.pending_counts is None:
                         layer.pending_counts = x.new_zeros(layer.total_experts, dtype=torch.long)
                     self.routing.append((layer, layer.pending_counts))
-            self.x, self.y = x.clone(), y.clone()
+            self.x, self.y = _static_input(x), _static_input(y)
             self.divisor = divisor
             self.graph = torch.cuda.CUDAGraph()
-            # Pre-existing .grad buffers make AccumulateGrad add in-place on replay.
+            # Accumulation requires a pre-existing destination for every add.
+            # One backward per update can instead write directly to graph-owned
+            # outputs, provided the caller starts with absent gradients.
             self.buffers = []
-            for p in self.model.parameters():
-                if p.requires_grad:
-                    if p.grad is None:
-                        p.grad = torch.zeros_like(p)
-                    self.buffers.append((p, p.grad))
+            if not self.single_backward:
+                for p in self.model.parameters():
+                    if p.requires_grad and p not in self.inactive:
+                        if p.grad is None:
+                            p.grad = torch.zeros_like(p)
+                        self.buffers.append((p, p.grad))
             with torch.cuda.graph(self.graph, stream=self.stream):
                 self.total = self._step(self.x, self.y, divisor, options)
+            if any(p.grad is not None for p in self.inactive):
+                raise RuntimeError("Graph dependency set changed after warmup")
+            if self.single_backward:
+                for p in self.trainable:
+                    if p.grad is None:
+                        if self.preserve_none:
+                            continue
+                        # Legacy callers request explicit zero gradients.
+                        self.buffers.append((p, torch.zeros_like(p)))
+                    else:
+                        self.outputs.append((p, p.grad))
         if (x.shape != self.x.shape or y.shape != self.y.shape or divisor != self.divisor
                 or (documents is None) != (self.documents is None) or reset != self.reset
                 or (documents is not None and documents.shape != self.documents.shape)
@@ -135,6 +199,9 @@ class GraphedTrainStep:
             elif layer.pending_counts is not buf:
                 buf.copy_(layer.pending_counts)
             layer.pending_counts = buf
+        # Replay writes to the captured addresses but cannot reassign .grad.
+        for p, buf in self.outputs:
+            p.grad = buf
         clear_grads = []
         for p, buf in self.buffers:
             if p.grad is None:

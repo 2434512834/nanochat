@@ -10,6 +10,24 @@ from nanochat.inference import load_inference_model
 from test_checkpoint_manager import make_tokenizer
 
 
+def _count_weight_copies(model, inputs, monkeypatch):
+    weights = {layer.weight.data_ptr() for layer in model.modules() if isinstance(layer, Linear)}
+    copies = []
+    original = torch.Tensor.to
+
+    def observe(tensor, *args, **kwargs):
+        result = original(tensor, *args, **kwargs)
+        if tensor.data_ptr() in weights and result.data_ptr() != tensor.data_ptr():
+            copies.append(tensor.data_ptr())
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "to", observe)
+        model(inputs)
+        model(inputs)
+    return len(copies)
+
+
 @pytest.mark.parametrize("device_name,dtype", [
     ("cpu", "float32"), ("cuda", "float32"), ("cuda", "bfloat16"), ("cuda", "float16"),
 ])
@@ -20,6 +38,7 @@ def test_inference_weights_are_private_to_generation(tmp_path, monkeypatch, devi
         pytest.skip("BF16 unavailable")
     device = torch.device(device_name)
     monkeypatch.setenv("NANOCHAT_DTYPE", dtype)
+    monkeypatch.setenv("NANOCHAT_INFER_DTYPE", dtype)
     monkeypatch.setattr(checkpoints, "get_base_dir", lambda: str(tmp_path))
     tokenizer = make_tokenizer()
     config = GPTConfig(sequence_len=8, vocab_size=tokenizer.get_vocab_size(), n_layer=2, n_head=1, n_kv_head=1,
@@ -61,13 +80,26 @@ def test_inference_weights_are_private_to_generation(tmp_path, monkeypatch, devi
         logits = model(ids)
         assert logits.dtype == torch.float32
         torch.testing.assert_close(logits, baseline(ids), rtol=0, atol=0)
+        if active:
+            assert _count_weight_copies(baseline, ids, monkeypatch) >= 2
+            assert _count_weight_copies(model, ids, monkeypatch) == 0
     training.train()
     training(ids, ids).backward()
     assert torch.isfinite(training.lm_head.weight.grad).all()
     assert path.read_bytes() == saved
 
 
-def test_inference_loader_rejects_training_model(monkeypatch):
-    monkeypatch.setattr(checkpoints, "load_model", lambda *a, **kw: (torch.nn.Linear(2, 2), None, {}))
+def test_inference_loader_uses_its_own_defaults_and_rejects_training_model(monkeypatch):
+    monkeypatch.delenv("NANOCHAT_INFER_DTYPE", raising=False)
+    monkeypatch.delenv("NANOCHAT_INFER_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setenv("NANOCHAT_DTYPE", "invalid-legacy-dtype")
+    monkeypatch.setenv("NANOCHAT_ATTENTION_BACKEND", "invalid-legacy-backend")
+
+    def load_model(*args, attention_backend, precision_policy, **kwargs):
+        assert attention_backend == "auto"
+        assert precision_policy.dtype == torch.float32
+        return torch.nn.Linear(2, 2), None, {}
+
+    monkeypatch.setattr(checkpoints, "load_model", load_model)
     with pytest.raises(RuntimeError, match="eval"):
         load_inference_model("base", "cpu")

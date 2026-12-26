@@ -77,7 +77,7 @@ def test_invalid_training_rows_are_not_counted_as_clean(tmp_path, raw):
 
 def test_cli_blocks_before_model_load_and_report_publication(tmp_path):
     from eval.fixed_scoring import sha256_file
-    from scripts import fixed_eval
+    from eval import fixed_eval
 
     suite, source, report = (tmp_path / name for name in ("suite.jsonl", "train.jsonl", "report.json"))
     prompt = "请将下列短语按照时间顺序重新排列"

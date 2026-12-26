@@ -1,0 +1,21 @@
+version: 1
+device: cuda
+split: dev
+seed: 42
+budget: 16
+minimum_groups: 20
+max_drop: 0.02
+select: false
+safety: true
+contexts:
+  BF16: [512, 1024, 2048, 4096, 8192, 12288, 32768, 65536, 131072]
+data: eval/zh_probe_v1.jsonl
+training: [fixtures/sft-train.jsonl, fixtures/dpo-train.jsonl, fixtures/rlvr-train.jsonl]
+models:
+  initial: {source: fixtures/initial, step: 0}
+  SFT: {source: fixtures/sft, step: 4}
+  DPO: {source: fixtures/dpo, step: 4}
+  RLVR: {source: fixtures/rlvr, step: 4}
+  BF16: {source: fixtures/source, step: 256, dtype: bfloat16}
+  W8: {artifact: fixtures/w8a16}
+  W4: {artifact: fixtures/w4a16}

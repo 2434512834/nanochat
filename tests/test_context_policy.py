@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from nanochat.context_policy import resolve_context_policy
-from nanochat.core_eval import evaluate_example
-from scripts.chat_eval import _preflight_task_context
+from eval.core_eval import evaluate_example
+from eval.chat_eval import _preflight_task_context
 
 
 class Buffer:

@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from nanochat.attention.config import LOCAL
+
 
 def _positive_length(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -73,7 +75,8 @@ class ContextPolicy:
                 if physical_length > capacity:
                     raise ValueError(f"{purpose} requires {physical_length} processed tokens, above {buffer_name} capacity {capacity}")
         windows = getattr(model, "window_sizes", None)
-        if windows:
+        variant = getattr(getattr(model, "config", None), "attention_variant", None)
+        if windows and variant not in LOCAL:
             # The final L layer is the full-context anchor of this architecture.
             final_left = windows[-1][0]
             # A left window of N permits N earlier keys plus the current one.

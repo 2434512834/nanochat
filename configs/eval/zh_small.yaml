@@ -1,0 +1,8 @@
+version: 1
+device: cpu
+split: dev
+seed: 42
+budget: 16
+data: eval/zh_probe_v1.jsonl
+models:
+  initial: {source: fixtures/initial, step: 0}

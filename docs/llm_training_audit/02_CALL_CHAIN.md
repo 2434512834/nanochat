@@ -38,4 +38,4 @@ flowchart TD
 |training_cycle / promotion|最新提交不一定完成最终评估。检查来源、门槛和 checkpoint_id 后才传给下一阶段。拒绝时保留父版本，不能把跳过当通过|
 |strict / strict_run / checkpoint_manager|候选按开发集，固定单版本后取保留集。词表、权重和配置绑定，不能用目录名替代身份或把 best.json 作最终成绩|
 
-[实跑范围](20_REGRESSION_RESULTS.md) 含从新词表到 DPO 的独立 CPU 配方。真实联合策略的成功传播、正式数据准备、跨机和生产服务仍未闭环。
+[实跑范围](../../实验报告/专项测试/20_REGRESSION_RESULTS.md) 含从新词表到 DPO 的独立 CPU 配方。真实联合策略的成功传播、正式数据准备、跨机和生产服务仍未闭环。

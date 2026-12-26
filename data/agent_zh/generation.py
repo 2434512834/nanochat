@@ -6,7 +6,7 @@ from data.zh_skills.publish import encode
 from nanochat.agent.protocol import PROTOCOL_VERSION, public_prompt, serialize
 from nanochat.training_routes.admission import parse_training_row, reward_question_key
 from nanochat.training_routes.agent_examples import digest
-from .scenes import FAMILIES, HOLDOUTS, Scene, build, menu
+from .scenes import EXTENDED, FAMILIES, HOLDOUTS, Scene, build, menu
 
 
 DEFAULTS = dict(
@@ -44,21 +44,28 @@ RATE_FAMILIES = {
 
 
 def parameters(config):
-    if not isinstance(config, dict) or set(config) - DEFAULTS.keys():
+    if not isinstance(config, dict) or set(config) - DEFAULTS.keys() - {"episode_budget"}:
         raise ValueError("Unknown Agent data option")
     settings = {**DEFAULTS, **config}
-    for key in ("template_version", "environment_version"):
-        if settings[key] != DEFAULTS[key]:
-            raise ValueError(f"Unsupported {key}")
+    if settings["template_version"] not in ("zh-v2", "zh-v3"):
+        raise ValueError("Unsupported template_version")
+    if settings["environment_version"] != DEFAULTS["environment_version"]:
+        raise ValueError("Unsupported environment_version")
+    if settings["template_version"] == "zh-v3":
+        budget = settings.setdefault("episode_budget", 1024)
+        if type(budget) is not int or budget < 1:
+            raise ValueError("Invalid episode_budget")
+    elif "episode_budget" in settings:
+        raise ValueError("episode_budget requires zh-v3")
     for key in ("seed", "sample_count", "max_steps", "distractor_count"):
         if type(settings[key]) is not int:
             raise ValueError(f"Expected integer {key}")
     if settings["sample_count"] < 3 or not 1 <= settings["max_steps"] <= 256:
         raise ValueError("Expected at least 3 samples and 1..256 steps")
     if settings["task_family"] is not None and (not isinstance(settings["task_family"], str)
-                                               or settings["task_family"] not in FAMILIES):
+                                               or settings["task_family"] not in _families(settings)):
         raise ValueError("Unknown task_family")
-    for key, low, high in (("difficulty", 0, 6), ("tool_count", 1, 12), ("distractor_count", 0, 10)):
+    for key, low, high in (("difficulty", 0, 9 if settings["template_version"] == "zh-v3" else 6), ("tool_count", 1, 12), ("distractor_count", 0, 10)):
         value = settings[key]
         if value is not None and (type(value) is not int or not low <= value <= high):
             raise ValueError(f"Expected {key} in [{low}, {high}]")
@@ -70,6 +77,10 @@ def parameters(config):
     return settings
 
 
+def _families(settings):
+    return FAMILIES | EXTENDED if settings["template_version"] == "zh-v3" else FAMILIES
+
+
 def _allowed(template, settings):
     return (template.min_steps <= settings["max_steps"] and
             (settings["difficulty"] is None or template.level == settings["difficulty"]) and
@@ -78,7 +89,7 @@ def _allowed(template, settings):
 
 def _plan(settings, rng):
     """Allocate complete groups. A paired world never borrows a slot from another split."""
-    allowed = [k for k, v in FAMILIES.items() if _allowed(v, settings)
+    allowed = [k for k, v in _families(settings).items() if _allowed(v, settings)
                and settings["task_family"] in (None, k)]
     if not allowed:
         raise ValueError("No task fits the requested level, tools and step budget")
@@ -131,7 +142,7 @@ def _plan(settings, rng):
 
 
 def _group(c, settings, split, label, family, effect):
-    template = FAMILIES.get(family) or HOLDOUTS[family]
+    template = _families(settings).get(family) or HOLDOUTS[family]
     scene = digest([family, vars(c) | {"day": c.day.isoformat()}])
     parent = digest(["scenario", scene])
     records = []
@@ -164,8 +175,13 @@ def _group(c, settings, split, label, family, effect):
             intervention_group=group if effect else None, intervention=effect,
             question_sha256=reward_question_key(question).hex(),
         )
+        if settings["template_version"] == "zh-v3":
+            metadata.update(task_id=parent, template_id=metadata["template_family"],
+                            source="synthetic-zh", dataset_version="zh-v3", maximum_steps=env["max_steps"],
+                            seed=settings["seed"], token_budget=settings["episode_budget"],
+                            task_sha256=digest([prompt, env, actions]))
         row = dict(**provenance, agent_metadata=metadata, domain=family,
-                   difficulty=template.level / 6, prompt=prompt, verifier="agent",
+                   difficulty=template.level / (9 if settings["template_version"] == "zh-v3" else 6), prompt=prompt, verifier="agent",
                    environment=env, answer=serialize(actions))
         # Rollouts reload the canonical JSON. Match their observation field order during SFT.
         records.append(parse_training_row(encode(row)))

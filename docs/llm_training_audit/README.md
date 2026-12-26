@@ -1,6 +1,6 @@
 # 纯文字训练体系审计
 
-**正式训练 BLOCKED。** [先看结论](01_SUMMARY.md) · [执行和失败明细](20_REGRESSION_RESULTS.md) · [验收与 19 问](23_FINAL_ACCEPTANCE.md) · [机器可读摘要](summary.json)
+**正式训练 BLOCKED。** [先看结论](01_SUMMARY.md) · [执行和失败明细](../../实验报告/专项测试/20_REGRESSION_RESULTS.md) · [验收与 19 问](23_FINAL_ACCEPTANCE.md) · [机器可读摘要](summary.json)
 
 新建正式训练需要显式 MID 预算。先读 [预算语义](08_TRAINING_BUDGET.md)，再用 [配置示例](22_IMPLEMENTATION_ROADMAP.md) 预览。[七段示例](../../runs/mid_coverage.example.json) 和 [阶段预算示例](../../runs/stage_budgets.example.json) 只用于解释单位和准入条件。
 
@@ -26,8 +26,8 @@
 |17|[阶段晋级与独立评测](17_EVALUATION.md)|
 |18|[扩展与分布式](18_SCALABILITY.md)|
 |19|[检查点与恢复](19_CHECKPOINT_RESUME.md)|
-|20|[测试明细与复制对照](20_REGRESSION_RESULTS.md)|
-|21|[性能与显存](21_PERFORMANCE.md)|
+|20|[测试明细与复制对照](../../实验报告/专项测试/20_REGRESSION_RESULTS.md)|
+|21|[性能与显存](../../实验报告/专项测试/21_PERFORMANCE.md)|
 |22|[12 个配置示例及复现命令](22_IMPLEMENTATION_ROADMAP.md)|
 |23|[验收表与 19 问](23_FINAL_ACCEPTANCE.md)|
 

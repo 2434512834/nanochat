@@ -1,4 +1,4 @@
-"""Serve local greedy chat through the opt-in continuous batch scheduler."""
+"""Serve local chat through the opt-in continuous batch scheduler."""
 
 import argparse
 from dataclasses import asdict, dataclass, field
@@ -21,6 +21,7 @@ class _Stream:
     tokens: list[int]
     max_tokens: int
     received_at: float
+    settings: dict = field(default_factory=dict)
     events: Queue = field(default_factory=Queue)
     disconnected: Event = field(default_factory=Event)
 
@@ -56,8 +57,8 @@ class _Worker:
                     continue
                 try:
                     request_id = self.scheduler.submit(stream.tokens, stream.max_tokens,
-                                                       submitted_at=stream.received_at)
-                except (ValueError, OverflowError) as error:
+                                                       submitted_at=stream.received_at, **stream.settings)
+                except (ValueError, TypeError, OverflowError) as error:
                     stream.events.put({"error": str(error)})
                 else:
                     streams[request_id] = stream
@@ -68,11 +69,22 @@ class _Worker:
                     streams[event.request_id].events.put(asdict(event))
                     if event.finish_reason:
                         del streams[event.request_id]
+                for key, message in self.scheduler.take_errors().items():
+                    streams.pop(key).events.put({"error": message})
             except Exception as error:
+                self.stop.set()
                 for request_id, stream in streams.items():
-                    self.scheduler.cancel(request_id)
                     stream.events.put({"error": f"Generation failed: {error}"})
+                for request_id in streams:
+                    self.scheduler.cancel(request_id)
                 streams.clear()
+        for key, stream in streams.items():
+            self.scheduler.cancel(key)
+            stream.events.put({"error":"Worker stopped"})
+        if hasattr(self.scheduler, "clear_pool"):
+            self.scheduler.clear_pool()
+        while not self.incoming.empty():
+            self.incoming.get_nowait().events.put({"error":"Worker stopped"})
 
 
 def _handler(worker, tokenizer, max_new_tokens):
@@ -87,13 +99,18 @@ def _handler(worker, tokenizer, max_new_tokens):
                     raise ValueError("Expected a JSON body of at most 64 KiB")
                 self.connection.settimeout(30)
                 request = json.loads(self.rfile.read(size).decode("utf-8"), object_pairs_hook=unique_generation_fields)
-                if not isinstance(request, dict) or request.keys() - {"prompt", "max_new_tokens"}:
+                from nanochat.request_sampling import Sampling
+                allowed = {k for k, f in Sampling.__dataclass_fields__.items() if f.init} | {"timeout"}
+                if not isinstance(request, dict) or request.keys() - allowed - {"prompt", "max_new_tokens"}:
                     raise ValueError("Expected prompt and optional max_new_tokens")
                 prompt = request.get("prompt")
                 count = request.get("max_new_tokens", min(128, max_new_tokens))
                 if not isinstance(prompt, str) or not prompt.strip() or type(count) is not int or not 0 < count <= max_new_tokens:
                     raise ValueError("Use a nonempty prompt and a supported max_new_tokens")
-                stream = _Stream(tokenizer.render_next_turn(prompt), count, time.monotonic())
+                stream = _Stream(tokenizer.render_next_turn(prompt), count, time.monotonic(),
+                                 {k:v for k,v in request.items() if k in allowed})
+                if worker.stop.is_set():
+                    raise Full
                 if not worker.slots.acquire(blocking=False):
                     raise Full
                 try:
@@ -113,11 +130,13 @@ def _handler(worker, tokenizer, max_new_tokens):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 tokens = []
-                while not worker.stop.is_set():
+                while True:
                     try:
                         event = stream.events.get(timeout=.1)
                     except Empty:
-                        continue
+                        if not worker.stop.is_set():
+                            continue
+                        event = {"error": "Worker stopped"}
                     reason = event.get("finish_reason")
                     if "token_id" in event and reason not in ("eos", "bos"):
                         tokens.append(event["token_id"])
@@ -149,6 +168,9 @@ def main():
                         help="Optional initial wait for additional requests when the scheduler is idle")
     parser.add_argument("--max-pending", type=int)
     parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--pool-bytes", type=int, default=0)
+    parser.add_argument("--cache-budget", type=int)
+    parser.add_argument("--token-budget", type=int)
     parser.add_argument("--port", type=int, default=8080)
     add_inference_weight_arguments(parser)
     args = parser.parse_args()
@@ -162,9 +184,11 @@ def main():
         step=args.step, inference_context_len=args.inference_context_len,
         inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
         packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,
+        prepack_qkv=args.prepack_qkv,
     )
     scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
-                                max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size)
+                                max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size,
+                                pool_bytes=args.pool_bytes, cache_budget=args.cache_budget, token_budget=args.token_budget)
     worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), _handler(worker, tokenizer, args.max_new_tokens)) as server:

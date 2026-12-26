@@ -3,7 +3,7 @@ import math
 from .rotary import parse_position, validate_rotary
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(depth_init="legacy",
+DEFAULTS = dict(depth_init="legacy", attention_block_size=16, tpa_rank=2,
                 attention_output_gate=False,
                 qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None, qsa_rope_type="rope",
@@ -28,6 +28,9 @@ def residual_options(parser):
 
 
 def architecture_options(parser):
+    parser.add_argument("--attention-block-size", type=int, default=16,
+                        help="Block or segment length for reference attention mechanisms")
+    parser.add_argument("--tpa-rank", type=int, default=2, help="Contextual factor rank for TPA Q/K/V")
     parser.add_argument("--attention-output-gate", action="store_true",
                         help="Native dense MHA/GQA sigmoid gate before output projection")
     parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
@@ -68,7 +71,8 @@ def architecture_options(parser):
     parser.add_argument("--ngram-buckets", type=int, default=0, help="Hashed bigram table size (0 disables)")
     parser.add_argument("--model-type", choices=("dense", "moe"),
                         help="FFN type (default: dense, or inherit on resume). moe defaults to 8 experts.")
-    parser.add_argument("--experts", type=int, default=0)
+    # Keep omission distinct from explicit zero until previews and BASE resolve the model type.
+    parser.add_argument("--experts", type=int)
     parser.add_argument("--expert-top-k", type=int, default=1)
     parser.add_argument("--shared-expert", action="store_true")
     parser.add_argument("--position", type=parse_position,
@@ -77,21 +81,29 @@ def architecture_options(parser):
     parser.add_argument("--rope-factor", type=float, default=1.0)
 
 
+def resolve_expert_count(model_type, experts):
+    """Apply the implicit MoE default only when no count was supplied."""
+    if experts is None:
+        return 8 if model_type == "moe" else 0
+    if model_type is not None and model_type != ("moe" if experts else "dense"):
+        raise ValueError("--model-type dense requires zero experts, moe requires at least two")
+    return experts
+
+
 def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
     """Keep expert count as the single source of truth in checkpoint configs."""
     if checkpoint is not None:
         count = checkpoint.experts
         if experts_supplied and args.experts != count:
             parser.error("--experts conflicts with the checkpoint architecture")
-    elif args.model_type == "moe" and not experts_supplied:
-        count = 8
     else:
         count = args.experts
-    kind = "moe" if count else "dense"
-    if args.model_type is not None and args.model_type != kind:
+    try:
+        count = resolve_expert_count(args.model_type, count)
+    except ValueError as error:
         parser.error("--model-type conflicts with the checkpoint architecture" if checkpoint is not None
-                     else "--model-type dense requires zero experts, moe requires at least two")
-    args.model_type, args.experts = kind, count
+                     else str(error))
+    args.model_type, args.experts = ("moe" if count else "dense"), count
     if not count and (args.shared_expert or args.expert_top_k != 1):
         parser.error("Expert options require --model-type moe or --experts")
     if count and not 1 <= args.expert_top_k < count:
@@ -137,14 +149,15 @@ def validate_extensions(c):
         raise ValueError("qwen_gated_streams requires qwen4 with standard residual_mode and no residual_span")
     if c.text_profile == "kimi-pro" and c.attention_variant != "kda+dsa":
         raise ValueError("kimi-pro requires KDA+DSA")
-    dsa_budget = c.sparse_budget if c.text_profile == "kimi-pro" else c.dsa_top_k
+    dsa_hybrid = c.text_profile == "kimi-pro" or c.attention_variant in ("gated-dsa+indexcache", "kda+mla+dsa")
+    dsa_budget = c.sparse_budget if dsa_hybrid else c.dsa_top_k
     for name in ("dsa_index_heads", "dsa_index_dim", "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads"):
         value = getattr(c, name)
         budget = dsa_budget if name.startswith("dsa") else c.qsa_budget
         if value is not None and (budget is None or type(value) is not int or value < 1):
             raise ValueError(f"Invalid {name} for selected attention")
     dim = c.attention_head_dim
-    if type(c.dsa_mla) is not bool or c.dsa_mla and ((c.dsa_top_k is None and c.text_profile != "kimi-pro") or dim < 4):
+    if type(c.dsa_mla) is not bool or c.dsa_mla and (dsa_budget is None or dim < 4):
         raise ValueError("dsa_mla requires DSA and head dimension >= 4")
     if c.dsa_index_pattern is not None and (c.dsa_top_k is None or not isinstance(c.dsa_index_pattern, str)
             or len(c.dsa_index_pattern) != c.n_layer or set(c.dsa_index_pattern) - set("FS")
@@ -164,9 +177,9 @@ def validate_extensions(c):
                                 or c.attention_variant not in (None, "kda+gated-mla")):
         raise ValueError("attention_dropout requires dense or MLA attention")
     if c.index_refresh_threshold is not None and (
-            c.attention_variant != "gated-dsa+indexcache" or
+            c.attention_variant != "gated-dsa+indexcache" or c.dsa_mla or
             type(c.index_refresh_threshold) not in (int, float) or not -1 <= c.index_refresh_threshold <= 1):
-        raise ValueError("index_refresh_threshold requires gated DSA and a cosine in [-1, 1]")
+        raise ValueError("index_refresh_threshold requires non-latent gated DSA and a cosine in [-1, 1]")
     if type(c.csa_learned_pool) is not bool or (c.csa_learned_pool and c.attention_variant != "csa2"):
         raise ValueError("csa_learned_pool requires CSA2")
     if c.dsa_score_gap is not None and (c.dsa_top_k is None or type(c.dsa_score_gap) not in (float, int)

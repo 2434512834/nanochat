@@ -63,7 +63,9 @@ def quota_budgets(quotas_path, max_chars):
     if sum(shares.values()) != 1:
         raise ValueError("quota fractions must sum exactly to one")
     budgets = {label: int(max_chars * share) for label, share in shares.items()}
-    for label in sorted(budgets)[:max_chars - sum(budgets.values())]:
+    eligible = sorted(label for label, share in shares.items() if share > 0)
+    remainder = max_chars - sum(budgets.values())
+    for label in eligible[:remainder]:
         budgets[label] += 1
     return budgets
 

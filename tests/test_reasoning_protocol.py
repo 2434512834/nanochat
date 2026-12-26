@@ -76,7 +76,7 @@ def test_structured_parser_buffers_and_retains_tokens_without_accepting_truncati
 
 
 def test_eval_uses_exact_generated_history_and_keeps_failed_turns(tokenizer):
-    from scripts.reasoning_eval import evaluate_cases, summarize
+    from eval.reasoning_eval import evaluate_cases, summarize
 
     prompts = []
 

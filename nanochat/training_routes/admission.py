@@ -196,6 +196,28 @@ def _session_keys(row, messages):
     return keys
 
 
+DOCUMENT_FIELDS = ("document_id", "source_document_id", "source_document")
+
+
+def document_ids(row):
+    """Yield stable document IDs, including every source of a derived Agent example."""
+    for record in (row, row.get("agent_metadata")):
+        if record is None:
+            continue
+        if not isinstance(record, dict):
+            raise ValueError("Invalid agent_metadata")
+        for field in DOCUMENT_FIELDS:
+            value = record.get(field)
+            if value is None:
+                continue
+            # Agent examples with no source documents legitimately use [].
+            values = value if field == "source_document" and isinstance(value, list) else (value,)
+            for item in values:
+                if type(item) not in (str, int) or not str(item).strip():
+                    raise ValueError(f"Invalid {field}")
+                yield str(item).strip()
+
+
 class SplitGuard:
     """Register all validation identities before admitting any training source."""
     def __init__(self, mode, *, held_out=None, include_documents=False, reward=False,
@@ -207,7 +229,7 @@ class SplitGuard:
         self.session_isolation = session_isolation
 
     def check(self, row, validation):
-        keys = set()
+        keys = {("document", value) for value in document_ids(row)}
         messages = None
         agent = row.get("agent_metadata")
         if agent is not None:
@@ -263,7 +285,6 @@ class SplitGuard:
                     keys.update(_session_keys(row, context + branch))
             fields.update(dict.fromkeys(SESSION_FIELDS, "conversation"))
             fields.update(family_id="group", counterfactual_group="group", counterfactual_group_id="group",
-                          document_id="document", source_document_id="document", source_document="document",
                           problem_id="problem_id")
         for field, namespace in fields.items():
             value = row.get(field)
@@ -275,6 +296,6 @@ class SplitGuard:
             self.held_out.update(keys)
         elif overlap := keys & self.held_out:
             kinds = ", ".join(sorted({kind for kind, _ in overlap}))
-            raise ValueError(f"Validation leakage: shared prompt, group or parent sample, or semantic cluster ({kinds})")
+            raise ValueError(f"Validation leakage: shared prompt, group, parent sample, document or semantic cluster ({kinds})")
         if self.session_isolation:
             return keys

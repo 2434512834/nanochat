@@ -112,4 +112,10 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
         example.append((ids[:-1], targets))
     if mode == "dpo" and example[0] == example[1]:
         raise ValueError("chosen and rejected tokenize identically")
+    if "safety_metadata" in row:
+        from .agent_examples import attach_metadata
+        if agent or row.get("split") != ("validation" if validation else "train"):
+            raise ValueError("Invalid safety partition or mixed protocols")
+        yield attach_metadata({"agent_metadata": row["safety_metadata"]}, example, stats)
+        return
     yield attach_metadata(row, example, stats) if agent else tuple(example)

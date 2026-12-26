@@ -1,0 +1,2 @@
+{"prompt":"复制春雨。","max_new_tokens":12}
+{"prompt":"一加一等于几？","temperature":0.75,"top_k":10,"top_p":0.9,"seed":42,"num_samples":2,"max_new_tokens":8,"top_logprobs":3}

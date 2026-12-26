@@ -52,6 +52,12 @@ def verified_tokens(model, prompt, cache, limit, *, cache_draft=False):
         yield first.item()
         if emitted == limit:
             return
+        if emitted + 1 == limit:
+            # The last output never goes back into the model. A speculative
+            # pair here would consume one extra physical KV and RoPE position.
+            final = model(first, kv_cache=cache, logits_mode="hidden")
+            yield greedy(model, final).item()
+            return
         teachers = torch.cat((ids[:, 1:], first), 1)
         draft = (cached_draft_token(model, states, teachers, draft_cache) if cache_draft
                  else draft_token(model, states, teachers))
@@ -65,8 +71,6 @@ def verified_tokens(model, prompt, cache, limit, *, cache_draft=False):
         correct = greedy(model, update[:, :1])
         emitted += 1
         yield correct.item()
-        if emitted == limit:
-            return
         if not torch.equal(draft, correct):
             cache.cache_seqlens.fill_(position)
             cache.prev_embedding, cache.prev_token = previous_embedding, previous_token

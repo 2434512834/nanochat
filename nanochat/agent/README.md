@@ -44,7 +44,7 @@
 - Python 与 SQL 依赖 Linux 的 /usr/bin/bwrap、prlimit、/usr/bin/python3 和 SQLite。隔离进程清空环境变量，使用独立命名空间，限制 CPU、内存、文件描述符与运行时间。没有可用隔离环境时拒绝运行。仅使用经过审核的环境定义。
 - Python 支持单函数和有限内建函数，不支持导入、属性访问、任意脚本或项目级 pytest。虚拟文件中的代码通过标准输入传入，模型不能访问宿主路径。数据库每次查询重新构建，写入语句被拒绝。
 - 文档和搜索只使用任务内资料，不联网。观察上限为 4096 个字符，还须适配模型上下文。文件、测试和资料均由数据集提供。
-- 旧版状态图和脚本式 agent_steps 继续可用。旧入口 scripts.agent_train、nanochat.rollout.trajectories、nanochat.rewards.sandbox 保留兼容导入。
+- 旧版状态图和脚本式 agent_steps 继续可用。Agent 训练入口为 python -m nanochat.agent.train。
 
 ## Git 仓库任务
 

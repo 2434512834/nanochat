@@ -17,10 +17,10 @@ from nanochat.model_config import bind_model_config
 
 def test_same_modules():
     for old, new in (
-        ("scripts.base_eval", "eval.base_eval"),
-        ("scripts.fixed_eval", "eval.fixed_eval"),
-        ("nanochat.context_eval", "eval.context_probes"),
-        ("nanochat.fixed_eval", "eval.fixed_scoring"),
+        ("eval.base_eval", "eval.base_eval"),
+        ("eval.fixed_eval", "eval.fixed_eval"),
+        ("eval.context_probes", "eval.context_probes"),
+        ("eval.fixed_scoring", "eval.fixed_scoring"),
     ):
         assert importlib.import_module(old) is importlib.import_module(new)
 

@@ -6,6 +6,10 @@ from typing import Any
 
 _UNDECODED_BYTES = re.compile(r'[\udc80-\udcff]')
 
+# Leave headroom for serializing each record to compute its raw fingerprint.
+MAX_JSON_RECORD_DEPTH = 512
+JSON_RECORD_TOO_DEEP = 'JSON record exceeds maximum nesting depth'
+
 
 @dataclass(frozen=True)
 class ReaderItem:

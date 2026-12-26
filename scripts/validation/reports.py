@@ -54,10 +54,16 @@ def save(path, data):
 def source_id():
     # Include uncommitted tests and configuration. Never walk outputs, caches or checkpoints.
     files = [ROOT / "pyproject.toml", ROOT / "uv.lock"]
-    for name in ("scripts", "nanochat", "tests", "data", "eval", "tasks", "experiments", "configs/validation"):
+    for name in ("scripts", "nanochat", "tests", "data", "eval", "tasks", "experiments", "configs", "runs"):
         directory = ROOT / name
-        for pattern in (("*.json",) if name.startswith("configs/") else ("*.py",)):
-            files.extend(directory.rglob(pattern))
+        suffixes = {".py", ".sh"}
+        if name in {"configs", "runs", "tests", "experiments", "eval"}:
+            suffixes.update({".json", ".jsonl", ".yaml", ".yml", ".args", ".patch"})
+        files.extend(p for p in directory.rglob("*") if p.suffix in suffixes)
+    # Do not hash a user's full parquet corpus here. CLI data inputs are
+    # bound separately by runner.inputs.
+    files.extend((ROOT / "data").glob("*.json"))
+    files.append(ROOT / "data/zh_skills/catalog.json")
     return digest({str(p.relative_to(ROOT)): sha256(p) for p in files if p.is_file()})
 
 

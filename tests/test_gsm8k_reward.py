@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from tasks.gsm8k import GSM8K, extract_answer
+from eval.gsm8k import GSM8K, extract_answer
 
 
 def _conversation(answer):

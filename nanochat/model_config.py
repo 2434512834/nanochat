@@ -7,7 +7,9 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
-from nanochat.attention import BUDGETED, VARIANTS
+from nanochat.attention.config import (
+    BLOCKS, BUDGETED, LATENT, MIN_LAYERS, PATTERNS, VARIANTS, attention_window_lengths as attention_window_lengths,
+)
 from nanochat.ffn import FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
@@ -17,7 +19,7 @@ from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 MODEL_CONFIG_SCHEMA_VERSION = 1
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
-_DSA_VARIANTS = ("gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa")
+_DSA_VARIANTS = ("gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa", "kda+mla+dsa")
 
 
 @dataclass
@@ -84,6 +86,12 @@ class GPTConfig:
     qsa_rope_type: str = "rope"
     dsa_backward: Literal["visible", "legacy"] = "visible"
     conditional_embedding: bool = False
+    attention_block_size: int = 16
+    tpa_rank: int = 2
+
+    @property
+    def latent_dsa(self):
+        return self.dsa_mla or self.attention_variant == "kda+mla+dsa"
 
     def __post_init__(self):
         if self.ffn_hidden_dim == "auto":
@@ -103,13 +111,6 @@ class GPTConfig:
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
 _DIMENSIONS = ("sequence_len", "vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd")
-
-
-def attention_window_lengths(config):
-    long_window = config.sequence_len if config.long_window is None else config.long_window
-    short_window = (min(long_window, -(-long_window // 4 // 128) * 128)
-                    if config.short_window is None else config.short_window)
-    return long_window, short_window
 
 
 def ffn_width(config):
@@ -140,11 +141,19 @@ def validate_model_config(config):
     if variant is not None:
         if variant not in VARIANTS or config.use_mla or config.qsa_budget is not None or config.dsa_top_k is not None:
             raise ValueError("Invalid or conflicting attention variant")
-        minimum = {"gdn": 1, "gdp": 1, "gated-dsa+indexcache": 2, "csa2": 3}.get(variant, 4)
-        if config.n_layer < minimum or config.window_pattern != "L" or config.n_head != config.n_kv_head:
-            raise ValueError(f"{variant} needs >= {minimum} layers, full windows and equal configured head counts")
-        if variant == "kda+gated-mla" and config.n_embd // config.n_head < 4:
-            raise ValueError("Gated MLA needs head_dim >= 4")
+        minimum = MIN_LAYERS.get(variant, 4)
+        if config.n_layer < minimum or config.window_pattern != "L":
+            raise ValueError(f"{variant} needs >= {minimum} layers and window_pattern='L'; it sets its own windows")
+        if variant not in ("swa-gqa", *BLOCKS) and config.n_head != config.n_kv_head:
+            raise ValueError(f"{variant} needs equal configured query and KV head counts")
+        if variant in (*LATENT, "kda+gated-mla", "kda+mla+dsa") and config.n_embd // config.n_head < 4:
+            raise ValueError("MLA needs head_dim >= 4")
+    if type(config.attention_block_size) is not int or not 1 <= config.attention_block_size <= max(16, config.sequence_len):
+        raise ValueError("attention_block_size must be positive and fit the context or the default block size")
+    if config.attention_block_size != 16 and variant not in (*BLOCKS, *PATTERNS, "chunked+nope"):
+        raise ValueError("attention_block_size requires a block or pattern attention variant")
+    if type(config.tpa_rank) is not int or config.tpa_rank < 1 or (variant != "tpa" and config.tpa_rank != 2):
+        raise ValueError("tpa_rank must be positive and requires TPA")
     if type(config.sparse_budget) is not int or config.sparse_budget < 2:
         raise ValueError("sparse_budget must be an integer >= 2")
     if variant not in BUDGETED and config.sparse_budget != 128:

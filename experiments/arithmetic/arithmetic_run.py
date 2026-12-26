@@ -14,7 +14,7 @@ from data.reasoning_corpus import load_manifest, load_split
 from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
-from nanochat.fixed_eval import sha256_file
+from eval.fixed_scoring import sha256_file
 from nanochat.reasoning.protocol import REGION_NAMES
 from nanochat.run_identity import _write_json_atomic
 from nanochat.tokenizer import RustBPETokenizer
@@ -273,7 +273,7 @@ def _run(config, inputs, pretrain, root, manifest):
             if corpus_manifest["publication_id"] != load_manifest(cohort / arm / "development")["publication_id"]:
                 raise ValueError("sealed arithmetic publication differs from the development identity")
             output = evaluations / f"{arm.lower()}-{split}.json"
-            run_module(root / f"sft_{arm.lower()}", evaluations / f"{arm.lower()}-{split}.log", "scripts.reasoning_eval",
+            run_module(root / f"sft_{arm.lower()}", evaluations / f"{arm.lower()}-{split}.log", "eval.reasoning_eval",
                        "--split", split, "--corpus-dir", directory, "--corpus-manifest-sha256",
                        sha256_file(directory / "manifest.json"), "--source", "sft", "--model-tag", MODEL_TAG,
                        "--step", config.sft_steps, "--output", output, "--attention-backend", "sdpa",

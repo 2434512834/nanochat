@@ -167,7 +167,7 @@ def test_legacy_kd_provenance(tmp_path):
     state = dict(format_version=3, data_fingerprint="sft", config={"validation_partition": partition})
     path = tmp_path / "kd.jsonl"
     path.write_text(json.dumps(dict(prompt="seen", response="A", teacher="T")))
-    from nanochat.fixed_eval import sha256_file
+    from eval.fixed_scoring import sha256_file
     info = dict(path=str(path), sha256=sha256_file(path), objective="response_ce")
     meta = {"stage_training": dict(objective="response_ce",
             rl_provenance=dict(sft_resume=state, datasets=[info]))}

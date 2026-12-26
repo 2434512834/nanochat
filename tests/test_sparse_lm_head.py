@@ -66,8 +66,48 @@ def test_sparse_projection_rejects_invalid_capacity(model):
         model(inputs, inputs, sparse_lm_head_capacity=0)
 
 
-@pytest.mark.parametrize("verified", [False, True])
-def test_sparse_projection_compiles_without_graph_break(model, verified):
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize("capacity,empty", [(5, False), (5, True), (2, False)])
+def test_sparse_chunking_limits_head_rows_and_replays_gradients(model, reduction, capacity, empty):
+    x = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    y = torch.full_like(x, -1) if empty else torch.tensor([[-1, 3, 4, -1, 6, -1, 8]])
+    dense = model(x, y, loss_reduction=reduction)
+    dense.sum().backward()
+    grads = [p.grad.clone() for p in model.parameters()]
+    model.zero_grad(set_to_none=True)
+    model.loss_chunk_size = model.sparse_loss_chunk_size = 2
+    widths = []
+    model.lm_head.register_forward_pre_hook(lambda _, xs: widths.append(xs[0].shape[-2]))
+    loss = model(x, y, loss_reduction=reduction, sparse_lm_head_capacity=capacity,
+                 sparse_lm_head_targets_verified=capacity == 5)
+    # A full window with insufficient capacity still goes through chunked dense CE.
+    expected = [2, 2, 1] if capacity == 5 else [2, 2, 2, 1]
+    assert widths == expected
+    torch.testing.assert_close(loss, dense, rtol=1e-5, atol=1e-5)
+    loss.sum().backward()
+    assert max(widths) == 2 and len(widths) > len(expected)
+    for p, grad in zip(model.parameters(), grads, strict=True):
+        torch.testing.assert_close(p.grad, grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("key", ["sparse_loss_chunk_size", "rlvr_loss_chunk_size"])
+def test_legacy_projection_chunk_settings_keep_their_original_path(key):
+    from nanochat.training_routes.recompute import effective_projection_chunk
+
+    assert effective_projection_chunk(3, None, key) == 3
+    with pytest.raises(ValueError, match=f"Resume contract differs for {key}"):
+        effective_projection_chunk(3, {"loss_chunk_size": 3}, key)
+    assert effective_projection_chunk(0, {key: 0}, key) == 0
+    assert effective_projection_chunk(0, {}, key) == 0
+    assert effective_projection_chunk(3, {key: 3}, key) == 3
+    for previous in (0, True, "3", -1, 4):
+        with pytest.raises(ValueError, match=key):
+            effective_projection_chunk(3, {key: previous}, key)
+
+
+@pytest.mark.parametrize("verified,chunk", [(False, 0), (True, 0), (True, 1)])
+def test_sparse_projection_compiles_without_graph_break(model, verified, chunk):
+    model.sparse_loss_chunk_size = chunk
     inputs = torch.tensor([[1, 2, 3, 4]])
     documents = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
     compiled = torch.compile(model, backend="eager", fullgraph=True)

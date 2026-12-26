@@ -15,7 +15,7 @@
 |9|质量评分|PARTIAL|scripts/reward_train.py|scripts.reward_train|NOT APPLICABLE|NOT VERIFIED|PASS|NOT APPLICABLE|NOT APPLICABLE|reward_system|NOT VERIFIED|选|线性质量头，需域外校准|
 |10|难度评分|PARTIAL|nanochat/reasoning/scaling.py|scripts.reasoning_search|NOT APPLICABLE|NOT VERIFIED|PARTIAL|PARTIAL|NOT APPLICABLE|reasoning_search|NOT VERIFIED|选|启发式难度，需按通过率校准|
 |11|Tokenizer训练|PASS|scripts/tok_train.py|scripts.tok_train|PASS|NOT VERIFIED|PASS|PASS|NOT APPLICABLE|tok_train_provenance|NOT VERIFIED|必|训练分片来源与正式新词表需验收|
-|12|Tokenizer评测|PARTIAL|eval/tok_eval.py|scripts.tok_eval|NOT APPLICABLE|NOT VERIFIED|PASS|NOT APPLICABLE|NOT APPLICABLE|tokenizer|NOT VERIFIED|必|压缩与中英代码覆盖需固化门槛|
+|12|Tokenizer评测|PARTIAL|eval/tok_eval.py|eval.tok_eval|NOT APPLICABLE|NOT VERIFIED|PASS|NOT APPLICABLE|NOT APPLICABLE|tokenizer|NOT VERIFIED|必|压缩与中英代码覆盖需固化门槛|
 |13|编码|PASS|nanochat/tokenizer.py|scripts.base_train|PASS|NOT VERIFIED|PARTIAL|PASS|PARTIAL|tokenizer|NOT VERIFIED|必|旧快照须绑定特殊ID|
 |14|Packing|PASS|nanochat/dataloader.py|scripts.base_train|PASS|PARTIAL|PARTIAL|PASS|PASS|dataloader_resume|NOT VERIFIED|必|变长窗口要区分截断与重复|
 |15|文档隔离|PASS|nanochat/gpt.py|scripts.base_train|PASS|PARTIAL|PARTIAL|PASS|PASS|document_boundaries|NOT VERIFIED|必|各后端因果和段边界需独立回归|
@@ -70,10 +70,10 @@
 |64|幻觉抑制|PARTIAL|eval/faithfulness_review.py|eval.faithfulness_review|NOT APPLICABLE|NOT VERIFIED|PASS|NOT APPLICABLE|NOT APPLICABLE|lifecycle_review|NOT VERIFIED|必|已可盲审，缺独立训练闭环|
 |65|不确定性校准|PARTIAL|scripts/reasoning_search.py|scripts.reasoning_search|PARTIAL|PARTIAL|PASS|PARTIAL|NOT APPLICABLE|reasoning_search|NOT VERIFIED|必|有指标，缺通用模型置信度校准|
 |66|指令遵循|PARTIAL|eval/strict_run.py|scripts.chat_sft|PASS|NOT VERIFIED|PASS|PASS|PARTIAL|strict_run|NOT VERIFIED|必|IFEval需外部报告|
-|67|工具调用|PARTIAL|nanochat/agent/train.py|scripts.agent_train|PASS|NOT VERIFIED|PASS|PARTIAL|PARTIAL|agent_environments|NOT VERIFIED|选|需真实工具契约和隔离环境|
-|68|Agent|PARTIAL|scripts/agent_train.py|scripts.agent_train|PASS|NOT VERIFIED|PASS|PARTIAL|PARTIAL|agent_environments|NOT VERIFIED|选|实跑无有效策略更新|
+|67|工具调用|PARTIAL|nanochat/agent/train.py|nanochat.agent.train|PASS|NOT VERIFIED|PASS|PARTIAL|PARTIAL|agent_environments|NOT VERIFIED|选|需真实工具契约和隔离环境|
+|68|Agent|PARTIAL|scripts/agent_train.py|nanochat.agent.train|PASS|NOT VERIFIED|PASS|PARTIAL|PARTIAL|agent_environments|NOT VERIFIED|选|实跑无有效策略更新|
 |69|推理时计算|PARTIAL|nanochat/reasoning/scaling.py|scripts.reasoning_search|PARTIAL|NOT VERIFIED|PASS|PARTIAL|NOT APPLICABLE|reasoning_search|NOT VERIFIED|选|搜索和首答必须分列|
-|70|自动评测|PASS|eval/fixed_eval.py|scripts.fixed_eval|PASS|PARTIAL|PARTIAL|PASS|NOT APPLICABLE|cycle_gates|NOT VERIFIED|必|覆盖固定题，不替代开放盲审|
+|70|自动评测|PASS|eval/fixed_eval.py|eval.fixed_eval|PASS|PARTIAL|PARTIAL|PASS|NOT APPLICABLE|cycle_gates|NOT VERIFIED|必|覆盖固定题，不替代开放盲审|
 |71|开发集选模|PASS|eval/strict.py|eval.strict_run|PARTIAL|NOT APPLICABLE|PASS|PARTIAL|PARTIAL|strict_evaluation|NOT VERIFIED|必|训练后另起选择流程|
 |72|最终保留集|PASS|eval/strict_run.py|eval.strict_run|PARTIAL|NOT APPLICABLE|PASS|PARTIAL|NOT APPLICABLE|strict_run|NOT VERIFIED|必|固定单版本，未运行正式题|
 |73|恢复回滚|PARTIAL|nanochat/checkpoint_manager.py|scripts.training_cycle|PASS|NOT APPLICABLE|PASS|PASS|PARTIAL|checkpoint_manager|NOT VERIFIED|必|原子提交与保留父版本，缺弹性重分片|
@@ -83,4 +83,4 @@
 |77|模型合并|MISSING|—|—|NOT APPLICABLE|NOT APPLICABLE|MISSING|MISSING|NOT APPLICABLE|—|NOT APPLICABLE|选|未见跨检查点合并和验收|
 |78|推理一致性|PARTIAL|nanochat/engine.py|scripts.chat_serve|NOT APPLICABLE|NOT VERIFIED|PASS|NOT APPLICABLE|NOT APPLICABLE|engine|NOT VERIFIED|必|需缓存合批及服务跨后端对照|
 
-训练质量另见 [实测](20_REGRESSION_RESULTS.md)。没有将模型配置导出、源代码清理、第三方量化探针分别充当权重导出、模型剪枝或自有模型量化验收。
+训练质量另见 [实测](../../实验报告/专项测试/20_REGRESSION_RESULTS.md)。没有将模型配置导出、源代码清理、第三方量化探针分别充当权重导出、模型剪枝或自有模型量化验收。

@@ -111,6 +111,8 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
         all_unseen, reported_unseen):
     monkeypatch.setenv("NANOCHAT_DTYPE", "bfloat16")
     monkeypatch.setattr(campaign_module, "find_last_step", fake_latest)
+    monkeypatch.setattr(campaign_module, "_read_metadata",
+                        lambda directory, step: json.loads((directory / f"meta_{step:06d}.json").read_bytes()))
     def fake_checkpoint(_directory, step, *_args, **_kwargs):
         return None, {"state": 1}, {
             "step": step,
@@ -253,6 +255,9 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
 def test_ambiguous_resume_requires_an_explicit_run(tmp_path):
     with pytest.raises(CampaignError, match="found 0"):
         choose_resumable(tmp_path)
+    cycle = tmp_path / "cycle"
+    cycle.mkdir()
+    (cycle / "run_manifest.json").write_text(json.dumps({"kind": "training_cycle", "schema_version": 1}))
     first = make_campaign(tmp_path / "one")
     assert choose_resumable(tmp_path) == first.root
 

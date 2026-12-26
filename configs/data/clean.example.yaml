@@ -1,0 +1,25 @@
+# Run: python -m data.cli clean --config configs/data/clean.example.yaml --output-dir /tmp/nanochat-clean-v1
+sources:
+  - source_id: local_train
+    split: train
+    path: examples/train.jsonl
+    dataset_name: local_example
+    dataset_version: v1
+    license: unknown
+    created_at: unknown
+  - source_id: local_validation
+    split: validation
+    path: examples/validation.jsonl
+    dataset_name: local_example
+    dataset_version: v1
+    license: unknown
+    created_at: unknown
+options:
+  policy: quarantine
+  reject: [duplicate_raw]
+profiles:
+  base:
+    repeat_chars: 12
+  code:
+    repeat_chars: 1000
+    max_digit_ratio: 1.0

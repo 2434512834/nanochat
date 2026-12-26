@@ -28,6 +28,49 @@ def _read_split(root, name, split):
     return [text for file in files for text in pq.read_table(file)["text"].to_pylist()]
 
 
+def test_unterminated_csv_blocks_publication_and_allows_corrected_retry(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    files = {split: f"{split}.csv" for split in SPLITS}
+    for split, name in files.items():
+        (raw / name).write_text(f"text\n{split}\n", encoding="utf-8")
+    train = raw / files["train"]
+    train.write_text('text\nbefore\n"truncated\nlater\n', encoding="utf-8")
+    config = {"datasets": [{"name": "docs", "path": "raw", "split_files": files}]}
+    output = tmp_path / "converted"
+    with pytest.raises(ValueError, match="unterminated"):
+        convert_datasets(config, tmp_path, output)
+    assert not (output / "docs").exists()
+    assert not list(output.glob(".convert-*"))
+
+    train.write_text('text\nbefore\n"completed\nfield"\nlater\n', encoding="utf-8")
+    convert_datasets(config, tmp_path, output)
+    assert _read_split(output, "docs", "train") == ["before", "completed\nfield", "later"]
+
+
+@pytest.mark.parametrize("extension", ["json", "jsonl"])
+def test_excessive_json_depth_rejects_only_affected_record_before_hashing(tmp_path, extension):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    files = {split: f"{split}.{extension}" for split in SPLITS}
+    deep = '{"text":"deep","meta":' + "[" * 1100 + "]" * 1100 + "}"
+    for split, name in files.items():
+        rows = [json.dumps({"text": split})]
+        if split == "train":
+            rows.extend([deep, '{"text":"after"}'])
+        payload = "[" + ",".join(rows) + "]" if extension == "json" else "\n".join(rows)
+        (raw / name).write_text(payload, encoding="utf-8")
+
+    config = {"datasets": [{"name": "docs", "path": "raw", "split_files": files}]}
+    output = tmp_path / "converted"
+    [manifest] = convert_datasets(config, tmp_path, output)
+    assert manifest["rows_read"] == 5 and manifest["rows_skipped"] == 1
+    assert _read_split(output, "docs", "train") == ["train", "after"]
+    rejection = json.loads((output / "docs" / "rejections.jsonl").read_text(encoding="utf-8"))
+    assert rejection["source_position"] == 2 and rejection["reason_codes"] == ["reader_error"]
+    assert rejection["reasons"][0]["detail"] == "JSON record exceeds maximum nesting depth"
+
+
 def test_conversion_rejects_source_changed_during_read(tmp_path, monkeypatch):
     sources = tmp_path / "sources"
     sources.mkdir()

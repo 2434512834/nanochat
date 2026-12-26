@@ -7,10 +7,10 @@ import pytest
 
 from nanochat.engine import GenerationStep
 from nanochat.assistant_response import ToolEvent
-from nanochat.eval_protocol import context_band, tool_outcomes
-from scripts import eval_zh_modes
-from nanochat.fixed_eval import sha256_file, load_suite, summarize_results
-from scripts import fixed_eval as cli
+from eval.eval_protocol import context_band, tool_outcomes
+from eval import eval_zh_modes
+from eval.fixed_scoring import sha256_file, load_suite, summarize_results
+from eval import fixed_eval as cli
 
 
 def test_paired_mode_changes():

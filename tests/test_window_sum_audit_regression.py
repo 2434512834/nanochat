@@ -24,3 +24,14 @@ def test_short_trace_and_history(tmp_path):
     results.write_text(json.dumps([prediction]))
     with pytest.raises(ValueError, match="disagree"):
         audit(tmp_path)
+
+
+def test_audit_rejects_reordered_duplicate_expressions(tmp_path):
+    rows = [{"terms": terms, "answer": "7"} for terms in (["1", "2", "4"], ["4", "2", "1"])]
+    (tmp_path / "train.jsonl").write_text("")
+    (tmp_path / "val.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    predictions = [dict(row, trace=[{"raw": "", "subtotal": None}], output=None) for row in rows]
+    (tmp_path / "results.json").write_text(json.dumps(predictions))
+    with pytest.raises(ValueError, match="duplicate or overlapping"):
+        audit(tmp_path)
+    assert not (tmp_path / "audit.json").exists()

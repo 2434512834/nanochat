@@ -18,8 +18,10 @@ from .schemas import SourceRecord
 _TEXT_READERS = {
     'json': read_json,
     'jsonl': lambda stream, source: read_jsonl(stream),
+    'ndjson': lambda stream, source: read_jsonl(stream),
     'txt': read_txt,
     'csv': read_csv,
+    'tsv': lambda stream, source: read_csv(stream, {'delimiter': '\t', **source}),
     'code': read_code,
 }
 SUPPORTED_FORMATS = frozenset((*_TEXT_READERS, 'parquet'))
@@ -50,7 +52,7 @@ def iter_records(
         raise ValueError('source_id must be a non-empty string')
     source_format = source.get('format')
     if not isinstance(source_format, str) or source_format.lower() not in SUPPORTED_FORMATS:
-        raise ValueError('format must be json, jsonl, txt, csv, parquet, or code')
+        raise ValueError(f"format must be one of {', '.join(sorted(SUPPORTED_FORMATS))}")
     source_format = source_format.lower()
 
     path_setting = source.get('path')
@@ -157,6 +159,13 @@ def _encoding_option(source: Mapping[str, Any]) -> str:
 
 def _encoding_metadata(binary: io.BufferedReader, encoding: str, source_format: str) -> dict[str, Any]:
     if encoding != 'auto':
+        # Decode partial UTF-8 signatures as bad bytes, not an empty file.
+        if encoding == 'utf-8-sig' and not binary.peek(3).startswith(codecs.BOM_UTF8):
+            encoding = 'utf-8'
+        if (encoding == 'utf-8' and source_format not in ('txt', 'code')
+                and binary.peek(3).startswith(codecs.BOM_UTF8)):
+            return {'encoding': 'utf-8-sig', 'encoding_confidence': 1.0,
+                    'encoding_detection': 'configured', 'encoding_bom': 'utf-8'}
         return {'encoding': encoding, 'encoding_confidence': 1.0, 'encoding_detection': 'configured'}
 
     probe = binary.peek(4096)[:4096]

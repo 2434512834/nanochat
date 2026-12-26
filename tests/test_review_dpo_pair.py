@@ -186,3 +186,21 @@ def test_duplicating_validation_pairs_cannot_reach_sample_floor():
     pair, = encode_row(dict(prompt=HISTORY, chosen="yes", rejected="no"), "dpo", make_tokenizer(), 64)
     with pytest.raises(ValueError, match="Duplicate preference"):
         prepare_datasets({}, ([pair] * 3, None), args)
+
+
+@pytest.mark.parametrize("damage", [
+    {"preference_accuracy": 1.0},
+    {"preference_win_rate": .95, "preference_accuracy": .95},
+    {"preference_tie_rate": .2 - 1e-12, "preference_decisive_count": 4, "preference_accuracy": .7},
+])
+def test_preference_gate_requires_consistent_counts(damage):
+    from eval.promotion import GateRejected, enforce_gates
+
+    scores = dict(preference_count=5, preference_decisive_count=5, preference_tie_rate=0.,
+                  preference_win_rate=.6, preference_accuracy=.6)
+    gates = [dict(split="validation", metric="preference_accuracy", op="min", value=.6)]
+    training = dict(after=dict(validation=scores))
+    enforce_gates("dpo", training, gates)
+    scores.update(damage)
+    with pytest.raises(GateRejected, match="inconsistent"):
+        enforce_gates("dpo", training, gates)

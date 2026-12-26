@@ -11,8 +11,8 @@ from nanochat.chat_protocol import append_assistant_turn, request_budget
 from nanochat.inference import add_inference_weight_arguments, load_inference_model as load_model
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.context_policy import resolve_context_policy
-from nanochat.engine import Engine
-from nanochat.flash_attention import add_attention_backend_argument
+from nanochat.engine import Engine, validate_repetition_penalty
+from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.generation_config import (
     CLI_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
 )
@@ -132,12 +132,14 @@ def qwen_chat(args, generation, device):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    add_attention_backend_argument(parser)
+    parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
+                        help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or auto)")
     add_inference_weight_arguments(parser)
     parser.add_argument("--prefix-cache-mib", type=int, default=0,
                         help="KV snapshot budget for this local conversation in MiB (default: disabled)")
     add_generation_arguments(parser, short_flags=True)
     parser.add_argument("--top-p", type=float, default=1., help="Nucleus probability after top-k, in (0, 1]")
+    parser.add_argument("--repetition-penalty", type=float, default=1., help="Native history penalty (1 disables)")
     parser.add_argument("--prefill-chunk-size", type=int, help="Prompt tokens per forward (default: whole prompt)")
     parser.add_argument("--control-level", type=int, choices=range(4),
                         help="Optional compression level for a conditional SFT checkpoint (default: no injection)")
@@ -174,10 +176,18 @@ def main(argv=None):
         parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
     if not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
+    try:
+        validate_repetition_penalty(args.repetition_penalty)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.repetition_penalty != 1 and (args.qwen or args.speculative):
+        parser.error("--repetition-penalty requires ordinary native decoding")
     if args.mtp_draft_cache and not args.speculative:
         parser.error("--mtp-draft-cache requires --speculative")
     if (args.packed_mx or args.moe_skip_empty) and args.qwen:
         parser.error("--packed-mx and --moe-skip-empty require native checkpoints")
+    if args.prepack_qkv and args.qwen:
+        parser.error("--prepack-qkv requires a native checkpoint")
     if args.speculative and (args.qwen or args.prefix_cache_mib or args.prefill_chunk_size):
         parser.error("--speculative requires the native engine with ordinary prefill")
     if args.qwen_keep_bf16 != "none" and args.qwen_precision not in ("fp8-row", "nf4", "fp4"):
@@ -235,6 +245,7 @@ def main(argv=None):
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
             context_validation_report=args.context_validation_report,
             attention_backend=args.attention_backend,
+            **({"prepack_qkv": True} if args.prepack_qkv else {}),
             **({"packed_mx": True} if args.packed_mx else {}),
             **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
         )
@@ -244,6 +255,9 @@ def main(argv=None):
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()
+    if args.repetition_penalty != 1:
+        generation_kwargs["repetition_penalty"] = args.repetition_penalty
+        print(f"Repetition penalty {args.repetition_penalty}", file=sys.stderr)
     if args.control_level is not None:
         if not getattr(model.config, "conditional_embedding", False):
             parser.error("--control-level requires a conditional embedding checkpoint")

@@ -8,7 +8,7 @@ from time import perf_counter, process_time
 import torch
 
 from nanochat import checkpoint_manager
-from nanochat.loss_eval import evaluate_bpb, evaluate_sft_metrics
+from eval.loss_eval import evaluate_bpb, evaluate_sft_metrics
 from nanochat.tokenizer import get_token_bytes
 from probe import DEVICE, ROOT, base_batches, new_model, sft_batch, tokenizer
 

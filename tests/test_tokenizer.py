@@ -20,7 +20,6 @@ from nanochat.tokenizer import (
     RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes, render_complete_assistant_prefix,
 )
 from tasks.lccc import render_lccc_conversation
-from scripts.migrate_tokenizer_snapshot import migrate_tokenizer_snapshot
 
 # a small corpus is enough to exercise the BPE machinery
 CORPUS = [
@@ -213,17 +212,16 @@ def test_snapshot_rebuilds_tokenizer_with_canonical_order(tokenizer):
         assert restored.decode_single_token_bytes(token_id) == tokenizer.decode_single_token_bytes(token_id)
 
 
-def test_historical_pickle_requires_explicit_trust_and_preserves_ids(legacy_tokenizer, tmp_path, monkeypatch):
-    source, target = tmp_path / "legacy", tmp_path / "migrated"
+def test_tokenizer_load_requires_valid_json_snapshot(legacy_tokenizer, tmp_path, monkeypatch):
+    source = tmp_path / "legacy"
     source.mkdir()
     with (source / "tokenizer.pkl").open("wb") as handle:
         pickle.dump(legacy_tokenizer.enc, handle)
-    original = (source / "tokenizer.pkl").read_bytes()
     old_metadata = b'{"old":true}\n'
     (source / "training_manifest.json").write_bytes(old_metadata)
     with monkeypatch.context() as guarded:
         guarded.setattr(pickle, "load", lambda *_: pytest.fail("ordinary loader read a pickle"))
-        with pytest.raises(FileNotFoundError, match="migrate_tokenizer_snapshot"):
+        with pytest.raises(FileNotFoundError, match="tokenizer.json"):
             RustBPETokenizer.from_directory(source)
         (source / "tokenizer.json").write_bytes(b"not-json")
         with pytest.raises(ValueError, match="does not match its training manifest"):
@@ -233,29 +231,39 @@ def test_historical_pickle_requires_explicit_trust_and_preserves_ids(legacy_toke
         (standalone / "tokenizer.json").write_bytes(b"not-json")
         with pytest.raises(ValueError, match="Invalid tokenizer snapshot JSON"):
             RustBPETokenizer.from_directory(standalone)
-        with pytest.raises(ValueError, match="trust-local-pickle"):
-            migrate_tokenizer_snapshot(source, target)
-    digest = migrate_tokenizer_snapshot(source, target, trust_local_pickle=True)
-    assert (source / "tokenizer.pkl").read_bytes() == original
-    assert (target / "legacy_training_manifest.json").read_bytes() == old_metadata
-    assert digest == hashlib.sha256(legacy_tokenizer.to_snapshot_bytes()).hexdigest()
-    restored = RustBPETokenizer.from_directory(target)
-    snapshot = RustBPETokenizer.from_snapshot_bytes(restored.to_snapshot_bytes())
-
-    assert restored.to_snapshot_bytes() == legacy_tokenizer.to_snapshot_bytes()
-    assert "rustbpe" not in restored.get_encoding_versions()
-    for encoding in (restored, snapshot):
-        assert encoding.get_bos_token_id() == 259
-        assert encoding.encode_special("<|assistant_end|>") == 263
-        assert encoding.encode("aaaaaaaaaaa", prepend="<|bos|>") == [259, 258, 256, 97]
 
 
 @pytest.mark.parametrize("field", ["format_version", "encoding_behavior_version"])
-def test_snapshot_rejects_unknown_version(tokenizer, field):
+@pytest.mark.parametrize("version", [1, 99])
+def test_snapshot_rejects_unsupported_version(tokenizer, field, version):
     snapshot = json.loads(tokenizer.to_snapshot_bytes())
-    snapshot[field] = 99
+    snapshot[field] = version
     with pytest.raises(ValueError, match="Unsupported tokenizer"):
         RustBPETokenizer.from_snapshot_bytes(json.dumps(snapshot).encode("utf-8"))
+
+
+def test_interrupted_snapshot_publish_preserves_the_previous_tokenizer(tokenizer, tmp_path, monkeypatch):
+    from tokenizer_test_helpers import make_tokenizer
+
+    tokenizer.save(tmp_path)
+    original = tokenizer.to_snapshot_bytes()
+    replacement = make_tokenizer()
+    assert replacement.to_snapshot_bytes() != original
+
+    def interrupted_replace(stage, destination):
+        assert stage.read_bytes() == replacement.to_snapshot_bytes()
+        assert destination.read_bytes() == original
+        raise InterruptedError("stopped before publishing tokenizer")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(tokenizer_module.os, "replace", interrupted_replace)
+        with pytest.raises(InterruptedError, match="stopped before publishing"):
+            replacement.save(tmp_path)
+
+    assert RustBPETokenizer.from_directory(tmp_path).to_snapshot_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["tokenizer.json"]
+    replacement.save(tmp_path)
+    assert RustBPETokenizer.from_directory(tmp_path).to_snapshot_bytes() == replacement.to_snapshot_bytes()
 
 
 def test_snapshot_rejects_duplicate_ids(tokenizer):
@@ -285,10 +293,10 @@ def test_snapshot_limits_are_shared_between_memory_and_disk(tokenizer, tmp_path,
         RustBPETokenizer.from_directory(tmp_path)
 
 
-def test_unapproved_pattern_requires_independently_bound_sha(legacy_tokenizer, tmp_path):
-    encoding = legacy_tokenizer.enc
+def test_unapproved_pattern_rejected_even_with_bound_sha(tokenizer, tmp_path):
+    encoding = tokenizer.enc
     historical = RustBPETokenizer(tiktoken.Encoding(
-        name="historical", pat_str=r"(?s:.+)", mergeable_ranks=encoding._mergeable_ranks,
+        name=encoding.name, pat_str=r"(?s:.+)", mergeable_ranks=encoding._mergeable_ranks,
         special_tokens=encoding._special_tokens,
     ), "<|bos|>")
     historical.save(tmp_path)
@@ -303,8 +311,8 @@ def test_unapproved_pattern_requires_independently_bound_sha(legacy_tokenizer, t
         RustBPETokenizer.from_directory(tmp_path)
     with pytest.raises(ValueError, match="expected fingerprint"):
         RustBPETokenizer.from_directory(tmp_path, expected_sha256="f" * 64)
-    restored = RustBPETokenizer.from_directory(tmp_path, expected_sha256=digest)
-    assert restored.encode("aaa\n你好") == historical.encode("aaa\n你好")
+    with pytest.raises(ValueError, match="Unapproved tokenizer split pattern"):
+        RustBPETokenizer.from_directory(tmp_path, expected_sha256=digest)
 
 
 def test_token_byte_lengths_come_from_the_active_encoding(tokenizer, monkeypatch, tmp_path):

@@ -5,6 +5,39 @@ import torch.nn.functional as F
 from nanochat.training_routes.chunked_loss import projected_loss
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_chunked_projection_matches_full_adamw_parameter_and_moment_updates(device):
+    generator = torch.Generator().manual_seed(73)
+    initial = torch.randn(37, 16, generator=generator).to(device)
+    batches = [torch.randn(2, 7, 16, generator=generator).to(device) for _ in range(3)]
+    labels = torch.arange(14, device=device).reshape(2, 7)
+    labels[:, ::3] = -1
+    full, chunked = (torch.nn.Parameter(initial.clone()) for _ in range(2))
+    optimizers = [torch.optim.AdamW([weight], lr=0.01, foreach=False) for weight in (full, chunked)]
+
+    for states in batches:
+        for weight, optimizer in zip((full, chunked), optimizers, strict=True):
+            optimizer.zero_grad(set_to_none=True)
+            before = weight.detach().clone()
+
+            def project(x):
+                return 15 * torch.tanh(F.linear(x, weight) / 15)
+
+            loss = (projected_loss(project, states, labels, 5, "mean") if weight is chunked else
+                    F.cross_entropy(project(states).flatten(0, 1), labels.flatten(), ignore_index=-1))
+            loss.backward()
+            optimizer.step()
+            if weight is full:
+                expected_update = full.detach() - before
+            else:
+                assert torch.count_nonzero(chunked.detach() - before) > 0
+                torch.testing.assert_close(chunked.detach() - before, expected_update, atol=2e-6, rtol=1e-4)
+        torch.testing.assert_close(full, chunked, atol=2e-6, rtol=1e-5)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(optimizers[0].state[full][key], optimizers[1].state[chunked][key])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])

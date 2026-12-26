@@ -5,7 +5,9 @@ ownership and collective ordering without compiling the optimizer update kernels
 """
 
 from datetime import timedelta
+import inspect
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -195,17 +197,18 @@ def _distributed_worker(rank, store_path):
                 optimizer.step()
             assert not optimizer.state
 
-        # A missing gradient on just one rank must be rejected before any
-        # parameter reduction is launched, avoiding a collective mismatch.
-        optimizer, params = _make_optimizer(rank)
-        if rank == 1:
-            params[-1].grad = None
-        optimizer._reduce_adamw = lambda *args: pytest.fail("reduction ran before input check")
-        optimizer._reduce_muon = lambda *args: pytest.fail("reduction ran before input check")
-        with pytest.raises(ValueError, match="gradient"):
-            optimizer.step()
-        assert optimizer.last_step_stats is None
-        assert not optimizer.state
+        # Replicated AdamW, sharded AdamW and Muon must all vote on missing
+        # gradients before any rank enters a parameter collective.
+        for parameter_index in (0, 1, -1):
+            optimizer, params = _make_optimizer(rank)
+            if rank == 1:
+                params[parameter_index].grad = None
+            optimizer._reduce_adamw = lambda *args: pytest.fail("reduction ran before input check")
+            optimizer._reduce_muon = lambda *args: pytest.fail("reduction ran before input check")
+            with pytest.raises(ValueError, match="gradient"):
+                optimizer.step()
+            assert optimizer.last_step_stats is None
+            assert not optimizer.state
 
         optimizer, _ = _make_optimizer(rank)
         if rank == 1:
@@ -221,6 +224,71 @@ def _distributed_worker(rank, store_path):
 
 def test_two_rank_global_norm_clip_and_preupdate_rejection(tmp_path):
     mp.spawn(_distributed_worker, args=(str(tmp_path / "optimizer-store"),), nprocs=2, join=True)
+
+
+def _zero2_optimizer_replay(rank, root, backend):
+    from nanochat import optim
+
+    device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    torch.manual_seed(83)
+    root = Path(root)
+    for name in ("adamw_step_fused", "muon_step_fused"):
+        setattr(optim, name, inspect.unwrap(getattr(optim, name)))
+
+    def build(worker):
+        opt, params = _make_optimizer(worker)
+        for param in params:
+            grad = param.grad
+            param.grad = None
+            param.data = param.detach().to(device)
+            param.grad = grad.to(device)
+        return opt, params
+
+    def step(opt, params, gradients, factor):
+        for param, grad in zip(params, gradients, strict=True):
+            param.grad = grad * factor
+        opt.step()
+
+    reference, ref_params = build(0)
+    _, peer_params = build(1)
+    average = [(a.grad + b.grad) / 2 for a, b in zip(ref_params, peer_params, strict=True)]
+    for factor in (1., .5):
+        step(reference, ref_params, average, factor)
+    opt, params = build(rank)
+    gradients = [p.grad.clone() for p in params]
+    dist.init_process_group(backend, init_method=(root / "optimizer-store").as_uri(), rank=rank, world_size=2,
+                            timeout=timedelta(seconds=90))
+    try:
+        step(opt, params, gradients, 1.)
+        shard = root / f"rank-{rank}.pt"
+        torch.save({"params": [p.detach() for p in params], "optimizer": opt.state_dict()}, shard)
+        step(opt, params, gradients, .5)
+        restored, replacement = build(rank)
+        custody = torch.load(shard, map_location=device, weights_only=True)
+        with torch.no_grad():
+            for parameter, weight in zip(replacement, custody["params"], strict=True):
+                parameter.copy_(weight)
+        restored.load_state_dict(custody["optimizer"], require_initialized=True, synchronize=True)
+        step(restored, replacement, gradients, .5)
+        torch.testing.assert_close(restored.state_dict()["state"], opt.state_dict()["state"], atol=0, rtol=0)
+        for trained, resumed, expected in zip(params, replacement, ref_params, strict=True):
+            torch.testing.assert_close(trained, resumed, atol=0, rtol=0)
+            torch.testing.assert_close(resumed, expected, atol=2e-6, rtol=1e-4)
+            assert torch.count_nonzero(resumed) > 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("backend", [
+    "gloo",
+    pytest.param("nccl", marks=pytest.mark.skipif(
+        not dist.is_nccl_available() or torch.cuda.device_count() < 2,
+        reason="requires two visible CUDA GPUs and NCCL")),
+])
+def test_zero2_updates_and_per_rank_optimizer_replay(tmp_path, backend):
+    mp.spawn(_zero2_optimizer_replay, args=(str(tmp_path), backend), nprocs=2, join=True)
 
 
 @pytest.mark.parametrize(("field", "invalid"), [

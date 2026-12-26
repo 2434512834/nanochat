@@ -50,8 +50,6 @@ def options(argv):
     p.add_argument("--source-step", type=int)
     p.add_argument("--mode", choices=("plain", "target", "entity", "links", "copy"), required=True)
     p.add_argument("--weight", type=float)
-    # Legacy reproduction and resume only. New recipes use a constant weight.
-    p.add_argument("--decay", choices=("constant", "cosine"), default="constant", help=argparse.SUPPRESS)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=480)
@@ -70,8 +68,7 @@ def options(argv):
         p.error("Supply both source path and step")
     if min(a.batch_size, a.steps, a.eval_every, a.max_new_tokens) < 1 or not 0 < a.lr < math.inf:
         p.error("Invalid step, generation, batch or learning rate setting")
-    if (not 0 <= a.weight < math.inf or (a.weight == 0) != (a.mode == "plain")
-            or a.mode == "plain" and a.decay != "constant"):
+    if not 0 <= a.weight < math.inf or (a.weight == 0) != (a.mode == "plain"):
         p.error("Use a positive finite weight for evidence and zero for plain")
     if (a.resume_step is not None and not 0 < a.resume_step < a.steps
             or a.stop_at is not None and not (a.resume_step or 0) < a.stop_at < a.steps):
@@ -110,8 +107,10 @@ def run(a):
     contract = dict(version=1, data=hashes, tokenizer=tokenizer_sha256(tok), source=source_id,
                     model=binding["model_config_sha256"], torch=str(torch.__version__),
                     gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                    settings={k:v for k,v in vars(a).items()
-                              if k not in ("data", "output", "source_dir", "resume_step", "stop_at")})
+                    settings={"decay": "constant", **{
+                        k: v for k, v in vars(a).items()
+                        if k not in ("data", "output", "source_dir", "resume_step", "stop_at")
+                    }})
     with torch.device("meta"):
         model = GPT(cfg)
     model.to_empty(device=device)
@@ -145,11 +144,10 @@ def run(a):
         ids, labels, links = batch(selected, device, "links" if a.mode == "copy" else a.mode)
         phase = (step-1) / max(a.steps-1, 1)
         fade = (1 + math.cos(math.pi*phase))/2
-        weight = a.weight * (fade if a.decay == "cosine" else 1.)
         opt.param_groups[0]["lr"] = a.lr * (.1 + .9 * fade)
         opt.zero_grad(set_to_none=True)
         begin = time.perf_counter()
-        total, ce, aux = evidence_loss(model, ids, labels, links, weight=weight if links else 0.)
+        total, ce, aux = evidence_loss(model, ids, labels, links, weight=a.weight if links else 0.)
         if not total.isfinite():
             raise ValueError("Nonfinite training objective")
         total.backward()
@@ -160,7 +158,7 @@ def run(a):
         seconds += time.perf_counter() - begin
         if step % a.eval_every == 0 or step == a.steps:
             dev = evaluate(model, splits["dev"], a.max_new_tokens, device)
-            curve.append(dict(step=step, ce=ce.item(), aux=aux.item(), weight=weight,
+            curve.append(dict(step=step, ce=ce.item(), aux=aux.item(), weight=a.weight,
                               grad_norm=grad.item(), dev=dev))
             print(json.dumps(curve[-1]), flush=True)
         if step % a.eval_every == 0 or step in (a.steps, a.stop_at):

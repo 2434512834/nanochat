@@ -37,7 +37,7 @@ def main():
                 block.attn.local_4060_kernels = True
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, fused=True)
 
-        def step():
+        def step(train=train, optimizer=optimizer):
             loss = train()
             optimizer.step()
             return loss
@@ -61,7 +61,7 @@ def main():
         report["rows"].append(row)
         args.out.write_text(json.dumps(report, indent=2))
         print(name, round(row["train_tps"]), round(row["median_ms"], 2), flush=True)
-        del optimizer, model
+        del step, train, optimizer, model
 
 
 if __name__ == "__main__":

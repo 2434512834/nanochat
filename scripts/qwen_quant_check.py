@@ -61,12 +61,15 @@ def conversations(path):
                 return
 
 
+def conversation_text(turns):
+    return "\n".join(turn.replace(" ", "") for turn in turns)
+
+
 def batches(path, tokenizer, count, device="cuda", *, validate_all=False):
     ids = []
     for turns in conversations(path):
         if len(ids) < count*128:
-            ids.extend(tokenizer.encode("\n".join(t.replace(" ", "") for t in turns),
-                                        add_special_tokens=False))
+            ids.extend(tokenizer.encode(conversation_text(turns), add_special_tokens=False))
             ids.append(tokenizer.eos_token_id)
         if not validate_all and len(ids) >= count*128:
             break

@@ -77,16 +77,11 @@ def test_base_under_full_shared_budget(tmp_path, monkeypatch):
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit as online
     import pyarrow as pa
     import pyarrow.parquet as pq
-    import tiktoken
-    from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+    from tokenizer_test_helpers import make_tokenizer
 
     monkeypatch.setattr(prefetch_budget.Budget, "directory", tmp_path/"leases")
     monkeypatch.setattr(prefetch_budget, "limits", lambda: (MiB, MiB))
-    tok = RustBPETokenizer(tiktoken.Encoding(
-        "prefetch-direct", pat_str=SPLIT_PATTERN,
-        mergeable_ranks={bytes([i]): i for i in range(256)},
-        special_tokens={name: 256 + i for i, name in enumerate(SPECIAL_TOKENS)},
-    ), "<|bos|>")
+    tok = make_tokenizer(merges=False)
     (tmp_path/"train").mkdir()
     pq.write_table(pa.table({"text": ["text " * (i+1) for i in range(32)]}), tmp_path/"train"/"data.parquet")
     args = (tok, 2, 64)

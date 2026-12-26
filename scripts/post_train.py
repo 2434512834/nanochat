@@ -15,6 +15,9 @@ from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.admission import read_jsonl_snapshot
 from nanochat.training_routes.decay import check_stage_lr
+from nanochat.training_routes.stage_options import preference_beta
+from nanochat.training_routes.stage_optimizer import stage_adamw
+from nanochat.training_routes.experts import finish_routing
 from nanochat.training_routes.update_watch import watch_updates
 from nanochat.stage_objectives import dpo_margin_loss
 from nanochat.common import resolve_precision_policy
@@ -100,7 +103,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     parser.add_argument("--resume", type=int)
     parser.set_defaults(beta=0.1, replay=None, replay_ratio=0.)
     if kind == "dpo":
-        parser.add_argument("--beta", type=float, default=0.1)
+        parser.add_argument("--beta", type=preference_beta, default=0.1)
     if kind == "cpt":
         parser.add_argument("--replay")
         parser.add_argument("--replay-ratio", type=float, default=0.)
@@ -108,7 +111,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     a = parser.parse_args(argv)
     if (a.source_step < 0 or a.steps < 1 or a.save_every < 0 or not 0 < a.lr < math.inf or
-            not 0 < a.beta < math.inf or not 0 <= a.max_bpb_increase < math.inf or
+            not 0 <= a.max_bpb_increase < math.inf or
             not 0 <= a.replay_ratio < 1 or bool(a.replay) != bool(a.replay_ratio) or
             (a.resume is not None and not 0 < a.resume < a.steps)):
         parser.error("Invalid training, replay or resume parameters")
@@ -197,10 +200,12 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
     if graph_enabled(a, device):
         enable_training_graphs(model)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, foreach=False)
+    optimizer = stage_adamw(model.parameters(), lr=a.lr, foreach=False)
     watch_updates(optimizer)
     if a.resume:
-        optimizer.load_state_dict(load_optimizer_checkpoint(work, a.resume, device))
+        optimizer.load_state_dict(load_optimizer_checkpoint(
+            work, a.resume, device, expected_checkpoint_id=saved["checkpoint_id"],
+        ))
     from nanochat.training_routes.continual import create
     continual = create(a.continual_config, model, tok, kind, meta, saved if a.resume else None)
     if continual:
@@ -241,6 +246,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
             metadata.update(continual.metadata())
         else:
             optimizer.step()
+            if model.config.experts:
+                finish_routing(model)
         metadata["train_loss"] = loss.item()
         if fair_state:
             metadata["fair_state"] = fair_state

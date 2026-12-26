@@ -15,7 +15,8 @@ from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.local_recipe import replay
 from nanochat.training_routes.admission import parse_training_row, reward_question_key, rlvr_messages
 from scripts import sft_cycle, zh_curriculum
-from test_checkpoint_manager import make_tokenizer
+from tokenizer_test_helpers import make_tokenizer
+from zh_test_helpers import read_training_rows
 
 
 def settings():
@@ -36,10 +37,6 @@ def small():
     config["mixture"].update(weights=dict(math=1, logic=1, text_ops=1),
                              phases=[dict(levels=[1], groups=3), dict(levels=[2], groups=3, replay=1)])
     return config
-
-
-def read(path):
-    return [parse_training_row(line) for line in path.read_bytes().splitlines()]
 
 
 def test_config_covers_every_math_and_logic_skill_and_phase_quota():
@@ -82,7 +79,7 @@ def test_paired_references_and_no_hidden_teacher_in_inputs(tmp_path):
     root = tmp_path / "data"
     manifest = publish(cfg, root)
     assert publish(cfg, tmp_path / "repeat") == manifest
-    rows = read(root / "train.jsonl")
+    rows = read_training_rows(root / "train.jsonl")
     addition = [r for r in rows if r["selection"] == "add"]
     assert [x["output_format"] for x in addition] == ["direct", "steps", "json", "tool"]
     a, b = addition[0]["question"].removeprefix("计算").removesuffix("。").split("+")
@@ -99,7 +96,7 @@ def test_paired_references_and_no_hidden_teacher_in_inputs(tmp_path):
     for item in training_rows(source(root), "train"):
         assert not {"logic_world", "source", "answer", "steps", "focus", "selection"} & item.keys()
     exact = {r["id"] for r in rows if r["scoring"] == "exact"}
-    rewards = read(root / "rlvr/train.jsonl")
+    rewards = read_training_rows(root / "rlvr/train.jsonl")
     assert {r["sample_id"] for r in rewards} == exact
     assert all(rlvr_messages(r) == r["messages"] for r in rewards)
 
@@ -117,7 +114,7 @@ def test_native_cli_freeze_replay_and_split_isolation(tmp_path):
         name = f"{split}.jsonl"
         if split != "train":
             assert load_rows(root / name, manifest["files"][name])
-        for row in read(root / name):
+        for row in read_training_rows(root / name):
             key = reward_question_key(row["messages"][0]["content"])
             assert questions.setdefault(key, split) == split
             if isinstance(row.get("source"), str):
