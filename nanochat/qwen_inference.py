@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from nanochat.fp8 import Float8Linear, _to_fp8
+from nanochat.gpu_profiles.inference_graph import InferenceCUDAGraph
 
 
 class PackedProjection(nn.Module):
@@ -189,7 +190,7 @@ class GreedyGraph:
                           cache_position=self.pos, position_ids=self.pos[None], use_cache=True,
                           logits_to_keep=1).logits[:, -1].argmax(-1, keepdim=True)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(self, ids, count, eos):
         _validate_prompt(ids, self.model.device)
         length = ids.size(1)
@@ -208,7 +209,7 @@ class GreedyGraph:
                 for _ in range(3):
                     self._step()
             torch.cuda.current_stream().wait_stream(stream)
-            self.graph = torch.cuda.CUDAGraph()
+            self.graph = InferenceCUDAGraph()
             with torch.cuda.graph(self.graph, stream=stream):
                 self.next_id = self._step()
         result = []

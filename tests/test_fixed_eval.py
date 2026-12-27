@@ -375,7 +375,7 @@ def test_split_audit_binds_manifest_and_requires_pass(tmp_path):
     candidate_path.write_text('{"first_sample_id":"a","second_sample_id":"b"}\n', encoding="utf-8")
     near_path = dataset / "near_duplicate_report.json"
     near = {"source_manifest_sha256": sha256_file(manifest),
-            "method": "character-5gram-jaccard-prefix-full-scan-v1",
+            "method": "character-5gram-jaccard-prefix-full-scan-v2",
             "threshold": 0.85, "review_file": candidate_path.name,
             "review_candidates_sha256": sha256_file(candidate_path)}
     near_path.write_text(json.dumps(near), encoding="utf-8")
@@ -393,6 +393,14 @@ def test_split_audit_binds_manifest_and_requires_pass(tmp_path):
              "review_sha256": sha256_file(review_path)}
     report_path.write_text(json.dumps(audit), encoding="utf-8")
     assert validate_split_audit(dataset, report_path)["group_audit_available"] is False
+    legacy = "character-5gram-jaccard-prefix-full-scan-v1"
+    near_path.write_text(json.dumps({**near, "method": legacy}), encoding="utf-8")
+    report_path.write_text(json.dumps({**audit, "near_method": legacy,
+                                        "near_report_sha256": sha256_file(near_path)}), encoding="utf-8")
+    with pytest.raises(ValueError, match="near-duplicate method"):
+        validate_split_audit(dataset, report_path)
+    near_path.write_text(json.dumps(near), encoding="utf-8")
+    report_path.write_text(json.dumps(audit), encoding="utf-8")
     review_path.write_text("changed", encoding="utf-8")
     with pytest.raises(ValueError, match="human review"):
         validate_split_audit(dataset, report_path)

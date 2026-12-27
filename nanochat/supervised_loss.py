@@ -7,6 +7,29 @@ import torch
 from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES
 
 
+def task_window_coefficients(counts, weights, world_size=1):
+    """Scale each task's local CE sum for one global, gradient-averaged update."""
+    from nanochat.reasoning.instruction_normalization import TASKS
+    if (len(weights) != len(TASKS) or len(counts) != len(TASKS)
+            or any(not math.isfinite(w) or w < 0 for w in weights)
+            or not math.isclose(math.fsum(weights), 1., rel_tol=0, abs_tol=1e-9)):
+        raise ValueError("Expected three finite nonnegative task weights summing to one")
+    if type(world_size) is not int or world_size < 1 or any(type(n) is not int or n < 0 for n in counts):
+        raise ValueError("Invalid world size or task counts")
+    for name, count, weight in zip(TASKS, counts, weights):
+        if weight and not count:
+            raise ValueError(f"Missing {name} supervision in global update: {counts}")
+    return tuple(world_size * w / n if w else 0. for n, w in zip(counts, weights))
+
+
+def task_ce_sums(per_token_ce, target_task_ids):
+    """Task IDs follow shifted targets; -1 identifies ignored/padded positions."""
+    from nanochat.reasoning.instruction_normalization import TASKS
+    ce = per_token_ce.reshape_as(target_task_ids)
+    return torch.stack([torch.where(target_task_ids == i, ce, 0.).sum(dtype=torch.float64)
+                        for i in range(len(TASKS))])
+
+
 def valid_region_ids(mask, region_ids):
     """Check the persisted 1:1 alignment between supervision and region IDs."""
     return (isinstance(region_ids, list) and len(mask) == len(region_ids)

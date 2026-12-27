@@ -181,8 +181,17 @@ def evaluate(args):
                         report["length_sweep"].append(dict(case, mode=mode, correct=measured["result"]["content"]==payload,
                                                            **measured))
             engine.context_policy = policy
-    groups = (broad_dataset() if meta.get("isn_experiment", {}).get("corpus") == "broad" else dataset())[2]
-    groups["examples"] = [copy_row(form, "ABC") for form in ("把{}复制给我","请把{}复制给我")]
+    groups = {}
+    if args.measure != "performance":
+        corpus = meta.get("isn_experiment", {}).get("corpus")
+        if args.blind_dir:
+            from experiments.instruction_comparison.data import GROUPS, annotations
+            groups = {name: annotations((args.blind_dir/(name+".jsonl")).read_bytes()) for name in GROUPS}
+        elif corpus in ("broad", "baseline"):
+            groups = (broad_dataset() if corpus=="broad" else dataset())[2]
+        else:
+            raise ValueError("Custom or unspecified training corpus: supply --blind-dir with explicit test groups")
+        groups["examples"] = [copy_row(form, "ABC") for form in ("把{}复制给我","请把{}复制给我")]
     report["groups"] = {}
     p,s = frame(t,"execute")
     for group, rows in (groups.items() if args.measure != "performance" else ()):
@@ -222,4 +231,5 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--measure", choices=("all","performance","accuracy"), default="all")
     parser.add_argument("--length-sweep", action="store_true")
+    parser.add_argument("--blind-dir", type=Path, help="Directory containing five explicit blind group JSONL files")
     evaluate(parser.parse_args())

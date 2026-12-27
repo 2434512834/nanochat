@@ -291,7 +291,13 @@ def test_full_near_scan_covers_cross_split_pairs_and_closes_on_limits(tmp_path):
         json.dumps({**json.loads(line), "decision": "distinct"}) + "\n"
         for line in (directory / "near_duplicate_review.jsonl").read_text().splitlines()
     ), encoding="utf-8")
-    assert audit_split_contamination(directory, review_file=review_file)["status"] == "pass"
+    from eval.fixed_scoring import validate_split_audit
+
+    complete = audit_split_contamination(directory, review_file=review_file)
+    assert complete["status"] == "pass"
+    audit_path = tmp_path / "split-audit.json"
+    audit_path.write_text(json.dumps(complete), encoding="utf-8")
+    assert validate_split_audit(directory, audit_path)["status"] == "pass"
 
     convert_datasets(config, tmp_path, tmp_path / "bounded")
     bounded = tmp_path / "bounded" / "sample"

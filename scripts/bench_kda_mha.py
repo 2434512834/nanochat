@@ -27,7 +27,7 @@ from nanochat.gpu_profiles import loss, projection, rmsnorm
 from nanochat.gpu_profiles.graph import GraphedTrainStep
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat.training_config import base_batch_lr_scale
-from scripts.bench_full_sequence import compare_gradients, gradient
+from scripts.bench_full_sequence import assert_finite_close, compare_gradients, gradient
 
 
 SDPA = dict(math=SDPBackend.MATH, flash=SDPBackend.FLASH_ATTENTION,
@@ -258,11 +258,15 @@ def numerics(args):
                                       if torch.is_tensor(value)} for name, p in weights.named_parameters()}))
         del opt, model
     expected, actual = snapshots
-    torch.testing.assert_close(actual[0], expected[0], atol=.03, rtol=.02)
-    torch.testing.assert_close(actual[1], expected[1], atol=.01, rtol=0)
+    assert_finite_close(actual[0], expected[0], name="logits", atol=.03, rtol=.02)
+    assert_finite_close(actual[1], expected[1], name="loss", atol=.01, rtol=0)
     comparison = compare_gradients(expected[2], actual[2])
     failures = {}
+    if actual[3].keys() != expected[3].keys():
+        raise ValueError("Updated parameter names differ")
     for name, value in actual[3].items():
+        if value.shape != expected[3][name].shape:
+            raise ValueError(f"Updated parameter shape differs for {name}")
         close = torch.isclose(value, expected[3][name], atol=6e-4, rtol=1e-5)
         if not close.all():
             failures[name] = dict(count=int((~close).sum()),

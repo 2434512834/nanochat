@@ -274,6 +274,31 @@ def test_snapshot_rejects_duplicate_ids(tokenizer):
         RustBPETokenizer.from_snapshot_bytes(corrupt)
 
 
+def test_character_vocab_rank_cap_batch_and_snapshot():
+    import base64
+
+    texts = ["A复复制果🙂", "复\t制\r\n"]
+    tok = RustBPETokenizer.train_from_iterator(iter(texts), 267, character=True)
+    expanded = tok.with_instruction_tokens()
+    restored = RustBPETokenizer.from_snapshot_bytes(expanded.to_snapshot_bytes())
+    assert tok.encode("复制") == [265, 266]
+    assert restored.encode("果🙂") == list("果🙂".encode())
+    assert restored.encode("ABC") == [65, 66, 67]
+    assert restored.encode("<|understand|>") == list(b"<|understand|>")
+    assert restored.encode("复", prepend="<|understand|>", append="<|assistant_end|>") == [267, 265, 260]
+    batch = ["A复制🙂\n" * 500, *texts, "", "e\u0301\u2028"]
+    ids = restored.encode(batch, num_threads=2)
+    assert ids == [restored.encode(text) for text in batch]
+    assert [restored.decode(row) for row in ids] == batch
+    for invalid in ("复制", b"\xFF\xFF"):
+        forged = json.loads(expanded.to_snapshot_bytes())
+        piece = invalid.encode("utf-8") if isinstance(invalid, str) else invalid
+        forged["mergeable_ranks"][-1][0] = base64.b64encode(piece).decode("ascii")
+        encoded = json.dumps(forged, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        with pytest.raises(ValueError, match="character token"):
+            RustBPETokenizer.from_snapshot_bytes(encoded)
+
+
 def test_snapshot_checks_duplicate_json_keys_and_vocab_size_before_decoding(tokenizer, monkeypatch):
     payload = tokenizer.to_snapshot_bytes()
     monkeypatch.setattr(tokenizer_module.base64, "b64decode", lambda *_args, **_kwargs: pytest.fail("decoded too early"))

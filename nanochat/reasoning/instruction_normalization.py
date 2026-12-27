@@ -29,13 +29,21 @@ def validate_annotation(annotation):
     return question, meaning, answer
 
 
-def supervision_rows(annotation):
+TASKS = ("direct", "understand", "execute")
+ARM_WEIGHTS = {"A": (1., 0., 0.), "B": (0., .5, .5), "C": (.5, .25, .25)}
+
+
+def supervision_rows(annotation, tasks=("understand", "execute")):
     """Expand an already split, human-labelled triple into isolated examples."""
     question, meaning, answer = validate_annotation(annotation)
-    for phase, source, target in (("understand", question, meaning), ("execute", meaning, answer)):
-        yield {"instruction_phase": phase, "task": phase, "messages": [
-            {"role": "user", "content": source}, {"role": "assistant", "content": target},
-        ]}
+    pairs = {"direct": (question, answer), "understand": (question, meaning), "execute": (meaning, answer)}
+    for task in tasks:
+        source, target = pairs[task]
+        row = {"task": task, "messages": [{"role": "user", "content": source},
+                                         {"role": "assistant", "content": target}]}
+        if task != "direct":
+            row["instruction_phase"] = task
+        yield row
 
 
 def validate_partitions(train, dev):

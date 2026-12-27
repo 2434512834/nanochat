@@ -23,7 +23,8 @@ import torch
 from nanochat.common import get_base_dir
 from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
+    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer,
+    SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
     TOKENIZER_SNAPSHOT_FILENAME, get_token_bytes, read_tokenizer_manifest,
 )
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
@@ -278,7 +279,9 @@ def _matching_manifest(directory, policy, identity):
     if (not isinstance(manifest, dict) or manifest.get("schema_version") != MANIFEST_VERSION
             or manifest.get("identity_sha256") != identity or manifest.get("sampling_policy") != policy):
         raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
-    if manifest.get("encoding_versions") != {name: policy[name] for name in ("rustbpe", "tiktoken")}:
+    if manifest.get("encoding_versions") != {
+        name: policy[name] for name in ("rustbpe", "tiktoken", "jieba") if name in policy
+    }:
         raise ValueError("Tokenizer manifest encoding versions disagree with the sampling identity")
     _require_nonempty_sample(manifest.get("sampled"))
     stream_sha = manifest.get("sampled_text_stream_sha256")
@@ -309,6 +312,9 @@ def main(argv=None):
                         help="Vocabulary size (default: %(default)s)")
     parser.add_argument("--instruction-tokens", action="store_true",
                         help="Reserve the final two logical IDs for ISN in a new tokenizer")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--jieba", action="store_true", help="Segment with Jieba before regex and BPE")
+    mode.add_argument("--character", action="store_true", help="Train a Unicode character vocabulary with UTF-8 byte fallback")
     parser.add_argument("--seed", type=int, default=42, help="Seed for shuffling and choosing document windows")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
@@ -341,18 +347,23 @@ def main(argv=None):
 def _train_or_reuse(args, directory):
     paths, stamps, input_identity = sampling_inputs(args.dataset_path, args.dataset_root_id)
     budgets = quota_budgets(args.quotas_json, args.max_chars)
-    encoding_versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
+    packages = ("tiktoken",) if args.character else ("rustbpe", "tiktoken")
+    encoding_versions = {name: version(name) for name in packages}
+    if args.jieba:
+        encoding_versions["jieba"] = version("jieba")
     policy = {
         "sampling_policy_version": SAMPLING_POLICY_VERSION,
         **input_identity,
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
-        "vocab_size": args.vocab_size, "pattern": SPLIT_PATTERN,
+        "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.character else SPLIT_PATTERN,
         "special_token_registry_version": 2 if args.instruction_tokens else SPECIAL_TOKEN_REGISTRY_VERSION,
         "python_implementation": platform.python_implementation(),
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,
     }
+    if args.character:
+        policy["tokenizer_mode"] = CHARACTER_PRETOKENIZER
     identity = canonical_sha256(policy)
     stats = sample_stats()
     texts = text_iterator(paths, budgets, stats, seed=args.seed, doc_cap=args.doc_cap,
@@ -384,7 +395,8 @@ def _train_or_reuse(args, directory):
     # Keep the first sampled window in the same stream without scanning or
     # tokenizing the corpus again just to reject empty training data.
     tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts),
-                                                     args.vocab_size - (2 if args.instruction_tokens else 0))
+                                                     args.vocab_size - (2 if args.instruction_tokens else 0),
+                                                     jieba=args.jieba, character=args.character)
     if args.instruction_tokens:
         tokenizer = tokenizer.with_instruction_tokens()
     train_time = time.perf_counter() - started

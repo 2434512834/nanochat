@@ -9,6 +9,12 @@ Or torchrun for training:
 torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-size=16
 """
 
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["instruction-comparison"]:
+    from experiments.instruction_comparison.__main__ import main as comparison_main
+    raise SystemExit(comparison_main(["train", *sys.argv[2:]]))
+
 import gc
 import atexit
 import json

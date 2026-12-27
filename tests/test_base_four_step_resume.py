@@ -232,9 +232,28 @@ def test_strict_base_replays_pure_kda(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or find_spec("fla") is None,
                     reason="requires CUDA and the locked FLA package")
-def test_strict_base_replays_cuda_bf16_fla(tmp_path, monkeypatch):
+@pytest.mark.parametrize("length,depth,variant,graph", [
+    (128, 1, "kda", False),
+    (512, 1, "kda", False),
+    (4096, 2, "kda", False),
+    (12288, 2, "kda", False),
+    (4096, 4, "kda+mha", False),
+    (512, 1, "kda", True),
+    (4096, 2, "kda", True),
+    (12288, 2, "kda", True),
+    (4096, 4, "kda+mha", True),
+])
+def test_strict_base_replays_cuda_bf16_fla(tmp_path, monkeypatch, length, depth, variant, graph):
     monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
-    _assert_base_four_updates(tmp_path, monkeypatch, strict=True, kda=True, cuda_fla=True)
+    if length > 128:
+        def write_shard(path, *, offset):
+            path.parent.mkdir(parents=True)
+            # Differently sized local documents keep packing and cursor recovery active.
+            texts = [f"e{offset + i} " * (length // 8 + i * 23) for i in range(16)]
+            base.pq.write_table(base.pa.table({"text": texts}), path, row_group_size=4)
+        monkeypatch.setattr(base, "_write_shard", write_shard)
+    _assert_base_four_updates(tmp_path, monkeypatch, strict=True, kda=True,
+                              cuda_fla=(length, depth, variant, graph))
 
 
 def test_strict_base_replays_dynamic_indexcache(tmp_path, monkeypatch):
@@ -246,12 +265,31 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
                               strict=False, indexcache=False, kda=False, cuda_fla=False):
     hook = _OBSERVE
     if cuda_fla:
+        length, depth, variant, graph = cuda_fla
         hook = hook.replace("    return original_forward(self, *args, **kwargs)", """
     result = original_forward(self, *args, **kwargs)
     if self.training and torch.is_grad_enabled() and len(args) >= 2:
+        from nanochat.attention.gdn import GatedDeltaNet
         assert self.compute_dtype == torch.bfloat16
-        assert all(block.attn.last_gdn_backend == "fla" for block in self.transformer.h)
+        paths = [block.attn.last_gdn_backend for block in self.transformer.h
+                 if isinstance(block.attn, GatedDeltaNet)]
+        assert paths and set(paths) == {"fla"}
     return result""")
+        if graph:
+            # Observe the logical graph input outside capture. The static
+            # copies inside capture cannot be read back synchronously.
+            hook = hook.replace(
+                '        consumed.append([args[0].tolist(), args[1].tolist(), kwargs["document_ids"].tolist()])',
+                '        assert kwargs.get("document_ids") is None',
+            ) + """
+from nanochat.gpu_profiles.graph import GraphedTrainStep
+original_graph_call = GraphedTrainStep.__call__
+def trace_graph(self, x, y, divisor, documents=None):
+    assert documents is None
+    consumed.append([x.tolist(), y.tolist(), None])
+    return original_graph_call(self, x, y, divisor, documents)
+GraphedTrainStep.__call__ = trace_graph
+"""
     full, part, args = _prepare(tmp_path, monkeypatch, hook)
     if cuda_fla:
         monkeypatch.setattr(base, "_RUN_BASE", base._RUN_BASE.replace("torch.compile = no_compile\n", ""))
@@ -260,12 +298,18 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
         args.remove("--attention-dropout=.2")
     if cuda_fla:
         for old, new in (
-            ("--device-type=cpu", "--device-type=cuda"), ("--max-seq-len=8", "--max-seq-len=128"),
-            ("--total-batch-size=16", "--total-batch-size=256"), ("--eval-tokens=16", "--eval-tokens=256"),
+            ("--device-type=cpu", "--device-type=cuda"), ("--max-seq-len=8", f"--max-seq-len={length}"),
+            ("--total-batch-size=16", f"--total-batch-size={2 * length}"),
+            ("--eval-tokens=16", f"--eval-tokens={2 * length}"),
+            ("--depth=1", f"--depth={depth}"), ("--aspect-ratio=64", f"--aspect-ratio={64 // depth}"),
+            ("--attention=kda", f"--attention={variant}"),
         ):
             args[args.index(old)] = new
-        args.extend(("--compute-dtype=bfloat16", "--full-sequence-backend=fla", "--cuda-graph=off",
+        args.extend(("--compute-dtype=bfloat16", "--full-sequence-backend=fla",
+                     f"--cuda-graph={'on' if graph else 'off'}",
                      "--no-prefetch", "--fused-ce=off"))
+        if graph:
+            args.append("--no-independent-documents")
     if warmup:
         args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
     if dsa:
@@ -296,6 +340,8 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
         assert result.returncode == 0, result.stdout[-1200:] + result.stderr[-1800:]
         if strict:
             assert "Strict replay: eager model execution" in result.stdout
+        if cuda_fla and graph:
+            assert "CUDA Graph: first forward/backward replay completed" in result.stdout
 
     def directory(root):
         return root / "base_checkpoints" / "trajectory"
@@ -312,7 +358,7 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
     if dsa:
         assert boundary["model_config"]["dsa_backward"] == "visible"
     if kda:
-        assert boundary["model_config"]["attention_variant"] == "kda"
+        assert boundary["model_config"]["attention_variant"] == (variant if cuda_fla else "kda")
     if indexcache:
         assert boundary["model_config"]["index_refresh_threshold"] == .98
     if fim:
@@ -346,7 +392,7 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
                 _exact(left[2]["loop_state"]["gap_history"], right[2]["loop_state"]["gap_history"])
             assert rng["rng_version"] == 2
             assert rng["torch_rng_states"][0]["rank"] == 0
-            assert (rng["torch_rng_states"][0]["cuda"] is not None) == cuda_fla
+            assert (rng["torch_rng_states"][0]["cuda"] is not None) == bool(cuda_fla)
             assert set(rng["torch_rng_states"][0]) >= {"cpu", "python", "numpy"}
             # These identify the launch attempt, not the training configuration.
             report = record["training_policy"]["attention_preflight"]

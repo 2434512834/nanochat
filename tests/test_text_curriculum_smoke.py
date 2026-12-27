@@ -28,13 +28,14 @@ def test_from_raw_text_to_preferences(tmp_path, monkeypatch):
         (chat / split).mkdir(parents=True)
         # Each prompt differs. Learn a simple constant response so even a tiny
         # model can generate both successful and unsuccessful verified rollouts.
-        pq.write_table(pa.table({"turns": [[f"{split} count {i}", "2"] for i in range(80)]}),
+        prompts = [f"train count {i}" if split == "train" else f"v{i}" for i in range(80)]
+        pq.write_table(pa.table({"turns": [[prompt, "2"] for prompt in prompts]}),
                        chat / split / "sample.parquet", row_group_size=10)
     execute("tok_train", [f"--dataset-path={data}", "--vocab-size=280", "--max-chars=100"])
     folders = {k: tmp_path / name / "tiny" for k, name in CHECKPOINT_FAMILIES.items()}
     common = ["--device-type=cpu", "--attention-backend=sdpa", "--device-batch-size=1",
-              "--max-seq-len=64", "--total-batch-size=64", "--eval-tokens=64"]
-    plan = dict(mode="base", steps=2, args=[*common, f"--dataset-path={data}",
+              "--max-seq-len=64", "--total-batch-size=64"]
+    plan = dict(mode="base", steps=2, args=[*common, "--eval-tokens=64", f"--dataset-path={data}",
         "--depth=1", "--aspect-ratio=64", "--head-dim=64", "--attention=mha", "--window-pattern=L",
         "--embedding-precision=C", "--weight-decay=0", "--packing-buffer-size=4",
         "--core-metric-every=-1", "--sample-every=-1", "--eval-every=1"])
@@ -69,7 +70,9 @@ def test_from_raw_text_to_preferences(tmp_path, monkeypatch):
     native("cpt", "base", 2, [dict(text="hello world"), dict(text="a different document")])
     # With the real B=64 Base correction (1/sqrt(8192)), the old 16-step
     # fixture has no successful rollout. Keep the strict RLVR variation gate.
-    sft = dict(mode="sft", steps=256, args=[*common, f"--sft-dataset-path={chat}", "--chatcore-every=-1",
+    # Short validation prompts and four packed rows satisfy the default SFT evidence floors.
+    sft = dict(mode="sft", steps=256, args=[*common, "--eval-tokens=256",
+        f"--sft-dataset-path={chat}", "--chatcore-every=-1",
         "--eval-every=128", "--save-every=128", "--mmlu-epochs=0", "--gsm8k-epochs=0"])
     train_direct(sft, folders["sft"], dict(family="cpt", step=1))
     _, base = load("base", 2)

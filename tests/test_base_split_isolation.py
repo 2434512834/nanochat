@@ -64,10 +64,18 @@ def assert_rejected(result, root, message):
     assert not (root / "optimizer-called").exists()
 
 
-def test_base_cannot_disable_isolation():
+def test_base_explicit_opt_out_keeps_dataset_identity(tmp_path):
     assert base_parser().parse_args([]).reject_cross_split_duplicates is True
-    with pytest.raises(SystemExit):
-        base_parser().parse_args(["--no-reject-cross-split-duplicates"])
+    _, root, args = prepare(tmp_path, leaking=True)
+    result = run(root, [*args, "--no-reject-cross-split-duplicates"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report, = reports(root)
+    assert report["text_scan_skipped"] and "counts" not in report
+    final, = (root / "base_checkpoints").rglob("meta_000001.json")
+    identity = json.loads(final.read_bytes())["training_data_identity"]
+    assert not identity["isolation"]["passed"]
+    assert len(identity["shards"]) == 2
+    assert all(len(shard["sha256"]) == 64 for shard in identity["shards"])
 
 
 def test_base_default_rejects_identical_rows_before_update_or_checkpoint(tmp_path, monkeypatch):

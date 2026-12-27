@@ -188,7 +188,7 @@ def _digest_index(items):
 
 def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
                           read_documents=parquet_documents, document_view="parquet-text-v1",
-                          continual_config=None):
+                          continual_config=None, check_text=True):
     """Return a report even on failure. Only a complete report may attest bytes."""
     report = {
         "schema_version": 1,
@@ -222,7 +222,10 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
         def documents(path):
             return _continual_documents(path) if path in replay_paths else read_documents(path)
 
-        scan_split_rows(report["shards"], documents)
+        if check_text:
+            scan_split_rows(report["shards"], documents)
+        else:
+            report["text_scan_skipped"] = True
         # Keep the existing BPB evaluation fingerprint contract.
         report["validation_data_fingerprint"] = fingerprint_parquet_files(
             [path for _, path in inventory["val"] if path not in replay_paths]
@@ -241,19 +244,21 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
         for split in DATASET_SPLITS:
             shards = [shard for shard in report["shards"] if shard["split"] == split]
             report["splits"][split] = {
-                key: sum(shard["counts"][key] for shard in shards) for key in _counts()
+                key: sum(shard["counts"][key] for shard in shards) for key in _counts() if check_text
             }
             report["splits"][split].update(
                 present=bool(shards),
                 source_count=len({shard["source"] for shard in shards}),
                 sha256=_digest_index([(s["path"], s["sha256"]) for s in shards]) if shards else None,
             )
-        report["counts"] = {
-            key: sum(split[key] for split in report["splits"].values()) for key in _counts()
-        }
-        report["counts"]["cross_split_duplicates"] = sum(report["counts"][key] for key in MATCH_TYPES)
+        if check_text:
+            report["counts"] = {
+                key: sum(split[key] for split in report["splits"].values()) for key in _counts()
+            }
+            report["counts"]["cross_split_duplicates"] = sum(report["counts"][key] for key in MATCH_TYPES)
         report["complete"] = True
-        _check_isolation(report)
+        if check_text:
+            _check_isolation(report)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
     report["passed"] = "error" not in report
@@ -264,11 +269,12 @@ def dataset_identity(report):
     """Checkpoint contract excludes timestamps and mutable filesystem metadata."""
     if not report["passed"]:
         raise ValueError(report["error"])
+    checked = not report.get("text_scan_skipped", False)
     return {
         "schema_version": report["schema_version"],
         "normalization_version": report["normalization_version"],
         "document_view": report["document_view"],
-        "isolation": {"complete": True, "passed": True,
+        "isolation": {"complete": checked, "passed": checked,
                       "splits": [split for split, row in report["splits"].items() if row["present"]]},
         "splits": report["splits"],
         "manifests": [{key: row[key] for key in ("path", "sha256")} for row in report["manifests"]],
@@ -326,7 +332,7 @@ def local_audit_snapshot(report, data_dir, inventory_builder=split_inventory, co
 
 def admit_base_dataset(data_dir, report_directory, *, inventory_builder=split_inventory,
                        read_documents=parquet_documents, document_view="parquet-text-v1",
-                       continual_config=None):
+                       continual_config=None, check_text=True):
     """Audit once, then require every rank to verify its local dataset view."""
     import torch.distributed as dist
 
@@ -340,7 +346,7 @@ def admit_base_dataset(data_dir, report_directory, *, inventory_builder=split_in
             try:
                 report = audit_split_isolation(
                     data_dir, inventory_builder=inventory_builder, read_documents=read_documents,
-                    document_view=document_view, continual_config=continual_config,
+                    document_view=document_view, continual_config=continual_config, check_text=check_text,
                 )
                 path = publish_audit_report(report, report_directory)
                 print(f"BASE dataset isolation report: {path}", flush=True)

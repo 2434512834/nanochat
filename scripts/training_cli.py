@@ -166,8 +166,8 @@ def base_parser():
                         help="record physical document references and per-source supervised tokens in checkpoints")
     parser.add_argument("--exposure-audit-dir", type=str, default=None,
                         help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
-    parser.add_argument("--reject-cross-split-duplicates", action="store_true", default=True,
-                        help="require the mandatory BASE split isolation audit (enabled by default)")
+    parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=True,
+                        help="scan BASE splits for duplicate text (default on); off still binds shard hashes")
     parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
                         help="Protect independent documents packed in one row, with continuous RoPE positions")
     # FP8 training

@@ -75,13 +75,17 @@ def _text(tokenizer, tokens):
 
 
 class InstructionRuntime:
-    def __init__(self, engine, mode, *, sampler="eager", strict_cache=False):
+    def __init__(self, engine, mode, *, sampler="eager", strict_cache=False, prefill_chunk_size=None):
         if mode not in ("two-pass-reference", "two-pass-gpu-resident"):
             raise ValueError("Unknown ISN mode")
         self.engine, self.model, self.tokenizer = engine, engine.model, engine.tokenizer
         self.resident = mode == "two-pass-gpu-resident"
         if sampler not in ("eager", "compile", "cuda-graph") or (not self.resident and sampler != "eager"):
             raise ValueError("Compiled or graphed sampling requires GPU-resident ISN")
+        if prefill_chunk_size is not None and (
+                not self.resident or type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+            raise ValueError("Chunked ISN prefill requires a positive chunk size and GPU-resident ISN")
+        self.prefill_chunk_size = prefill_chunk_size
         self.device = self.model.get_device()
         self.strict_cache = strict_cache
         self.frames = {phase: frame(self.tokenizer, phase) for phase in ("understand", "execute")}
@@ -144,6 +148,13 @@ class InstructionRuntime:
         state[4].fill_(budget)
         current = prompt.view(1, -1)
         position = 0
+        if self.prefill_chunk_size is not None:
+            for prefix in current.split(self.prefill_chunk_size, dim=1)[:-1]:
+                if reason := stop():
+                    return buffer[:0], reason
+                yield Forward(phase, prefix, cache, position)
+                position += prefix.size(1)
+            current = current[:, position:]
         for index in range(budget):
             if reason := stop():
                 return buffer[:index], reason

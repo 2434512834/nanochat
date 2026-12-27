@@ -1,6 +1,7 @@
 """Bounded device-side greedy sampling for ISN. Graph replay covers sampling only."""
 
 import torch
+from nanochat.gpu_profiles.inference_graph import InferenceCUDAGraph
 
 
 def sample(logits, transitions, state):
@@ -27,16 +28,18 @@ class GraphSample:
         stream = torch.cuda.current_stream(logits.device)
         if self.graph is None:
             self.stream = stream
-            self.logits = torch.empty_like(logits)
-            self.state = torch.empty_like(state)
+            # Static inputs are overwritten even when a later request uses no_grad.
+            with torch.inference_mode(False), torch.no_grad():
+                self.logits = torch.empty_like(logits)
+                self.state = torch.empty_like(state)
             self.logits.copy_(logits)
             self.state.copy_(state)
-            graph = torch.cuda.CUDAGraph()
+            graph = InferenceCUDAGraph()
             capture_stream = torch.cuda.Stream(device=logits.device)
             capture_stream.wait_stream(stream)
-            with torch.cuda.stream(capture_stream):
+            with torch.cuda.stream(capture_stream), torch.no_grad():
                 sample(self.logits, self.transitions, self.state)
-            with torch.cuda.graph(graph, stream=capture_stream):
+            with torch.cuda.graph(graph, stream=capture_stream), torch.no_grad():
                 self.outputs = sample(self.logits, self.transitions, self.state)
             stream.wait_stream(capture_stream)
             self.graph = graph

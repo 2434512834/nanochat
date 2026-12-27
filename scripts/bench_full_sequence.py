@@ -17,6 +17,12 @@ def gradient(model):
             for name, p in model.named_parameters()}
 
 
+def assert_finite_close(actual, expected, *, name, atol, rtol):
+    if not (torch.isfinite(expected).all() and torch.isfinite(actual).all()):
+        raise ValueError(f"Nonfinite {name}")
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, msg=lambda s: f"{name}: {s}")
+
+
 def compare_gradients(reference, candidate, *, rtol=0.05, atol=1e-3):
     if not reference or set(reference) != set(candidate):
         raise ValueError("Independent reference must cover the same named parameters")
@@ -27,7 +33,7 @@ def compare_gradients(reference, candidate, *, rtol=0.05, atol=1e-3):
             if expected is not actual:
                 raise ValueError(f"Gradient presence differs for {name}")
             continue
-        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, msg=lambda s: f"{name}: {s}")
+        assert_finite_close(actual, expected, name=f"gradient for {name}", rtol=rtol, atol=atol)
         error = actual - expected
         absolute, scale = error.norm().item(), expected.norm().item()
         relative = absolute / scale if scale else (0.0 if not absolute else float("inf"))
@@ -57,11 +63,13 @@ def compare_evidence(reference, actual):
     if reference is None:
         raise ValueError("Independent reference is missing")
     logits, loss, grads, updated = actual
-    torch.testing.assert_close(logits, reference[0], atol=0.03, rtol=0.02)
-    torch.testing.assert_close(loss, reference[1], atol=0.01, rtol=0)
+    assert_finite_close(logits, reference[0], name="logits", atol=0.03, rtol=0.02)
+    assert_finite_close(loss, reference[1], name="loss", atol=0.01, rtol=0)
     result = compare_gradients(reference[2], grads)
+    if updated.keys() != reference[3].keys():
+        raise ValueError("Updated parameter names differ")
     for name, weight in updated.items():
-        torch.testing.assert_close(weight, reference[3][name], atol=6e-4, rtol=1e-5)
+        assert_finite_close(weight, reference[3][name], name=f"updated {name}", atol=6e-4, rtol=1e-5)
     return result
 
 

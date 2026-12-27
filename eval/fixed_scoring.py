@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from data.parquet.quality import sha256_file
+from data.parquet.quality import FULL_SCAN_METHOD, sha256_file
 from eval.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES, length_bucket
 from nanochat.assistant_response import AssistantResponseParser
 
@@ -388,7 +388,7 @@ def validate_split_audit(dataset_dir: str | Path, report_path: str | Path) -> di
             or near.get("method") != report.get("near_method")
             or near.get("method") not in (
                 "character-5gram-jaccard-experimental",
-                "character-5gram-jaccard-prefix-full-scan-v1")
+                FULL_SCAN_METHOD)
             or near.get("threshold") != report.get("near_threshold")
             or isinstance(near.get("threshold"), bool)
             or not isinstance(near.get("threshold"), (int, float))

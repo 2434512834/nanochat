@@ -531,6 +531,7 @@ def audit_training_data(resume_metadata=None):
     report, snapshot = admit_base_dataset(
         args.dataset_path, Path(base_dir) / "data_quality" / output_dirname,
         continual_config=args.continual_config,
+        check_text=args.reject_cross_split_duplicates,
     )
     identity = dataset_identity(report)
     validation_fingerprint = report["validation_data_fingerprint"]
