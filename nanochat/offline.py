@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import json
 import importlib.util
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -88,12 +87,13 @@ def _base_dir(base_dir: str | Path | None) -> Path:
 
 def _task_cache_issues(base: Path, repo_id: str, subset: str, split: str) -> list[str]:
     from nanochat.task_cache_integrity import shard_issue
+    from nanochat.training_routes.admission import parse_training_json
     directory = base / "task_data" / repo_id.replace("/", "--") / subset / split
     manifest_path = directory / "manifest.json"
     if not manifest_path.is_file():
         return [f"task {repo_id}/{subset}/{split}: missing {manifest_path}"]
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = parse_training_json(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         return [f"task {repo_id}/{subset}/{split}: unreadable manifest {manifest_path}: {error}"]
     if (not isinstance(manifest, dict) or manifest.get("cache_version") != 1

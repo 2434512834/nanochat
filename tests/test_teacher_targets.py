@@ -104,7 +104,7 @@ def test_offline_cli_and_training_views(tmp_path):
         assert "第2步" in revision["prompt"] and '"id": "s3"' not in revision["prompt"]
         for view, mode in (("cpt", "cpt"), ("sft", "distill"), ("correction", "distill"), ("dpo", "dpo")):
             record, = teacher.records(output / view / f"{split}.jsonl")
-            encoded, = encode_row(record, mode, tok, 4096)
+            encoded, = encode_row(record, mode, tok, 4096, validation=split == "validation")
             assert len(encoded) == (2 if mode == "dpo" else 1)
             for _, labels in encoded:
                 assert any(y != -100 for y in labels)

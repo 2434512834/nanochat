@@ -25,6 +25,7 @@ from nanochat.checkpoint_manager import (
     _read_metadata, quarantine_rejected_checkpoint,
 )
 from nanochat.common import resolve_precision_policy
+from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
 
 
@@ -737,8 +738,9 @@ class Campaign:
                              or sft["metadata"].get("sft_final_eval_pending") is True):
                 try:
                     report_path = sft["directory"] / f"sft_eval_{sft['step']:06d}.json"
-                    report = json.loads(report_path.read_text(encoding="utf-8"))
-                    validate_sft_final_eval_report(report, sft["step"], sft["checkpoint_id"])
+                    report = parse_training_row(report_path.read_text(encoding="utf-8"))
+                    validate_sft_final_eval_report(report, sft["step"], sft["checkpoint_id"],
+                                                   metadata=sft["metadata"])
                 except (OSError, ValueError):
                     complete = False
             sft_stage.update(status="completed" if complete else "resumable",

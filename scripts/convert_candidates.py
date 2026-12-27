@@ -210,7 +210,7 @@ def _index_questions(index, questions, ref, *, protect=False):
             if not protect and any(split != ref[0] for split, _, _ in matches):
                 return "cross_split_question"
             continue
-        for _, (split, _, _), _ in index.similar(text, {}, ref):
+        for _, (split, _, _), _, _ in index.similar(text, {}, ref):
             if not protect and split != ref[0]:
                 return "near_cross_split"
     return "keep"

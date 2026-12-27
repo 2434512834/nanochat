@@ -133,7 +133,8 @@ def check_student_inputs(stage, tokenizer):
     for split in SPLITS:
         for row in records(root / f"{split}.jsonl"):
             try:
-                next(encode_row(row, "distill", tokenizer, args.max_seq_len))
+                next(encode_row(row, "distill", tokenizer, args.max_seq_len,
+                                validation=split == "validation"))
             except ValueError as exc:
                 raise ValueError(f"Qwen4 {split} sample {row['sample_id']}: {exc}") from exc
 

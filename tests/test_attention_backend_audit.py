@@ -34,6 +34,8 @@ def test_auto_incompatible_dtype_records_static_sdpa_fallback(mock_gpu, monkeypa
 
 
 def test_auto_missing_fa3_package_uses_available_fa2(mock_gpu, monkeypatch):
+    monkeypatch.setattr(attention, "_fa3_local_only", lambda: False)
+
     def missing(_device):
         raise _missing("kernels")
 
@@ -49,6 +51,8 @@ def test_auto_missing_fa3_package_uses_available_fa2(mock_gpu, monkeypatch):
 
 
 def test_auto_missing_extensions_falls_back_but_explicit_request_fails(mock_gpu, monkeypatch):
+    monkeypatch.setattr(attention, "_fa3_local_only", lambda: False)
+
     def missing_fa3(_device):
         raise _missing("kernels")
 

@@ -14,6 +14,7 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.gpt import GPT
 from nanochat.training_config import accumulation_plan
+from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report
 
 
@@ -60,8 +61,8 @@ def summarize_checkpoint(run_dir, stage, model_tag, step):
     if stage == "sft":
         report_path = directory / f"sft_eval_{step:06d}.json"
         if report_path.is_file():
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            validate_sft_final_eval_report(report, step, meta.get("checkpoint_id"))
+            report = parse_training_row(report_path.read_text(encoding="utf-8"))
+            validate_sft_final_eval_report(report, step, meta.get("checkpoint_id"), metadata=meta)
             metrics = {"step": step, "bpb": (report["validation"] or {}).get("bpb"),
                        "details": report["validation"], "chatcore": report["chatcore"], "test": report["test"]}
 

@@ -173,6 +173,9 @@ def main(argv=None):
     parser.add_argument("--max-understanding-tokens", type=int, default=32)
     parser.add_argument("--max-execution-tokens", type=int, default=128)
     parser.add_argument("--ins-total-budget", type=int)
+    parser.add_argument("--ins-timeout", type=float, help="ISN wall-clock timeout in seconds")
+    parser.add_argument("--ins-sampler", choices=("eager", "compile", "cuda-graph"), default="eager")
+    parser.add_argument("--ins-strict-cache", action="store_true", help="Read and check each device KV position on host")
     parser.add_argument("--show-understanding", type=int, choices=(0, 1), default=0)
     parser.add_argument("--verify-arithmetic", action="store_true",
                         help="Verify explicit integer arithmetic answers and retry one clear mismatch")
@@ -188,6 +191,10 @@ def main(argv=None):
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
     two_pass = args.ins_execution_mode != "direct"
+    if args.ins_sampler != "eager" and args.ins_execution_mode != "two-pass-gpu-resident":
+        parser.error("--ins-sampler requires two-pass-gpu-resident")
+    if not two_pass and (args.show_understanding or args.ins_timeout is not None or args.ins_total_budget is not None):
+        parser.error("Understanding output, ISN timeout and total budget require a two-pass mode")
     if two_pass and (args.qwen or args.control_level is not None or args.speculative or args.system
                      or args.answer_mode != "chat" or args.verify_arithmetic or args.prefix_cache_mib
                      or args.prefill_chunk_size or args.repetition_penalty != 1 or args.tools == "calculator"
@@ -280,7 +287,8 @@ def main(argv=None):
         engine = Engine(model, tokenizer, policy, **options)
     if two_pass:
         from nanochat.reasoning.gpu_two_stage import InstructionRuntime
-        runtime = InstructionRuntime(engine, args.ins_execution_mode)
+        runtime = InstructionRuntime(engine, args.ins_execution_mode, sampler=args.ins_sampler,
+                                     strict_cache=args.ins_strict_cache)
         while True:
             try:
                 question = args.prompt if one_shot else input("User: ")
@@ -288,9 +296,12 @@ def main(argv=None):
                 return 0
             if not one_shot and question in ("quit", "exit"):
                 return 0
-            result = runtime.generate(question, max_understanding_tokens=args.max_understanding_tokens,
-                                      max_execution_tokens=args.max_execution_tokens,
-                                      total_budget=args.ins_total_budget, show_understanding=args.show_understanding)
+            try:
+                result = runtime.generate(question, max_understanding_tokens=args.max_understanding_tokens,
+                                          max_execution_tokens=args.max_execution_tokens, timeout=args.ins_timeout,
+                                          total_budget=args.ins_total_budget, show_understanding=args.show_understanding)
+            except ValueError as exc:
+                result = dict(status="failed", content="", error=str(exc))
             if args.json or result["status"] != "finished":
                 print(json.dumps(result, ensure_ascii=False))
             else:

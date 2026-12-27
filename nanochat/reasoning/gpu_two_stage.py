@@ -58,17 +58,32 @@ class Forward:
     position: int
 
 
+class _InstructionCache(KVCache):
+    expected_position = None
+
+    def _read_position(self):
+        if self.expected_position is None:
+            return super()._read_position()
+        # GPT calls validate_layout before issuing any layer work on this stream.
+        # Layout, host-side capacity, weight ownership and the attention mask are checked as usual.
+        torch._assert_async(self.cache_seqlens.eq(self.expected_position).all(), "ISN cache position mismatch")
+        return self.expected_position
+
+
 def _text(tokenizer, tokens):
     return b"".join(tokenizer.decode_single_token_bytes(i) for i in tokens).decode("utf-8")
 
 
 class InstructionRuntime:
-    def __init__(self, engine, mode):
+    def __init__(self, engine, mode, *, sampler="eager", strict_cache=False):
         if mode not in ("two-pass-reference", "two-pass-gpu-resident"):
             raise ValueError("Unknown ISN mode")
         self.engine, self.model, self.tokenizer = engine, engine.model, engine.tokenizer
         self.resident = mode == "two-pass-gpu-resident"
+        if sampler not in ("eager", "compile", "cuda-graph") or (not self.resident and sampler != "eager"):
+            raise ValueError("Compiled or graphed sampling requires GPU-resident ISN")
         self.device = self.model.get_device()
+        self.strict_cache = strict_cache
         self.frames = {phase: frame(self.tokenizer, phase) for phase in ("understand", "execute")}
         c = self.model.config
         if self.resident:
@@ -77,48 +92,70 @@ class InstructionRuntime:
             if c.attention_variant or c.dsa_top_k is not None or c.qsa_budget is not None or c.use_mla or c.dsa_mla:
                 raise ValueError("GPU-resident ISN supports native dense MHA/GQA")
             self.transitions = _token_transitions(self.tokenizer).to(self.device)
+            from nanochat.reasoning.instruction_sampling import GraphSample, sample
+            self.sample = sample
+            if sampler == "compile":
+                self.sample = torch.compile(sample, fullgraph=True, dynamic=False)
+            elif sampler == "cuda-graph":
+                self.sample = GraphSample(self.transitions)
             prefix, suffix = self.frames["execute"]
             self.markers = torch.tensor(prefix + suffix, device=self.device)
 
     def cache(self, capacity, batch=1):
         c = self.model.config
-        return KVCache(batch_size=batch, seq_len=capacity, num_heads=c.n_kv_head,
+        return _InstructionCache(batch_size=batch, seq_len=capacity, num_heads=c.n_kv_head,
                        num_layers=c.n_layer, head_dim=c.attention_head_dim,
                        device=self.device, dtype=self.model.compute_dtype, **self.model.kv_cache_options())
 
-    def _reference(self, prompt, budget, stop):
+    def forward(self, ids, cache, position):
+        cache.expected_position = None if self.strict_cache else position
+        try:
+            return self.model(ids, kv_cache=cache, logits_mode="last")
+        finally:
+            cache.expected_position = None
+
+    def _reference(self, phase, prompt, budget, stop, observe):
         tokens = []
-        controls = self.tokenizer.get_special_tokens()
-        forbidden = {self.tokenizer.encode_special(s) for s in controls}
-        for step in self.engine.generate_steps(prompt, max_tokens=budget, temperature=0, enable_tools=False):
+        transitions = _token_transitions(self.tokenizer)
+        state = 0
+        def mark_prefill(name, operation):
+            if name == "prefill":
+                observe(phase + "_start")
+            return operation()
+        for step in self.engine.generate_steps(prompt, max_tokens=budget, temperature=0, enable_tools=False,
+                                               phase_observer=mark_prefill if observe else None):
+            if observe and not tokens:
+                observe(phase + "_first")
             token = step.token_ids[0]
             if reason := stop():
                 return tokens, reason
-            if step.finish_reason[0] == "eos":
-                try:
-                    _text(self.tokenizer, tokens)
-                except UnicodeDecodeError:
-                    return tokens, "invalid_utf8"
-                return tokens, "eos"
-            if token in forbidden:
-                return tokens, "invalid_control"
+            state = int(transitions[token, state])
+            if state >= 8:
+                return tokens, {8: "invalid_utf8", 9: "eos", 10: "invalid_control"}[state]
             tokens.append(token)
         return tokens, "length"
 
-    def _decode(self, phase, prompt, budget, cache, stop):
+    def _decode(self, phase, prompt, budget, cache, stop, observe):
         buffer = torch.empty(budget, device=self.device, dtype=torch.long)
-        state = torch.zeros(1, device=self.device, dtype=torch.long)
+        state = torch.zeros(6, device=self.device, dtype=torch.long)
+        state[2:4].fill_(1)
+        if phase == "execute":
+            state[2].fill_(2)
+        state[4].fill_(budget)
         current = prompt.view(1, -1)
         position = 0
         for index in range(budget):
             if reason := stop():
                 return buffer[:index], reason
             logits = yield Forward(phase, current, cache, position)
-            peak, token = logits[0, -1].float().max(dim=0)
-            transition = self.transitions[token.view(1), state].long()
-            state = torch.where(torch.isfinite(peak), transition, 11)
+            token, state, status_code = self.sample(logits[0, -1], self.transitions, state)
             # Copy only a category to host (continue/EOS/error), never the sampled ID.
-            status = state.clamp_min(7).item()
+            status = status_code.item()
+            if observe and index == 0:
+                observe(phase + "_first")
+            if status == 12:
+                buffer[index].copy_(token)
+                return buffer, "length"
             if status != 7:
                 return buffer[:index], {8: "invalid_utf8", 9: "eos", 10: "invalid_control", 11: "invalid_logits"}[status]
             buffer[index].copy_(token)
@@ -127,7 +164,8 @@ class InstructionRuntime:
         return buffer, "length"
 
     def request(self, question, *, max_understanding_tokens=32, max_execution_tokens=128,
-                total_budget=None, show_understanding=False, cancelled=None, timeout=None):
+                total_budget=None, show_understanding=False, cancelled=None, timeout=None, observe=None,
+                completed_trajectory=None):
         limits = (max_understanding_tokens, max_execution_tokens)
         if any(type(n) is not int or n < 1 for n in limits):
             raise ValueError("Phase budgets must be positive integers (including EOS)")
@@ -159,6 +197,8 @@ class InstructionRuntime:
             reason = stop()
             if not budget or reason:
                 result[field + "_finish_reason"] = reason or "total_budget"
+                if reason == "cancelled":
+                    result["status"] = "cancelled"
                 return result
             self.engine.context_policy.check_request(len(prompt), budget, model=self.model)
             if self.resident:
@@ -169,16 +209,24 @@ class InstructionRuntime:
                     prompt = torch.tensor(prompt, device=self.device)
                 else:
                     cache.reset()
-                tokens, reason = yield from self._decode(phase, prompt, budget, cache, stop)
+                if observe:
+                    observe(phase + "_start")
+                tokens, reason = yield from self._decode(phase, prompt, budget, cache, stop, observe)
             else:
-                tokens, reason = self._reference(prompt, budget, stop)
+                tokens, reason = self._reference(phase, prompt, budget, stop, observe)
+            if observe:
+                observe(phase + "_end")
             count = len(tokens)
             result[field + "_tokens"] = count
             result[field + "_finish_reason"] = reason
             if reason != "eos":
+                if reason == "cancelled":
+                    result["status"] = "cancelled"
                 return result
             if reason := stop():
                 result[field + "_finish_reason"] = reason
+                if reason == "cancelled":
+                    result["status"] = "cancelled"
                 return result
             remaining -= count + 1
             if phase == "understand":
@@ -192,8 +240,12 @@ class InstructionRuntime:
                     prompt = prefix + self.tokenizer.encode(_text(self.tokenizer, tokens)) + suffix
                 if show_understanding:
                     result["understanding"] = _text(self.tokenizer, tokens.tolist() if self.resident else tokens)
+                if completed_trajectory is not None:
+                    understanding_ids = tokens
             else:
                 result.update(content=_text(self.tokenizer, tokens.tolist() if self.resident else tokens), status="finished")
+                if completed_trajectory is not None:
+                    completed_trajectory(understanding_ids, tokens)
         return result
 
     @torch.inference_mode()
@@ -202,7 +254,7 @@ class InstructionRuntime:
         try:
             work = next(request)
             while True:
-                logits = self.model(work.ids, kv_cache=work.cache, logits_mode="last")
+                logits = self.forward(work.ids, work.cache, work.position)
                 work = request.send(logits)
         except StopIteration as done:
             return done.value

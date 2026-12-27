@@ -99,7 +99,7 @@ def test_actual_qwen4_answers_are_retokenized_and_prompt_is_masked():
         for row in teacher.records(root / f"{split}.jsonl"):
             source = originals.pop(row["sample_id"])
             assert all(row[k] == v for k, v in source.items())
-            example, = encode_row(row, "distill", tokenizer, 4096)
+            example, = encode_row(row, "distill", tokenizer, 4096, validation=split == "validation")
             ids, targets = example[0]
             assert targets[0] == -100 and len(ids) == len(targets)
             assert [t for t in targets if t != -100] == [

@@ -54,6 +54,7 @@ def test_counterfactual_pairs():
     pairs = list(groups(dict(sample_count=12, task_family="inventory", counterfactual_rate=1.)))
     assert len(pairs) == 6
     tasks, domains, declared = {}, {}, {}
+    admitted = 0
     for a, b in pairs:
         assert a["prompt"] == b["prompt"] and a["split"] == b["split"]
         assert a["group_id"] == b["group_id"] and a["sample_id"] != b["sample_id"]
@@ -65,12 +66,19 @@ def test_counterfactual_pairs():
         assert not verify_actions(json.loads(b["answer"]), a["environment"])
         examples = []
         for row in (a, b):
-            example = next(encode_row(row, "rlvr", tok, 8192))
+            if row["split"] == "test":
+                for validation in (False, True):
+                    with pytest.raises(ValueError, match="Forbidden declared split"):
+                        next(encode_row(row, "rlvr", tok, 8192, validation=validation))
+                continue
+            example = next(encode_row(row, "rlvr", tok, 8192, validation=row["split"] == "dev"))
             task = specification(row, "mixed", row["answer"])
             examples.append(bind_task(example, row, task, tasks, domains, declared))
-        assert prompt(examples[0]) == prompt(examples[1])
-        assert task_key(examples[0]) != task_key(examples[1])
-    assert len(tasks) == 12
+        if a["split"] != "test":
+            assert prompt(examples[0]) == prompt(examples[1])
+            assert task_key(examples[0]) != task_key(examples[1])
+            admitted += 2
+    assert len(tasks) == admitted > 0
 
 
 def test_five_stock_worlds():

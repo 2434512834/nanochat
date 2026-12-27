@@ -45,9 +45,10 @@ def metrics(root, module, family, tag):
     if type(metadata.get("step")) is not int or metadata["step"] != final or metadata.get("checkpoint_id") != identity:
         raise ValueError(f"{module} final label disagrees with checkpoint metadata")
     if module == "chat_sft":
+        from nanochat.training_routes.admission import parse_training_row
         from scripts.chat_sft_core import validate_sft_final_eval_report
 
-        evaluated = json.loads((directory / f"sft_eval_{final:06d}.json").read_text(encoding="utf-8"))
+        evaluated = parse_training_row((directory / f"sft_eval_{final:06d}.json").read_text(encoding="utf-8"))
         validate_sft_final_eval_report(evaluated, final, identity, metadata=metadata)
         if type(evaluated["step"]) is not int:
             raise ValueError("SFT evaluation step must be an integer")

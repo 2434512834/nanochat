@@ -323,6 +323,9 @@ def build(spec, tokenizer, capacity):
     rendered, aliases = {}, {}
     train, dev = (_records(spec, split, tokenizer, capacity, rendered, aliases)
                   for split in ("train", "dev"))
+    if any(src["kind"] == "instruction" for src in spec["sources"]):
+        from nanochat.reasoning.instruction_normalization import validate_partitions
+        validate_partitions(train, dev)
     if len({r["sample_id"] for r in train}) != len(train):
         raise ValueError("duplicate training sample identity")
     # A cluster annotation may be attached to any spelling of the same input.

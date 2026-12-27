@@ -18,7 +18,7 @@ from nanochat.inference import add_inference_weight_arguments, load_inference_mo
 
 @dataclass
 class _Stream:
-    tokens: list[int]
+    tokens: list[int] | str
     max_tokens: int
     received_at: float
     settings: dict = field(default_factory=dict)
@@ -87,7 +87,7 @@ class _Worker:
             self.incoming.get_nowait().events.put({"error":"Worker stopped"})
 
 
-def _handler(worker, tokenizer, max_new_tokens):
+def _handler(worker, tokenizer, max_new_tokens, *, instruction=False):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path != "/generate":
@@ -101,13 +101,15 @@ def _handler(worker, tokenizer, max_new_tokens):
                 request = json.loads(self.rfile.read(size).decode("utf-8"), object_pairs_hook=unique_generation_fields)
                 from nanochat.request_sampling import Sampling
                 allowed = {k for k, f in Sampling.__dataclass_fields__.items() if f.init} | {"timeout"}
+                if instruction:
+                    allowed = {"timeout"}
                 if not isinstance(request, dict) or request.keys() - allowed - {"prompt", "max_new_tokens"}:
                     raise ValueError("Expected prompt and optional max_new_tokens")
                 prompt = request.get("prompt")
                 count = request.get("max_new_tokens", min(128, max_new_tokens))
                 if not isinstance(prompt, str) or not prompt.strip() or type(count) is not int or not 0 < count <= max_new_tokens:
                     raise ValueError("Use a nonempty prompt and a supported max_new_tokens")
-                stream = _Stream(tokenizer.render_next_turn(prompt), count, time.monotonic(),
+                stream = _Stream(prompt if instruction else tokenizer.render_next_turn(prompt), count, time.monotonic(),
                                  {k:v for k,v in request.items() if k in allowed})
                 if worker.stop.is_set():
                     raise Full
@@ -140,7 +142,9 @@ def _handler(worker, tokenizer, max_new_tokens):
                     reason = event.get("finish_reason")
                     if "token_id" in event and reason not in ("eos", "bos"):
                         tokens.append(event["token_id"])
-                    if reason:
+                    if "result" in event:
+                        event["text"] = event["result"]["content"]
+                    elif reason:
                         event["text"] = tokenizer.decode(tokens)
                     self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
                     self.wfile.flush()
@@ -174,6 +178,9 @@ def main():
                         help="Limit resident request cache storage along scheduler boundaries in bytes")
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--ins-execution-mode", choices=("direct", "two-pass-gpu-resident"), default="direct")
+    parser.add_argument("--max-understanding-tokens", type=int, default=32)
+    parser.add_argument("--show-understanding", type=int, choices=(0, 1), default=0)
     add_inference_weight_arguments(parser)
     args = parser.parse_args()
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
@@ -188,13 +195,27 @@ def main():
         packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,
         prepack_qkv=args.prepack_qkv,
     )
-    scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
-                                max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size,
-                                pool_bytes=args.pool_bytes, cache_budget=args.cache_budget,
-                                total_cache_budget=args.total_cache_budget, token_budget=args.token_budget)
+    instruction = args.ins_execution_mode != "direct"
+    if instruction:
+        from nanochat.continuous_batch import InstructionBatch
+        from nanochat.reasoning.gpu_two_stage import InstructionRuntime
+        if any((args.pool_bytes, args.cache_budget, args.total_cache_budget, args.prefill_chunk_size, args.token_budget)):
+            parser.error("ISN batching uses request-local buffers and dedicated phase budgets")
+        if args.max_understanding_tokens < 1:
+            parser.error("Understanding budget must be positive")
+        scheduler = InstructionBatch(InstructionRuntime(Engine(model, tokenizer), args.ins_execution_mode),
+                                     args.continuous_batch_size, max_pending=args.max_pending,
+                                     max_understanding_tokens=args.max_understanding_tokens,
+                                     show_understanding=args.show_understanding)
+    else:
+        scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
+                                    max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size,
+                                    pool_bytes=args.pool_bytes, cache_budget=args.cache_budget,
+                                    total_cache_budget=args.total_cache_budget, token_budget=args.token_budget)
     worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), _handler(worker, tokenizer, args.max_new_tokens)) as server:
+    with ThreadingHTTPServer(("127.0.0.1", args.port),
+                             _handler(worker, tokenizer, args.max_new_tokens, instruction=instruction)) as server:
         thread.start()
         try:
             server.serve_forever()

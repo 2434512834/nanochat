@@ -163,7 +163,7 @@ def test_single_backward_clears_newly_empty_experts_and_masked_batches():
     assert graph.replays == 4 and graph.fallbacks == 0
 
 
-def test_packed_fa2_graph_covers_the_largest_warmup_batch():
+def test_packed_fa2_graph_covers_every_legal_offset():
     pytest.importorskip("flash_attn")
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         pytest.skip("requires CUDA BF16")
@@ -184,7 +184,7 @@ def test_packed_fa2_graph_covers_the_largest_warmup_batch():
     x = torch.randint(256, (2, 128), device="cuda")
     y = torch.randint(256, x.shape, device="cuda")
     positions = torch.arange(128, device="cuda").expand_as(x)
-    for span in (2, 16, 32, 32, 2):
+    for span in (2, 16, 32, 32, 2, 1):
         docs = (positions // span).contiguous()
         eager.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -198,7 +198,5 @@ def test_packed_fa2_graph_covers_the_largest_warmup_batch():
             assert (got.grad is None) == (want.grad is None), name
             if want.grad is not None:
                 torch.testing.assert_close(got.grad, want.grad)
-    assert graph.replays == 2 and graph.fallbacks == 0
-    model.zero_grad(set_to_none=True)
-    with pytest.raises(RuntimeError, match="packed offset capacity"):
-        graph(x, y, x.numel(), documents=positions.contiguous())
+    assert graph.replays == 3 and graph.fallbacks == 0
+    assert graph.offset_count == graph.offsets.numel() == x.numel() + 1

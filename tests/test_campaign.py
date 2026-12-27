@@ -176,19 +176,26 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
         }), encoding="utf-8")
         campaign.record_evaluation("base_eval", report)
         assert campaign.next_action() == ("chat_sft", None)
-    resume_state = {"early_stop_state": {"stopped": False}, "chat_binding": chat_resume_binding(TOKENIZER)}
+    resume_state = {"early_stop_state": {"stopped": False}, "chat_binding": chat_resume_binding(TOKENIZER),
+                    "data_fingerprint": HASH}
     write_checkpoint(campaign.root, "sft", 1, run_id, "sft1", source_checkpoint_id="base2",
                      chat_protocol=chat_protocol_record(), sft_resume=resume_state)
     with campaign.locked():
         assert campaign.next_action() == ("chat_sft", 1)
     write_checkpoint(campaign.root, "sft", 2, run_id, "sft2",
                      source_checkpoint_id="sft1", chat_protocol=chat_protocol_record(), sft_resume=resume_state,
-                     sft_final_eval_required=True)
+                     sft_final_eval_required=True, sft_eval_protocol={"version": 2})
     with campaign.locked():
         assert campaign.next_action() == ("chat_sft", 2)
         internal_report = campaign.root / "chatsft_checkpoints" / campaign.manifest["model_tag"] / "sft_eval_000002.json"
-        internal_report.write_text(json.dumps({"step": 2, "checkpoint_id": "sft2",
-                                               "validation": {}, "chatcore": {}, "test": None}), encoding="utf-8")
+        internal_evidence = {"step": 2, "checkpoint_id": "sft2", "chatcore": {}, "test": None,
+                             "validation": {"bpb": 1.0, "valid_targets": 2, "valid_bytes": 10,
+                                            "qualification": {"accepted": True}},
+                             "evaluation_data_fingerprint": TOKENIZER}
+        internal_report.write_text(json.dumps(internal_evidence), encoding="utf-8")
+        assert campaign.next_action() == ("chat_sft", 2)
+        internal_evidence["evaluation_data_fingerprint"] = HASH
+        internal_report.write_text(json.dumps(internal_evidence), encoding="utf-8")
         assert campaign.next_action() == ("sft_eval", 2)
         report = campaign.root / "sft_report.json"
         protocol = {"version": 1, "suite_sha256": HASH,

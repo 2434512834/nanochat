@@ -11,6 +11,7 @@ import sys
 
 
 LENGTHS = (512, 1024, 2048, 4096, 8192, 12288, 16384, 32768, 65536)
+LENGTH_CHOICES = tuple(sorted((*LENGTHS, 3072, 6144, 24576)))
 BACKENDS = {"mha": ("math", "auto", "flash", "efficient", "cudnn", "fa2-torch",
                     "fa2", "fa3", "chunked", "merged-graph"),
             "kda": ("scan", "chunk", "torch", "fla")}
@@ -82,11 +83,17 @@ def configurations(args):
         candidates = list(read_rows(args.screen))
         accepted = {gate_key(row) for row in read_rows(args.gates)
                     if row.get("numerics", {}).get("accepted") and not row["arguments"]["documents"]
-                    and not row["arguments"].get("reference_backend")}
+                    and not row["arguments"].get("reference_backend")
+                    and row["numerics"]["length"] == row["arguments"]["length"]}
         eligible = [row for row in candidates if row["status"] == "ok" and gate_key(row) in accepted
+                    and row["arguments"]["seed"] == args.seed and row["arguments"]["accum"] == 1
                     and row["peak_reserved_mib"] * 2**20 <= row["runtime"]["memory_bytes"]]
-        if {row["arguments"]["arch"] for row in eligible} != {"mha", "kda"}:
-            raise ValueError("Formal timing needs passed, continuous numerical gates for both architectures")
+        paired_arches = {}
+        for row in eligible:
+            paired_arches.setdefault(gate_key(row)[3:], set()).add(row["arguments"]["arch"])
+        eligible = [row for row in eligible if paired_arches[gate_key(row)[3:]] == {"mha", "kda"}]
+        if not eligible:
+            raise ValueError("Formal timing needs both architectures to pass full-context numerical gates at the same shape")
         for row in eligible:
             c = row["arguments"]
             for repeat in range(10):
@@ -156,15 +163,16 @@ def chart(directory, summary):
     if not series:
         return
     scale = max(value for arm in series.values() for values in arm.values() for value in values)
-    x = {length: 70 + index * 72 for index, length in enumerate(LENGTHS)}
+    lengths = sorted({length for arm in series.values() for length in arm})
+    x = {length: 70 + 576 * index / max(1, len(lengths) - 1) for index, length in enumerate(lengths)}
     svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="740" height="400" viewBox="0 0 740 400">',
            '<rect width="740" height="400" fill="white"/>',
            '<text x="70" y="25" font-size="16">Screening throughput (resident tokens/s)</text>',
            '<path d="M70 42 V345 H680" fill="none" stroke="#555"/>']
     for fraction in (0, .25, .5, .75, 1):
         svg.append(f'<text x="4" y="{345 - 290 * fraction:.0f}" font-size="11">{scale * fraction:.0f}</text>')
-    for length in LENGTHS:
-        svg.append(f'<text x="{x[length]}" y="368" text-anchor="middle" font-size="11">{length}</text>')
+    for length in lengths:
+        svg.append(f'<text x="{x[length]:.2f}" y="368" text-anchor="middle" font-size="11">{length}</text>')
     for index, (arch, arm) in enumerate(sorted(series.items())):
         color = {"kda": "#005c9a", "mha": "#b43b1e"}[arch]
         coordinates = [(x[k], 345 - 290 * max(v) / scale) for k, v in sorted(arm.items())]
@@ -192,7 +200,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--seed", type=int, default=217)
     parser.add_argument("--order-seed", type=int, default=42)
-    parser.add_argument("--lengths", nargs="+", type=int, choices=LENGTHS, default=LENGTHS)
+    parser.add_argument("--lengths", nargs="+", type=int, choices=LENGTH_CHOICES, default=LENGTHS)
     parser.add_argument("--batches", nargs="+", type=int, choices=(1, 2, 4, 8), default=(1, 2, 4, 8))
     args = parser.parse_args()
     if args.mode == "summarize":
@@ -239,6 +247,8 @@ def main():
                    "--warmup", str(warmup), "--steps", str(steps), "--seed", str(args.seed), *OPTIONS[option]]
         if mode.startswith("gate"):
             command += ["--numerics"]
+            if args.mode == "gates":
+                command += ["--numerics-length", str(length)]
         if mode == "gate-doc":
             command += ["--documents"]
         if mode == "profile":

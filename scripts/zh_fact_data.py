@@ -73,7 +73,13 @@ def publish(output, groups, *, seed=42, evidence=False, controls=False):
             for i in range(groups[split]):
                 cases = group(split, i, seed=seed, evidence=evidence, controls=controls)
                 for case in cases:
-                    guard.check(case, split != "train")
+                    if case["split"] != split:
+                        raise ValueError("Fact-binding split does not match its scheduled partition")
+                    # Register sealed identities for overlap checking without
+                    # submitting those records to the trainer as validation.
+                    audit_case = ({key: value for key, value in case.items() if key != "split"}
+                                  if split in ("test", "ood") else case)
+                    guard.check(audit_case, split != "train")
                     key = prompt_key(case["messages"][0]["content"])
                     if key in seen:
                         raise ValueError(f"Duplicate fact-binding prompt in {split}")

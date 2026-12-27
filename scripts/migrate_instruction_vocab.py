@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
@@ -39,8 +40,13 @@ def migrate(source, step, destination, seed=42):
                     instruction_vocab_migration={"from_size": old_size, "seed": seed, "parent_step": step})
     if "chat_protocol" in meta:
         metadata["chat_protocol"] = meta["chat_protocol"]
-    destination.mkdir(parents=True, exist_ok=False)
-    save_checkpoint(destination, 0, state, None, metadata, tokenizer=tokenizer)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".isn-migrate-", dir=destination.parent) as staging:
+        staged = Path(staging) / "checkpoint"
+        save_checkpoint(staged, 0, state, None, metadata, tokenizer=tokenizer)
+        if destination.exists():
+            raise FileExistsError(destination)
+        staged.rename(destination)
 
 
 if __name__ == "__main__":

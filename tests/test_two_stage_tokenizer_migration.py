@@ -27,8 +27,17 @@ def test_append_only_registry():
         RustBPETokenizer.from_snapshot_bytes(json.dumps(bad).encode())
 
 
-def test_model_only_branch(tmp_path):
+@pytest.mark.parametrize("cross_padding_boundary", [False, True])
+def test_model_only_branch(tmp_path, cross_padding_boundary):
     tok = make_tokenizer()
+    if cross_padding_boundary:
+        import tiktoken
+        ranks = tok.enc._mergeable_ranks.copy()
+        for n in range(3, 55):
+            ranks[b"a"*n] = len(ranks) + len(tok.get_special_tokens())
+        tok = RustBPETokenizer(tiktoken.Encoding(tok.enc.name, pat_str=tok.enc._pat_str,
+                               mergeable_ranks=ranks, special_tokens=tok.enc._special_tokens), "<|bos|>")
+        assert tok.get_vocab_size() == 319
     cfg = GPTConfig(sequence_len=64, vocab_size=tok.get_vocab_size(), n_layer=2,
                     n_head=2, n_kv_head=1, n_embd=64, mtp_attention=True)
     model = GPT(cfg)
@@ -49,3 +58,19 @@ def test_model_only_branch(tmp_path):
         torch.testing.assert_close(actual, old, rtol=0, atol=0)
     with pytest.raises(ValueError, match="new checkpoint"):
         migrate(src, 12, dst)
+
+
+def test_new_training_manifest_uses_v2(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from scripts.tok_train import main
+    data, dest = tmp_path / "data", tmp_path / "tokenizer"
+    for split in ("train","val"):
+        (data / split).mkdir(parents=True)
+        pq.write_table(pa.table({"text":["把ABC复制给我"*8]}), data / split / "part.parquet")
+    args = ["--dataset-path", str(data), "--output-dir", str(dest), "--vocab-size", "288",
+            "--max-chars", "45", "--doc-cap", "45", "--instruction-tokens"]
+    assert main(args) == main(args) == 0
+    manifest = json.loads((dest/"training_manifest.json").read_text())
+    assert manifest["sampling_policy"]["special_token_registry_version"] == 2
+    assert RustBPETokenizer.from_directory(dest).registry_version == 2

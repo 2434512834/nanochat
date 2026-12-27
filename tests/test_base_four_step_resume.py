@@ -1,5 +1,6 @@
 """Four committed BASE updates against a process restart at step two."""
 import hashlib
+from importlib.util import find_spec
 import json
 import struct
 
@@ -229,17 +230,42 @@ def test_strict_base_replays_pure_kda(tmp_path, monkeypatch):
     _assert_base_four_updates(tmp_path, monkeypatch, strict=True, kda=True)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or find_spec("fla") is None,
+                    reason="requires CUDA and the locked FLA package")
+def test_strict_base_replays_cuda_bf16_fla(tmp_path, monkeypatch):
+    monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
+    _assert_base_four_updates(tmp_path, monkeypatch, strict=True, kda=True, cuda_fla=True)
+
+
 def test_strict_base_replays_dynamic_indexcache(tmp_path, monkeypatch):
     monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
     _assert_base_four_updates(tmp_path, monkeypatch, indexcache=True, strict=True)
 
 
 def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False, fim=False,
-                              strict=False, indexcache=False, kda=False):
-    full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
+                              strict=False, indexcache=False, kda=False, cuda_fla=False):
+    hook = _OBSERVE
+    if cuda_fla:
+        hook = hook.replace("    return original_forward(self, *args, **kwargs)", """
+    result = original_forward(self, *args, **kwargs)
+    if self.training and torch.is_grad_enabled() and len(args) >= 2:
+        assert self.compute_dtype == torch.bfloat16
+        assert all(block.attn.last_gdn_backend == "fla" for block in self.transformer.h)
+    return result""")
+    full, part, args = _prepare(tmp_path, monkeypatch, hook)
+    if cuda_fla:
+        monkeypatch.setattr(base, "_RUN_BASE", base._RUN_BASE.replace("torch.compile = no_compile\n", ""))
     if kda:
         args[args.index("--attention=mha")] = "--attention=kda"
         args.remove("--attention-dropout=.2")
+    if cuda_fla:
+        for old, new in (
+            ("--device-type=cpu", "--device-type=cuda"), ("--max-seq-len=8", "--max-seq-len=128"),
+            ("--total-batch-size=16", "--total-batch-size=256"), ("--eval-tokens=16", "--eval-tokens=256"),
+        ):
+            args[args.index(old)] = new
+        args.extend(("--compute-dtype=bfloat16", "--full-sequence-backend=fla", "--cuda-graph=off",
+                     "--no-prefetch", "--fused-ce=off"))
     if warmup:
         args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
     if dsa:
@@ -320,7 +346,7 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
                 _exact(left[2]["loop_state"]["gap_history"], right[2]["loop_state"]["gap_history"])
             assert rng["rng_version"] == 2
             assert rng["torch_rng_states"][0]["rank"] == 0
-            assert rng["torch_rng_states"][0]["cuda"] is None
+            assert (rng["torch_rng_states"][0]["cuda"] is not None) == cuda_fla
             assert set(rng["torch_rng_states"][0]) >= {"cpu", "python", "numpy"}
             # These identify the launch attempt, not the training configuration.
             report = record["training_policy"]["attention_preflight"]

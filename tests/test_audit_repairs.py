@@ -75,7 +75,8 @@ def test_local_holdout_bound():
     from scripts.chat_rl_state import verify_sft_validation_partition
 
     def row(q):
-        return {"messages": [{"role": "user", "content": q}]}
+        return {"messages": [{"role": "user", "content": q},
+                             {"role": "assistant", "content": "Answer"}]}
 
     dev = [row("Question 1")]
     data = {"train": [row("different")], "val": [row("validation")]}

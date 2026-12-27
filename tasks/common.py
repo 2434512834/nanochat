@@ -23,6 +23,7 @@ from nanochat.common import get_base_dir
 from nanochat.offline import offline_enabled
 from nanochat.disk_preflight import check_free_space
 from nanochat.task_cache_integrity import file_sha256, shard_issue
+from nanochat.training_routes.admission import parse_training_json
 
 
 
@@ -119,8 +120,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                 finally:
                     if os.path.exists(staged_manifest):
                         os.unlink(staged_manifest)
-    with open(manifest_path, "r") as f:
-        manifest = json.load(f)
+    manifest = parse_training_json(Path(manifest_path).read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or manifest.get("cache_version") != 1
             or manifest.get("repo_id") != repo_id or manifest.get("subset") != subset
             or manifest.get("split") != split):

@@ -69,12 +69,13 @@ def test_each_mode_rewinds_model_adam_rng_and_batches(monkeypatch):
     assert plain[0] == fused[0]
     assert len(plain) == len(fused)
     assert [row[0] for row in plain] == [row[0] for row in fused]
-    # The six timed updates start from identical weights and fresh zero moments.
+    # Both timed rounds rewind weights, moments, RNG and the first input batch.
     assert plain[-6] == fused[-6]
     for trace in seen.values():
         assert trace[-6][1:] == trace[0][1:]
-        assert [row[3][0] for row in trace[-6:]] == list(range(6))
-        assert [row[0] for row in trace[-6:]] == data[3:9, 0, 0].tolist()
+        assert trace[-6:-3] == trace[-3:]
+        assert [row[3][0] for row in trace[-6:]] == [0, 1, 2] * 2
+        assert [row[0] for row in trace[-6:]] == data[:3, 0, 0].tolist() * 2
 
 
 @pytest.mark.parametrize("mode,experts,error", [("grouped", 4, "grouped-gemm"), ("fused", 4, "grouped-gemm"),

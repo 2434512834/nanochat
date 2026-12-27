@@ -1,5 +1,6 @@
 """ISN supervision and single-turn request framing."""
 
+from data.text_signals import has_visible_text
 from nanochat.tokenizer import ISN_TOKENS
 
 
@@ -17,14 +18,38 @@ def frame(tokenizer, phase):
             [special("<|user_end|>"), special("<|assistant_start|>")])
 
 
-def supervision_rows(annotation):
-    """Expand an already split, human-labelled triple into isolated examples."""
+def validate_annotation(annotation):
     if not isinstance(annotation, dict) or set(annotation) != {"input", "understanding", "answer"}:
         raise ValueError("Expected input, understanding and answer fields")
     question, meaning, answer = (annotation[k] for k in ("input", "understanding", "answer"))
     if any(not isinstance(text, str) or not text for text in (question, meaning, answer)):
         raise ValueError("Instruction annotations require three nonempty strings")
+    if not has_visible_text(question) or not has_visible_text(meaning):
+        raise ValueError("The question and understanding must contain visible text")
+    return question, meaning, answer
+
+
+def supervision_rows(annotation):
+    """Expand an already split, human-labelled triple into isolated examples."""
+    question, meaning, answer = validate_annotation(annotation)
     for phase, source, target in (("understand", question, meaning), ("execute", meaning, answer)):
         yield {"instruction_phase": phase, "task": phase, "messages": [
             {"role": "user", "content": source}, {"role": "assistant", "content": target},
         ]}
+
+
+def validate_partitions(train, dev):
+    """Disallow contradictory labels and source/meaning reuse across train and dev."""
+    sources = []
+    for rows in (train, dev):
+        labels = {}
+        for row in rows:
+            if "instruction_phase" not in row:
+                continue
+            question, target = (m["content"] for m in row["messages"])
+            key = (row["instruction_phase"], question)
+            if labels.setdefault(key, target) != target:
+                raise ValueError("Conflicting ISN labels for one phase and input")
+        sources.append({question for _, question in labels})
+    if sources[0] & sources[1]:
+        raise ValueError("ISN train/dev input or understanding overlap")

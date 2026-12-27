@@ -23,7 +23,7 @@ import torch
 from nanochat.common import get_base_dir
 from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
+    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
     TOKENIZER_SNAPSHOT_FILENAME, get_token_bytes, read_tokenizer_manifest,
 )
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
@@ -307,6 +307,8 @@ def main(argv=None):
     parser.add_argument("--doc-cap", type=int, default=10_000, help="Maximum characters per document (default: 10,000)")
     parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE,
                         help="Vocabulary size (default: %(default)s)")
+    parser.add_argument("--instruction-tokens", action="store_true",
+                        help="Reserve the final two logical IDs for ISN in a new tokenizer")
     parser.add_argument("--seed", type=int, default=42, help="Seed for shuffling and choosing document windows")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
@@ -317,6 +319,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if min(args.max_chars, args.doc_cap, args.vocab_size) <= 0:
         parser.error("--max-chars, --doc-cap and --vocab-size must be positive")
+    if args.vocab_size > MAX_TOKENIZER_VOCAB_SIZE:
+        parser.error(f"--vocab-size exceeds the supported limit {MAX_TOKENIZER_VOCAB_SIZE}")
     if (args.quota_field is None) != (args.quotas_json is None):
         parser.error("--quota-field and --quotas-json must be supplied together")
     if args.retrain and args.output_dir is None:
@@ -344,7 +348,7 @@ def _train_or_reuse(args, directory):
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
         "vocab_size": args.vocab_size, "pattern": SPLIT_PATTERN,
-        "special_token_registry_version": SPECIAL_TOKEN_REGISTRY_VERSION,
+        "special_token_registry_version": 2 if args.instruction_tokens else SPECIAL_TOKEN_REGISTRY_VERSION,
         "python_implementation": platform.python_implementation(),
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,
@@ -379,7 +383,10 @@ def _train_or_reuse(args, directory):
     _require_nonempty_sample(stats)
     # Keep the first sampled window in the same stream without scanning or
     # tokenizing the corpus again just to reject empty training data.
-    tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts), args.vocab_size)
+    tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts),
+                                                     args.vocab_size - (2 if args.instruction_tokens else 0))
+    if args.instruction_tokens:
+        tokenizer = tokenizer.with_instruction_tokens()
     train_time = time.perf_counter() - started
     print(f"Training time: {train_time:.2f}s")
     _check_shard_stamps(paths, stamps)

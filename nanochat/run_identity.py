@@ -96,9 +96,11 @@ def source_fingerprint(root: str | Path) -> dict:
 
 def fingerprint_manifested_parquet(manifest_path: str | Path) -> str:
     """Bind task data to manifest identity, shard order, and complete bytes."""
+    from nanochat.training_routes.admission import parse_training_json
+
     manifest_path = Path(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
-    manifest = json.loads(manifest_bytes)
+    manifest = parse_training_json(manifest_bytes.decode("utf-8"))
     filenames = manifest.get("files") if isinstance(manifest, dict) else manifest
     if (not isinstance(filenames, list) or not filenames
             or any(not isinstance(name, str) or not name.endswith(".parquet")

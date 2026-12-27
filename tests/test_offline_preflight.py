@@ -164,6 +164,30 @@ def test_offline_task_cache_checks_identity_and_missing_shards(monkeypatch, tmp_
         load_hub_dataset("org/toy")
 
 
+@pytest.mark.parametrize(("extra", "message"), [
+    ('"files":["unlisted.parquet"],', "Duplicate JSON key"),
+    ('"nonfinite":NaN,', "JSON numbers must be finite"),
+])
+def test_task_cache_rejects_ambiguous_json_in_all_entry_points(monkeypatch, tmp_path, extra, message):
+    from nanochat.run_identity import fingerprint_manifested_parquet
+
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
+    dataset = tmp_path / "task_data" / "org--toy" / "default" / "train"
+    dataset.mkdir(parents=True)
+    pq.write_table(pa.table({"answer": ["yes"]}), dataset / "00000.parquet")
+    manifest = dataset / "manifest.json"
+    manifest.write_text('{' + extra + '"cache_version":1,"repo_id":"org/toy",'
+                        '"subset":"default","split":"train","files":["00000.parquet"]}',
+                        encoding="utf-8")
+
+    assert message in "\n".join(offline._task_cache_issues(tmp_path, "org/toy", "default", "train"))
+    with pytest.raises(ValueError, match=message):
+        load_hub_dataset("org/toy")
+    with pytest.raises(ValueError, match=message):
+        fingerprint_manifested_parquet(manifest)
+
+
 def test_online_task_download_commits_manifest_after_shards(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)

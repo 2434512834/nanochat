@@ -176,6 +176,13 @@ def optimizer_step(optimizer, eager):
         optimizer.step()
 
 
+def normalize_accumulated_gradients(model, nominal, supervised):
+    if not supervised:
+        raise RuntimeError("Zero supervised tokens")
+    if supervised != nominal:
+        torch._foreach_mul_([p.grad for p in model.parameters() if p.grad is not None], nominal / supervised)
+
+
 def checked_kernels(model, options, profiler=None):
     recurrent = [block.attn.last_gdn_backend for block in model.transformer.h
                  if isinstance(block.attn, GatedDeltaNet)]
@@ -199,8 +206,17 @@ def checked_kernels(model, options, profiler=None):
 
 def numerics(args):
     """Compare identical initial weights and tokens at a bounded reference shape."""
-    length = min(args.length, 128)
-    x, y, options, valid = next(data(args, length, "cuda"))
+    length = args.numerics_length if args.numerics_length is not None else min(args.length, 128)
+    source = data(args, length, "cuda")
+    batches = []
+    microbatch_targets = []
+    for _ in range(args.accum):
+        x, y, options, supervised = next(source)
+        # The packed loader may reuse its staging tensors on every yield.
+        batches.append((x.clone(), y.clone(), {key: value.clone() for key, value in options.items()}))
+        microbatch_targets.append(supervised)
+    valid = sum(microbatch_targets)
+    nominal = args.batch * length * args.accum
     if not valid:
         raise ValueError("Zero supervised tokens in numerical comparison")
     snapshots = []
@@ -215,19 +231,22 @@ def numerics(args):
             torch.nn.init.normal_(block.attn.c_proj.weight, std=.02)
         with context:
             with torch.no_grad():
-                logits = model(x, **options).float().cpu()
+                logits = torch.cat([model(x, **options).float().cpu() for x, _, options in batches])
             if args.graph and not reference:
                 model.require_graph = True
-                graph = GraphedTrainStep(model, {}, single_backward=True, preserve_none=True)
-                divisor = valid
-                for _ in range(4):
-                    opt.zero_grad(set_to_none=True)
-                    result = graph(x, y, divisor) / divisor
-                if graph.replays != 1 or graph.fallbacks:
-                    raise RuntimeError("Numerical comparison did not exercise graph replay")
+                graph = GraphedTrainStep(model, {}, single_backward=args.accum == 1,
+                                         preserve_none=True, isolated_warmup=True)
+                losses = [graph(x, y, nominal, options.get("document_ids")) for x, y, options in batches]
+                if graph.replays != args.accum or graph.fallbacks:
+                    raise RuntimeError("Numerical comparison did not replay every microbatch")
             else:
-                result = model(x, y, loss_reduction="sum", **options) / valid
-                result.backward()
+                losses = []
+                for x, y, options in batches:
+                    total = model(x, y, loss_reduction="sum", **options)
+                    (total / nominal).backward()
+                    losses.append(total.detach())
+            result = torch.stack(losses).sum() / valid
+            normalize_accumulated_gradients(weights, nominal, valid)
             grads = gradient(weights)
             optimizer_step(opt, args.eager_optimizer and not reference)
             finite_state(model, opt)
@@ -257,6 +276,7 @@ def numerics(args):
     norms = [math.sqrt(sum(float(g.double().square().sum()) for g in snapshot[2].values() if g is not None))
              for snapshot in snapshots]
     return dict(length=length, accepted=not failures and "error" not in state_comparison,
+                microbatches=len(batches), microbatch_targets=microbatch_targets, effective_tokens=valid,
                 reference_loss=float(expected[1]), candidate_loss=float(actual[1]),
                 reference_grad_norm=norms[0], candidate_grad_norm=norms[1], execution=execution,
                 update_failures=failures, optimizer_state=state_comparison, **comparison)
@@ -320,11 +340,7 @@ def trial(args):
                 with label("experiment/backward"):
                     (total / divisor).backward()
             values.append(total.detach())
-        if not supervised:
-            raise RuntimeError("Zero supervised tokens")
-        if supervised != tokens:
-            # Packed continuous input can also contain ignored padding targets.
-            torch._foreach_mul_([p.grad for p in model.parameters() if p.grad is not None], tokens / supervised)
+        normalize_accumulated_gradients(model, tokens, supervised)
         with label("experiment/optimizer"):
             optimizer_step(optimizer, args.eager_optimizer)
         return torch.stack(values).sum(), supervised
@@ -384,6 +400,8 @@ def trial(args):
             phases = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
     peak_allocated = torch.cuda.max_memory_allocated()
     peak_reserved = torch.cuda.max_memory_reserved()
+    device_free, device_total = torch.cuda.mem_get_info()
+    process_peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     measured_losses = torch.stack(losses).tolist()
     if not all(math.isfinite(value) for value in measured_losses):
         raise ValueError("Nonfinite loss")
@@ -403,6 +421,9 @@ def trial(args):
                 cuda_step_ms=phases, p50_step_ms=statistics.median(phases),
                 p95_step_ms=sorted(phases)[math.ceil(.95 * len(phases)) - 1],
                 peak_allocated_mib=peak_allocated / 2**20, peak_reserved_mib=peak_reserved / 2**20,
+                device_free_after_timing_mib=device_free / 2**20,
+                device_total_reported_mib=device_total / 2**20,
+                process_peak_rss_mib=process_peak_rss / 1024,
                 losses_sum=measured_losses, warmup_step_seconds=initial_steps,
                 graph_capture_step_seconds=graph_first_step,
                 graph_replays=gcapture.replays if gcapture else 0,
@@ -418,6 +439,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--tokenizer", type=Path)
+    parser.add_argument("--numerics-length", type=int,
+                        help="Reference context length, capped at 128 by default")
     for key, default in dict(length=512, batch=1, accum=1, seed=217, ffn=1408, warmup=20,
                              steps=30, chunk_size=256, loss_chunk_size=0).items():
         parser.add_argument("--" + key.replace("_", "-"), type=int, default=default)
@@ -428,6 +451,8 @@ def main():
                  "unfused-swiglu", "eager-optimizer", "fuse-qkv"):
         parser.add_argument("--" + flag, action="store_true")
     args = parser.parse_args()
+    if args.numerics_length is not None and (not args.numerics or not 1 <= args.numerics_length <= args.length):
+        parser.error("--numerics-length requires --numerics and must be within the trial context")
     if bool(args.dataset) != bool(args.tokenizer):
         parser.error("--dataset and --tokenizer are required together")
     if args.graph and args.documents:

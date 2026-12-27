@@ -109,6 +109,14 @@ class KVCache:
         from nanochat.attention.qsa_cache import qsa_memory_bytes
         return qsa_memory_bytes(self)
 
+    def _read_position(self):
+        if self.batch_size == 1:
+            return self.cache_seqlens.item()
+        positions = self.cache_seqlens.tolist()
+        if positions.count(positions[0]) != self.batch_size:
+            raise ValueError("KV cache positions must be equal and within capacity")
+        return positions[0]
+
     def validate_layout(self):
         """Validate the cache tensors and return their shared valid length."""
         if self.batch_size < 1 or self.n_layers < 1 or self.max_seq_len < 0:
@@ -128,13 +136,7 @@ class KVCache:
             raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
         # Read the positions once. Comparing on CUDA after reading row 0
         # would require a second host wait for every batched forward.
-        if self.batch_size == 1:
-            pos = self.cache_seqlens.item()
-        else:
-            positions = self.cache_seqlens.tolist()
-            pos = positions[0]
-            if positions.count(pos) != self.batch_size:
-                raise ValueError("KV cache positions must be equal and within capacity")
+        pos = self._read_position()
         if not 0 <= pos <= self.max_seq_len or (self.qsa_paged_cache and pos > self.qsa_pages.capacity):
             raise ValueError("KV cache positions must be equal and within capacity")
         return pos

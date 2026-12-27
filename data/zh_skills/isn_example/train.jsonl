@@ -1,0 +1,5 @@
+{"input":"把ABC复制给我","understanding":"复制ABC","answer":"ABC"}
+{"input":"请把ABC复制给我","understanding":"复制ABC","answer":"ABC"}
+{"input":"复制ABC","understanding":"复制ABC","answer":"ABC"}
+{"input":"反转ABC","understanding":"反转ABC","answer":"CBA"}
+{"input":"大写abc","understanding":"大写abc","answer":"ABC"}

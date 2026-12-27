@@ -166,7 +166,8 @@ def validate_chat_structure(conversation, *, allow_empty_assistant=False):
                 raise ValueError("User messages must contain nonempty text")
             continue
         if isinstance(content, str):
-            visible = has_visible_text(content) or allow_empty_assistant
+            literal_output = conversation.get("instruction_phase") == "execute" and bool(content)
+            visible = literal_output or has_visible_text(content) or allow_empty_assistant
         elif isinstance(content, list):
             if any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in content):
                 raise ValueError("Assistant parts must contain a type and string text")

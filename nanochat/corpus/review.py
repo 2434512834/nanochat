@@ -166,7 +166,7 @@ class _Review:
                 if previous != self.rows:
                     yield "reused_unit", previous, 1., digest
                 continue
-            for _, (_, prior, _), score in self.index.similar(compact, {}, ref):
+            for _, (_, prior, _), score, _ in self.index.similar(compact, {}, ref):
                 if prior != self.rows:
                     yield "near_" + kind, prior, score, digest
 
