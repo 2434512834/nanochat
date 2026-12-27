@@ -59,8 +59,8 @@ class AdvancedGPT(GPT):
         self.recompute_mode = t.recompute
         self.fused_softcap_ce = False
         self.state_layers = tuple(i for i, kind in enumerate(m.layers) if kind in ("gdn", "qsa"))
-        self._cache_owner = object()
         for i, (kind, block) in enumerate(zip(m.layers, self.transformer.h, strict=True)):
+            original_attention, original_mlp = block.attn, block.mlp
             if kind == "gdn":
                 block.attn = GatedDeltaNet(cfg, i)
                 block.attn.parallel_stride = m.gdn_chunk
@@ -75,6 +75,14 @@ class AdvancedGPT(GPT):
                 block.attn.rotary_dim = int(cfg.attention_head_dim * m.position.fraction)
             if cfg.experts:
                 block.mlp = Routed(cfg, m.experts)
+            # GPT registers hooks before these replacements. Subtree loads
+            # on a replacement must retire the same weights revision.
+            for original, replacement in ((original_attention, block.attn), (original_mlp, block.mlp)):
+                if replacement is original:
+                    continue
+                for module in replacement.modules():
+                    if module._parameters or module._buffers:
+                        module.register_load_state_dict_pre_hook(self._revision.invalidate)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=None, device=None):
         return tables(
@@ -84,15 +92,6 @@ class AdvancedGPT(GPT):
             device or self.transformer.wte.weight.device,
             self.compute_dtype,
         )
-
-    def train(self, mode=True):
-        if mode:
-            self._cache_owner = object()
-        return super().train(mode)
-
-    def load_state_dict(self, *args, **kwargs):
-        self._cache_owner = object()
-        return super().load_state_dict(*args, **kwargs)
 
     def new_cache(self, batch=1):
         cfg = self.config

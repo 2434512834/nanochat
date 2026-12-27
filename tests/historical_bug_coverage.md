@@ -7,7 +7,7 @@
 | 1–2 | 已有 | `test_stage_prefetch.py` | CUDA 两槽传输、独立消费流、批次顺序 |
 | 3 | 部分 | `test_optimizer_gradient_policy.py` | CUDA 范数与非有限梯度、更新前拒绝。有限梯度导致平方溢出的不同更新策略仍需分路径核对 |
 | 4 | 新增 | `test_base_four_step_resume.py` | 真实 BASE 两微批全空窗口不调用优化器、不提交更新或 Checkpoint |
-| 5 | 部分加强 | `test_raw_logits_precision.py`、`test_base_four_step_resume.py` | 真实 BASE 两个有限微批的累计 Loss 超过 FP32 上限仍可提交。MID 与 SFT 的实际累积窗口仍需分别注入 |
+| 5 | 部分加强 | `test_raw_logits_precision.py`、`test_base_four_step_resume.py`、`test_sft_loss_accumulation.py` | 真实 BASE、SFT 两个有限微批的累计 Loss 超过 FP32 上限仍可提交。SFT 另覆盖区域加权，MID 仍需独立注入。 |
 | 6 | 已有 | `test_loss_eval.py` | BPB 区分遮蔽和计分位置的 NaN |
 | 7 | 新增 | `test_loss_eval.py` | 单批归约和跨批累加分别超过 FP32 上限 |
 | 8 | 已有 | `test_moe_router_updates.py` | 极大 Router logits 的加权 Z-Loss 使用高精度参考并比较梯度 |
@@ -24,7 +24,7 @@
 | 23–24 | 已有 | `test_lccc_isolation.py`、`test_sft_trajectory.py` | 失败不发布及跨拆分隔离回归 |
 | 25 | 部分 | `test_training_config.py`、`test_training_operations.py` | BASE 恢复缩写和参数绑定有覆盖。规模实验额外参数入口仍需核对 |
 | 26 | 新增 | `test_training_launchers.py` | 即使实际 FLOPs 已达预算的 99% 且结束日志声称完成，未达计划步数仍不能登记为完成 |
-| 27 | 已复现 | `test_training_launchers.py` | 单卡未显式设进程数时 Launcher 仍默认八进程。保留明确的预期失败用例，不计为通过 |
+| 27 | 已有 | `test_training_launchers.py` | 两个启动脚本覆盖单卡、可见设备数、显式覆盖与非法值。隐藏 CUDA 后使用训练解释器实测默认一个进程。 |
 | 28–29 | 新增/已有 | `test_continuous_batch.py` | 实际 HTTP 入口拒绝重复键和非有限生成预算，随后仍能生成 |
 | 30 | 未定位入口 | — | 当前 chat_serve 是文本 NDJSON。未找到附件所述结构化输出与 422 契约入口 |
 | 31 | 部分 | `test_bench_efficiency.py`、`test_optimization_audit_regressions.py` | 多步更新、梯度等价及参数载入检查。缺少原始副本梯度错配注入 |
@@ -78,9 +78,40 @@
 | 补充 7–8 | 部分 | `test_optimizer_numeric_audit.py`、`test_distributed_plan.py` | 有 Muon 动量极值、FP64 参考与 FP32 梯度平均数学对照。未确认实际内核相反符号大动量和真实集合归约极值 |
 | 补充 9 | 未定位入口 | — | 未找到原生 WordTokenizer 或 NANOCHAT_TOKENIZER_TYPE 路径 |
 | Embedding 梯度 | 已有 | `test_embedding_update_trajectory.py`、`test_compiled_embedding_replay.py` | 重复 Token、编译梯度和重启后参数比较 |
-| FlashAttention 反向 | 部分 | `test_autoregressive_numerics.py` | FA2 BF16 GQA 和 SDPA 梯度对照。原硬件多次重跑的逐位确定性及 AdamW 符号放大未全覆盖 |
+| FlashAttention 反向 | 部分加强 | `test_autoregressive_numerics.py` | FA2 BF16 GQA 与 SDPA 在 18 组种子和长度下的梯度对照，另比对第 1 步参数增量及 Adam 双矩。未证明所有形状和硬件都逐位确定。 |
 
-## 本轮执行
+## 2026-12-26 补充回归
+
+本轮只补测试和索引。常规清单从 324 项增加到 358 项。数量按 pytest 参数展开，多个场景可以覆盖同一缺陷。
+
+| 复现场景 | 新增项数 | 入口与断言 |
+| --- | ---: | --- |
+| SFT 缓冲区内容偏差 | 3 | [test_sft_trajectory.py](test_sft_trajectory.py) 保持监督数量和数据指纹不变，分别移动监督掩码、替换区域、互换记录顺序。自动续训回退，指定损坏步不产生下一次更新。 |
+| 非主 Rank 缺少 AdamW 二阶矩 | 2 | [test_stage_preflight_sampling.py](test_stage_preflight_sampling.py) 通过真实双进程 Gloo 运行 CPT，分别检查 AdamW 与 CPU AdamW 的发布、模型读取、续训选择和强制恢复。 |
+| 生成途中重载 Transformer 子树 | 4 | [test_cache_owner.py](test_cache_owner.py) 在 CPU、CUDA 上覆盖加载成功与部分复制后报错。旧生成器拒绝续用，重新预填可用。 |
+| 实验结果复用与设备探测 | 2 | [test_training_launchers.py](test_training_launchers.py) 实际串联 Bash 和 Python CLI。完整记录可以复用，残缺记录阻止跳过并保留原 CSV。隐藏 CUDA 时默认一个进程。 |
+| 编译 SFT 求和损失、显存、冻结权重和参数更新 | 6 | [test_autoregressive_numerics.py](test_autoregressive_numerics.py) 验证 5,760 个位置中 1,113 个有效目标的整图编译，比较仅权重梯度与同时计算输入梯度的峰值分配，覆盖两种冻结执行路径，以及稀疏与 FA2 首步参数增量和 Adam 双矩。 |
+| BF16 GQA 在序列边界的反向差异 | 16 | [test_autoregressive_numerics.py](test_autoregressive_numerics.py) 保留原来的 17、65 两例，扩至 3 个随机种子 × 6 种长度，梯度相对 L2 仍须小于 0.001。 |
+| 清单选择器失效 | 1 | [test_branch_validation.py](test_branch_validation.py) 调用 pytest 的实际收集器，拒绝失效、空或重复的测试选择。 |
+
+在 WSL 的项目环境中从仓库根目录运行。第二条命令可独立检查清单，适用于第一条命令在收集阶段就失败的情况。
+
+```bash
+python -m pytest -q --runxfail @tests/audit_regressions.txt
+python -m pytest -q tests/test_branch_validation.py::test_audit_regression_nodes_collect
+```
+
+### 编译后解冻权重的独立复现
+
+[reproduce_compiled_unfreeze.py](reproduce_compiled_unfreeze.py) 使用原生 PyTorch Linear 和项目的 BF16 输出层做对照。该文件按仓库的 `reproduce_*.py` 惯例显式运行，不计入 358 项常规回归。
+
+```bash
+python -m pytest -q --runxfail tests/reproduce_compiled_unfreeze.py
+```
+
+WSL、PyTorch 2.9.1+cu128、RTX 4060 Ti 上，普通执行与重置编译缓存后重新编译共 4 项通过。冻结权重完成首次编译，再原地解冻并复用同一个编译对象的 2 项均失败。输入梯度存在，权重梯度仍为空。用例保留失败断言，退出码为非零。尚未确认项目的正式训练入口会在两次执行之间这样切换权重状态。不能用常规清单通过推断这条路径已修复。
+
+## 早期执行记录
 
 在 WSL 的项目虚拟环境中，用 Python 3.10、PyTorch 2.9.1+cu128 和单张 RTX 4060 Ti 复验本轮新增及强化的定向用例。去掉中途重跑，62 项通过，2 项按环境条件跳过，1 项预期失败。
 

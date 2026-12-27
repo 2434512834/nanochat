@@ -33,6 +33,10 @@ def _two_rank_worker(rank, store_path):
         assert returned == signature and returned is not signature
         json.dumps(returned, allow_nan=False)
 
+        with pytest.raises(RuntimeSignatureError, match="qsa_model_sha256"):
+            validate_runtime_signature(_signature(qsa_model_sha256=str(rank) * 64),
+                                       world_size=2, label="Base")
+
         for field, changed_value in (
             ("compute_dtype", "torch.float32"),
             ("strict_fp32", True),
@@ -73,6 +77,7 @@ def test_single_rank_returns_checked_json_signature():
 @pytest.mark.parametrize("signature", [
     _signature(attention_backend="auto"),
     _signature(strict_fp32=1),
+    _signature(qsa_model_sha256="bad"),
     _signature(fp8_recipe=object()),
     {"compute_dtype": "torch.float32"},
 ])

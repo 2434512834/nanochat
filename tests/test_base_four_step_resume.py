@@ -223,7 +223,13 @@ def test_strict_base_replays_with_eager_model(tmp_path, monkeypatch):
     _assert_base_four_updates(tmp_path, monkeypatch, strict=True)
 
 
-def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False, fim=False, strict=False):
+def test_strict_base_replays_dynamic_indexcache(tmp_path, monkeypatch):
+    monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
+    _assert_base_four_updates(tmp_path, monkeypatch, indexcache=True, strict=True)
+
+
+def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False, fim=False,
+                              strict=False, indexcache=False):
     full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
     if warmup:
         args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
@@ -231,6 +237,17 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
         args.remove("--attention=mha")
         args.remove("--attention-dropout=.2")
         args.extend(["--attention=dsa", "--dsa-top-k=128", "--dsa-score-gap=4"])
+    if indexcache:
+        args.remove("--attention-dropout=.2")
+        for old, new in (
+            ("--depth=1", "--depth=2"),
+            ("--max-seq-len=8", "--max-seq-len=129"),
+            ("--total-batch-size=16", "--total-batch-size=258"),
+            ("--eval-tokens=16", "--eval-tokens=129"),
+            ("--attention=mha", "--attention=gated-dsa+indexcache"),
+        ):
+            args[args.index(old)] = new
+        args.extend(("--sparse-budget=64", "--index-refresh-threshold=.98", "--full-sequence-backend=torch"))
     if fim:
         from nanochat.training_routes.fim import MARKERS
 
@@ -259,6 +276,8 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
         assert boundary["training_schedule"]["strict_eager_model"] is True
     if dsa:
         assert boundary["model_config"]["dsa_backward"] == "visible"
+    if indexcache:
+        assert boundary["model_config"]["index_refresh_threshold"] == .98
     if fim:
         config = boundary["dataloader"]["states"][0]["config"]
         assert config["fim_rate"] == 1.0 and config["fim_spm_rate"] == 0.5

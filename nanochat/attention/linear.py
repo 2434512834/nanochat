@@ -8,13 +8,19 @@ from nanochat.training_routes.recompute import recompute
 
 from .dense import Linear, apply_rotary_emb
 from .kernel_linear import GatedSlotAttention, PerformerAttention
-from .recurrent import chunk_visibility, document_keep
+from .recurrent import chunk_visibility, document_keep, document_prefix
 from .ssm import MambaSelectiveSSM, RealGatedLRU
 
 
-def _decay_chunk(q, k, v, log_decay, state, keep):
-    cumulative = log_decay.clamp(min=-104., max=0.).cumsum(dim=-2)
+def _decay_chunk(q, k, v, log_decay, state, keep, precomputed=False):
     visible, carry = chunk_visibility(q, keep)
+    if precomputed:
+        cumulative = log_decay
+    else:
+        rates = log_decay.clamp(min=-104., max=0.)
+        # Scalar decays in the fixed-rate mixers do not depend on document inputs.
+        cumulative = (document_prefix(rates, visible) if keep is not None and log_decay.size(-1) > 1
+                      else rates.cumsum(dim=-2))
     elapsed = cumulative.unsqueeze(-2) - cumulative.unsqueeze(-3)
     weights = elapsed.masked_fill(~visible.unsqueeze(-1), -torch.inf).exp()
     prefix = cumulative.exp()
@@ -31,10 +37,22 @@ def _decay_chunk(q, k, v, log_decay, state, keep):
     return output, state
 
 
+def _packed_decay_prefix(log_decay, keep, width):
+    # Independent chunks share an allocation and the exact original scan order.
+    length = log_decay.size(-2)
+    padding = -length % width
+    rates = F.pad(log_decay, (0, 0, 0, padding)).unflatten(-2, (-1, width)).clamp(min=-104., max=0.)
+    segments = (~F.pad(keep, (0, padding), value=False)).unflatten(-1, (-1, width)).cumsum(-1)
+    visibility = (segments[..., :, None] == segments[..., None, :])[:, None]
+    prefix = document_prefix(rates, visibility).flatten(-3, -2)
+    return prefix[..., :length, :]
+
+
 class DecayedLinearAttention(nn.Module):
     recurrent_state = True
     chunk_size = 64
     qk_scale = True
+    input_dependent_decay = False
 
     def __init__(self, config, layer_idx, *, key_dim=None):
         super().__init__()
@@ -71,6 +89,10 @@ class DecayedLinearAttention(nn.Module):
         q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
         log_decay = self.log_decay(x)
         keep = document_keep(document_mask)
+        precomputed = (keep is not None and self.input_dependent_decay
+                       and (length > self.chunk_size or log_decay.size(-1) == 1))
+        if precomputed:
+            log_decay = _packed_decay_prefix(log_decay, keep, self.chunk_size)
         if kv_cache is not None and _validated_pos:
             (state,) = kv_cache.hybrid[self.layer_idx]
         else:
@@ -80,7 +102,7 @@ class DecayedLinearAttention(nn.Module):
         for start in range(0, length, self.chunk_size):
             span = slice(start, start + self.chunk_size)
             args = (q[:, :, span], k[:, :, span], v[:, :, span], log_decay[:, :, span],
-                    state, None if keep is None else keep[:, span])
+                    state, None if keep is None else keep[:, span], precomputed)
             output, state = recompute(_decay_chunk, *args) if use_recompute else _decay_chunk(*args)
             chunks.append(output)
         if kv_cache is not None:
@@ -95,6 +117,7 @@ class GatedLinearAttention(DecayedLinearAttention):
     """GLA with a low-rank, input-dependent forget gate for each key channel."""
 
     chunk_size = 16
+    input_dependent_decay = True
 
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx, key_dim=config.n_embd // config.n_head // 2)

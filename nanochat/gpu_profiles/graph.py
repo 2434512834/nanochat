@@ -40,6 +40,8 @@ def graph_blocker(model, args, device, distributed):
     cfg = model.config
     if model.attention_backend not in ("sdpa", "fa2", "fa3"):
         return "requires FA2, FA3 or SDPA"
+    if getattr(cfg, "index_refresh_threshold", None) is not None:
+        return "dynamic IndexCache refresh uses variable-size selection; use --cuda-graph off"
     if cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget:
         if getattr(args, "independent_documents", True) or not all(
             getattr(block.attn, "full_sequence_backend", None) for block in model.transformer.h
@@ -153,6 +155,10 @@ class GraphedTrainStep:
                     self.routing.append((layer, layer.pending_counts))
             self.x, self.y = _static_input(x), _static_input(y)
             self.divisor = divisor
+            # A longer eager evaluation can replace the model's rotary buffers.
+            # Replay still reads the original (unchanged) prefix by address.
+            if getattr(getattr(self.model, "config", None), "qsa_dynamic_rope", False):
+                self.rotary_tables = (self.model.cos, self.model.sin)
             self.graph = torch.cuda.CUDAGraph()
             # Accumulation requires a pre-existing destination for every add.
             # One backward per update can instead write directly to graph-owned

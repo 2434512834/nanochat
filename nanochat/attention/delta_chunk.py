@@ -2,6 +2,8 @@
 import torch
 import torch.nn.functional as F
 
+from .recurrent import causal_depthwise, document_prefix
+
 
 def normalize_key(value, additive_eps=False):
     if additive_eps:
@@ -13,14 +15,8 @@ def chunk_delta(raw, log_decay, beta, state, history, keep, taps, additive_eps=F
     b, t, updates, heads = beta.shape
     dim = state.size(-1)
     # Apply the same four convolution taps to all tokens, excluding earlier documents.
-    frames = torch.cat((history, raw), dim=1)
-    windows = frames.unfold(1, 4, 1)
-    if keep is not None:
-        segments = F.pad((~keep).long().cumsum(1), (3, 0))
-        valid = segments.unfold(1, 4, 1) == segments[:, 3:, None]
-        windows = windows * valid.unsqueeze(2)
-    filtered = F.silu((windows * taps.to(raw.dtype)).sum(-1))
-    history = windows[:, -1, :, 1:].transpose(1, 2).contiguous()
+    filtered, history = causal_depthwise(raw, history, taps, keep)
+    filtered = F.silu(filtered)
     # GDP has multiple writes at each position and reads after the last write.
     features = filtered.float().view(b, t, 1 + 2 * updates, heads, dim)
     q = None if state_only else normalize_key(features[:, :, 0], additive_eps) * dim ** -0.5
@@ -58,12 +54,16 @@ def _blocks(q, k, v, beta, log_decay, state, keep, size):
     # All writes at the same token share a single decay.
     # Smaller factors already underflow in FP32. Bound extreme forget rates
     # before the prefix sum to avoid inf-inf and loss of later deltas.
-    acc = log_decay.float().clamp(min=-104., max=0.).reshape(b, n, size, h, -1).transpose(2, 3).cumsum(-2)
-    diff = acc.unsqueeze(-2) - acc.unsqueeze(-3)
+    rates = log_decay.float().clamp(min=-104., max=0.).reshape(b, n, size, h, -1).transpose(2, 3)
     past = torch.ones(size, size, dtype=torch.bool, device=k.device).tril()
     if keep is not None:
         seg = (~keep).reshape(b, n, 1, size).long().cumsum(-1)
         past = past & (seg.unsqueeze(-1) == seg.unsqueeze(-2))
+        acc = document_prefix(rates, past)
+    else:
+        acc = rates.cumsum(-2)
+    diff = acc.unsqueeze(-2) - acc.unsqueeze(-3)
+    if keep is not None:
         acc = acc.masked_fill(seg.unsqueeze(-1) != 0, -torch.inf)
     weights = diff.masked_fill(~past.unsqueeze(-1), -torch.inf).exp()
     prefix = acc.exp()

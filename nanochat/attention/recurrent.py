@@ -16,6 +16,19 @@ def document_keep(document_mask):
     return F.pad(adjacent, (1, 0), value=True)
 
 
+def document_prefix(rates, visible):
+    """Inclusive local sum without ever adding a preceding document's gates."""
+    prefix = rates
+    stride = 1
+    while stride < rates.size(-2):
+        same_document = visible.diagonal(offset=-stride, dim1=-2, dim2=-1).unsqueeze(-1)
+        previous = prefix[..., :-stride, :].masked_fill(~same_document, 0)
+        tail = previous + prefix[..., stride:, :]
+        prefix = torch.cat((prefix[..., :stride, :], tail), dim=-2)
+        stride *= 2
+    return prefix
+
+
 def chunk_visibility(tokens, keep):
     """Return local causal visibility and visibility of incoming state."""
     positions = torch.arange(tokens.size(-2), device=tokens.device)

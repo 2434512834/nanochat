@@ -35,7 +35,7 @@ class KVCache:
     """
 
     def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *,
-                 latent=False, kv_layers=None, single_kv_head=False):
+                 latent=False, kv_layers=None, single_kv_head=False, qsa_paged_cache=False):
         self.batch_size = batch_size
         self.max_seq_len = seq_len
         self.n_layers = num_layers
@@ -53,7 +53,15 @@ class KVCache:
                 i < 0 or i >= num_layers for i in self.kv_layers):
             raise ValueError("Invalid KV layer selection")
         self.layer_slots = {layer: slot for slot, layer in enumerate(self.kv_layers)}
-        key_shape, value_shape = self._shapes()
+        if type(qsa_paged_cache) is not bool or (qsa_paged_cache and (latent or single_kv_head)):
+            raise ValueError("QSA pages require non-latent KV storage")
+        self.qsa_paged_cache = qsa_paged_cache
+        if qsa_paged_cache:
+            from nanochat.attention.qsa_cache import QSAPages
+            self.qsa_pages = QSAPages(device, seq_len)
+            key_shape, value_shape = self._shapes(self.qsa_pages.capacity)
+        else:
+            key_shape, value_shape = self._shapes()
         self.k_cache = torch.zeros(key_shape, device=device, dtype=dtype)
         self.v_cache = torch.zeros(value_shape, device=device, dtype=dtype)
         # FlashAttention uses int32 sequence lengths.
@@ -68,6 +76,8 @@ class KVCache:
 
     def reset(self):
         """Reset cache to empty state."""
+        if self.qsa_paged_cache:
+            self.qsa_pages.reset()
         self.cache_seqlens.zero_()
         self.prev_embedding = None
         self.prev_token = None
@@ -80,17 +90,35 @@ class KVCache:
         """Get current position (assumes all batch elements at same position)."""
         return self.validate_layout()
 
-    def _shapes(self):
-        base = (len(self.kv_layers), self.batch_size, self.max_seq_len)
+    def _shapes(self, capacity=None):
+        base = (len(self.kv_layers), self.batch_size, self.max_seq_len if capacity is None else capacity)
         if self.latent:
             return (*base, 1, self.n_heads * self.head_dim // 4), (*base, 1, 2 * max(1, self.head_dim // 4))
         return (base + (1 if self.single_kv_head else self.n_heads, self.head_dim),) * 2
+
+    def reserve_qsa(self, pos, end):
+        """Reserve up to end using the caller's validated prefix length pos."""
+        if self.qsa_pages.capacity and end > self.qsa_pages.capacity and pos != self.validate_layout():
+            raise ValueError("QSA page migration requires the committed prefix length")
+        self.qsa_pages.reserve(self, pos, end)
+
+    def append_qsa_index(self, layer_idx, keys, new):
+        return self.qsa_pages.append_index(layer_idx, keys, new)
+
+    def qsa_memory_bytes(self):
+        from nanochat.attention.qsa_cache import qsa_memory_bytes
+        return qsa_memory_bytes(self)
 
     def validate_layout(self):
         """Validate the cache tensors and return their shared valid length."""
         if self.batch_size < 1 or self.n_layers < 1 or self.max_seq_len < 0:
             raise ValueError("Invalid KV cache dimensions")
-        if (self.k_cache.shape, self.v_cache.shape) != self._shapes():
+        if self.qsa_paged_cache:
+            self.qsa_pages.check_stream()
+            expected = self._shapes(self.qsa_pages.capacity)
+        else:
+            expected = self._shapes()
+        if (self.k_cache.shape, self.v_cache.shape) != expected:
             raise ValueError("KV cache tensor shapes do not match their recorded dimensions")
         if self.k_cache.device != self.v_cache.device or self.k_cache.dtype != self.v_cache.dtype:
             raise ValueError("K and V cache device/dtype must match")
@@ -107,7 +135,7 @@ class KVCache:
             pos = positions[0]
             if positions.count(pos) != self.batch_size:
                 raise ValueError("KV cache positions must be equal and within capacity")
-        if not 0 <= pos <= self.max_seq_len:
+        if not 0 <= pos <= self.max_seq_len or (self.qsa_paged_cache and pos > self.qsa_pages.capacity):
             raise ValueError("KV cache positions must be equal and within capacity")
         return pos
 
@@ -127,7 +155,7 @@ class KVCache:
     def advance(self, num_tokens, *, _validated_pos=None):
         """Advance the cache position by num_tokens."""
         if _validated_pos is None:
-            self.check_capacity(num_tokens)
+            _validated_pos = self.check_capacity(num_tokens)
         else:
             # GPT validated the device positions once before any layer wrote.
             # All layers share this position until the final layer advances it.
@@ -138,6 +166,8 @@ class KVCache:
                     or not 0 <= _validated_pos <= self.max_seq_len
                     or _validated_pos + num_tokens > self.max_seq_len):
                 raise ValueError("Validated KV cache position exceeds capacity")
+        if self.qsa_paged_cache and _validated_pos + num_tokens > self.qsa_pages.capacity:
+            raise ValueError("Cannot advance beyond allocated QSA pages")
         self.cache_seqlens += num_tokens
 
     def prefill(self, other):
@@ -159,6 +189,8 @@ class KVCache:
         if (self.k_cache.device != other.k_cache.device or self.k_cache.dtype != other.k_cache.dtype):
             raise ValueError("Source and destination cache device/dtype must match")
         state = self._copy_prefix_state(other)
+        if self.qsa_paged_cache:
+            self.reserve_qsa(0, other_pos)
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
@@ -504,7 +536,7 @@ class Engine:
         rng.manual_seed(seed)
 
         # Get the special tokens we need to coordinate the tool use state machine
-        get_special = lambda s: self.tokenizer.encode_special(s)
+        get_special = self.tokenizer.encode_special
         python_start = get_special("<|python_start|>")
         python_end = get_special("<|python_end|>")
         output_start = get_special("<|output_start|>")
@@ -566,6 +598,11 @@ class Engine:
             size = prefill_chunk_size or len(tokens)
             start = 0
             scope = cache_scope if control_level is None else (cache_scope, control_level)
+            if prefix and getattr(m, "qsa_dynamic_rope", False):
+                # The snapshot revision includes the identity of rotary tables.
+                # Finish this request's growth before recording that revision.
+                self.model.check_qsa_rotary_stream()
+                self.model.grow_rotary_cache(len(tokens) + max_tokens - 1)
             restored = cache.restore(self.model, scope, prefix, kv_cache_prefill) if prefix else None
             if restored is not None:
                 revision, namespace, start = restored

@@ -208,7 +208,11 @@ def _stage(p, m, t, index):
             }
         )
     rotary_width = int(m.attention_head_dim * (m.position.partial_rotary_factor if m.position else 1))
-    buffers = rotary_limits(m)[0] * rotary_width * (4 if m.compute_dtype == "float32" else 2)
+    rotary_rows = rotary_limits(m)[0]
+    if m.qsa_dynamic_rope:
+        # Initial allocation can grow during the very first training batch.
+        rotary_rows = max(m.sequence_len, 2 * rotary_rows)
+    buffers = rotary_rows * rotary_width * (4 if m.compute_dtype == "float32" else 2)
     if m.router_bias_rate:
         buffers += 4 * routed * m.experts
     # Admission occurs before EP placement. Keep all local experts in the budget.

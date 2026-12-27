@@ -1,0 +1,135 @@
+"""Measure complete CUDA optimizer updates on reproducible synthetic documents."""
+
+import argparse
+from contextlib import redirect_stdout
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+from nanochat.attention.config import BUDGETED, VARIANTS, VENDORS
+from nanochat.attention_report import hybrid_execution, package_version
+from nanochat.gpt import GPT, GPTConfig
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("route", choices=("mha", "gqa-2", "gqa-4", "mla", *VENDORS))
+    parser.add_argument("--length", type=int, default=1024)
+    parser.add_argument("--doc-length", type=int, default=256)
+    parser.add_argument("--full", choices=("standard", "torch", "fla", "experimental-indexed", "experimental-compact"),
+                        default="standard")
+    parser.add_argument("--dense", choices=("sdpa", "fa2"), default="sdpa")
+    parser.add_argument("--qsa", choices=("legacy", "compact", "triton", "triton-block"), default="legacy")
+    parser.add_argument("--refresh", type=float)
+    parser.add_argument("--continuous", action="store_true")
+    parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--trace", type=Path)
+    args = parser.parse_args()
+    t = args.length
+    if t < 8 or (t < 4096 and 4096 % t) or min(args.doc_length, args.warmup, args.steps) < 2:
+        parser.error("Require T >= 8, a divisor of 4096 for T < 4096, and at least two warmup/measurement steps")
+    benchmark(args)
+
+
+def benchmark(args):
+    t = args.length
+    b = max(1, 4096 // t)
+    name = args.route
+    config = GPTConfig(
+        sequence_len=t, vocab_size=13000, n_layer=4, n_embd=512, n_head=8,
+        n_kv_head={"gqa-2": 2, "gqa-4": 4}.get(name, 8),
+        compute_dtype="bfloat16", window_pattern="L", use_mla=name == "mla",
+        attention_variant=name if name in VARIANTS else None,
+        dsa_top_k=128 if name == "dsa" else None,
+        qsa_budget=128 if name == "gdn+qsa" else None,
+        qsa_attention_backend=args.qsa, sparse_budget=128,
+        index_refresh_threshold=args.refresh,
+    )
+    torch.manual_seed(1234)
+    with redirect_stdout(sys.stderr):
+        with torch.device("cuda"):
+            model = GPT(config)
+            model.init_weights()
+        model.configure_attention_backend("cuda", args.dense)
+    for block in model.transformer.h:
+        block.attn.full_sequence_backend = None if args.full == "standard" else args.full
+    if args.full.startswith("experimental-"):
+        if name != "dsa":
+            raise ValueError("The indexed training experiments require DSA")
+        from nanochat.attention.indexed_train import enable_experiment
+        enable_experiment(model, args.full, b, t)
+    optim = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True, capturable=True)
+
+    gen = torch.Generator().manual_seed(1024)
+    tokens = torch.randint(config.vocab_size, (b, t + 1), generator=gen)
+    docs = (torch.arange(t) // args.doc_length).expand(b, t).contiguous()
+    targets = tokens[:, 1:].clone()
+    if not args.continuous:
+        targets[:, :-1].masked_fill_(docs[:, 1:] != docs[:, :-1], -1)
+        targets[:, -1] = -1
+    valid = int(targets.ne(-1).sum())
+    x, y = tokens[:, :-1].cuda(), targets.cuda()
+    docs = None if args.continuous else docs.cuda()
+
+    def step():
+        optim.zero_grad(set_to_none=True)
+        loss = model(x, y, document_ids=docs)
+        loss.backward()
+        optim.step()
+        return loss.detach()
+
+    for _ in range(args.warmup):
+        step()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(args.steps + 1)]
+    loss_samples = []
+    start = time.perf_counter()
+    for event in events[:-1]:
+        event.record()
+        loss_samples.append(step())
+    events[-1].record()
+    events[-1].synchronize()
+    seconds = time.perf_counter() - start
+    peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
+    steps_ms = [a.elapsed_time(z) for a, z in zip(events, events[1:])]
+    losses = torch.stack(loss_samples)
+    if not losses.isfinite().all().item():
+        raise RuntimeError("nonfinite measured losses")
+    if not all(p.grad is not None and p.grad.isfinite().all().item() for p in model.parameters()
+               if p.requires_grad):
+        raise RuntimeError("missing or nonfinite parameter gradient")
+    row = vars(args) | {
+        "trace": str(args.trace) if args.trace else None,
+        "gpu": torch.cuda.get_device_name(), "torch": str(torch.__version__), "cuda": torch.version.cuda,
+        "versions": {key: package_version(key) for key in ("triton", "flash-attn", "fla-core")},
+        "batch": b, "input": b * t, "valid": valid, "dtype": str(model.compute_dtype),
+        "kv_heads": config.n_kv_head, "budget": 128 if name in (*BUDGETED, "dsa", "gdn+qsa") else None,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "attention_parameters": sum(p.numel() for block in model.transformer.h for p in block.attn.parameters()),
+        "layers": [type(block.attn).__name__ for block in model.transformer.h],
+        "selected_dense": model.attention_backend, "observed": hybrid_execution(model),
+        "seconds": seconds, "wall_input_tps": b * t * args.steps / seconds,
+        "wall_valid_tps": valid * args.steps / seconds,
+        "event_valid_tps": valid * args.steps * 1000 / sum(steps_ms),
+        "p50_ms": statistics.median(steps_ms),
+        "p95_ms": statistics.quantiles(steps_ms, n=20, method="inclusive")[18],
+        "step_ms": steps_ms, "peak_mib": peak / 2**20, "reserved_mib": reserved / 2**20,
+        "first_loss": losses[0].item(), "last_loss": losses[-1].item(),
+    }
+    print(json.dumps(row, allow_nan=False), flush=True)
+    if args.trace:
+        activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        with torch.profiler.profile(activities=activities, profile_memory=True) as prof:
+            step()
+        args.trace.write_text(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=30),
+                              encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

@@ -12,6 +12,7 @@ import re
 import stat
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -785,7 +786,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
 
 
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
-                precision_policy=None,
+                precision_policy=None, qsa_overrides=None,
                 allow_precision_change=False, expert_group=None):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
@@ -798,6 +799,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     from nanochat.qwen_runtime import resolve_qwen, load_qwen
     hf_path = resolve_qwen(checkpoint_dir, step)
     if hf_path is not None:
+        if qsa_overrides:
+            raise CheckpointCompatibilityError("QSA overrides require a native GDN+QSA checkpoint")
         if expert_group is not None or precision_policy is not None:
             raise CheckpointCompatibilityError("Qwen uses HF precision and parallelism settings")
         return load_qwen(hf_path, step, device, phase, attention_backend)
@@ -805,6 +808,19 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
     )
     model_config = model_config_from_checkpoint(meta_data)
+    changed_qsa = False
+    if qsa_overrides:
+        # Apply only execution settings after verifying the saved configuration.
+        # Never edit training metadata or let an override reach a resume.
+        from nanochat.attention.config import QSA_DEFAULTS, validate_qsa_options
+        if phase != "eval" or model_config.qsa_budget is None:
+            raise CheckpointCompatibilityError("QSA overrides require a GDN+QSA evaluation model")
+        if not isinstance(qsa_overrides, dict) or qsa_overrides.keys() - QSA_DEFAULTS.keys():
+            raise CheckpointCompatibilityError("Only QSA execution settings can be overridden")
+        changed_qsa = any(getattr(model_config, k) != v for k, v in qsa_overrides.items())
+        model_config = replace(model_config, **qsa_overrides)
+        validate_qsa_options(model_config)
+        meta_data = {**meta_data, "effective_qsa": {k: getattr(model_config, k) for k in QSA_DEFAULTS}}
     saved_dtype = model_config.compute_dtype
     saved_policy = meta_data.get("precision_policy")
     if precision_policy is None:
@@ -847,6 +863,13 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     from nanochat.context_policy import resolve_context_policy
     # Serving limits and validation records must never constrain a training load.
     model.context_policy = resolve_context_policy(model.config, meta_data if phase == "eval" else None)
+    if changed_qsa:
+        # Existing context evidence records the outer SDPA backend, not the
+        # inner sparse kernel. Never extend the original validated envelope.
+        model.qsa_execution_overridden = True
+        policy = model.context_policy
+        model.context_policy = replace(policy, runtime_max_len=min(policy.runtime_max_len, policy.train_context_len),
+                                       validated_context_len=None, validation_record=None)
     meta_data["effective_precision_policy"] = precision_policy.as_dict()
     if saved_dtype is not None and saved_dtype != precision_policy.dtype_name:
         meta_data["precision_conversion"] = {
@@ -1326,11 +1349,13 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 # convenience functions that take into account nanochat's directory structure
 
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
-                        precision_policy=None,
+                        precision_policy=None, qsa_overrides=None,
                         allow_precision_change=False):
     from nanochat.qwen_runtime import resolve_qwen, load_qwen
     hf_path = resolve_qwen(Path(checkpoints_dir) / (model_tag or ""), step)
     if hf_path is not None:
+        if qsa_overrides:
+            raise CheckpointCompatibilityError("QSA overrides require a native GDN+QSA checkpoint")
         if precision_policy is not None or phase not in ("train", "eval"):
             raise CheckpointCompatibilityError("Qwen requires HF precision and train/eval phase")
         return load_qwen(hf_path, step, device, phase, attention_backend)
@@ -1350,6 +1375,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     model, tokenizer, meta_data = build_model(
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
         precision_policy=precision_policy, allow_precision_change=allow_precision_change,
+        **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )
     if automatic:
         meta_data["checkpoint_selection"] = {

@@ -7,6 +7,8 @@ import json
 import sys
 
 from nanochat.assistant_response import AssistantResponseParser
+from nanochat.attention.config import QSA_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS
+from nanochat.attention_report import hybrid_execution
 from nanochat.chat_protocol import append_assistant_turn, request_budget
 from nanochat.inference import add_inference_weight_arguments, load_inference_model as load_model
 from nanochat.common import autodetect_device_type, compute_init
@@ -135,6 +137,13 @@ def main(argv=None):
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
                         help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or auto)")
     add_inference_weight_arguments(parser)
+    qsa = parser.add_argument_group("QSA evaluation overrides", "Omitted options inherit the checkpoint.")
+    qsa.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS)
+    qsa.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS)
+    qsa.add_argument("--qsa-index-tile", type=int)
+    for name, default in QSA_DEFAULTS.items():
+        if isinstance(default, bool):
+            qsa.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction)
     parser.add_argument("--prefix-cache-mib", type=int, default=0,
                         help="KV snapshot budget for this local conversation in MiB (default: disabled)")
     add_generation_arguments(parser, short_flags=True)
@@ -172,6 +181,9 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    overrides = {k: getattr(args, k) for k in QSA_DEFAULTS if getattr(args, k) is not None}
+    if overrides and args.qwen:
+        parser.error("QSA overrides require a native GDN+QSA checkpoint")
     if args.control_level is not None and (args.qwen or args.speculative or args.verify_arithmetic):
         parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
     if not 0 < args.top_p <= 1:
@@ -245,6 +257,7 @@ def main(argv=None):
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
             context_validation_report=args.context_validation_report,
             attention_backend=args.attention_backend,
+            **({"qsa_overrides": overrides} if overrides else {}),
             **({"prepack_qkv": True} if args.prepack_qkv else {}),
             **({"packed_mx": True} if args.packed_mx else {}),
             **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
@@ -388,6 +401,8 @@ def main(argv=None):
             if one_shot:
                 return 2
             continue
+        if overrides or getattr(model.config, "qsa_budget", None) is not None:
+            print("QSA execution " + json.dumps(hybrid_execution(model)), file=sys.stderr)
         if not args.json:
             print()
         if one_shot:

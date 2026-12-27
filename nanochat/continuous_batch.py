@@ -116,6 +116,8 @@ class ContinuousBatch:
 
         self.kv_dtype = kv_dtype
         if kv_dtype != "none":
+            if self.cache_options.get("qsa_paged_cache"):
+                raise ValueError("Paged QSA cache does not support KV quantization")
             from nanochat.quantization.cache import row_bytes
             self.row_bytes = row_bytes(config, kv_dtype, self.model.compute_dtype)
 
@@ -219,7 +221,13 @@ class ContinuousBatch:
         if self.kv_dtype != "none":
             from nanochat.quantization.cache import make_cache
             return make_cache(self.model, rows, capacity, self.kv_dtype)
-        return KVCache(batch_size=rows, seq_len=capacity, **self.cache_options)
+        cache = KVCache(batch_size=rows, seq_len=capacity, **self.cache_options)
+        if cache.qsa_paged_cache and self.cache_budget is not None:
+            # A hard KV budget includes old and new pages during migration.
+            # Reserve all admitted pages up front so even a later decode or
+            # pooled reuse cannot transiently exceed the checked limit.
+            cache.reserve_qsa(0, capacity)
+        return cache
 
     def _fail(self, key, error):
         self.cancel(key)
@@ -375,6 +383,10 @@ class ContinuousBatch:
 def _gather_cache(batch, caches, position):
     if any(cache.state_owner is not caches[0].state_owner for cache in caches):
         raise ValueError("Cannot batch caches from different models")
+    if batch.qsa_paged_cache:
+        batch.reserve_qsa(0, batch.max_seq_len)
+        for cache in caches:
+            cache.qsa_pages.check_stream()
     batch.state_owner = caches[0].state_owner
     for row, cache in enumerate(caches):
         batch.k_cache[:, row : row + 1, :position].copy_(cache.k_cache[:, :, :position])
@@ -400,6 +412,8 @@ def _gather_cache(batch, caches, position):
 
 def _scatter_cache(batch, row, cache, start, end):
     rows = slice(row, row + 1)
+    if cache.qsa_paged_cache:
+        cache.reserve_qsa(start, end)
     cache.k_cache[:, :, start:end].copy_(batch.k_cache[:, rows, start:end])
     cache.v_cache[:, :, start:end].copy_(batch.v_cache[:, rows, start:end])
     if hasattr(batch, "ks"):
@@ -413,7 +427,14 @@ def _scatter_cache(batch, row, cache, start, end):
     cache.prev_token = (
         None if batch.prev_token is None else batch.prev_token[rows].clone()
     )
-    cache.hybrid = {
-        layer: tuple(value[rows].clone() for value in state)
-        for layer, state in batch.hybrid.items()
-    }
+    states = {}
+    for layer, state in batch.hybrid.items():
+        if cache.qsa_paged_cache and layer in cache.layer_slots:
+            # Each request still owns its prefix. Scatter only new complete
+            # blocks and the small unfinished tail from the shared workspace.
+            keys = cache.hybrid[layer][0] if start else state[0][rows, :0]
+            keys = cache.append_qsa_index(layer, keys, state[0][rows, keys.size(1):])
+            states[layer] = (keys, *(value[rows].clone() for value in state[1:]))
+        else:
+            states[layer] = tuple(value[rows].clone() for value in state)
+    cache.hybrid = states

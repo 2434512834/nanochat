@@ -1,4 +1,4 @@
-"""Experimental FlashInfer sparse forward used by inference_kernels only.
+"""Optional FlashInfer sparse inference. QSA dispatch uses sparse_forward only.
 
 The selected-token replay supplies gradients for external experiments.
 """
@@ -20,8 +20,8 @@ def require_flashinfer():
         from flashinfer.sparse import BlockSparseAttentionWrapper
     except ImportError as error:
         raise RuntimeError(
-            "CUDA GDN+QSA requires flashinfer-python>=0.7.8. "
-            "Install it or explicitly select --qsa-backend sdpa."
+            "FlashInfer QSA requires flashinfer.sparse.BlockSparseAttentionWrapper. "
+            "Install a compatible build or select --qsa-attention-backend compact."
         ) from error
     return BlockSparseAttentionWrapper
 

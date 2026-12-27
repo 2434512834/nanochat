@@ -106,7 +106,7 @@ class Fusion(nn.Module):
             cfg.n_layer,
             tokens.device,
             self.decoder.compute_dtype,
-            kv_layers=self.decoder.kv_cache_layers(),
+            **self.decoder.kv_cache_options(),
         )
         result = []
         for step in range(max_tokens):

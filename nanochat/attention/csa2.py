@@ -225,18 +225,20 @@ class CompressedSparseAttention(nn.Module):
                 shared["mask"] = torch.cat((sparse, local), -1).to(q.dtype)
                 shared["compact"] = torch.cat((sparse.gather(-1, selected), local_bias), -1).to(q.dtype)
         rows = shared["batch"]
-        if t <= stride:
+        ids, bias = shared["ids"], shared["compact"]
+        if full and compact and 16 <= ids.size(-1) <= 135 and self._can_tile_indexed(q):
+            attended = self._tiled_indexed(q, shared, ids, bias)
+        elif t <= stride:
             # Reuse reads the same selection as Reindex. Only retain the
             # single-step gather, and never share its backward scatter.
             if self.mode == 2 and "gathered" in shared and not torch.is_grad_enabled():
                 keys, values = shared.pop("gathered")
             else:
-                ids = shared["ids"]
                 keys, values = shared["keys"][rows, ids], shared["values"][rows, ids]
                 if (self.mode == 1 and t == 1 and kv_cache is not None
                         and not self.training and not torch.is_grad_enabled()):
                     shared["gathered"] = (keys, values)
-            attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=shared["compact"].unsqueeze(-2))
+            attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=bias.unsqueeze(-2))
         else:
             out = []
             for start in range(0, t, stride):
@@ -246,6 +248,18 @@ class CompressedSparseAttention(nn.Module):
                     attn_mask=shared["compact"][:, start:start+stride, None]))
             attended = torch.cat(out, 1)
         return self.c_proj(attended.reshape(b, t, c))
+
+    def _can_tile_indexed(self, q):
+        return (q.is_cuda and q.dtype == torch.bfloat16 and self.heads <= 16 and self.dim == 64
+                and not torch.are_deterministic_algorithms_enabled()
+                and torch.cuda.get_device_capability(q.device)[0] >= 8)
+
+    @staticmethod
+    def _tiled_indexed(q, shared, ids, bias):
+        # Normalize compressed and local slots together without an expanded
+        # gather. The indexed kernel also masks loads for absent slots.
+        from .qsa_triton import triton_attention
+        return triton_attention(q, shared["keys"].unsqueeze(2), shared["values"].unsqueeze(2), ids, bias)
 
     # Inductor 2.9 cannot lower the mixed compressed/local index bounds.
     @torch.compiler.disable
@@ -294,10 +308,14 @@ class CompressedSparseAttention(nn.Module):
             shared["ids"] = torch.cat((ids, (recent.clamp_min(0) + n).expand(b, -1, -1)), -1)
             shared["compact"] = torch.cat((bias, tail), -1).to(q.dtype)
         ids, bias = shared["ids"], shared["compact"]
-        if (q.is_cuda and q.dtype == torch.bfloat16 and self.heads <= 16 and self.dim == 64
-                and 16 <= ids.size(-1) <= 128 and not torch.are_deterministic_algorithms_enabled()):
+        fused = (q.is_cuda and q.dtype == torch.bfloat16 and self.heads <= 16 and self.dim == 64
+                 and not torch.are_deterministic_algorithms_enabled())
+        slots = ids.size(-1)
+        if fused and 16 <= slots <= 128:
             from .sparse_cuda import IndexedMQA
             out = IndexedMQA.apply(q.contiguous(), shared["keys"], shared["values"], ids, bias)
+        elif 128 < slots <= 135 and self._can_tile_indexed(q):
+            out = self._tiled_indexed(q, shared, ids, bias)
         else:
             rows = torch.arange(b, device=x.device)[:, None, None]
             out = F.scaled_dot_product_attention(q, shared["keys"][rows, ids], shared["values"][rows, ids],

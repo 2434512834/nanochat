@@ -32,7 +32,7 @@ def add_inference_weight_arguments(parser):
 
 
 def load_inference_model(source, device, *, resident_weights=True, model_tag=None, step=None,
-                         attention_backend=None,
+                         attention_backend=None, qsa_overrides=None,
                          inference_context_len=None, inference_dtype=None, context_validation_report=None,
                          packed_mx=False, moe_skip_empty=False, prepack_qkv=False):
     """Load a fresh eval checkpoint. The only conversion site is inside this loader."""
@@ -41,6 +41,7 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
         source, device, phase="eval", model_tag=model_tag, step=step,
         attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND", "auto"),
         precision_policy=precision,
+        **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )
     if model.training:
         raise RuntimeError("Inference loader requires an eval model")

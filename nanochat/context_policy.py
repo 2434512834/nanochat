@@ -96,6 +96,8 @@ class ContextPolicy:
                 raise ValueError("Long-context validation requires known RoPE capacity")
 
     def _check_validation_record(self, model: Any) -> None:
+        if getattr(model, "qsa_execution_overridden", False):
+            raise ValueError("Long-context evidence does not cover the QSA execution override")
         record = self.validation_record
         if record is None or model is None:
             raise ValueError("Longer default context requires a loaded model and validation record")

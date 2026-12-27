@@ -1,10 +1,11 @@
 """Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
+import logging
 import os
 from nanochat.offline import configure_offline_environment, fa3_repository, fa3_selector, offline_enabled
 
 configure_offline_environment()
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib import import_module
 from types import ModuleType, SimpleNamespace
@@ -18,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
 ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,9 @@ class AttentionBackend:
     name: str
     implementation: ModuleType | None = None
     fa2_single_split: bool = False
+    # A low-level descriptor may express a preference. A name resolved from
+    # the CLI/environment carries the stricter user request across calls.
+    requested: str | None = field(default=None, compare=False)
 
     def __post_init__(self):
         if type(self.fa2_single_split) is not bool or (
@@ -52,14 +57,18 @@ def _load_flash_attention_2():
     return implementation
 
 
+def _fa3_local_only():
+    return offline_enabled() or os.getenv("HF_HUB_OFFLINE", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 @cache
 def _load_flash_attention_3(device):
     configure_offline_environment()
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     from kernels import get_kernel, has_kernel
-    local_only = offline_enabled() or os.getenv("HF_HUB_OFFLINE", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    local_only = _fa3_local_only()
 
     def load(repo_id, selector):
         try:
@@ -112,6 +121,58 @@ def _cuda_failure_reason(error, default):
     return default
 
 
+def _record_fallback(candidate, reason, report):
+    if report is None:
+        _LOGGER.warning("Attention backend fallback from %s: %s", candidate, reason)
+    else:
+        report["fallbacks"].append(dict(candidate=candidate, reason=reason))
+        report["fallback_count"] += 1
+
+
+def _missing_candidate(error, candidate):
+    """Only classified availability failures may advance automatic selection."""
+    if _cuda_failure_reason(error, None) is not None:
+        return False
+    if (candidate == "fa3" and isinstance(error, (ModuleNotFoundError, FileNotFoundError))
+            and _fa3_local_only()):
+        # Keep the selected offline candidate's repairable local error visible.
+        return False
+    dependency = "kernels" if candidate == "fa3" else "flash_attn"
+    if isinstance(error, ModuleNotFoundError):
+        return error.name == dependency
+    if candidate != "fa3" or not isinstance(error, FileNotFoundError):
+        return False
+    cause = error.__cause__
+    while cause is not None:
+        if _cuda_failure_reason(cause, None) is not None:
+            return False
+        # A kernel lookup can wrap an absent entry. Arbitrary extension
+        # failures must still stop a selection that can fetch online.
+        if not (isinstance(cause, FileNotFoundError) or type(cause).__name__ == "LocalEntryNotFoundError"):
+            return False
+        cause = cause.__cause__
+    return True
+
+
+def _load_backend(backend, device, capability, report):
+    if backend == TORCH_FA2.name:
+        if not torch.backends.cuda.is_flash_attention_available():
+            raise RuntimeError("当前 PyTorch 未编译 CUDA FlashAttention 支持")
+        return None
+    implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
+    if implementation is None:
+        raise RuntimeError("找不到兼容的内核版本")
+    required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
+    if not all(callable(getattr(implementation, name, None)) for name in required_functions):
+        raise RuntimeError("已安装内核缺少必需的 Attention 接口")
+    if report is not None:
+        report["kernel_module"] = getattr(implementation, "__name__", None)
+        report["kernel_version"] = getattr(implementation, "__version__", None)
+        if backend == "fa3":
+            report["kernel_repo"] = fa3_repository(capability)
+    return implementation
+
+
 def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None):
     """Resolve once before compiling or running the model on its target device."""
     if requested is None:
@@ -119,13 +180,21 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
     if requested not in ATTENTION_BACKENDS:
         choices = ", ".join(ATTENTION_BACKENDS)
         raise ValueError(f"Invalid attention backend {requested!r}. Choose one of {choices}.")
+    if report is not None:
+        report.update(resolution_requested=requested, resolved_backend=None, fallback_count=0, fallbacks=[])
+
+    def resolved(name, implementation=None):
+        if report is not None:
+            report["resolved_backend"] = name
+        return SDPA if name == "sdpa" else AttentionBackend(name, implementation, requested=requested)
+
     if requested == "sdpa":
-        return SDPA
+        return resolved("sdpa")
 
     device = torch.device(device)
     if device.type != "cuda":
         if requested == "auto":
-            return SDPA
+            return resolved("sdpa")
         raise RuntimeError(f"Attention backend {requested} requires a CUDA device, got {device}.")
     try:
         capability = torch.cuda.get_device_capability(device)
@@ -135,35 +204,30 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
             f"Attention 后端 {requested} 检测设备 {device} 失败，{reason}。原始错误：{error}"
         ) from error
 
-    # Choose once from static constraints. Never retry a failed kernel.
-    backend = requested
-    if requested == "auto":
-        backend = "fa3" if dtype == torch.bfloat16 and head_dim % 8 == 0 else "fa2"
-    if report is not None:
-        report.update(candidate=backend, capability=list(capability), stage="加载内核")
-    try:
-        _check_backend(backend, capability, dtype, head_dim)
-        if backend == TORCH_FA2.name:
-            if not torch.backends.cuda.is_flash_attention_available():
-                raise RuntimeError("当前 PyTorch 未编译 CUDA FlashAttention 支持")
-            return TORCH_FA2
-        implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
-        if implementation is None:
-            raise RuntimeError("找不到兼容的内核版本")
-        required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
-        if not all(callable(getattr(implementation, name, None)) for name in required_functions):
-            raise RuntimeError("已安装内核缺少必需的 Attention 接口")
+    # Choose before execution. A failed forward/backward is never retried.
+    automatic = requested == "auto"
+    candidates = (requested,)
+    if automatic:
+        candidates = ("fa3", "fa2") if dtype == torch.bfloat16 and head_dim % 8 == 0 else ("fa2",)
+    for backend in candidates:
         if report is not None:
-            report["kernel_module"] = getattr(implementation, "__name__", None)
-            report["kernel_version"] = getattr(implementation, "__version__", None)
-            if backend == "fa3":
-                report["kernel_repo"] = fa3_repository(capability)
-    except Exception as error:
-        reason = _cuda_failure_reason(error, "内核不可用")
-        raise RuntimeError(
-            f"设备 {device} 加载 Attention 后端 {backend} 失败，{reason}。原始错误：{error}"
-        ) from error
-    return AttentionBackend(backend, implementation)
+            report.update(candidate=backend, capability=list(capability), stage="加载内核")
+        static_check = True
+        try:
+            _check_backend(backend, capability, dtype, head_dim)
+            static_check = False
+            implementation = _load_backend(backend, device, capability, report)
+        except Exception as error:
+            if automatic and ((static_check and isinstance(error, RuntimeError) and head_dim > 0)
+                              or _missing_candidate(error, backend)):
+                _record_fallback(backend, str(error), report)
+                continue
+            reason = _cuda_failure_reason(error, "内核不可用")
+            raise RuntimeError(
+                f"设备 {device} 加载 Attention 后端 {backend} 失败，{reason}。原始错误：{error}"
+            ) from error
+        return resolved(backend, implementation)
+    return resolved("sdpa")
 
 
 def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head,
@@ -537,6 +601,12 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             raise ValueError("Custom attention scaling requires an unpacked sequence")
         if not causal:
             raise ValueError("Document-isolated attention currently requires causal=True.")
+        requested = os.environ.get(BACKEND_ENV, "auto") if backend is None else backend.requested
+        if requested not in (None, "auto", "sdpa"):
+            raise ValueError(f"Attention backend {requested} cannot run this packed input. "
+                             "Use SDPA, or the GPT FA2 variable-length route with document offsets.")
+        if backend is not None and backend.name != "sdpa":
+            _record_fallback(backend.name, "packed document layout requires segmented SDPA", None)
         if document_ids is not None:
             if _document_mask is not None:
                 raise ValueError("Supply either document_ids or a prebuilt document mask.")

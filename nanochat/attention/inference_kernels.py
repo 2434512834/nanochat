@@ -1,6 +1,6 @@
 """Experimental inference kernels for explicit matched-checkpoint A/B runs.
 
-Import directly for experiments. Production QSA does not dispatch here.
+Import directly for experiments. QSA can also opt into the common sparse_forward.
 Keep optional dependencies lazy so standard inference works without FlashInfer.
 """
 from dataclasses import dataclass

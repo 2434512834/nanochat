@@ -1,9 +1,10 @@
 import math
 
+from nanochat.attention.config import QSA_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
 from .rotary import parse_position, validate_rotary
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
-DEFAULTS = dict(depth_init="legacy", attention_block_size=16, tpa_rank=2,
+DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tpa_rank=2,
                 attention_output_gate=False,
                 qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None, qsa_rope_type="rope",
@@ -61,6 +62,17 @@ def architecture_options(parser):
     parser.add_argument("--qsa-rope-type", choices=("rope", "mrope"), default="rope",
                         help="Native QSA rotary layout. Explicit mRoPE positions are supplied to GPT.forward.")
     parser.add_argument("--qsa-kv-heads", type=int)
+    parser.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS, default="legacy",
+                        help="triton and triton-block fuse indexed QK/softmax/AV. flashinfer is inference only.")
+    parser.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS, default="legacy",
+                        help="triton fuses score reduction, visibility and stable Top-K after the dot products")
+    parser.add_argument("--qsa-index-tile", type=int, default=512, help="Number of index groups per key tile")
+    parser.add_argument("--qsa-streaming-topk", action="store_true", help="Merge stable Top-K across key tiles")
+    parser.add_argument("--qsa-selected-backward", action="store_true", help="Differentiate selected scores only")
+    parser.add_argument("--qsa-compact-indices", action="store_true", help="Store selected positions as int32")
+    parser.add_argument("--qsa-index-reuse", action="store_true", help="Share index buffers within one forward")
+    parser.add_argument("--qsa-paged-cache", action="store_true", help="Grow continuous KV and index storage by pages")
+    parser.add_argument("--qsa-dynamic-rope", action="store_true", help="Allocate rotary tables as needed")
     parser.add_argument("--dsa-score-gap", type=float, help="Keep top-k keys within this score gap of the winner")
     parser.add_argument("--index-refresh-threshold", type=float,
                         help="Refresh cached DSA indices below this per-token cosine similarity")
@@ -128,6 +140,7 @@ def validate_extensions(c):
             or (size and (size // patch) ** 2 + 2 > c.sequence_len)
             or (not size and patch != DEFAULTS["vision_patch_size"])):
         raise ValueError("Vision needs a square image divisible by patch size, with room for image and text tokens")
+    validate_qsa_options(c)
     if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.text_profile != "qwen4"):
         raise ValueError("upstream QSA tie ordering requires the qwen4 profile")
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and

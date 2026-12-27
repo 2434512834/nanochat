@@ -88,6 +88,15 @@ class GPTConfig:
     conditional_embedding: bool = False
     attention_block_size: int = 16
     tpa_rank: int = 2
+    qsa_attention_backend: str = "legacy"
+    qsa_index_backend: str = "legacy"
+    qsa_index_tile: int = 512
+    qsa_streaming_topk: bool = False
+    qsa_selected_backward: bool = False
+    qsa_compact_indices: bool = False
+    qsa_index_reuse: bool = False
+    qsa_paged_cache: bool = False
+    qsa_dynamic_rope: bool = False
 
     @property
     def latent_dsa(self):

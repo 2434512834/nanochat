@@ -45,6 +45,8 @@ def parse_position(text):
 def rotary_limits(config):
     if config.position is None:
         # Preserve the physical limit of legacy checkpoints and validation records.
+        if config.qsa_dynamic_rope:
+            return min(128, config.sequence_len), config.sequence_len * 10
         return (config.sequence_len * 10,) * 2
     return config.position.limits(config.sequence_len)
 

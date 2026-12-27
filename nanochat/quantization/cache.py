@@ -222,6 +222,11 @@ def row_bytes(cfg, kind, dtype):
 
 def make_cache(model, batch, capacity, kind, *, growth_budget=None):
     c = model.config
+    if getattr(c, "qsa_paged_cache", False):
+        if kind != "none" or growth_budget is not None:
+            raise ValueError("QSA pages cannot combine with KV quantization or a separate KV growth policy")
+        return KVCache(batch, c.n_kv_head, capacity, c.attention_head_dim, c.n_layer,
+                       model.get_device(), model.compute_dtype, **model.kv_cache_options())
     if growth_budget is not None:
         if (
             type(growth_budget) is not int

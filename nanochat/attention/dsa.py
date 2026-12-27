@@ -148,7 +148,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, shared=None, _store_only=False):
-        b, t, width = x.shape
+        b, t, _ = x.shape
         offset = 0
         if kv_cache is not None:
             offset = kv_cache.get_pos() if _validated_pos is None else _validated_pos
@@ -216,9 +216,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         cols = None if reuse_selection else torch.arange(k.size(1), device=x.device)
         outputs = []
         # Bound gathered K/V temporaries and recompute them during backward.
-        chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * width * min(self.top_k, k.size(1)))))
+        kv_width = max(k.size(2) * k.size(3), v.size(2) * v.size(3))
+        chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * kv_width * min(self.top_k, k.size(1)))))
         full = kv_cache is None and self.use_full_sequence(b, t)
-        if shared is not None and self.latent_projection:
+        # Dynamic refresh uses the gathered path in both the producer and
+        # consumer. Keep their shared chunk keys aligned and bound each gather.
+        if shared is not None and (self.latent_projection or self.refresh_threshold is not None):
             full = False
         if full:
             chunk = t
@@ -252,7 +255,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     attn_mask=visible.unsqueeze(-3),
                     scale=self.head_dim ** -0.5 if kv_cache is not None and kv_cache.latent else None,
                 ).transpose(1, 2)
-            elif full and (shared is None or self.refresh_threshold is None):
+            elif full:
                 if self.reuse:
                     ids, scores = shared[start]
                 else:

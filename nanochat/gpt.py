@@ -33,7 +33,7 @@ from nanochat.model_stats import ModelStats
 from nanochat.residual import StreamGate
 from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
-from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes
+from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes, compact_qsa
 from nanochat.attention.csa2 import CompressedSparseAttention
 from nanochat.attention.hybrids import GatedDSA, GatedDeltaProduct, GatedMLA, KimiDeltaAttention, SparseMQA
 from nanochat.attention.fa2_train import packed_offsets
@@ -189,8 +189,11 @@ class Block(nn.Module):
             self.mixer = DepthMixer(config, layer_idx)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                document_mask=None, report_router=False, *, _validated_pos=None, shared=None):
+                document_mask=None, report_router=False, *, _validated_pos=None, shared=None,
+                fla_offsets=None):
         kwargs = {} if shared is None else {"shared": shared}
+        if fla_offsets is not None:
+            kwargs["fla_offsets"] = fla_offsets
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
         if self.attn_stream is not None:
             read, gain = self.attn_stream(x)
@@ -559,22 +562,34 @@ class GPT(ModelStats, nn.Module):
 
     @property
     def rotary_capacity(self):
-        if self.config.position is not None:
+        if self.config.position is not None or self.config.qsa_dynamic_rope:
             return rotary_limits(self.config)[1]
         return min(self.cos.size(1), self.sin.size(1))
+
+    def check_qsa_rotary_stream(self):
+        # Each request owns its pages, but all requests share these growing
+        # tables. A second CUDA stream could see a newly published buffer
+        # before its producing kernels have finished.
+        if self.cos.is_cuda:
+            current = torch.cuda.current_stream(self.cos.device).cuda_stream
+            if self.__dict__.setdefault("_qsa_rotary_stream", current) != current:
+                raise RuntimeError("Cached dynamic QSA RoPE requires one CUDA stream per model")
 
     def grow_rotary_cache(self, required):
         if type(required) is not int or required < 1 or required > self.rotary_capacity:
             raise ValueError(f"RoPE length {required} exceeds configured limit {self.rotary_capacity}")
         if required <= self.cos.size(1):
             return
-        if self.config.position is None or not self.config.position.dynamic_cache:
+        if not self.config.qsa_dynamic_rope and (self.config.position is None or not self.config.position.dynamic_cache):
             raise ValueError("A static RoPE cache cannot grow")
         # A later training forward can save these tensors for backward, even
         # when the first request for a longer prefix came from inference.
         size = min(self.rotary_capacity, max(required, 2 * self.cos.size(1)))
         with torch.inference_mode(False), torch.no_grad():
-            cos, sin = self._precompute_rotary_embeddings(size, self.config.attention_head_dim)
+            start = self.cos.size(1) if self.config.qsa_dynamic_rope else 0
+            cos, sin = self._precompute_rotary_embeddings(size, self.config.attention_head_dim, start=start)
+            if start:
+                cos, sin = torch.cat((self.cos, cos), 1), torch.cat((self.sin, sin), 1)
         self.cos, self.sin = cos, sin
         self.rotary_seq_len = size
 
@@ -594,7 +609,7 @@ class GPT(ModelStats, nn.Module):
         offsets = positions.index_select(-1, pairs % 3)
         return tuple(table[0, offsets, 0, pairs].unsqueeze(2) for table in (self.cos, self.sin))
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None, *, start=0):
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
@@ -610,7 +625,7 @@ class GPT(ModelStats, nn.Module):
         inv_freq = 1.0 / (base ** (channel_range / rotary_width))
         inv_freq = scale_frequencies(inv_freq, channel_range, head_dim, self.config)
         # stride the time steps
-        t = torch.arange(seq_len, dtype=torch.float32, device=device)
+        t = torch.arange(start, seq_len, dtype=torch.float32, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
@@ -820,6 +835,8 @@ class GPT(ModelStats, nn.Module):
 
     def kv_cache_options(self):
         options = dict(kv_layers=self.kv_cache_layers(), latent=self.uses_latent_kv())
+        if self.config.qsa_paged_cache:
+            options["qsa_paged_cache"] = True
         if self.config.attention_variant in ("csa2", "gdp+sparse-mqa"):
             options["single_kv_head"] = True
         return options
@@ -937,6 +954,12 @@ class GPT(ModelStats, nn.Module):
                 grow(kv_cache, T0, T0 + T)
             if T0 + T > kv_cache.max_seq_len:
                 raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
+            if self.config.qsa_paged_cache != getattr(kv_cache, "qsa_paged_cache", False):
+                raise ValueError("QSA cache layout mismatch. Use model.kv_cache_options()")
+            if self.config.qsa_dynamic_rope:
+                self.check_qsa_rotary_stream()
+            if self.config.qsa_paged_cache:
+                kv_cache.reserve_qsa(T0, T0 + T)
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
         if mrope_position_ids is not None:
@@ -944,21 +967,34 @@ class GPT(ModelStats, nn.Module):
                 raise ValueError("Explicit mRoPE positions conflict with reset_document_positions")
             cos_sin = self._mrope_tables(mrope_position_ids, idx, T0 + T)
         elif T0 + T > self.cos.size(1):
-            if self.config.position is None:
+            if self.config.position is None and not self.config.qsa_dynamic_rope:
                 raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
             self.grow_rotary_cache(T0 + T)
         if mrope_position_ids is None:
             cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
         document_masks = {}
+        fla_offsets = None
         if document_ids is not None:
             positions = torch.arange(T, device=idx.device)
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
-            if attention_backend.name == "fa2":
+            if self.config.qsa_budget is not None and compact_qsa(self.config):
+                # Both GDN and QSA consume segment boundaries directly. Reused
+                # document labels must never connect disjoint packed segments.
+                segments = torch.cumsum(starts, 1, dtype=torch.int32)
+                document_masks = dict.fromkeys(self.window_sizes, (positions, segments))
+            elif attention_backend.name == "fa2":
                 offsets = packed_offsets(starts) if _packed_offsets is None else _packed_offsets
                 document_masks = dict.fromkeys(self.window_sizes, offsets)
             else:
                 document_masks = packed_document_attention_masks(positions, starts, self.window_sizes)
+            if idx.is_cuda and T >= 8 and any(
+                isinstance(block.attn, GatedDeltaNet) and block.attn.full_sequence_backend == "fla"
+                for block in self.transformer.h
+            ):
+                # FLA layers consume the same immutable packing for this
+                # forward, including a new sequence at every batch-row start.
+                fla_offsets = packed_offsets(starts)
         if reset_document_positions:
             # Each packed document starts its RoPE positions at zero. Together
             # with the attention and Smear boundaries, this makes a document's
@@ -1051,6 +1087,8 @@ class GPT(ModelStats, nn.Module):
             x = mixed if path is None else path.read(block, i, x, mixed)
             del mixed
             window_size = self.window_sizes[i]
+            layer_offsets = (fla_offsets if isinstance(block.attn, GatedDeltaNet)
+                             and block.attn.full_sequence_backend == "fla" else None)
             # The last layer still owns its KV, index and recurrent state.
             # Cross-layer selections in shared expire with this forward.
             if (logits_mode == "none" and i == self.config.n_layer - 1
@@ -1065,7 +1103,7 @@ class GPT(ModelStats, nn.Module):
                     and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
                 # Keep the tensors read by each checkpoint immutable when its
                 # KV producer runs again during backward.
-                kwargs = {}
+                kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
                 if shared is not None:
                     source = block.attn.source
                     layer_kv = {} if block.attn.owns_kv else {source: shared[source]}
@@ -1075,9 +1113,10 @@ class GPT(ModelStats, nn.Module):
                 if shared is not None and block.attn.owns_kv:
                     shared[source] = layer_kv[source]
             else:
+                kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
                 x = block(x, cos_sin, window_size, kv_cache, attention_backend,
                           document_masks.get(window_size), report_router,
-                          _validated_pos=T0 if kv_cache is not None else None, shared=shared)
+                          _validated_pos=T0 if kv_cache is not None else None, shared=shared, **kwargs)
             if report_router:
                 x, balance, z_loss = x
                 if router_balance:

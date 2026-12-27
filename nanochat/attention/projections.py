@@ -9,6 +9,48 @@ from .dense import AttentionBase, Linear, apply_rotary_emb
 from .reference import ReferenceAttention, masked_attention
 
 
+def _differential_mix(first, second, positive, negative, initial):
+    largest = torch.maximum(positive, negative)
+    use_scaled = (largest > 32) & (positive != negative)
+    # Preserve ordinary rounding and the bounded gradient at extreme exact ties.
+    direct_p = positive.masked_fill(use_scaled, 0.)
+    direct_n = negative.masked_fill(use_scaled, 0.)
+    # The numerical shift must not differentiate through the threshold.
+    shift = (torch.maximum(direct_p, direct_n) - 32.).clamp_min(0.).detach()
+    direct = (direct_p - shift).exp() - (direct_n - shift).exp() + initial
+    direct_norm = F.rms_norm(first - direct * second, (first.size(-1),), eps=1e-5)
+    if first.device.type == "cpu" and not use_scaled:
+        return direct_norm
+
+    # Evaluate exp(p) - exp(n) in signed log form. Scale the whole read and
+    # RMS epsilon together, choosing the scale from the weighted value size.
+    separation = (positive - negative).abs().masked_fill(~use_scaled, 1.)
+    log_weight = (largest + (-torch.expm1(-separation)).log()).masked_fill(~use_scaled, 0.)
+    tiny = torch.finfo(first.dtype).tiny
+    epsilon_root = math.sqrt(1e-5)
+    amplitude = second.detach().abs().amax(-1, keepdim=True)
+    unit = amplitude.clamp_min(tiny)
+    # A zero second read still has a derivative. Retain its coefficient and
+    # reserve headroom only near overflow of the normalized FP32 gradient.
+    head_scale = math.sqrt(first.size(-1))
+    rms_lower_bound = (first.detach().abs().amax(-1, keepdim=True) / head_scale).clamp_min(epsilon_root)
+    max_log_gain = math.log(torch.finfo(first.dtype).max) - math.log(2. + 2. * head_scale)
+    zero_bound = rms_lower_bound.log() + max_log_gain
+    log_weight = torch.where(amplitude == 0, torch.minimum(log_weight, zero_bound), log_weight)
+    log_read = log_weight + unit.log()
+    scale = log_read.clamp_min(0.).detach()
+    carry = (-scale).exp()
+    weight = (positive - negative).sign() * (log_read - scale).exp()
+    read = (first - initial * second) * carry - weight * (second / unit)
+    epsilon = epsilon_root * carry
+    # Normalize the magnitude before squaring, including all-zero reads.
+    amplitude = torch.maximum(read.detach().abs().amax(-1, keepdim=True), epsilon).clamp_min(tiny)
+    normalized = read / amplitude
+    variance = normalized.square().mean(-1, keepdim=True) + (epsilon / amplitude).square()
+    scaled = normalized * variance.clamp_min(tiny).rsqrt()
+    return torch.where(use_scaled, scaled, direct_norm)
+
+
 class DifferentialAttention(ReferenceAttention):
     """Each head has two query/key streams and one shared value stream."""
 
@@ -26,16 +68,10 @@ class DifferentialAttention(ReferenceAttention):
         q1, q2 = q[..., ::2], q[..., 1::2]
         k1, k2 = k[..., ::2], k[..., 1::2]
         a, b, c, d = self.lambda_vectors.float().unbind()
-        # Beyond exp(32) the larger term dominates a normal-scale RMS readout.
-        # Shift both exponents together to retain their ratio and cancellation
-        # order, and bound sensitivity when huge equal exponentials cancel.
-        # Independent clipping would turn two different large terms into a tie.
         positive, negative = a @ b, c @ d
-        shift = (torch.maximum(positive, negative) - 32.).clamp_min(0.)
-        weight = (positive - shift).exp() - (negative - shift).exp() + self.lambda_init
         first = masked_attention(q1.float(), k1.float(), v, visible)
         second = masked_attention(q2.float(), k2.float(), v, visible)
-        diff = F.rms_norm(first - weight * second, (self.head_dim,), eps=1e-5)
+        diff = _differential_mix(first, second, positive, negative, self.lambda_init)
         return (1 - self.lambda_init) * diff
 
 

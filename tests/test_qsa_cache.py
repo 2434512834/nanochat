@@ -1,0 +1,277 @@
+"""Opt-in hybrid cache tests against the unchanged eager cache."""
+
+from collections import defaultdict
+
+import pytest
+import torch
+
+from nanochat.continuous_batch import ContinuousBatch
+from nanochat.engine import Engine, KVCache
+from nanochat.gpt import GPT, GPTConfig
+from test_engine import ByteTokenizer
+
+
+def _model(paged=True, device="cpu", dtype="float32", profile="native", **options):
+    torch.manual_seed(215)
+    cfg = GPTConfig(sequence_len=320, n_layer=4, n_head=4, n_kv_head=2, n_embd=32,
+                    vocab_size=262, compute_dtype=dtype, qsa_budget=8,
+                    qsa_paged_cache=paged, text_profile=profile, **options)
+    model = GPT(cfg)
+    model.init_weights()
+    model.configure_attention_backend(device, "sdpa")
+    for block in model.transformer.h:
+        torch.nn.init.normal_(block.attn.c_proj.weight, std=.08)
+    return model.to(device).eval()
+
+
+def _cache(model, batch=1, length=320):
+    c = model.config
+    return KVCache(batch, c.n_kv_head, length, c.attention_head_dim, c.n_layer,
+                   model.get_device(), model.compute_dtype, **model.kv_cache_options())
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("dtype,profile", [("float32", "native"), ("bfloat16", "qwen4")])
+@torch.no_grad()
+def test_page_growth_partial_groups_and_state_buffers(device, dtype, profile):
+    eager, paged = (_model(flag, device, dtype, profile) for flag in (False, True))
+    a, b = _cache(eager, 2), _cache(paged, 2)
+    assert b.qsa_memory_bytes()["token_kv"] == 0
+    widths = [3, 1, 1, 1, 1, 1, 119, 1, 1, 3, 4]
+    data = torch.randint(256, (2, sum(widths)), device=device)
+    pos = 0
+    pointers = []
+    for chunk in data.split(widths, 1):
+        expected = eager(chunk, kv_cache=a)
+        actual = paged(chunk, kv_cache=b)
+        pos += chunk.size(1)
+        assert b.get_pos() == pos and actual.isfinite().all()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert b.hybrid[3][0].size(1) == pos // 4
+        torch.testing.assert_close(b.hybrid, a.hybrid, rtol=0, atol=0)
+        if pos == 3:
+            assert b.k_cache.size(2) == 128
+            assert b.qsa_memory_bytes()["token_kv"] == 128 * 2 * paged.kv_bytes_per_token()
+            b.k_cache[:, :, pos:].fill_(float("nan"))
+            b.v_cache[:, :, pos:].fill_(float("inf"))
+        if 4 <= pos <= 8:
+            pointers.append(b.hybrid[0][0].data_ptr())
+            if pos == 4:
+                index_ptr = b.hybrid[3][0].data_ptr()
+                b.qsa_pages.index[3][:, 1:].fill_(float("nan"))
+            assert b.hybrid[3][0].data_ptr() == index_ptr
+    assert len(set(pointers)) == 2 and pointers[:-2] == pointers[2:]
+    assert b.k_cache.size(2) == 256 and b.hybrid[3][0].data_ptr() != index_ptr
+    sizes = b.qsa_memory_bytes()
+    assert sizes["index"] == b.qsa_pages.index[3].nbytes
+    assert sizes["gdn_state"] == a.qsa_memory_bytes()["gdn_state"] > 0
+    b.reset()
+    assert b.get_pos() == 0 and not b.hybrid and not b.pending_hybrid
+    assert b.qsa_memory_bytes()["index"] == b.qsa_memory_bytes()["gdn_state"] == 0
+    again = data[:, -6:]
+    torch.testing.assert_close(paged(again, kv_cache=b), paged(again, kv_cache=_cache(paged, 2)),
+                               rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("options", [
+    {"qsa_attention_backend": "reference"},
+    {"qsa_attention_backend": "compact", "qsa_compact_indices": True, "qsa_index_reuse": True,
+     "qsa_index_backend": "tiled", "qsa_streaming_topk": True, "qsa_index_tile": 3},
+])
+@torch.inference_mode()
+def test_full_vs_single_token_and_chunked_decode(options):
+    model = _model(**options)
+    ids = torch.randint(256, (2, 19))
+    expected = model(ids)
+    for widths in ([1] * 19, [2, 3, 1, 4, 7, 2]):
+        cache = _cache(model, batch=2, length=19)
+        pieces = [model(chunk, kv_cache=cache) for chunk in ids.split(widths, 1)]
+        torch.testing.assert_close(torch.cat(pieces, 1), expected, atol=1e-6, rtol=1e-4)
+        assert cache.get_pos() == 19
+
+
+@torch.no_grad()
+def test_growth_oom_does_not_replace_either_buffer(monkeypatch):
+    model = _model()
+    cache = _cache(model)
+    model(torch.tensor([[4, 5, 6, 7]]), kv_cache=cache)
+    old = cache.k_cache, cache.v_cache
+    original = torch.Tensor.new_empty
+
+    def fail_value(tensor, *args, **kwargs):
+        if tensor is old[1]:
+            raise torch.cuda.OutOfMemoryError("injected V allocation failure")
+        return original(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "new_empty", fail_value)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="injected"):
+            cache.reserve_qsa(4, 129)
+    assert cache.k_cache is old[0] and cache.v_cache is old[1]
+    assert cache.get_pos() == 4
+    cache.reserve_qsa(4, 129)
+    for result, prior in zip((cache.k_cache, cache.v_cache), old):
+        torch.testing.assert_close(result[:, :, :4], prior[:, :, :4], rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_failed_forward_preserves_committed_prefix_and_multirow_fork():
+    model = _model()
+    cache = _cache(model, length=11)
+    data = torch.randint(256, (1, 11))
+    model(data[:, :6], kv_cache=cache, logits_mode="none")
+    model(data[:, 6:7], kv_cache=cache)
+    committed = {i: tuple(t.clone() for t in state) for i, state in cache.hybrid.items()}
+    fork = _cache(model, batch=2, length=11)
+    fork.prefill(cache)
+
+    def fail(*_):
+        raise RuntimeError("fail after attention")
+
+    handle = model.transformer.h[-1].attn.register_forward_hook(fail)
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="fail after attention"):
+                model(data[:, 7:8], kv_cache=cache)
+            assert cache.get_pos() == 7
+            torch.testing.assert_close(cache.hybrid, committed, rtol=0, atol=0)
+    finally:
+        handle.remove()
+    next_tokens = data[:, 7:].expand(2, -1).clone()
+    next_tokens[1, 0] = (next_tokens[0, 0] + 1) % 256
+    actual = model(next_tokens, kv_cache=fork)
+    expected = model(torch.cat((data[:, :7].expand(2, -1), next_tokens), 1))
+    torch.testing.assert_close(actual, expected[:, 7:], atol=1e-6, rtol=1e-4)
+    torch.testing.assert_close(cache.hybrid, committed, rtol=0, atol=0)
+    torch.testing.assert_close(model(data[:, 7:], kv_cache=cache), actual[:1], atol=1e-6, rtol=1e-4)
+    with pytest.raises(ValueError, match="capacity"):
+        model(data[:, :1], kv_cache=cache)
+    assert cache.get_pos() == 11
+
+
+def test_paged_cache_inference_only_and_capacities():
+    model = _model()
+    cache = _cache(model)
+    with pytest.raises(ValueError, match="inference_mode|no_grad"):
+        model(torch.tensor([[7]]), kv_cache=cache)
+    with pytest.raises(ValueError, match="allocated"):
+        cache.advance(1)
+    assert cache.get_pos() == 0
+    with torch.no_grad(), pytest.raises(ValueError, match="cache"):
+        model(torch.tensor([[7]]), kv_cache=_cache(_model(False)))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_cross_stream_cache_access_is_rejected_before_writes():
+    model = _model(device="cuda")
+    cache = _cache(model)
+    with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="stream"):
+        cache.reserve_qsa(0, 1)
+    assert cache.get_pos() == 0 and not cache.k_cache.numel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_distinct_requests_cannot_race_shared_rotary_tables():
+    model = _model(device="cuda", qsa_dynamic_rope=True)
+    model(torch.ones((1, 2), device="cuda", dtype=torch.long), kv_cache=_cache(model))
+    with torch.cuda.stream(torch.cuda.Stream()):
+        other = _cache(model)
+        with pytest.raises(RuntimeError, match="one CUDA stream"):
+            model(torch.ones((1, 129), device="cuda", dtype=torch.long), kv_cache=other)
+        assert other.get_pos() == 0 and not other.k_cache.numel()
+    assert model.cos.size(1) == 128
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability()[0] < 8, reason="requires SM80+")
+@torch.inference_mode()
+def test_triton_block_decode_crosses_token_index_and_rotary_pages():
+    from nanochat.attention_report import qsa_execution
+
+    fused = dict(qsa_attention_backend="triton-block", qsa_index_backend="triton",
+                 qsa_streaming_topk=True, qsa_index_tile=16, qsa_index_reuse=True,
+                 qsa_compact_indices=True)
+    reference = _model(False, "cuda", "bfloat16", qsa_attention_backend="reference")
+    fixed = _model(False, "cuda", "bfloat16", **fused)
+    dynamic = _model(True, "cuda", "bfloat16", qsa_dynamic_rope=True, **fused)
+    a, b, c = (_cache(model, batch=2) for model in (reference, fixed, dynamic))
+    widths = [1, 2, 1, 122, 1, 1, 1, 2, 1, 1]
+    ids = torch.randint(256, (2, sum(widths)), device="cuda")
+    for part in ids.split(widths, 1):
+        expected = reference(part, kv_cache=a)
+        eager = fixed(part, kv_cache=b)
+        actual = dynamic(part, kv_cache=c)
+        assert actual.isfinite().all()
+        torch.testing.assert_close(actual, eager, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=.03, atol=2e-3)
+        torch.testing.assert_close(c.hybrid, b.hybrid, rtol=0, atol=0)
+        pos = c.get_pos()
+        if pos in (4, 129):
+            c.k_cache[:, :, pos:].fill_(torch.nan)
+            c.v_cache[:, :, pos:].fill_(torch.inf)
+        if pos == 4:
+            assert dynamic.cos.size(1) == c.qsa_pages.capacity == 128
+            assert c.qsa_pages.index[3].size(1) == 32
+    assert dynamic.cos.size(1) == c.qsa_pages.capacity == 256
+    assert c.qsa_pages.index[3].size(1) == 64 and c.hybrid[3][0].size(1) == 33
+    assert qsa_execution(dynamic) == {"3": "triton-block"}
+    for table, full in ((dynamic.cos, fixed.cos), (dynamic.sin, fixed.sin)):
+        torch.testing.assert_close(table, full[:, :256], rtol=0, atol=0)
+
+
+def test_dynamic_rope_prefix_revision_and_batch_admission():
+    model = _model(qsa_dynamic_rope=True)
+    engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=1 << 20)
+    with pytest.raises(ValueError, match="quantization"):
+        ContinuousBatch(engine, 2, kv_dtype="int8")
+    opts = dict(max_tokens=3, temperature=0, enable_tools=False, cache_scope="test")
+    prompt = list(range(1, 136))
+    first = engine.generate_batch(prompt, 1, **opts)
+    assert engine.generate_batch(prompt, 1, **opts) == first
+    assert engine.prefix_cache.hits == 1
+
+
+@torch.inference_mode()
+def test_stale_page_migration_is_rejected():
+    model = _model()
+    cache = _cache(model)
+    model(torch.ones((1, 4), dtype=torch.long), kv_cache=cache)
+    keys = cache.k_cache
+    with pytest.raises(ValueError, match="committed"):
+        cache.reserve_qsa(0, 129)
+    assert cache.get_pos() == 4 and cache.k_cache is keys
+
+
+def test_prefix_snapshot_and_continuous_batch_reuse():
+    model = _model(profile="qwen4")
+    engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=65536)
+    prompt = [1, 2, 3, 4, 5, 6, 7]
+    opts = dict(max_tokens=5, temperature=0, prefill_chunk_size=3, enable_tools=False)
+    expected = engine.generate_batch(prompt, 2, **opts)
+    for _ in range(2):
+        assert engine.generate_batch(prompt, 2, cache_scope="test", **opts) == expected
+    assert engine.prefix_cache.hits == 1
+    scheduler = ContinuousBatch(engine, 2, prefill_chunk_size=3, pool_bytes=65536)
+    requests = [(prompt, 1), (prompt[::-1], 6), (prompt + [8], 4)]
+    for _ in range(2):
+        ids = [scheduler.submit(*request) for request in requests]
+        received = defaultdict(list)
+        for _ in range(16):
+            for event in scheduler.tick():
+                received[event.request_id].append(event.token_id)
+            if not (scheduler.pending or scheduler.active):
+                break
+        assert not (scheduler.pending or scheduler.active or scheduler.errors)
+        for key, (tokens, limit) in zip(ids, requests):
+            expected = engine.generate_steps(tokens, max_tokens=limit, temperature=0, enable_tools=False)
+            assert received[key] == [step.token_ids[0] for step in expected]
+    assert scheduler.stats["hits"] > 0
+    budget = model.kv_bytes_per_token() * len(prompt) + 4
+    small = ContinuousBatch(engine, 2, cache_budget=budget)
+    first = small.submit(prompt, 1)
+    late = small.submit(prompt, 1)
+    assert [event.request_id for event in small.tick()] == [first]
+    assert [event.request_id for event in small.tick()] == [late]

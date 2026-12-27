@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from nanochat.training_routes.recompute import recompute
 
+from .config import compact_qsa, optimized_selector
 from .dense import CausalSelfAttention, Linear, apply_rotary_emb
 from .selection import stable_indices
 
@@ -14,7 +15,19 @@ class QwenSparseAttention(CausalSelfAttention):
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
         self.budget = config.qsa_budget
+        self.qsa_backend = config.qsa_attention_backend
+        self.force_compact = compact_qsa(config)
+        self.block_layout = self.qsa_backend == "triton-block"
+        self.index_backend = config.qsa_index_backend
+        self.optimized_selector = optimized_selector(config)
+        self.streaming_topk = config.qsa_streaming_topk
+        self.index_tile = config.qsa_index_tile
+        self.selected_backward = config.qsa_selected_backward
+        self.index_reuse = config.qsa_index_reuse
+        self.compact_indices = config.qsa_compact_indices
+        self.last_qsa_backend = None
         self.multiscale = config.qsa_multiscale
+        self.model_depth = config.n_layer
         self.adaptive = config.qsa_adaptive
         self.index_dim = config.qsa_index_dim or (self.head_dim // 2 if config.text_profile == "qwen4" else self.head_dim)
         self.rotary_dim = config.qsa_rope_dim or (max(2, 2 * (self.head_dim // 8)) if config.text_profile == "qwen4" else self.head_dim)
@@ -60,6 +73,18 @@ class QwenSparseAttention(CausalSelfAttention):
         b, s, d = ik.shape
         t = iq.size(1)
         pos = torch.arange(s, device=iq.device)
+        if compact and self.optimized_selector and document_mask is None:
+            # The last, incomplete block participates only via the causal tail.
+            # Keep a zero placeholder to preserve the original padded Top-K.
+            n = s // self.group
+            pooled = self._pool(ik[:, :n*self.group].reshape(b, n, self.group, d))
+            if s % self.group:
+                pooled = F.pad(pooled, (0, 0, 0, 1))
+            keys = self._rotate(self._index_norm(pooled).unsqueeze(2),
+                                cos[:, ::self.group], sin[:, ::self.group]).squeeze(2)
+            first = pos[::self.group].expand(b, -1)
+            tail = ((pos[-t:] + 1) // self.group * self.group).expand(b, -1)
+            return self._compact_parts(iq, keys, first, torch.zeros_like(tail), tail, pos[-t:], s, chunk_size)
         if (not compact and document_mask is None and s == t and s <= 2 * self.budget and s % self.group == 0
                 and getattr(self, "full_sequence_backend", None) and getattr(self, "fast_full", True)):
             return self._aligned_mask(iq, ik, cos, sin, pos)
@@ -72,35 +97,43 @@ class QwenSparseAttention(CausalSelfAttention):
             else:
                 change = ~document_mask[:, 0].diagonal(offset=-1, dim1=1, dim2=2)
             starts = (F.pad(change, (1, 0)) * pos).cummax(1).values
-        # Start a fresh group at each packed document boundary.
         local = pos - starts
-        groups = (local % self.group == 0).long().cumsum(1) - 1
-        count = s if document_mask is not None else (s + self.group - 1) // self.group
-        # Qwen4 compresses in FP32 and rounds only after the group mean.
-        # Keep the historical reduction for the other experimental routes.
-        if self.reference_selection:
-            pooled = (ik.float().new_zeros(b, count, d).scatter_add(
-                1, groups.unsqueeze(-1).expand_as(ik), ik.float()) / self.group).to(ik.dtype)
+        tail = starts[:, -t:] + ((local[:, -t:] + 1) // self.group) * self.group
+        if (compact and document_mask is not None and s >= self.group
+                and not (self.multiscale or self.upstream_ties or self.reference_selection)):
+            # Complete groups are disjoint even when a document starts
+            # unaligned. Incomplete groups can only appear in the causal tail.
+            # Compact in position order with a shape bound independent of
+            # device-side document counts.
+            width = s - self.group + 1
+            complete = ((local[:, :width] % self.group == 0)
+                        & (starts[:, :width] == starts[:, self.group - 1:]))
+            capacity = s // self.group
+            slot = complete.long().cumsum(1) - 1
+            slot = slot.masked_fill(~complete, capacity)
+            first = slot.new_full((b, capacity + 1), s).scatter_reduce_(
+                1, slot, pos[:width].expand(b, -1), reduce="amin")[:, :capacity]
+            origin = first
         else:
-            pooled = ik.new_zeros(b, count, d).scatter_add(
-                1, groups.unsqueeze(-1).expand_as(ik), ik / self.group)
-        first = groups.new_full((b, count), s).scatter_reduce(
-            1, groups, pos.expand(b, s), reduce="amin")
+            # Start a fresh group at each packed document boundary.
+            groups = (local % self.group == 0).long().cumsum(1) - 1
+            count = s if document_mask is not None else (s + self.group - 1) // self.group
+            first = groups.new_full((b, count), s).scatter_reduce(
+                1, groups, pos.expand(b, s), reduce="amin")
+            # Incomplete groups only contribute via the uncompressed tail.
+            end = F.pad(first[:, 1:], (0, 1), value=s)
+            origin = torch.where(end - first == self.group, first, s)
         rows = torch.arange(b, device=iq.device)[:, None]
         idx = first.clamp_max(s - 1)
+        # Match incremental indexing. Concurrent scatter_add into a BF16
+        # accumulator can change a TopK decision for identical inputs.
+        slots = origin[..., None] + torch.arange(self.group, device=ik.device)
+        blocks = F.pad(ik, (0, 0, 0, self.group))[rows[..., None], slots]
+        pooled = self._pool(blocks)
         keys = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                 cos[rows, idx], sin[rows, idx]).squeeze(2)
-        tail = starts[:, -t:] + ((local[:, -t:] + 1) // self.group) * self.group
         if compact:
-            parts = []
-            for start in range(0, t, chunk_size):
-                sl = slice(start, start+chunk_size)
-                args = (iq[:, sl], keys, first, starts[:, -t:][:, sl], tail[:, sl], pos[-t:][sl], s)
-                if self.training and torch.is_grad_enabled():
-                    parts.append(recompute(self._select_compact, *args))
-                else:
-                    parts.append(self._select_compact(*args))
-            return parts
+            return self._compact_parts(iq, keys, first, starts[:, -t:], tail, pos[-t:], s, chunk_size)
         scores, chosen = self._rank(iq, keys, first, starts[:, -t:], tail)
         if (document_mask is None and s == t and s > 2 * self.budget and s % self.group == 0
                 and getattr(self, "full_sequence_backend", None) and getattr(self, "fast_full", True)):
@@ -116,43 +149,88 @@ class QwenSparseAttention(CausalSelfAttention):
         proxy = scores.masked_fill(~selected, 0).gather(-1, token_groups)
         return (proxy - proxy.detach()).masked_fill(~visible, -torch.inf)
 
-    def _select_compact(self, query, keys, first, starts, tail, positions, length):
-        scores, chosen = self._rank(query, keys, first, starts, tail)
-        return self._compact_indices(scores, chosen, first, tail, positions, length)
+    def _compact_parts(self, iq, keys, first, starts, tail, pos, length, chunk_size):
+        b, t = iq.shape[:2]
+        chunks = (t + chunk_size - 1) // chunk_size
+        replay = (not iq.is_cuda or iq.dtype != torch.bfloat16 or self.multiscale
+                  or self.model_depth > 8 or torch.are_deterministic_algorithms_enabled()
+                  or b * keys.size(1) * max(t * self.index_heads, chunks * self.index_dim) > (1 << 25))
+        # No replay of the discrete selector when its backward already saves
+        # just the selected activations. Never share scratch between forwards.
+        replay = replay and not (self.selected_backward or (self.optimized_selector and self.reference_graph))
+        offsets = torch.arange(self.group, device=iq.device) if self.index_reuse else None
+        parts = []
+        for start in range(0, t, chunk_size):
+            sl = slice(start, start + chunk_size)
+            args = (iq[:, sl], keys, first, starts[:, sl], tail[:, sl], pos[sl], length, offsets)
+            if self.training and torch.is_grad_enabled() and replay:
+                parts.append(recompute(self._select_compact, *args))
+            else:
+                parts.append(self._select_compact(*args))
+        return parts
 
-    def _compact_indices(self, scores, chosen, first, tail, positions, length):
-        base = first.unsqueeze(1).expand_as(scores).gather(-1, chosen)
-        offsets = torch.arange(self.group, device=chosen.device)
-        ids = (base[..., None] + offsets).flatten(-2).clamp_max(length - 1)
-        selected = scores.gather(-1, chosen)
-        if self.reference_graph or torch.is_inference_mode_enabled():
+    def _select_compact(self, query, keys, first, starts, tail, positions, length, offsets=None):
+        if self.optimized_selector:
+            from .qsa_index import select_groups
+            selected, chosen = select_groups(self, query, keys, first, starts, tail)
+            return self._compact_indices(selected, chosen, first, tail, positions, length, offsets, gathered=True)
+        scores, chosen = self._rank(query, keys, first, starts, tail)
+        return self._compact_indices(scores, chosen, first, tail, positions, length, offsets)
+
+    def _compact_indices(self, scores, chosen, first, tail, positions, length, offsets=None, *, gathered=False):
+        base = first[:, None].expand(*chosen.shape[:2], -1).gather(-1, chosen)
+        if offsets is None:
+            offsets = torch.arange(self.group, device=chosen.device)
+        selected = scores if gathered else scores.gather(-1, chosen)
+        discrete = self.reference_graph or torch.is_inference_mode_enabled()
+        if discrete:
             # Only the validity bit matters here. Expand after masking the groups.
             bias = torch.zeros_like(selected).masked_fill_(~selected.isfinite(), -torch.inf)
-            bias = bias.repeat_interleave(self.group, -1)
         else:
-            logits = selected.repeat_interleave(self.group, -1)
+            # Keep the original per-token proxy in the control and indexed
+            # arms. Only block attention reduces its bias gradient in-kernel.
+            logits = selected if self.block_layout else selected.repeat_interleave(self.group, -1)
             invalid = ~logits.isfinite()
             proxy = logits.masked_fill(invalid, 0.)
             bias = (proxy - proxy.detach()).masked_fill(invalid, -torch.inf)
+        if self.block_layout:
+            ids = base
+        else:
+            ids = (base[..., None] + offsets).flatten(-2).clamp_max(length - 1)
+            if discrete:
+                bias = bias.repeat_interleave(self.group, -1)
         suffix = tail.unsqueeze(-1) + offsets[:-1]
         suffix_bias = torch.zeros_like(suffix, dtype=bias.dtype).masked_fill(
             suffix > positions[:, None], -torch.inf)
-        return torch.cat((ids, suffix.clamp_max(length - 1)), -1), torch.cat((bias, suffix_bias), -1)
+        ids = torch.cat((ids, suffix.clamp_max(length - 1)), -1)
+        if self.compact_indices:
+            if length >= 2**31:
+                raise ValueError("QSA int32 indices require length < 2**31")
+            ids = ids.int()
+        return ids, torch.cat((bias, suffix_bias), -1)
+
+    def _pool(self, blocks):
+        if self.reference_selection:
+            return blocks.float().mean(2).to(blocks.dtype)
+        return blocks.mean(2)
 
     def _append_index(self, ik, cos, sin, cache, start):
         keys = ik[:, :0]
         if start:
             keys, pending, old_cos, old_sin = cache.hybrid[self.layer_idx]
-            ik = torch.cat((pending, ik), 1)
-            cos, sin = torch.cat((old_cos, cos), 1), torch.cat((old_sin, sin), 1)
+            if pending.size(1) or not getattr(cache, "qsa_paged_cache", False):
+                ik = torch.cat((pending, ik), 1)
+                cos, sin = torch.cat((old_cos, cos), 1), torch.cat((old_sin, sin), 1)
         complete = ik.size(1) // self.group * self.group
         if complete:
             groups = ik[:, :complete].reshape(ik.size(0), -1, self.group, self.index_dim)
-            pooled = (groups.float().mean(2).to(ik.dtype) if self.reference_selection
-                      else groups.mean(2))
+            pooled = self._pool(groups)
             new = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                    cos[:, :complete:self.group], sin[:, :complete:self.group])
-            keys = torch.cat((keys, new.squeeze(2)), 1)
+            if getattr(cache, "qsa_paged_cache", False):
+                keys = cache.append_qsa_index(self.layer_idx, keys, new.squeeze(2))
+            else:
+                keys = torch.cat((keys, new.squeeze(2)), 1)
         cache.pending_hybrid[self.layer_idx] = (keys, ik[:, complete:].clone(),
                                                 cos[:, complete:].clone(), sin[:, complete:].clone())
         # A masked dummy block permits top-k when the first group is incomplete.
@@ -165,16 +243,17 @@ class QwenSparseAttention(CausalSelfAttention):
         positions = torch.arange(start, end, device=iq.device)
         tail = ((positions + 1) // self.group * self.group)[None].expand(iq.size(0), -1)
         starts = torch.zeros_like(tail)
+        offsets = torch.arange(self.group, device=iq.device) if self.index_reuse else None
         for offset in range(0, iq.size(1), chunk_size):
             sl = slice(offset, offset + chunk_size)
-            scores, ids = self._rank(iq[:, sl], keys, first, starts[:, sl], tail[:, sl])
-            yield self._compact_indices(scores, ids, first, tail[:, sl], positions[sl], end)
+            yield self._select_compact(iq[:, sl], keys, first, starts[:, sl], tail[:, sl],
+                                       positions[sl], end, offsets)
 
     def _aligned_mask(self, iq, ik, cos, sin, pos):
         """Contiguous sequences need neither per-token group IDs nor scatter pooling."""
         b, t, d = ik.shape
         n = t // self.group
-        pooled = ik.view(b, n, self.group, d).float().mean(2).to(ik.dtype)
+        pooled = self._pool(ik.reshape(b, n, self.group, d))
         keys = self._rotate(self._index_norm(pooled).unsqueeze(2),
                                 cos[:, ::self.group], sin[:, ::self.group]).squeeze(2)
         first = pos[::self.group].unsqueeze(0)
@@ -182,7 +261,15 @@ class QwenSparseAttention(CausalSelfAttention):
         scores, ids = self._rank(iq, keys, first, pos.new_zeros(1, 1), tail)
         return self._group_mask(iq, scores, ids, tail, pos)
 
-    def _group_mask(self, iq, scores, ids, tail, pos):
+    def _cached_mask(self, iq, keys, start):
+        end = start + iq.size(1)
+        pos = torch.arange(end, device=iq.device)
+        first = torch.arange(keys.size(1), device=iq.device)[None] * self.group
+        tail = ((pos[start:] + 1) // self.group * self.group)[None]
+        scores, ids = self._rank(iq, keys, first, pos.new_zeros(1, 1), tail)
+        return self._group_mask(iq, scores, ids, tail, pos, cached=True)
+
+    def _group_mask(self, iq, scores, ids, tail, pos, *, cached=False):
         selected = scores.gather(-1, ids)
         valid = selected.isfinite()
         if self.reference_graph:
@@ -193,7 +280,9 @@ class QwenSparseAttention(CausalSelfAttention):
         mask = iq.new_full(scores.shape, -torch.inf).scatter(-1, ids, bias.to(iq.dtype))
         # Unfinished tokens are always visible and do not carry index gradients.
         mask = mask.repeat_interleave(self.group, -1)
-        unfinished = (pos >= tail.unsqueeze(-1)) & (pos <= pos[:, None])
+        if cached:
+            mask = F.pad(mask, (0, pos.numel() - mask.size(-1)), value=-torch.inf)
+        unfinished = (pos >= tail.unsqueeze(-1)) & (pos <= pos[-iq.size(1):, None])
         return mask.masked_fill(unfinished, 0)
 
     def _rank(self, iq, keys, first, starts, tail):
@@ -218,12 +307,60 @@ class QwenSparseAttention(CausalSelfAttention):
             chosen = stable_indices(scores, self.budget // self.group)
         return scores, chosen
 
-    def _attend_selected(self, query, keys, values, ids, bias):
+    @staticmethod
+    def _merge_tiles(parts):
+        for i in range(0, len(parts), 4):
+            ids, bias = zip(*parts[i:i + 4])
+            yield torch.cat(ids, 1), torch.cat(bias, 1)
+
+    def _attend_selected(self, query, keys, values, ids, bias, tile=None):
         batch = torch.arange(query.size(0), device=query.device)[:, None, None]
+        if self.force_compact:
+            # Unlike the direct Triton loads, advanced indexing cannot mask
+            # its reads. Route padding to a live position before gathering:
+            # a -inf bias alone cannot isolate a NaN in another document.
+            live = ids.gather(-1, bias.argmax(-1, keepdim=True))
+            ids = torch.where(bias.isneginf(), live, ids)
+        if tile is None or ids.size(1) <= tile:
+            k, v = keys[batch, ids], values[batch, ids]
+        else:
+            # Preserve per-tile scatter gradients for repeated KV indices.
+            slices = ids.split(tile, 1)
+            k = torch.cat([keys[batch, part] for part in slices], 1)
+            v = torch.cat([values[batch, part] for part in slices], 1)
+        if self.qsa_backend == "compact" and query.device.type == "cpu" and self.n_head != self.n_kv_head:
+            # CPU SDPA dispatch differs between 4D and 5D BF16 inputs. Keep
+            # grouped query rows in the same 5D math path as the explicit
+            # reference, without repeating selected K/V for each query head.
+            return F.scaled_dot_product_attention(
+                query.unflatten(2, (self.n_kv_head, -1)), k.transpose(2, 3), v.transpose(2, 3),
+                attn_mask=bias[:, :, None, None].to(query.dtype),
+            ).flatten(2, 3)
         return F.scaled_dot_product_attention(
-            query.unsqueeze(-2), keys[batch, ids].transpose(2, 3), values[batch, ids].transpose(2, 3),
+            query.unsqueeze(-2), k.transpose(2, 3), v.transpose(2, 3),
             enable_gqa=self.n_head != self.n_kv_head, attn_mask=bias[:, :, None, None].to(query.dtype)
         ).squeeze(-2)
+
+    def _fused_attention(self, q, k, v, parts):
+        # Only the compact routing metadata is concatenated. Each backward
+        # allocates and reduces dK/dV once for the entire query sequence.
+        ids, bias = zip(*parts)
+        ids = ids[0] if len(ids) == 1 else torch.cat(ids, 1)
+        bias = bias[0] if len(bias) == 1 else torch.cat(bias, 1)
+        if self.qsa_backend == "flashinfer":
+            from .flashinfer_qsa import sparse_forward
+            if (self.training or torch.is_grad_enabled() or not q.is_cuda
+                    or q.dtype not in (torch.bfloat16, torch.float16)
+                    or torch.are_deterministic_algorithms_enabled()):
+                raise ValueError("FlashInfer QSA requires CUDA BF16/FP16 eval without gradients or strict replay")
+            return sparse_forward(q, k, v, ids, bias)
+        if not q.is_cuda:
+            raise ValueError("Triton QSA requires CUDA")
+        try:
+            from .qsa_triton import triton_attention
+        except ImportError as exc:
+            raise RuntimeError("Triton QSA requires Triton (tested with 3.5.1)") from exc
+        return triton_attention(q, k, v, ids, bias, block=self.block_layout)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, _store_only=False):
@@ -255,21 +392,46 @@ class QwenSparseAttention(CausalSelfAttention):
                  and not self.upstream_ties and getattr(self, "local_4060_kernels", False)
                  and getattr(self, "fast_full", True)
                  and getattr(self, "full_sequence_backend", None))
-        if kv_cache is not None or (k.size(1) > 2 * self.budget and not whole):
+        compact = self.force_compact or (self.qsa_backend == "legacy" and (
+            kv_cache is not None or (k.size(1) > 2 * self.budget and not whole)))
+        if compact:
             selected = min(k.size(1), self.budget + self.group - 1)
             chunk = max(1, min(64, 4194304 // (b * self.n_head * self.head_dim * selected)))
             if kv_cache is not None:
                 parts = self._cached_parts(iq, keys, start, chunk)
             else:
                 parts = self._mask(iq, ik, cos, sin, document_mask, compact=True, chunk_size=chunk)
+            if self.qsa_backend in ("triton", "triton-block", "flashinfer"):
+                y = self._fused_attention(q, k, v, parts)
+                self.last_qsa_backend = self.qsa_backend
+                return self.c_proj(y.reshape(b, t, -1) * self.gate(x).sigmoid())
             output = []
+            # Aggregate four independent query tiles per SDPA dispatch.
+            # Cap the workspace and retain the original path for strict replay.
+            merge = (kv_cache is None and x.is_cuda and x.dtype == torch.bfloat16 and chunk < t <= 4096
+                     and not torch.are_deterministic_algorithms_enabled())
+            tile = chunk if merge else None
+            if merge:
+                parts = self._merge_tiles(parts)
+                chunk *= 4
             for query, (ids, bias) in zip(q.split(chunk, 1), parts):
                 if kv_cache is None and self.training and torch.is_grad_enabled():
-                    output.append(recompute(self._attend_selected, query, k, v, ids, bias))
+                    output.append(recompute(self._attend_selected, query, k, v, ids, bias, tile))
                 else:
                     output.append(self._attend_selected(query, k, v, ids, bias))
+            self.last_qsa_backend = "compact"
             return self.c_proj(torch.cat(output, 1).reshape(b, t, -1) * self.gate(x).sigmoid())
-        mask = self._mask(iq, ik, cos, sin, document_mask).to(q.dtype)
-        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
-                                           v.transpose(1, 2), attn_mask=mask[:, None], enable_gqa=self.n_head != self.n_kv_head)
+        mask = (self._mask(iq, ik, cos, sin, document_mask) if kv_cache is None
+                else self._cached_mask(iq, keys, start)).to(q.dtype)
+        if self.qsa_backend == "reference" and q.device.type == "cpu" and self.n_head != self.n_kv_head:
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2).unflatten(1, (self.n_kv_head, -1)),
+                k.transpose(1, 2).unsqueeze(2), v.transpose(1, 2).unsqueeze(2),
+                attn_mask=mask[:, None, None],
+            ).flatten(1, 2)
+        else:
+            y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
+                                               v.transpose(1, 2), attn_mask=mask[:, None],
+                                               enable_gqa=self.n_head != self.n_kv_head)
+        self.last_qsa_backend = "reference"
         return self.c_proj(y.transpose(1, 2).reshape(b, t, -1) * self.gate(x).sigmoid())

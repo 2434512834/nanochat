@@ -21,6 +21,11 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
         return None, "signature must be a dict"
     missing = set(_FIELDS) - set(signature)
     fields = _FIELDS
+    if "qsa_model_sha256" in signature:
+        digest = signature["qsa_model_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None, "invalid qsa_model_sha256"
+        fields += ("qsa_model_sha256",)
     if "conditional_embedding" in signature:
         if type(signature["conditional_embedding"]) is not bool:
             return None, "conditional_embedding must be a bool"

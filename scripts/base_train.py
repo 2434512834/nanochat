@@ -108,7 +108,7 @@ from nanochat.attention.fa2_train import GraphedTrainStep, training_backend, val
 from nanochat.gpu_profiles import attention as gpu_attention, detect, memory, runtime
 from nanochat.gpu_profiles.precision import check_fp8
 from nanochat.flash_attention import ATTENTION_BACKENDS
-from nanochat.attention_report import configure_training_attention
+from nanochat.attention_report import configure_training_attention, hybrid_execution
 from eval.base_eval import evaluate_core
 print_banner()
 
@@ -867,7 +867,7 @@ if args.native_ablation is not None:
     freeze_component(model, args.native_ablation, resuming=resuming)
 
 # Allocate fixed training shapes outside torch.compile and CUDA graph capture.
-if model.config.position is not None:
+if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
 if type(args.muon_update_chunk) is not int or (args.muon_update_chunk != 0 and args.muon_update_chunk < 2):
     parser.error("--muon-update-chunk must be zero or at least two")
@@ -1007,6 +1007,7 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", 
 fp8_preflight_report = enable_fp8(model, device, args.fp8_recipe, print0) if args.fp8 else None
 
 validate_runtime_signature({
+    **({"qsa_model_sha256": model_config_binding["model_config_sha256"]} if model.config.qsa_budget else {}),
     "matrix_optimizer": args.matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
@@ -2301,6 +2302,13 @@ while True:
                 raise RuntimeError("Sampled FP8 weight Scale is invalid after update; restart from the previous checkpoint")
         break
     if step == first_step:
+        observed = hybrid_execution(orig_model)
+        if orig_model.config.qsa_budget is not None:
+            attention_report["qsa_observed"] = observed
+            print0("QSA execution by layer: " + json.dumps(observed))
+        elif observed["gdn"]:
+            attention_report["recurrent_observed"] = observed["gdn"]
+            print0("Recurrent execution by layer: " + json.dumps(observed["gdn"]))
         print0("First BASE update: " + json.dumps(dict(
             gradients=sorted({str(p.grad.dtype) for p in orig_model.parameters() if p.grad is not None}),
             optimizer_tensors=sorted({(k, str(v.dtype)) for state in optimizer.state.values()

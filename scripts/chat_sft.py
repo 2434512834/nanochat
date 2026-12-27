@@ -535,7 +535,7 @@ if args.expert_parallel:
         parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
     partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model
-if model.config.position is not None:
+if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
 configure_memory(model, args)
 sparse_chunk = effective_projection_chunk(

@@ -1,5 +1,44 @@
 """Attention choices, head counts, and layer layouts for the experiment runs."""
 
+QSA_BACKENDS = ("legacy", "reference", "compact", "triton", "triton-block", "flashinfer")
+QSA_INDEX_BACKENDS = ("legacy", "tiled", "triton")
+QSA_DEFAULTS = dict(qsa_attention_backend="legacy", qsa_index_backend="legacy",
+                    qsa_index_tile=512, qsa_streaming_topk=False, qsa_selected_backward=False,
+                    qsa_compact_indices=False, qsa_index_reuse=False, qsa_paged_cache=False,
+                    qsa_dynamic_rope=False)
+
+
+def optimized_selector(c):
+    return c.qsa_index_backend != "legacy" or c.qsa_streaming_topk or c.qsa_selected_backward
+
+
+def compact_qsa(c):
+    return (c.qsa_attention_backend not in ("legacy", "reference") or optimized_selector(c)
+            or c.qsa_index_reuse or c.qsa_compact_indices)
+
+
+def validate_qsa_options(c):
+    for key, default in QSA_DEFAULTS.items():
+        value = getattr(c, key)
+        if type(value) is not type(default):
+            raise ValueError(f"{key} must be {type(default).__name__}")
+        if value != default and c.qsa_budget is None:
+            raise ValueError(f"{key} requires GDN+QSA")
+    if c.qsa_attention_backend not in QSA_BACKENDS or c.qsa_index_backend not in QSA_INDEX_BACKENDS:
+        raise ValueError("Unknown QSA attention or index backend")
+    if c.qsa_attention_backend == "reference" and compact_qsa(c):
+        raise ValueError("QSA reference uses the original dense selector and mask")
+    if c.qsa_index_tile < 1 or (c.qsa_index_tile != 512 and not (
+            c.qsa_index_backend == "tiled" or c.qsa_streaming_topk)):
+        raise ValueError("qsa_index_tile must be positive and requires tiling or streaming")
+    if c.qsa_multiscale and optimized_selector(c):
+        raise ValueError("The optimized QSA selector does not support multiscale score gradients")
+    if (c.qsa_streaming_topk or c.qsa_index_backend == "triton") and c.qsa_tie_policy != "stable":
+        raise ValueError("Streaming and Triton QSA require stable tie ordering")
+    if c.qsa_dynamic_rope and c.position is not None:
+        raise ValueError("Custom position settings already specify the rotary cache policy")
+
+
 VENDORS = {
     "gdn": "Gated DeltaNet (recurrent only)",
     "gdn+qsa": "Qwen4-style GDN and QSA",

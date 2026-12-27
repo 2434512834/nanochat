@@ -2,7 +2,7 @@
 import torch
 from nanochat.ffn import resolve_ffn_width
 
-from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, VARIANTS
+from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, QSA_DEFAULTS, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
@@ -23,9 +23,10 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
             extensions["first_dense_layers"] = depth - 1
         if extensions["residual_span"] > depth:
             extensions.update(residual_span=0, gated_residual=False)
-        for name in ("depth_init", "attention_output_gate", "attention_block_size", "tpa_rank",
+        for name in (*QSA_DEFAULTS, "depth_init", "attention_output_gate", "attention_block_size", "tpa_rank",
                      "qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "qwen_gated_streams", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
-                     "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
+                     "qsa_index_dim", "qsa_rope_dim", "qsa_rope_type", "qsa_reference_graph",
+                     "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
             extensions[name] = DEFAULTS[name]
     # Model dim is nudged up to nearest multiple of head_dim for clean division
