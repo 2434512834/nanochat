@@ -1,0 +1,9 @@
+6b2466303758e5ff3bd4efd58a2597b3d35991d9
+060c9188beec3a8b62b33a3bfa6d5d2d44975fab
+8ca052bf2d3f53baa629e22749b9622a95273c5bffb5f06cd24768ef63f65807  /home/dev/.venvs/nanochat-fa2-cu128/lib/python3.12/site-packages/flash_attn_2_cuda.cpython-312-x86_64-linux-gnu.so
+e8da8127f7ebf5c5aeb7f35b316ff96394a70553378f125717ea174af912db13  /home/dev/.venvs/nanochat-fa2-cu128/lib/python3.12/site-packages/flash_attn/flash_attn_interface.py
+bbfa29e50d509c08de34a9766adda45fc6edba884ef00afc5ad21a36255fd58e  /tmp/nanochat-fa2-v283-phase4/csrc/flash_attn/src/flash_bwd_kernel.h
+2369366e77210f7705d58e1e8aea4559322ca2fb2263954ea636841f6a09cf4a  /tmp/nanochat-fa2-v283-phase4/csrc/flash_attn/src/flash_bwd_launch_template.h
+77e70b8d0dbe72f459ced29199a554a0d1e0559cad2370a2e5b5f1fa5faf73f1  /tmp/nanochat-fa2-v283-phase4/csrc/flash_attn/src/softmax.h
+765dd3ef217bc9d79c9c0494ba52ea63767099be737c14604bec748d85f0dde3  /tmp/nanochat-fa2-v283-phase4/csrc/flash_attn/src/flash_fwd_kernel.h
+NVIDIA GeForce RTX 4060 Ti, 621.47
