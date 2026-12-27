@@ -93,7 +93,7 @@ python -m scripts.formal_plan --sft-local-recipe "$RECIPE" --conditional-embeddi
 
 ```bash
 --sft-sampling-recipe="$RECIPE" --max-seq-len="$CONTEXT" --num-iterations=-1 \
---chatcore-every=-1 --isolate-conversations=1 --reset-conversation-positions=1 \
+--chatcore-every=-1 --isolate-conversations=1 \
 --load-optimizer=0 --conditional-embedding
 ```
 

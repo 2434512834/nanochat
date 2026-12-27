@@ -59,6 +59,8 @@ def test_benchmark_single_cache_and_decode_interval(monkeypatch, name, options, 
         return loss.detach()
 
     def record(ids, **kwargs):
+        if "kv_cache" not in kwargs:
+            return forward(ids, **kwargs)
         cache = kwargs["kv_cache"]
         positions.append(cache.get_pos())
         if ids.size(1) == length:
@@ -83,6 +85,8 @@ def test_benchmark_single_cache_and_decode_interval(monkeypatch, name, options, 
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: clock.peak * 2**20)
     result = bench.run(name, length, repeats=2)
 
+    assert result["training_execution"]["resolved"] == "sdpa"
+    assert "reset_positions" not in result["training_execution"]
     cache, = caches
     assert cache.kv_layers == layers
     assert cache.latent == (name == "mla")

@@ -195,7 +195,7 @@ def _isolation(model, tokens, tol):
     # Padding is an isolated document with ID -1. Include left and right padding.
     docs = torch.full_like(tokens, -1)
     docs[:, 3:23], docs[:, 23:60] = 0, 1
-    packed = dict(document_ids=docs, reset_document_positions=True)
+    packed = dict(document_ids=docs)
     baseline = model(tokens, **packed)
     altered = tokens.clone()
     altered[docs != 1] = model.config.vocab_size - 1

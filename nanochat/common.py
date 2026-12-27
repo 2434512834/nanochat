@@ -81,6 +81,26 @@ class PrecisionPolicy:
         }
 
 
+def portable_precision(policy):
+    """Canonical stage contract, preserving the device family and CUDA SM."""
+    device = policy["device"].split(":")[0]
+    dtype = policy["compute_dtype"].removeprefix("torch.")
+    sm = policy.get("cuda_sm")
+    if device == "cuda" and sm is None:
+        match = re.search(r"\bSM (\d+)\.(\d+)\b", policy.get("reason", ""))
+        if not match:
+            raise ValueError("CUDA precision contract has no SM capability")
+        sm = list(map(int, match.groups()))
+    if (device not in ("cpu", "cuda", "mps")
+            or dtype not in ("float32", "float16", "bfloat16")
+            or any(type(policy.get(key)) is not bool for key in ("strict_fp32", "tf32_enabled"))
+            or (device == "cuda" and (not isinstance(sm, list) or len(sm) != 2
+                                     or any(type(part) is not int or part < 0 for part in sm)))):
+        raise ValueError("Invalid stage precision contract")
+    return {"device": device, "compute_dtype": dtype, "strict_fp32": policy["strict_fp32"],
+            "tf32_enabled": policy["tf32_enabled"], **({"cuda_sm": sm} if device == "cuda" else {})}
+
+
 def resolve_precision_policy(device, requested=None, *, strict_fp32=False):
     """Resolve dtype after the process has bound its actual CPU/MPS/CUDA device.
 

@@ -24,7 +24,7 @@ def resolve(plan, vocab):
     c = model.config
     shape = (c.text_profile, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.ffn_activation,
              c.ffn_hidden_dim, c.dsa_top_k, c.dsa_score_gap, c.sequence_len, c.vocab_size,
-             args.matrix_optimizer, args.total_batch_size, args.independent_documents,
+             args.matrix_optimizer, args.total_batch_size, args.independent_documents is not False,
              args.fim_rate, args.attention_backend, model.num_scaling_params()["total"])
     if shape != ("native", 32, SPEC["width"], 16, 16, "swiglu", SPEC["ffn"], 128, 4,
                  SPEC["context"], 32768, "muon", SPEC["input_tokens"], True, .1, "sdpa",

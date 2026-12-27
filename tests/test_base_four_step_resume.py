@@ -25,6 +25,7 @@ original_forward = GPT.forward
 consumed = []
 def trace_inputs(self, *args, **kwargs):
     if self.training and torch.is_grad_enabled() and len(args) >= 2:
+        assert "reset_document_positions" not in kwargs
         consumed.append([args[0].tolist(), args[1].tolist(), kwargs["document_ids"].tolist()])
     return original_forward(self, *args, **kwargs)
 GPT.forward = trace_inputs
@@ -94,7 +95,7 @@ def _prepare(tmp_path, monkeypatch, hook):
         "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
-        "--embedding-precision=C", "--device-batch-size=1", "--independent-documents",
+        "--embedding-precision=C", "--device-batch-size=1",
         "--max-grad-norm=.1", "--total-batch-size=16", "--num-iterations=4",
         "--packing-buffer-size=4", "--eval-every=2", "--eval-tokens=16",
         "--core-metric-every=-1", "--sample-every=-1", "--save-every=1",
@@ -223,14 +224,22 @@ def test_strict_base_replays_with_eager_model(tmp_path, monkeypatch):
     _assert_base_four_updates(tmp_path, monkeypatch, strict=True)
 
 
+def test_strict_base_replays_pure_kda(tmp_path, monkeypatch):
+    monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
+    _assert_base_four_updates(tmp_path, monkeypatch, strict=True, kda=True)
+
+
 def test_strict_base_replays_dynamic_indexcache(tmp_path, monkeypatch):
     monkeypatch.setenv("NANOCHAT_STRICT_REPLAY", "1")
     _assert_base_four_updates(tmp_path, monkeypatch, indexcache=True, strict=True)
 
 
 def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False, fim=False,
-                              strict=False, indexcache=False):
+                              strict=False, indexcache=False, kda=False):
     full, part, args = _prepare(tmp_path, monkeypatch, _OBSERVE)
+    if kda:
+        args[args.index("--attention=mha")] = "--attention=kda"
+        args.remove("--attention-dropout=.2")
     if warmup:
         args.extend(["--length-warmup=steps:0=4,2=8", "--gap-every=1"])
     if dsa:
@@ -276,6 +285,8 @@ def _assert_base_four_updates(tmp_path, monkeypatch, *, dsa=False, warmup=False,
         assert boundary["training_schedule"]["strict_eager_model"] is True
     if dsa:
         assert boundary["model_config"]["dsa_backward"] == "visible"
+    if kda:
+        assert boundary["model_config"]["attention_variant"] == "kda"
     if indexcache:
         assert boundary["model_config"]["index_refresh_threshold"] == .98
     if fim:
@@ -383,6 +394,7 @@ def test_base_failed_resume_preserves_committed_steps(tmp_path, monkeypatch):
         "conflict": "--warmup-steps conflicts",
         "schedule": "inconsistent BASE training schedule: final_lr_frac",
         "legacy-muon": "Unsupported BASE Muon momentum schedule",
+        "legacy-segmented": "Segmented BASE checkpoints cannot resume",
         "data": "BASE data isolation failed: ArrowInvalid",
         "optimizer": "does not match the checkpoint manifest",
     }
@@ -394,6 +406,7 @@ def test_base_failed_resume_preserves_committed_steps(tmp_path, monkeypatch):
         path = {"data": tmp_path / "dataset/train/sample.parquet",
                 "schedule": directory / "meta_000002.json",
                 "legacy-muon": directory / "meta_000002.json",
+                "legacy-segmented": directory / "meta_000002.json",
                 "optimizer": directory / "optim_000002_rank0.pt"}.get(fault)
         if path is not None:
             data = path.read_bytes()
@@ -408,6 +421,11 @@ def test_base_failed_resume_preserves_committed_steps(tmp_path, monkeypatch):
             elif fault == "legacy-muon":
                 meta = json.loads(data)
                 meta["training_schedule"]["muon_momentum_schedule"] = "fixed_400"
+                path.write_text(json.dumps(meta))
+            elif fault == "legacy-segmented":
+                meta = json.loads(data)
+                meta["training_policy"].update(independent_documents=True, reset_document_positions=True)
+                meta["dataloader"]["states"][0]["config"]["independent_documents"] = True
                 path.write_text(json.dumps(meta))
             elif path is not None:
                 path.write_bytes(b"fault-injected")

@@ -205,12 +205,12 @@ def main():
              ("--dataset-path", dataset, "--depth", 2, "--aspect-ratio", 12, "--head-dim", 12,
               "--attention", "mha", "--ffn-hidden-dim", 96, "--ffn-align", 8, "--window-pattern", "L",
               "--model-seed", SEED, "--data-shuffle-seed", SEED, "--warmup-steps", 2,
-              "--independent-documents", "--reset-document-positions", "--packing-buffer-size", 16,
+              "--packing-buffer-size", 16,
               "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only")),
             ("sft", "chatsft_checkpoints", args.sft_steps, "scripts.chat_sft",
              ("--sft-dataset-path", dataset, "--model-step", args.base_steps, "--sft-shuffle-seed", SEED,
-              "--sft-packing-policy", "epoch_first", "--isolate-conversations", 1,
-              "--reset-conversation-positions", 1, "--load-optimizer", 0,
+              "--sft-packing-policy", "epoch_first",
+              "--load-optimizer", 0,
               "--eval-every=-1", "--chatcore-every=-1")),
         ):
             run(arm, module, *common, "--num-iterations", steps, *flags)

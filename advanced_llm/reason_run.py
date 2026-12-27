@@ -92,8 +92,8 @@ def _train(root, cfg):
         f"--total-batch-size={tokens}", f"--num-iterations={cfg.steps}", "--eval-every=-1",
         f"--eval-tokens={tokens * 4}", "--timing-warmup-steps=0", "--chatcore-every=-1",
         "--save-every=0", "--load-optimizer=0", "--min-val-examples=1", "--min-val-targets=1",
-        "--min-val-task-examples=1", f"--sft-shuffle-seed={cfg.seed}", "--isolate-conversations=1",
-        "--reset-conversation-positions=1", f"--matrix-lr={cfg.matrix_lr}",
+        "--min-val-task-examples=1", f"--sft-shuffle-seed={cfg.seed}",
+        f"--matrix-lr={cfg.matrix_lr}",
         f"--embedding-lr={cfg.embedding_lr}", f"--unembedding-lr={cfg.head_lr}",
     ]
     # Local source SHA is recorded instead of invoking an external VCS.

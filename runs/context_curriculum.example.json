@@ -34,7 +34,6 @@
       "args": [
         "--dataset-path=data/base",
         "--max-seq-len=2048",
-        "--independent-documents",
         "--core-metric-every=-1",
         "--eval-every=200",
         "--eval-tokens=65536"

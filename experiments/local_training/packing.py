@@ -28,11 +28,12 @@ def audit(path, loss_masks=None, packed_batches=None):
     tok = RustBPETokenizer.from_directory(path / "tokenizer")
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         tok, 2, 512, "train", device="cpu", data_dir=[str(path / "dataset")],
-        shuffle_seed=2026, independent_documents=True)
+        shuffle_seed=2026)
     try:
-        x, y, _, docs = next(loader)
-        assert not y[:, :-1][docs[:, 1:] != docs[:, :-1]].ne(-1).any()
-        base = counts(x.numel(), int((docs >= 0).sum()), int((y != -1).sum()))
+        x, y, state = next(loader)
+        metrics = state["batch_metrics"]
+        assert metrics["boundary_targets_masked"] == 0
+        base = counts(x.numel(), x.numel() - metrics["padding_tokens"], int((y != -1).sum()))
     finally:
         loader.close()
 
@@ -116,8 +117,8 @@ def supervised_projection(batches):
     def matrix(field):
         return torch.tensor([row for batch in batches for row in getattr(batch, field)], device="cuda")
 
-    tokens, flags, docs = matrix("rows"), matrix("masks"), matrix("document_ids")
-    x, docs = tokens[:, :-1], docs[:, :-1]
+    tokens, flags = matrix("rows"), matrix("masks")
+    x = tokens[:, :-1]
     targets = tokens[:, 1:].masked_fill(~flags[:, 1:].bool(), -1)
     count = int(targets.ne(-1).sum())
     capacity = ((count + 127) // 128) * 128
@@ -129,7 +130,7 @@ def supervised_projection(batches):
 
     def score(limit):
         def loss(*_params):
-            return model(x, targets, document_ids=docs, loss_reduction="sum",
+            return model(x, targets, loss_reduction="sum",
                          sparse_lm_head_capacity=limit) / count
         return loss
 

@@ -10,4 +10,4 @@ sources:
     format: tsv
     field_mapping: {prompt: question, chosen: answer}
     required_fields: [split, group_id, domain, rejected]
-    audit_rules: [dialogue_pair]
+    audit_rules: [dialogue_pair, preference_integrity]

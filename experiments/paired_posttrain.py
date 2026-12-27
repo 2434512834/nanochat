@@ -63,6 +63,7 @@ def main():
     parser.add_argument("seed", type=int)
     parser.add_argument("--steps", type=int, default=32)
     a = parser.parse_args()
+    overall_started = time.perf_counter()
     torch.set_num_threads(2)
     torch.manual_seed(a.seed)
     cpu = torch.device("cpu")
@@ -81,7 +82,8 @@ def main():
         changed = 0
         for line in (ROOT/"training_pairs.jsonl").read_bytes().splitlines():
             pair = json.loads(line)
-            positive = sequence(tok,pair["prompt"],pair["positive"])
+            original_prompt = effective_prompt = pair["prompt"]
+            positive = sequence(tok, original_prompt, pair["positive"])
             for fields in pair["negatives"].values():
                 negative = sequence(tok,pair["prompt"],fields)
                 if len(negative[0]) == len(positive[0]):
@@ -102,31 +104,41 @@ def main():
                             variant = sequence(tok,prompt,target)
                             if len(variant[0]) == len(positive[0]) and variant[1].count(-100)==positive[1].count(-100):
                                 positive = variant
+                                effective_prompt = prompt
                                 changed += 1
                                 break
-                    pairs.append((positive,negative))
+                    pairs.append((positive, negative, effective_prompt))
                     break
         report.update(eligible_pairs=len(pairs), changed_prompts=changed, prepare_seconds=time.perf_counter()-start)
         guide = None
+        guide_setup_seconds = 0.
         if a.arm in ("dpo","kd"):
+            guide_started = time.perf_counter()
             guide,_,gmeta = build_model(ROOT/("full_pair" if a.arm=="kd" else "sft"),600,cpu,"eval")
+            guide_setup_seconds = time.perf_counter() - guide_started
             report["guide_id"] = gmeta["checkpoint_id"]
         model.train()
         opt = torch.optim.AdamW(model.parameters(), lr=0.0001)
         rng = random.Random(a.seed)
-        active = inputs = 0
+        active = inputs = student_slots = guide_slots = guide_inputs = 0
+        visited_prompts = set()
         guide_seconds = 0.
         start = time.perf_counter()
         for step in range(a.steps):
             selected = rng.sample(pairs,8)
-            pos,neg = map(list,zip(*selected))
-            x,y = pack(pos+(neg if a.arm=="dpo" else pos))
+            pos, neg, prompts = map(list, zip(*selected))
+            batch_rows = pos + (neg if a.arm == "dpo" else pos)
+            x,y = pack(batch_rows)
+            visited_prompts.update(prompts)
+            student_slots += x.numel()
             logits = model(x)
             if guide is not None:
                 tick = time.perf_counter()
                 with torch.no_grad():
                     target = guide(x)
                 guide_seconds += time.perf_counter()-tick
+                guide_slots += x.numel()
+                guide_inputs += sum(len(ids) for ids, _ in batch_rows)
             if a.arm=="dpo":
                 loss = dpo_loss(scores(logits,y).chunk(2),scores(target,y).chunk(2),0.1)[0].mean()
             elif a.arm=="kd":
@@ -140,10 +152,15 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
             opt.step()
             active += int(y.ne(-100).sum())
-            inputs += 2*sum(len(row[0]) for row in pos)
+            inputs += sum(len(ids) for ids, _ in batch_rows)
         elapsed = time.perf_counter()-start
         report.update(steps=a.steps, supervised_tokens=active, input_tokens=inputs, train_seconds=elapsed,
-                      guide_seconds=guide_seconds, generated_teacher_tokens=0,
+                      student_input_slots=student_slots, guide_input_tokens=guide_inputs, guide_input_slots=guide_slots,
+                      unique_training_prompts=len(visited_prompts), total_prompt_visits=a.steps * 8,
+                      repeated_prompt_visits=a.steps * 8 - len(visited_prompts),
+                      positive_sequences=a.steps * (8 if a.arm == "dpo" else 16),
+                      negative_sequences=a.steps * (8 if a.arm == "dpo" else 0),
+                      guide_setup_seconds=guide_setup_seconds, guide_seconds=guide_seconds, generated_teacher_tokens=0,
                       student_input_tokens_per_second=inputs/elapsed,
                       process_peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
         save_checkpoint(dest,a.steps,model.state_dict(),None,
@@ -153,6 +170,7 @@ def main():
     for name,items in (("original",cases),("rewrite",rewrites)):
         report[name] = evaluate(model,tok,items)
     report["scores"] = {name:sum(r["passed"] for r in report[name]) for name in ("original","rewrite")}
+    report["elapsed_seconds_including_eval"] = time.perf_counter() - overall_started
     (dest/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
     print(dest, report["scores"], flush=True)
 

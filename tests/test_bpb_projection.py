@@ -39,12 +39,11 @@ def test_cli_chunks_native_bpb_with_masked_positions_and_restores_before_core(
     state = {"batch_metrics": {"documents_started": 2}, "packed_refs": refs}
     x = torch.tensor([[0, 66, 2, 0, 1, 3, 5, 6]])
     y = torch.tensor([[66, 2, -1, 1, 3, 5, 6, -1]])
-    docs = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1]], dtype=torch.int32)
-    batches = [(x, y, state, docs)]
+    batches = [(x, y, state)] if breakdown else [(x, y, state, None)]
     token_bytes = torch.ones(67, dtype=torch.int64)
     token_bytes[[0, 3]] = 0
     token_bytes[66] = 4
-    dense = evaluate_bpb(model, batches, 1, token_bytes, reset_document_positions=True)
+    dense = evaluate_bpb(model, [(x, y)], 1, token_bytes)
     projected = []
     project = model._project_logits
 
@@ -65,14 +64,15 @@ def test_cli_chunks_native_bpb_with_masked_positions_and_restores_before_core(
     monkeypatch.setattr(base_eval, "get_base_dir", lambda: str(tmp_path))
     monkeypatch.setattr(base_eval, "get_token_bytes", lambda **kwargs: token_bytes)
     monkeypatch.setattr(base_eval, "load_model", lambda *a, **kw: (
-        model, object(), {"step": 1, "model_config": {"sequence_len": 8}},
+        model, object(), {"step": 1, "model_config": {"sequence_len": 8},
+                          "training_policy": {"independent_documents": True, "reset_document_positions": True}},
     ))
     loader = ("tokenizing_distributed_data_loader_with_state_bos_bestfit" if breakdown
               else "tokenizing_distributed_data_loader_bos_bestfit")
     monkeypatch.setattr(base_eval, loader, lambda *a, **kw: batches)
     argv = ["base_eval", "--eval=bpb,core", "--split=val", f"--dataset-path={tmp_path}",
             "--device-type=cpu", "--device-batch-size=1", "--split-tokens=8",
-            "--independent-documents", "--reset-document-positions", "--bpb-loss-chunk-size=3"]
+            "--bpb-loss-chunk-size=3"]
     monkeypatch.setattr(sys, "argv", argv + (["--bpb-breakdown"] if breakdown else []))
     base_eval.main()
     assert projected == [3, 3, 2]

@@ -1,7 +1,43 @@
 """Depth mixing operates independently at each sequence position."""
 import torch
+from dataclasses import asdict
+from hashlib import sha256
 import torch.nn.functional as F
 from torch import nn
+
+
+@torch.no_grad()
+def verify_shared_initialization(reference, candidate, *, seed, align=False):
+    """Check optionally aligned shared tensors before constructing an optimizer."""
+    if type(seed) is not int or seed < 0 or type(align) is not bool:
+        raise ValueError("A nonnegative integer seed and explicit alignment flag are required")
+    layouts = [asdict(model.config) for model in (reference, candidate)]
+    for layout in layouts:
+        for key in ("residual_mode", "residual_streams", "residual_span", "gated_residual"):
+            layout.pop(key, None)
+    if layouts[0] != layouts[1]:
+        raise ValueError("Shared initialization alignment requires compatible non-residual configurations")
+    original, proposed = dict(reference.named_parameters()), dict(candidate.named_parameters())
+    shared, unmatched = {}, []
+
+    def digest(tensor):
+        raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+        return sha256(raw.numpy().tobytes()).hexdigest()
+
+    for name in sorted(original.keys() | proposed.keys()):
+        left, right = original.get(name), proposed.get(name)
+        if (left is None or right is None or left.shape != right.shape or left.dtype != right.dtype
+                or ".mixer." in name or name.startswith("stream_readout.")):
+            unmatched.append(name)
+            continue
+        if align:
+            right.copy_(left)
+        shared[name] = {"reference_sha256": digest(left), "candidate_sha256": digest(right)}
+    if align:
+        candidate._revision.invalidate()
+    return dict(seed=seed, aligned=align, shared=shared, unmatched=unmatched,
+                differing=[name for name, ids in shared.items()
+                           if ids["reference_sha256"] != ids["candidate_sha256"]])
 
 
 class DepthMixer(nn.Module):

@@ -44,14 +44,14 @@ def field(row, name):
     return value
 
 
-def encode(row, kind, tok, limit):
+def encode(row, kind, tok, limit, *, validation=False):
     # RSI rejects long documents instead of splitting a single replay item.
     if kind != "cpt":
         field(row, "prompt")
     if kind == "dpo" and field(row, "chosen").strip() == field(row, "rejected").strip():
         raise ValueError("Identical preference responses")
     mode = "distill" if kind == "kd" else kind
-    chunks = encode_row(row, mode, tok, limit)
+    chunks = encode_row(row, mode, tok, limit, validation=validation)
     examples = next(chunks)
     if next(chunks, None) is not None:
         raise ValueError("Split long documents before training")
@@ -147,11 +147,11 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         return rows
 
     @torch.no_grad()
-    def prepare(rows):
+    def prepare(rows, *, validation=False):
         result = []
         for row in rows:
             check_budget()
-            examples = encode(row, kind, tok, model.config.sequence_len)
+            examples = encode(row, kind, tok, model.config.sequence_len, validation=validation)
             ref = margin(model, examples).item() if kind == "dpo" else None
             result.append((examples, ref))
         return result
@@ -160,8 +160,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     train = prepare(load(a.train, kind))
     replay = prepare(load(a.replay, kind)) if a.replay else []
     held = load(a.valid, kind)
-    valid = prepare(held)
-    general = [(encode(r, "cpt", tok, model.config.sequence_len)[0], len(r["text"].encode()))
+    valid = prepare(held, validation=True)
+    general = [(encode(r, "cpt", tok, model.config.sequence_len, validation=True)[0], len(r["text"].encode()))
                for r in load(a.general, "cpt")]
     config = {k: v for k, v in vars(a).items() if k != "resume"}
     if not a.fair_packing:

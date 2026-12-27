@@ -11,8 +11,6 @@
     "attention-backend": "sdpa",
     "max-seq-len": 2048,
     "window-pattern": "L",
-    "independent-documents": true,
-    "reset-document-positions": true,
     "ngram-buckets": 0,
     "ffn-activation": "relu2",
     "ffn-hidden-dim": 3072,

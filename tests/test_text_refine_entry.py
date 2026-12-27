@@ -11,7 +11,7 @@ def test_native_base_checkpoint_without_refinement(tmp_path):
     _write_shard(data/"val"/"sample.parquet",offset=100)
     common=["--device-type=cpu","--attention-backend=sdpa","--depth=2","--aspect-ratio=64",
             "--head-dim=32","--attention=gqa-2","--window-pattern=L","--max-seq-len=8",
-            "--ffn-align=64","--ffn-activation=swiglu","--device-batch-size=1","--independent-documents",
+            "--ffn-align=64","--ffn-activation=swiglu","--device-batch-size=1",
             "--total-batch-size=8","--num-iterations=2","--packing-buffer-size=4","--eval-every=-1",
             "--eval-tokens=0","--core-metric-every=-1","--sample-every=-1","--save-every=1",
             "--model-tag=extra",f"--dataset-path={data}"]

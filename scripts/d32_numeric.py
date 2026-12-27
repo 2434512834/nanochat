@@ -50,7 +50,7 @@ def probe(root, data, plan):
         independent_documents=True, fim_rate=.1)
     try:
         x, y, _, docs = next(loader)
-        x, y, docs = (t.clone() for t in (x, y, docs))
+        x, y, docs = (tensor.clone() for tensor in (x, y, docs))
     finally:
         loader.close()
     print(json.dumps(dict(input_sha256=hashlib.sha256(

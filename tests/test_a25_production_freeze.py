@@ -20,7 +20,8 @@ def test_native_base_resolves_to_gqa_and_preserves_defaults():
     assert args.attention_backend is None
     assert args.cuda_graph is None  # Base delegates to the hardware profile.
     assert not args.compile_graph_model
-    assert args.independent_documents is None  # Fresh/resume policy belongs to Base.
+    assert args.independent_documents is None
+    assert not hasattr(args, "reset_document_positions")
     assert (args.embedding_lr, args.unembedding_lr, args.matrix_lr) == (0.3, 0.008, 0.02)
     assert (args.weight_decay, args.muon_ns_steps, args.gdn_qkv_split) == (0.28, 5, "whole")
     assert GQA_KV_HEADS == {"gqa-2": 2, "gqa-4": 4}
@@ -32,7 +33,8 @@ def test_native_base_resolves_to_gqa_and_preserves_defaults():
 
 
 def test_document_dsa_is_rejected_by_graph_admission():
-    args = base_parser().parse_args(["--attention=dsa", "--independent-documents"])
+    args = base_parser().parse_args(["--attention=dsa"])
+    args.independent_documents = True
     model = SimpleNamespace(
         config=SimpleNamespace(attention_variant=None, dsa_top_k=128, qsa_budget=None),
         attention_backend="sdpa",

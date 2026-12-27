@@ -25,7 +25,7 @@ def strict_cache_matmul():
 @pytest.mark.parametrize(("profile", "gated_streams"), [
     ("kimi-pro", False), ("qwen4", False), ("qwen4", True),
 ])
-def test_text_profile(profile, gated_streams, device):
+def test_text_profile(profile, gated_streams, device, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.manual_seed(123)
@@ -68,8 +68,12 @@ def test_text_profile(profile, gated_streams, device):
         parts = [model(chunk, kv_cache=cache) for chunk in ids.split([5, 8, 1, 9], 1)]
         torch.testing.assert_close(torch.cat(parts, 1), full, atol=2e-5, rtol=2e-4)
         docs = (torch.arange(23, device=device) >= 7).expand(2,-1).long()
-        packed = model(ids, document_ids=docs, reset_document_positions=True)
-        torch.testing.assert_close(packed[:, 7:], model(ids[:, 7:]), atol=2e-5, rtol=2e-4)
+        packed = model(ids, document_ids=docs)
+        with monkeypatch.context() as positions:
+            positions.setattr(model, "cos", model.cos[:, 7:])
+            positions.setattr(model, "sin", model.sin[:, 7:])
+            separate = model(ids[:, 7:])
+        torch.testing.assert_close(packed[:, 7:], separate, atol=2e-5, rtol=2e-4)
 
 
 def test_kimi_layer_layout():

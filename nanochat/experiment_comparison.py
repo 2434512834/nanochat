@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import json
 import random
+import re
 import statistics
 
 
@@ -11,6 +13,38 @@ CONTROL_FIELDS = (
     "data_sha256", "tokenizer_sha256", "budget_tokens", "schedule_sha256",
     "evaluation_protocol_sha256", "stage",
 )
+STAGES = {"base", "mid", "sft", "rl", "rlvr", "screening", "pilot", "confirmation", "posttrain"}
+MAX_BUDGET_TOKENS = (1 << 63) - 1
+
+
+def _json_identity(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _validated_conditions(record):
+    version = record.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported paired-run schema_version")
+    controls, config = record.get("controls"), record.get("effective_config")
+    if not isinstance(controls, dict) or not isinstance(config, dict):
+        raise ValueError("Each run needs controls and effective_config objects")
+    for field in CONTROL_FIELDS:
+        if field not in controls:
+            raise ValueError(f"Missing controlled field {field}")
+        value = controls[field]
+        if field.endswith("_sha256"):
+            if (not isinstance(value, str) or not value.strip()
+                    or version == 2 and not re.fullmatch("[0-9a-f]{64}", value)):
+                raise ValueError(f"Invalid identity digest {field}")
+    budget = controls["budget_tokens"]
+    if type(budget) is not int or not 0 < budget <= MAX_BUDGET_TOKENS:
+        raise ValueError("budget_tokens must be a positive signed 64-bit integer")
+    stage = controls["stage"]
+    if not isinstance(stage, str) or stage.lower() not in STAGES:
+        raise ValueError("Invalid experiment stage")
+    _json_identity(controls)
+    _json_identity(config)
+    return version, controls, config
 
 
 def _bootstrap_mean_interval(values: list[float], *, repeats=10000, seed=0):
@@ -31,7 +65,7 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
     effective_config. The caller supplies observed quality or performance
     metrics; this function never infers a gain from a short screening run.
     """
-    if not changed_factor:
+    if not isinstance(changed_factor, str) or not changed_factor.strip():
         raise ValueError("changed_factor must name the one intended change")
     pairs: dict[int, dict[str, dict]] = {}
     for record in records:
@@ -49,23 +83,31 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
     conditions = []
     reference_controls = None
     reference_configs = None
+    reference_schema = None
     for seed, pair in sorted(pairs.items()):
         baseline, candidate = pair["baseline"], pair["candidate"]
-        base_controls, candidate_controls = baseline.get("controls", {}), candidate.get("controls", {})
-        for name in CONTROL_FIELDS:
-            if name not in base_controls or base_controls[name] != candidate_controls.get(name):
-                raise ValueError(f"seed {seed}: controlled field {name} differs or is missing")
-        if type(base_controls["budget_tokens"]) is not int or base_controls["budget_tokens"] <= 0:
-            raise ValueError(f"seed {seed}: budget_tokens must be a positive integer")
-        base_config = baseline.get("effective_config", {})
-        candidate_config = candidate.get("effective_config", {})
+        base_schema, base_controls, base_config = _validated_conditions(baseline)
+        candidate_schema, candidate_controls, candidate_config = _validated_conditions(candidate)
+        if base_schema != candidate_schema:
+            raise ValueError(f"seed {seed}: paired-run schema versions differ")
+        if _json_identity(base_controls) != _json_identity(candidate_controls):
+            mismatch = [name for name in sorted(base_controls.keys() | candidate_controls.keys())
+                        if name not in base_controls or name not in candidate_controls
+                        or _json_identity(base_controls[name]) != _json_identity(candidate_controls[name])]
+            raise ValueError(f"seed {seed}: controlled fields differ or are missing: {mismatch}")
+        configs = (_json_identity(base_config), _json_identity(candidate_config))
         if reference_controls is None:
             reference_controls = base_controls
-            reference_configs = (base_config, candidate_config)
-        elif base_controls != reference_controls or (base_config, candidate_config) != reference_configs:
+            reference_configs = configs
+            reference_schema = base_schema
+        elif (_json_identity(base_controls) != _json_identity(reference_controls)
+              or configs != reference_configs or base_schema != reference_schema):
             raise ValueError(f"seed {seed}: conditions differ across paired repetitions")
-        changed = {name for name in set(base_config) | set(candidate_config)
-                   if base_config.get(name) != candidate_config.get(name)}
+        if changed_factor not in base_config or changed_factor not in candidate_config:
+            raise ValueError(f"seed {seed}: both arms must declare {changed_factor}")
+        changed = {name for name in base_config.keys() | candidate_config.keys()
+                   if name not in base_config or name not in candidate_config
+                   or _json_identity(base_config[name]) != _json_identity(candidate_config[name])}
         if changed != {changed_factor}:
             raise ValueError(
                 f"seed {seed}: expected only {changed_factor} to change; observed {sorted(changed)}"
@@ -76,6 +118,8 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
                    for value in (base_value, candidate_value)):
             raise ValueError(f"seed {seed}: metric {metric} must be finite in both runs")
         differences.append(float(candidate_value - base_value))
+        if not math.isfinite(differences[-1]):
+            raise ValueError(f"seed {seed}: metric difference is not finite")
         conditions.append({"seed": seed, "baseline": base_value,
                            "candidate": candidate_value,
                            "difference": differences[-1],
@@ -83,9 +127,10 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
                            "stage": base_controls["stage"]})
     return {
         "metric": metric, "changed_factor": changed_factor,
+        "evidence_schema_version": reference_schema,
         "controlled_conditions": reference_controls,
-        "baseline_effective_config": reference_configs[0],
-        "candidate_effective_config": reference_configs[1],
+        "baseline_effective_config": json.loads(reference_configs[0]),
+        "candidate_effective_config": json.loads(reference_configs[1]),
         "pairs": len(differences), "paired_results": conditions,
         "mean_difference": statistics.mean(differences),
         "stdev_difference": statistics.stdev(differences) if len(differences) > 1 else 0.0,

@@ -24,6 +24,7 @@ def main():
     torch.manual_seed(42)
     hidden = resolve_ffn_width(args.width, "swiglu")
     layer = MLP(GPTConfig(n_embd=args.width, ffn_hidden_dim=hidden, ffn_activation="swiglu")).cuda()
+    layer.fused_swiglu = False
     x = torch.randn(args.tokens, args.width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     dy = torch.randn_like(x)
     inputs = (x, *layer.parameters())
@@ -40,7 +41,13 @@ def main():
         up = layer.c_fc(x)
         return layer.c_proj(fused(layer.c_gate(x), up))
 
-    arms = dict(eager=layer, joint=combined, activation=activation,
+    from nanochat.training_routes.swiglu import FusedSwiGLU
+
+    def triton_activation(x):
+        return layer.c_proj(FusedSwiGLU.apply(layer.c_gate(x), layer.c_fc(x)))
+
+    arms = dict(torch_eager=layer, joint=combined, compiled_activation=activation,
+                triton_activation=triton_activation,
                 compiled=torch.compile(layer, backend="inductor", fullgraph=True, dynamic=False))
 
     def step(fn):
@@ -51,6 +58,10 @@ def main():
         return [t.detach().float().cpu() for t in step(fn)]
 
     ref = snapshot(layer)
+    fused_result = FusedSwiGLU.apply(layer.c_gate(x), layer.c_fc(x))
+    if type(fused_result.grad_fn).__name__ != "FusedSwiGLUBackward":
+        raise RuntimeError("Triton SwiGLU arm did not use the expected autograd function")
+    del fused_result
     measurements = {name: [] for name in arms}
     print(json.dumps(dict(device=torch.cuda.get_device_name(), torch=torch.__version__,
                           hidden=hidden, **vars(args))), flush=True)

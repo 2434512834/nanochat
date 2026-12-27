@@ -17,6 +17,8 @@ for name,n in [('architecture',9),('depth_init',9)]:
     assert len(jobs)==len(dict(jobs))==n
     for trial,options in jobs:
         a=parser.parse_args(options)
+        assert a.independent_documents is True
+        assert a.window_pattern == "L"
         with contextlib.redirect_stdout(io.StringIO()):
             m=preview_model(a,13000,'bfloat16')
         c=m.config

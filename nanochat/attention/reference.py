@@ -15,8 +15,15 @@ def causal_layout(x, offset, document_mask):
     if document_mask is None:
         return positions, (cols <= rows[:, None]).expand(batch, -1, -1)
     if isinstance(document_mask, tuple):
-        _, segments, _ = document_mask
-        visible = (segments[:, :, None] == segments[:, None, :]) & (cols <= rows[:, None])
+        packed_positions, segments, left = document_mask
+        distance = packed_positions[:, None] - packed_positions[None, :]
+        visible = (segments[:, :, None] == segments[:, None, :]) & (distance >= 0)
+        if left >= 0:
+            visible = visible & (distance <= left)
+        starts = torch.cat((torch.ones_like(segments[:, :1], dtype=torch.bool),
+                            segments[:, 1:] != segments[:, :-1]), dim=1)
+        local = packed_positions - torch.where(starts, packed_positions, 0).cummax(1).values
+        return local, visible
     else:
         visible = document_mask[:, 0]
     # Reference layers receive full causal document masks. Recover local
@@ -35,9 +42,10 @@ def append_kv(layer_idx, kv_cache, k, v, offset):
 
 
 def masked_attention(q, k, v, visible):
-    """FP32 accumulation for document and cached layouts, including CPU BF16."""
+    """Use at least FP32 inputs for masked attention, preserving FP64 callers."""
+    dtype = torch.promote_types(q.dtype, torch.float32)
     result = F.scaled_dot_product_attention(
-        q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float(),
+        q.transpose(1, 2).to(dtype), k.transpose(1, 2).to(dtype), v.transpose(1, 2).to(dtype),
         attn_mask=visible[:, None] if visible.ndim == 3 else visible,
         enable_gqa=q.size(2) != k.size(2),
     )
@@ -54,7 +62,10 @@ class ReferenceAttention(CausalSelfAttention):
         self.local_window = config.short_window or self.block_size
 
     def cached_context(self, x, k, v, offset):
-        return k, v, *causal_layout(x, offset, None)
+        return k, v, *self.attention_layout(x, offset, None)
+
+    def attention_layout(self, x, offset, document_mask):
+        return causal_layout(x, offset, document_mask)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None):
@@ -69,6 +80,6 @@ class ReferenceAttention(CausalSelfAttention):
         if offset and document_mask is None:
             k, v, positions, visible = self.cached_context(x, k, v, offset)
         else:
-            positions, visible = causal_layout(x, offset, document_mask)
+            positions, visible = self.attention_layout(x, offset, document_mask)
         y = self.attend(x, q, k, v, positions, visible)
         return self.project_output(x, y.reshape_as(x).to(x.dtype))

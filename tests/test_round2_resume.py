@@ -9,17 +9,28 @@ import test_base_signal_resume as base
 
 
 _COMPILE = r"""
+import nanochat.gpt_compile as gpt_compile
+
 original_compile = torch.compile
-def compile_and_watch(model=None, **kwargs):
-    compiled = original_compile(model, **kwargs)
-    if isinstance(model, GPT):
-        def observe(module, args, kw):
-            if torch.is_grad_enabled() and len(args) >= 2:
-                consumed.append([args[0].tolist(), args[1].tolist(), kw["document_ids"].tolist()])
-        compiled.register_forward_pre_hook(observe, with_kwargs=True)
+original_compile_gpt = gpt_compile.compile_gpt
+
+def compile_and_watch(model, **kwargs):
+    def inductor(graph, inputs):
+        compiled_graph = torch._inductor.compile(graph, inputs)
         print("COMPILED_GPT_TRAJECTORY", flush=True)
+        return compiled_graph
+
+    compiled = original_compile_gpt(model, backend=inductor, **kwargs)
+
+    def observe(module, args, kw):
+        if torch.is_grad_enabled() and len(args) >= 2:
+            assert "reset_document_positions" not in kw
+            consumed.append([args[0].tolist(), args[1].tolist(), kw["document_ids"].tolist()])
+
+    compiled.register_forward_pre_hook(observe, with_kwargs=True)
     return compiled
-torch.compile = compile_and_watch
+
+gpt_compile.compile_gpt = compile_and_watch
 """
 
 
@@ -29,7 +40,7 @@ def test_compiled_fp16_signal_resume_exact(tmp_path, monkeypatch):
     hook = trajectory._OBSERVE.replace("GPT.forward = trace_inputs", _COMPILE)
     full, part, args = trajectory._prepare(tmp_path, monkeypatch, hook)
     monkeypatch.setattr(base, "_RUN_BASE", base._RUN_BASE.replace(
-        "torch.compile = no_compile", "assert torch.compile is compile_and_watch"))
+        "torch.compile = no_compile", "assert torch.compile is original_compile"))
     args[args.index("--device-type=cpu")] = "--device-type=cuda"
     args.extend(["--compute-dtype=float16", "--cuda-graph=off", "--max-fp16-retries=6"])
 

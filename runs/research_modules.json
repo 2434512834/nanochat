@@ -8,8 +8,6 @@
     "head-dim": 64,
     "attention-backend": "sdpa",
     "max-seq-len": 512,
-    "independent-documents": true,
-    "reset-document-positions": true,
     "compute-dtype": "bfloat16",
     "embedding-precision": "C",
     "cuda-graph": "off",

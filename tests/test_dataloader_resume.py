@@ -443,7 +443,7 @@ def test_tail_snapshot_and_source_counts(tmp_path, fair, independent):
 
 @pytest.mark.parametrize("independent", [True, False])
 @pytest.mark.parametrize("fair", [True, False])
-@pytest.mark.parametrize("overlap", [1, 3, 4])
+@pytest.mark.parametrize("overlap", [0, 1, 3, 4])
 def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
     class Tokens(SyntheticTokenizer):
         def encode(self, documents, *, prepend, num_threads):
@@ -465,6 +465,7 @@ def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
 
     batches = consume(load(context_overlap=overlap, long_doc_fraction=0.6))
     assert sorted(t for _, y, _ in batches for t in y if t > 0) == list(range(1, 26))
+    assert sum(s["batch_metrics"]["source_body_tokens_accepted"] for _, _, s in batches) == 25
     debt = 0
     for x, y, state in batches:
         m = state["batch_metrics"]
@@ -472,6 +473,17 @@ def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
         assert debt == m["pending_tail_tokens"] >= 0
         assert not (m["short_fragments"] or m["cropped_tokens"])
         assert sum(r["supervised_tokens"] for r in state["packed_refs"]) == sum(t >= 0 for t in y)
+        assert m["omitted_history_tokens"] == sum(r["document_offset"] - 1 for r in state["packed_refs"])
+        assert m["targets_with_omitted_history"] == sum(
+            r["placed_tokens"] - 1 - r.get("overlap_tokens", 0)
+            for r in state["packed_refs"] if r["document_offset"] > 1
+        )
+        assert m["omitted_history_token_target_pairs"] == sum(
+            (r["document_offset"] - 1) * (r["placed_tokens"] - 1 - r.get("overlap_tokens", 0))
+            for r in state["packed_refs"]
+        )
+        assert m["body_input_tokens"] == sum(t > 0 for t in x)
+        assert m["packed_segment_bos_tokens"] == len(state["packed_refs"])
         for r in state["packed_refs"]:
             n = r.get("overlap_tokens", 0)
             if n:
@@ -485,9 +497,41 @@ def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
     checkpoint = json.loads(json.dumps(batches[1][2]))
     assert consume(load(checkpoint)) == batches[1:]
     with pytest.raises(ValueError, match="conflicts"):
-        next(load(checkpoint, context_overlap=0))
+        next(load(checkpoint, context_overlap=1 if overlap == 0 else 0))
     with pytest.raises(ValueError, match="context_overlap"):
         next(load(context_overlap=5))
+
+
+@pytest.mark.parametrize("overlap", [0, 32, 128, 256, 512])
+def test_long_document_history_accounting(tmp_path, overlap):
+    class Tokens(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, *range(1, int(text) + 1)] for text in documents]
+
+    length, window = 2600, 1024
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": [str(length)]}), split / "tiny.parquet")
+    loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        Tokens(), 1, window, "val", device="cpu", data_dir=tmp_path,
+        buffer_size=1, context_overlap=overlap,
+    )
+    seen = 0
+    for inputs, targets, state in loader:
+        replay = min(seen, overlap)
+        fresh = min(length - seen, window - replay)
+        omitted = seen - replay
+        assert inputs[0, 1:1 + replay].tolist() == list(range(seen - replay + 1, seen + 1))
+        assert targets[0, :replay].tolist() == [-1] * replay
+        assert targets[0, replay:replay + fresh].tolist() == list(range(seen + 1, seen + fresh + 1))
+        assert targets[0, replay + fresh:].eq(-1).all()
+        metrics = state["batch_metrics"]
+        assert metrics["omitted_history_tokens"] == omitted
+        assert metrics["omitted_history_token_target_pairs"] == omitted * fresh
+        assert metrics["targets_with_omitted_history"] == (fresh if omitted else 0)
+        assert metrics["cropped_tokens"] == 0
+        seen += fresh
+    assert seen == length
 
 
 @pytest.mark.parametrize("fraction", [0.25, 0.75])

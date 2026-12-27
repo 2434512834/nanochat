@@ -119,9 +119,9 @@ def base_parser():
     _add_common_options(parser)
     add_optimizations(parser)
     parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
-                        help="Require deterministic backward on packed full FA2")
+                        help="Require deterministic backward on full FA2")
     parser.add_argument("--fa2-mode", choices=("full", "chunked", "merged-graph"), default="full",
-                        help="Default full FA2. For continuous sequences (--no-independent-documents), "
+                        help="Default full FA2, or "
                              "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
     parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
     parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla",
@@ -169,9 +169,7 @@ def base_parser():
     parser.add_argument("--reject-cross-split-duplicates", action="store_true", default=True,
                         help="require the mandatory BASE split isolation audit (enabled by default)")
     parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
-                        help="isolate packed documents in attention and Smear, and mask cross-document BOS targets (default: on for new runs; checkpoint policy on resume)")
-    parser.add_argument("--reset-document-positions", action=argparse.BooleanOptionalAction, default=None,
-                        help="experimental: restart RoPE positions at each packed document (requires independent documents)")
+                        help="Protect independent documents packed in one row, with continuous RoPE positions")
     # FP8 training
     parser.add_argument("--fp8", action="store_true", help="enable FP8 training on a supported CUDA GPU")
     parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise"], help="FP8 scaling recipe (only tensorwise is implemented)")
@@ -292,13 +290,11 @@ def sft_parser():
     parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
     parser.add_argument("--max-empty-windows-per-update", type=int, default=64,
                         help="maximum consecutive globally empty candidate windows")
-    parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=0,
-                        help="isolate packed conversations in attention and smear (1=yes)")
+    parser.add_argument("--isolate-conversations", type=int, choices=(0, 1), default=None,
+                        help="Protect independent conversations packed in one row, with continuous RoPE positions")
     parser.add_argument("--conditional-embedding", action=argparse.BooleanOptionalAction, default=None,
                         help="Opt into compression embeddings for explicit first-turn instructions. "
-                             "Requires isolated documents and a fresh optimizer when adding the table.")
-    parser.add_argument("--reset-conversation-positions", type=int, choices=(0, 1), default=0,
-                        help="reset packed conversation RoPE positions (requires --isolate-conversations=1)")
+                             "Requires a fresh optimizer when adding the table.")
     # Batch sizes (default: inherit from pretrained checkpoint)
     parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain)")
     parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")

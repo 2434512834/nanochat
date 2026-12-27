@@ -50,7 +50,7 @@ python -m scripts.zh_curriculum freeze --config runs/zh_formal.json --data "$OUT
 ~~~bash
 python -m scripts.chat_sft --init-source=cpt --model-tag "$TAG" --model-step "$PARENT_STEP" \
   --load-optimizer=0 --sft-sampling-recipe "$OUT/epoch.json" --num-iterations=-1 \
-  --isolate-conversations=1 --reset-conversation-positions=1 --chatcore-every=-1 \
+  --isolate-conversations=1 --chatcore-every=-1 \
   --max-seq-len=4096 --device-batch-size=1 --total-batch-size=65536 \
   --device-type=cuda --save-every=10 --cuda-graph=off
 ~~~

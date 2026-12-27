@@ -45,8 +45,8 @@ def _validate_eval_batch_tensors(x, y, document_ids):
         raise ValueError("Evaluation document_ids must align with inputs")
 
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions=False,
-                 return_details=False, context_bos_id=None):
+def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, context_bos_id=None,
+                 expert_parallel=False):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -75,7 +75,7 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
         batch_iter = iter(batches)
     except Exception as error:
         setup_error = error
-    _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps)
+    _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps, expert_forward=expert_parallel)
     # record the losses
     total_nats = torch.tensor(0.0, dtype=torch.float64, device=device)
     total_bytes = torch.tensor(0, dtype=torch.int64, device=device)
@@ -99,30 +99,24 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, reset_document_positions
                 elif len(batch) == 4:
                     x, y, _, document_ids = batch
                 else:
-                    raise ValueError("BPB batches must contain inputs, targets, and optional state and document IDs.")
+                    raise ValueError("BPB batches must contain inputs, targets, and optional evaluation state.")
                 if return_details:
                     if len(batch) != 4 or not isinstance(batch[2], dict):
                         raise ValueError("BPB details require a loader with report_eval_stats=True.")
                     local_documents += batch[2]["batch_metrics"]["documents_started"]
                 _validate_eval_batch_tensors(x, y, document_ids)
-                if document_ids is None and reset_document_positions:
-                    raise ValueError("RoPE position reset requires document_ids in every BPB batch.")
         except Exception as error:
             batch_error = error
         if not _synchronize_eval_error(batch_error, f"BPB batch {batch_index} input failed",
-                                       active=batch is not None):
+                                       active=batch is not None,
+                                       expert_forward=(batch is not None) if expert_parallel else None):
             break
         batch_error = None
         try:
             if batch is not None:
                 local_batches += 1
-                if document_ids is None:
-                    loss2d = model(x, y, loss_reduction='none')
-                elif reset_document_positions:
-                    loss2d = model(x, y, loss_reduction='none', document_ids=document_ids,
-                                   reset_document_positions=True)
-                else:
-                    loss2d = model(x, y, loss_reduction='none', document_ids=document_ids)
+                options = {"document_ids": document_ids} if document_ids is not None else {}
+                loss2d = model(x, y, loss_reduction='none', **options)
                 loss2d = loss2d.reshape(-1)
                 targets = y.reshape(-1)
                 valid = targets >= 0
@@ -212,9 +206,10 @@ def _sft_scores(model, x, y, kwargs, positions, chunk_size, need_predictions, st
 
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
-                         reset_document_positions=False, task_for_index=None, should_stop=None,
+                         task_for_index=None, should_stop=None,
                          region_weights=None, content_accuracy=False, control_codes=None,
-                         task_diagnostics=False, short_answer_tokens=16, eval_chunk_size=0):
+                         task_diagnostics=False, short_answer_tokens=16, eval_chunk_size=0,
+                         isolate_conversations=False):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
     A local rank may have no examples. Input and scoring failures are shared
@@ -238,7 +233,8 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     expert_parallel = bool(getattr(model, "expert_parallel", False))
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed",
                             steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None,
-                                   eval_chunk_size, content_accuracy, region_weights is not None, expert_parallel))
+                                   eval_chunk_size, content_accuracy, region_weights is not None, expert_parallel,
+                                   isolate_conversations))
     task_stats = defaultdict(Counter) if task_diagnostics else None
     nats = torch.zeros(3, dtype=torch.float64, device=device)
     counts = torch.zeros(9 if content_accuracy else 5, dtype=torch.int64, device=device)
@@ -299,8 +295,6 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                             local_exposure_verified = False
                             continue
                         local_example_ids.add(exposure[1])
-                if document_ids is None and reset_document_positions:
-                    raise ValueError("RoPE position reset requires document IDs in every SFT batch.")
                 if bool((y < -1).any().item()):
                     raise ValueError("SFT targets may only use -1 as the ignore index")
                 valid = y >= 0
@@ -315,10 +309,10 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                         local_exposure_verified = False
             if forward:
                 kwargs = {}
-                if document_ids is not None:
+                if isolate_conversations:
+                    if document_ids is None:
+                        raise ValueError("Conversation isolation requires packed conversation IDs.")
                     kwargs["document_ids"] = document_ids
-                if reset_document_positions:
-                    kwargs["reset_document_positions"] = True
                 if control_codes is not None:
                     from nanochat.control import packed_control_levels
                     kwargs["control_level"] = packed_control_levels(control_codes, exposures, document_ids)

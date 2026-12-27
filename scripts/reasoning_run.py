@@ -245,7 +245,7 @@ def train(args):
                "--ffn-activation", "swiglu", "--ffn-hidden-dim", cfg.ffn_hidden_dim,
                "--embedding-precision", "C", "--model-seed", cfg.seed, "--data-shuffle-seed", cfg.seed,
                "--num-iterations", cfg.base_steps, "--total-batch-size", microbatch,
-               "--independent-documents", "--reset-document-positions", "--warmup-steps", 0,
+               "--warmup-steps", 0,
                "--packing-buffer-size", 32, "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only")
     base_checkpoint_id = verify_completed(base_dir, "base", cfg.base_steps, cfg.vocab_size)["checkpoint_id"]
     shared_admission = run_dir / "sft_admission"
@@ -264,7 +264,6 @@ def train(args):
                    "--reasoning-corpus", corpus, "--sft-shuffle-seed", cfg.seed,
                    "--model-step", cfg.base_steps, "--load-optimizer", 0, "--num-iterations", cfg.sft_steps,
                    "--total-batch-size", microbatch * cfg.sft_accumulation, "--sparse-lm-head-capacity", 0,
-                   "--isolate-conversations", 1, "--reset-conversation-positions", 1,
                    "--sft-test-tokens", 0, "--chatcore-every=-1", "--eval-every=-1", "--save-every", cfg.sft_save_every,
                    "--min-val-examples", 1, "--min-val-targets", 1, "--min-val-task-examples", 1,
                    "--early-stop-patience", 0)

@@ -12,10 +12,10 @@ Further contributions from @karpathy and @chrisjmccormick.
 import math
 from collections import defaultdict
 from ctypes import c_float
-from functools import wraps
+from functools import lru_cache, wraps
+from types import FunctionType
 
 import torch
-import torch._dynamo.exc
 import torch.distributed as dist
 from torch import Tensor
 from nanochat.common import COMPUTE_DTYPE
@@ -276,24 +276,36 @@ def _apply_muon(g, stacked_params, lr_t, wd_t):
 
 
 def _muon_graph(fn, *, dynamic):
-    """Never mix eager and compiled rounding when a new shape misses the cache."""
-    compiled = torch.compile(fn, dynamic=dynamic, fullgraph=True)
+    """Keep exact reduction shapes in separate, bounded compile families."""
+    def argument_key(value):
+        if not isinstance(value, Tensor):
+            return type(value), value
+        shape = tuple(value.shape)
+        if dynamic and shape:
+            # Only the stack dimension is variable. Dynamo may still need a
+            # separate graph for a singleton or empty stack.
+            shape = (None if shape[0] > 1 else shape[0], *shape[1:])
+        return value.device, value.dtype, shape, value.stride(), value.requires_grad
+
+    @lru_cache(maxsize=32)
+    def compile_family(signature):
+        # Dynamo counts frame specializations per code object. An optimizer
+        # stage must not spend the budget of unrelated shapes and policies.
+        clone = FunctionType(fn.__code__.replace(), fn.__globals__, fn.__name__,
+                             fn.__defaults__, fn.__closure__)
+        clone.__kwdefaults__ = fn.__kwdefaults__
+        return torch.compile(clone, dynamic=dynamic, fullgraph=True)
 
     @wraps(fn)
     def run(*args, **kwargs):
-        try:
-            return compiled(*args, **kwargs)
-        except getattr(torch._dynamo.exc, "FailOnRecompileLimitHit", ()):
-            # In pinned torch 2.9 fullgraph raises before executing the graph.
-            # Retry only this stage, never an earlier in-place moment update.
-            # Serialize the temporary compiler setting with other compilations.
-            from torch._dynamo.convert_frame import compile_lock
-            with compile_lock:
-                config = torch._dynamo.config
-                if config.recompile_limit >= 64 or config.fail_on_recompile_limit_hit:
-                    raise
-                with config.patch(recompile_limit=64):
-                    return compiled(*args, **kwargs)
+        precision = (torch.get_float32_matmul_precision(), torch.get_deterministic_debug_mode(),
+                     torch.is_grad_enabled(), torch.is_inference_mode_enabled(),
+                     torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"),
+                     torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"))
+        signature = (tuple(map(argument_key, args)),
+                     tuple(sorted((name, argument_key(value)) for name, value in kwargs.items())),
+                     precision)
+        return compile_family(signature)(*args, **kwargs)
 
     return run
 

@@ -34,9 +34,10 @@ def _domain_files(path, cfg):
             yield name, split, (path.parent / policy[split]).resolve()
 
 
-def register(guard, row, held, *, session_isolation=False):
+def register(guard, row, held, *, session_isolation=False, reward=False):
     mode = "cpt" if "text" in row else "dpo"
-    SplitGuard(mode, held_out=guard, include_documents=True, session_isolation=session_isolation).check(row, held)
+    SplitGuard(mode, held_out=guard, include_documents=True,
+               session_isolation=session_isolation, reward=reward).check(row, held)
 
 
 def digest(raw):
@@ -80,16 +81,16 @@ def evaluating(model):
         model.train(training)
 
 
-def create(path, model, tokenizer, stage, parent=None, resume=None, held_out=None):
+def create(path, model, tokenizer, stage, parent=None, resume=None, held_out=None, *, primary_train=None):
     if not path:
         if resume and resume.get("continual"):
             raise ValueError("Resume requires the original --continual-config")
         return None
-    return Continual(path, model, tokenizer, stage, parent or {}, resume, held_out)
+    return Continual(path, model, tokenizer, stage, parent or {}, resume, held_out, primary_train)
 
 
 class Continual:
-    def __init__(self, path, model, tokenizer, stage, parent, resume, held_out):
+    def __init__(self, path, model, tokenizer, stage, parent, resume, held_out, primary_train=None):
         from nanochat.checkpoint_manager import build_model, tokenizer_sha256
         self.model, self.stage = model, stage
         cfg = parse_training_row(Path(path).read_bytes())
@@ -135,11 +136,14 @@ class Continual:
                 row = parse_training_row(line)
                 if row.get("split",split) != split or "messages" in row:
                     raise ValueError("Invalid continual split or format")
+                if split == "validation" and primary_train is not None:
+                    register(primary_train, {key: value for key, value in row.items() if key != "split"}, False)
                 register(held,row,split=="validation")
                 mode = "cpt" if "text" in row else "distill"
                 if mode == "distill":
                     row = dict(row,teacher="continual")
-                items = list(encode_row(row,mode,tokenizer,model.config.sequence_len))
+                items = list(encode_row(row, mode, tokenizer, model.config.sequence_len,
+                                        validation=split == "validation"))
                 if len(items) != 1:
                     raise ValueError("Split continual documents to fit the shortest stage context")
                 pairs.append(items[0][0])

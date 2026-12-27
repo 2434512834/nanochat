@@ -61,7 +61,7 @@
 - `short-window` 是窗口内历史 token 数，当前 token 另计。`attention-block-size` 是分块或分段长度，默认 16。BigBird 和 Longformer 的全局位置为文档内 0 和第一个块边界。Linformer 的每块投影秩为块长的四分之一，最小 1。TPA 的 `tpa-rank` 默认 2。
 - `dsa-top-k` 按键计数。`qsa-budget` 按已完成块中的 token 计数，必须是 4 的正倍数。`sparse-budget` 至少 2，DSA 混合分支按 token、MoBA 和 MSA 按包含当前块的块数、NSA 按选择块数、CSA 和 CSA2 按压缩条目计。短序列或过大预算可能尚未触发裁剪。
 - 块稀疏和部分模式分支使用通用 KV、稠密掩码或分块矩阵运算。CSA 的索引分数复用主查询，HCA 步长为 CSA 的 4 倍。H-Transformer 保留细粒度查询。Infini 在解码时用缓存的前缀重新计算分段记忆。TPA 展开因子后写入通用 KV。它们的显存和速度受这些选择影响。
-- 实验固定数据种子、模型种子、分文档隔离和位置重置。这样同一文档在拼接序列中的绝对偏移不会额外影响 LSH 或记忆读取。各分支参数量不同。FLOPs 仍按投影和稠密窗口公式估算，无法代表实际稀疏运算量或递归代价。
+- 实验固定数据种子、模型种子和独立文档隔离，使用连续 RoPE 位置。各分支参数量不同。FLOPs 仍按投影和稠密窗口公式估算，无法代表实际稀疏运算量或递归代价。
 - 对比配置开启 `verify_training_data`。汇总前从每个检查点核对训练分片签名、各 rank 的打包参数和本次计划的数据种子。结果行中的 `train_dataset_signature` 可用于复核。使用此选项前创建的实验目录保留旧配置，新对比请使用新目录，避免把不同语料的结果混合排名。
 - 分块 NoPE 混合模型的局部层只读取当前块及本次追加的 KV。Longformer 在最后一个全局查询之后保留两个全局位置及局部后缀。两者仍使用完整的预分配 KV 缓冲区。差分注意力的两个指数输入若有一个超过 32，会共同下移至最大值为 32，保留两者比值并限制极端权重下的梯度。此范围内与无界公式存在差异。Mamba 在极端步长下用对数域计算衰减。
 
@@ -90,7 +90,7 @@ python -m scripts.ablation runs/attention_comparison.json --output outputs/atten
 ```bash
 python -m scripts.base_train --device-type cuda --compute-dtype bfloat16 \
   --attention moba --attention-block-size 32 --sparse-budget 4 \
-  --attention-backend sdpa --cuda-graph off --independent-documents --reset-document-positions \
+  --attention-backend sdpa --cuda-graph off --independent-documents \
   --depth 8 --aspect-ratio 64 --head-dim 64 --max-seq-len 2048 \
   --num-iterations 100 --device-batch-size 2 --total-batch-size 32768 \
   --model-seed 42 --data-shuffle-seed 42 --eval-every 100 --eval-tokens 32768 \

@@ -105,6 +105,8 @@ class AttentionBase(nn.Module):
             y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size, dropout_p)
         elif kv_cache is None:
             # Training: causal attention with optional sliding window
+            if self.training and getattr(self, "fa2_deterministic", False):
+                scale_kwargs["deterministic"] = True
             y = flash_attn.flash_attn_func(
                 q, k, v, causal=True, window_size=window_size, backend=attention_backend,
                 _document_mask=document_mask, dropout_p=dropout_p, **scale_kwargs,
@@ -170,6 +172,9 @@ class CausalSelfAttention(AttentionBase):
         self._qkv_rows = tuple(w.size(0) for w in weights)
         return packed.numel() * packed.element_size()
 
+    def _project_qkv(self, x):
+        return self.c_q(x), self.c_k(x), self.c_v(x)
+
     def project(self, x, cos_sin, *, _softmax_scale=None):
         B, T, C = x.size()
 
@@ -184,7 +189,7 @@ class CausalSelfAttention(AttentionBase):
                 raise RuntimeError("QKV weights changed after prepacking, reload the inference model")
             q, k, v = F.linear(x, self._packed_qkv).split(self._qkv_rows, dim=-1)
         else:
-            q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
+            q, k, v = self._project_qkv(x)
         q = q.view(B, T, self.n_head, self.head_dim)
         k = k.view(B, T, self.n_kv_head, self.head_dim)
         v = v.view(B, T, self.n_kv_head, self.head_dim)

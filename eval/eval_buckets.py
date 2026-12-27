@@ -183,7 +183,7 @@ def _merge_partials(partials: list[dict]) -> dict:
 
 
 def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
-                            reset_document_positions, language_map, length_edges):
+                            language_map, length_edges):
     """Run the local model/data path without distributed collectives."""
     raw_documents = _RawDocumentLookup(language_map)
     token_bytes_cpu = token_bytes.detach().to(device="cpu", dtype=torch.int64)
@@ -200,24 +200,18 @@ def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
         local["batches"] += 1
         if len(batch) == 3:
             x, y, state = batch
-            document_ids = None
+            options = {}
         elif len(batch) == 4:
-            x, y, state, document_ids = batch
+            x, y, state, docs = batch
+            options = {"document_ids": docs} if docs is not None else {}
         else:
             raise ValueError("Grouped BPB requires stateful batches with packed_refs")
-        if reset_document_positions and document_ids is None:
-            raise ValueError("RoPE position reset requires document IDs")
         packed_refs = state.get("packed_refs")
         if not isinstance(packed_refs, list):
             raise ValueError("Grouped BPB requires track_packed_refs=True")
         owners = target_owners(packed_refs, tuple(y.shape))
         raw_infos = [raw_documents.get(packed_ref) for packed_ref in packed_refs]
-        kwargs = {"loss_reduction": "none"}
-        if document_ids is not None:
-            kwargs["document_ids"] = document_ids
-        if reset_document_positions:
-            kwargs["reset_document_positions"] = True
-        losses = model(x, y, **kwargs).reshape_as(y).detach().to("cpu", dtype=torch.float64)
+        losses = model(x, y, loss_reduction="none", **options).reshape_as(y).detach().to("cpu", dtype=torch.float64)
         targets = y.detach().to("cpu", dtype=torch.int64)
         valid = targets >= 0
         safe_targets = torch.where(valid, targets, 0)
@@ -253,7 +247,7 @@ def _evaluate_grouped_local(model, batches, steps, token_bytes, *,
 
 @torch.no_grad()
 def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, *,
-                         reset_document_positions=False, language_map=None,
+                         language_map=None,
                          length_edges=DEFAULT_LENGTH_EDGES_BYTES) -> dict:
     """Evaluate BPB by frozen original text length, language, and domain.
 
@@ -274,7 +268,6 @@ def evaluate_grouped_bpb(model, batches, steps: int, token_bytes: torch.Tensor, 
         length_edges = validate_length_edges(length_edges)
         local = _evaluate_grouped_local(
             model, batches, steps, token_bytes,
-            reset_document_positions=reset_document_positions,
             language_map=language_map, length_edges=length_edges,
         )
     except Exception as error:

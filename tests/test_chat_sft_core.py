@@ -325,6 +325,9 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
         }],
     }
     assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups, device="cpu")
+    segmented = {**state, "config": {**config, "isolate_conversations": 1, "reset_conversation_positions": 1}}
+    with pytest.raises(ValueError, match="Segmented SFT checkpoints"):
+        validate_resume_metadata(segmented, 4, "sha256", config, 1, True, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):
         validate_resume_metadata(state, 4, "sha256", {"world_size": 2}, 1, True, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):

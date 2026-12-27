@@ -327,7 +327,6 @@ def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds
 def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
                   attention_backend: str, compile_model: bool, model_seed: int = 42,
                   fp8: bool = False, fp8_recipe: str = "tensorwise",
-                  independent_documents: bool = False, reset_document_positions: bool = False,
                   optimizer: dict | None = None, warmup_updates: int = 2,
                   steady_updates: int = 2, world_size: int = 1,
                   timeout_seconds: float = 900, reserve_mib: float = 512,
@@ -353,8 +352,8 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
         "model_config": asdict(config), "batch_size": batch_size,
         "grad_accum_steps": grad_accum_steps, "attention_backend": attention_backend,
         "compile_model": compile_model, "model_seed": model_seed, "fp8": fp8,
-        "fp8_recipe": fp8_recipe, "independent_documents": independent_documents,
-        "reset_document_positions": reset_document_positions,
+        "fp8_recipe": fp8_recipe, "independent_documents": False,
+        "reset_document_positions": False,
         "optimizer": optimizer, "warmup_updates": warmup_updates,
         "steady_updates": steady_updates,
         "precision_policy": precision_policy,
@@ -406,9 +405,7 @@ def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
         result.append(f"--long-window={args.long_window}")
     if args.short_window is not None:
         result.append(f"--short-window={args.short_window}")
-    result.append("--independent-documents" if args.independent_documents else "--no-independent-documents")
-    if args.reset_document_positions:
-        result.append("--reset-document-positions")
+    result.append("--no-independent-documents")
     if args.fp8:
         result.extend(("--fp8", f"--fp8-recipe={args.fp8_recipe}"))
     compute_dtype = trial["configuration"].get("model_config", {}).get("compute_dtype")
@@ -455,8 +452,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="auto")
     parser.add_argument("--fp8", action="store_true")
     parser.add_argument("--fp8-recipe", choices=("tensorwise",), default="tensorwise")
-    parser.add_argument("--independent-documents", action="store_true")
-    parser.add_argument("--reset-document-positions", action="store_true")
     parser.add_argument("--embedding-lr", type=float, default=0.3)
     parser.add_argument("--unembedding-lr", type=float, default=0.008)
     parser.add_argument("--scalar-lr", type=float, default=0.5)
@@ -542,8 +537,6 @@ def main(argv: list[str] | None = None) -> int:
                     attention_backend=args.attention_backend,
                     compile_model=not args.no_compile, model_seed=args.model_seed,
                     fp8=args.fp8, fp8_recipe=args.fp8_recipe,
-                    independent_documents=args.independent_documents,
-                    reset_document_positions=args.reset_document_positions,
                     optimizer=optimizer_options, warmup_updates=args.warmup_updates,
                     steady_updates=args.steady_updates, world_size=args.nproc_per_node,
                     timeout_seconds=args.timeout_seconds,

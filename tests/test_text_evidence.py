@@ -41,14 +41,9 @@ class TestEvidence(unittest.TestCase):
         m,x,y=self.m,self.x,self.y
         with self.assertRaisesRegex(ValueError, "vocabulary"):
             evidence_loss(m, x+64, y, [self.link], weight=.1)
-        docs=torch.tensor([[0,0,1,1,0,0]]*2)
         for ls in ([],[self.link,self.link],[Link(0,0,0,2,2,3)],[Link(0,0,0,3,-1,2)]):
             with self.assertRaises(ValueError):
                 evidence_loss(m,x,y,ls,weight=.1)
-        with self.assertRaises(ValueError):
-            evidence_loss(m,x,y,[self.link],weight=.1,document_ids=docs)
-        with self.assertRaises(ValueError):
-            evidence_loss(m,x,y,[Link(0,0,0,5,1,2)],weight=.1,document_ids=docs)
         with patch.object(m,'forward',side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
                 evidence_loss(m,x,y,[self.link],weight=.1)
@@ -82,14 +77,13 @@ class TestEvidence(unittest.TestCase):
         self.assertFalse(attn._forward_pre_hooks)
         torch.testing.assert_close(m(x),before)
 
-    def test_isolation(self):
-        m,x,y=self.m,self.x,self.y
-        links=[Link(0,3,0,5,4,5),Link(0,1,1,3,2,3)]
-        docs=torch.tensor([[0,0,1,1,0,0]]*2)
+    def test_future_tokens_do_not_change_evidence_mass(self):
+        m, x, y = self.m, self.x, self.y
+        links = [Link(0, 3, 0, 3, 2, 3), Link(0, 1, 1, 3, 2, 3)]
         def calc(z):
-            return evidence_loss(m,z,y,links,weight=.1,document_ids=docs,reset_positions=True)[2]
-        other=x.clone()
-        other[:,:2]=12
+            return evidence_loss(m, z, y, links, weight=.1)[2]
+        other = x.clone()
+        other[:, 4:] = 12
         torch.testing.assert_close(calc(x),calc(other))
         self.assertTrue(torch.isfinite(calc(x)))
 

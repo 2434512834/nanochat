@@ -52,6 +52,10 @@ def attention_class(config, layer_idx):
         return CausalSelfAttention if readout else GatedDeltaNet
     if variant == "kda+mla":
         return MultiHeadLatentAttention if readout else KimiDeltaAttention
+    if variant == "kda+mha":
+        return CausalSelfAttention if readout else KimiDeltaAttention
+    if variant == "kda":
+        return KimiDeltaAttention
     if variant == "gdn":
         return GatedDeltaNet
     if variant == "csa2":

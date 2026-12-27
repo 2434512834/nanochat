@@ -17,15 +17,18 @@ import tempfile
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
+from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
+from filelock import FileLock
 
 from data.text_fields import lookup_field, valid_names
 from data.text_signals import count_control_characters, has_visible_text
 from nanochat.training_routes.admission import parse_training_row
 
 NORMALIZATION_VERSION = "nfc-newlines-v1"
-RULESET_VERSION = "explicit-thresholds-v1"
+RULESET_VERSION = "explicit-thresholds-v2"
+FULL_SCAN_METHOD = "character-5gram-jaccard-prefix-full-scan-v2"
 RULE_KEYS = frozenset({"min_chars", "max_chars", "max_replacement_ratio", "max_control_ratio",
                        "required_text_columns"})
 
@@ -68,11 +71,13 @@ def _character_shingles(text: str) -> set[str]:
     return {normalized[index:index + 5] for index in range(max(1, len(normalized) - 4))}
 
 
-def _shingle_prefix(shingles: set[str], threshold: float) -> list[str]:
+def _shingle_prefix(shingles: set[str], threshold: float | Fraction) -> list[str]:
     # If Jaccard >= t, the first shared shingle must occur within both
     # globally ordered prefixes of length |S| - ceil(t*|S|) + 1.
     ordered = sorted(shingles)
-    return ordered[:len(ordered) - math.ceil(threshold * len(ordered)) + 1]
+    ratio = threshold if isinstance(threshold, Fraction) else Fraction(str(threshold))
+    minimum = (ratio.numerator * len(ordered) + ratio.denominator - 1) // ratio.denominator
+    return ordered[:len(ordered) - minimum + 1]
 
 
 def raw_hash(raw: object) -> str:
@@ -277,6 +282,29 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
     return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
 
 
+def _publish_near_review(directory, staged_candidates, report):
+    candidates = directory / "near_duplicate_review.jsonl"
+    report_path = directory / "near_duplicate_report.json"
+    with FileLock(directory / ".nanochat-near.lock"):
+        if any(path.exists() or path.is_symlink() for path in (candidates, report_path)):
+            raise FileExistsError("near-duplicate report already exists for this dataset version")
+        report.update(review_file=candidates.name, review_candidates_sha256=sha256_file(staged_candidates))
+        staged_report = staged_candidates.with_suffix(".json")
+        with staged_report.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(staged_candidates, candidates)
+        try:
+            os.link(staged_report, report_path)
+        except BaseException:
+            candidates.unlink()
+            raise
+        finally:
+            staged_report.unlink(missing_ok=True)
+    return report
+
+
 def near_duplicate_review(
     dataset_dir: str | Path, *, threshold: float = 0.85, max_docs: int = 1000,
     max_pairs: int = 1000, min_chars: int = 20, max_chars: int = 10000,
@@ -332,15 +360,6 @@ def near_duplicate_review(
                 heapq.heappush(top_pairs, pair)
             elif pair > top_pairs[0]:
                 heapq.heapreplace(top_pairs, pair)
-    with (directory / "near_duplicate_review.jsonl").open("w", encoding="utf-8") as stream:
-        for similarity, first_id, second_id, first_split, second_split in sorted(top_pairs, reverse=True):
-            stream.write(json.dumps({
-                "first_sample_id": first_id, "second_sample_id": second_id,
-                "first_split": first_split, "second_split": second_split,
-                "cross_split": first_split != second_split,
-                "character_5gram_jaccard": similarity,
-                "manual_review_required": True,
-            }) + "\n")
     report = {
         "method": "character-5gram-jaccard-experimental",
         "source_manifest_sha256": sha256_file(directory / "manifest.json"),
@@ -351,13 +370,21 @@ def near_duplicate_review(
         "candidate_pairs": candidates, "review_pairs": len(top_pairs),
         "review_truncated": candidates > len(top_pairs),
         "auto_removed": 0, "manual_review_required": True,
-        "review_file": "near_duplicate_review.jsonl",
-        "review_candidates_sha256": sha256_file(directory / "near_duplicate_review.jsonl"),
     }
-    (directory / "near_duplicate_report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-    )
-    return report
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".near-review-") as stage:
+        candidates_path = Path(stage) / "candidates.jsonl"
+        with candidates_path.open("x", encoding="utf-8") as stream:
+            for similarity, first_id, second_id, first_split, second_split in sorted(top_pairs, reverse=True):
+                stream.write(json.dumps({
+                    "first_sample_id": first_id, "second_sample_id": second_id,
+                    "first_split": first_split, "second_split": second_split,
+                    "cross_split": first_split != second_split,
+                    "character_5gram_jaccard": similarity,
+                    "manual_review_required": True,
+                }) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return _publish_near_review(directory, candidates_path, report)
 
 
 def near_duplicate_full_scan(
@@ -400,8 +427,7 @@ def near_duplicate_full_scan(
     postings = defaultdict(list)
     posting_count = shingle_count = compared = comparisons = candidates = written = 0
     temporary = directory / f".near_duplicate_review.{uuid4().hex}.tmp"
-    report_temporary = directory / f".near_duplicate_report.{uuid4().hex}.tmp"
-    candidate_published = report_published = False
+    ratio = Fraction(str(threshold))
     try:
         with temporary.open("x", encoding="utf-8") as review_stream:
             for split in ("val", "test", "train"):
@@ -416,7 +442,7 @@ def near_duplicate_full_scan(
                             if not isinstance(text, str) or not text or len(text) > max_chars:
                                 raise ValueError("full-scan encountered empty or oversized text")
                             shingles = _character_shingles(text)
-                            prefix = _shingle_prefix(shingles, threshold)
+                            prefix = _shingle_prefix(shingles, ratio)
                             candidate_ids = set()
                             for shingle in prefix:
                                 candidate_ids.update(postings.get(shingle, ()))
@@ -429,12 +455,13 @@ def near_duplicate_full_scan(
                                     raise ValueError("full-scan exceeds max_candidate_comparisons")
                                 other_size = len(other["shingles"])
                                 size = len(shingles)
-                                if min(size, other_size) / max(size, other_size) < threshold:
+                                if min(size, other_size) * ratio.denominator < max(size, other_size) * ratio.numerator:
                                     continue
                                 overlap = len(shingles & other["shingles"])
-                                similarity = overlap / (size + other_size - overlap)
-                                if similarity < threshold:
+                                union = size + other_size - overlap
+                                if overlap * ratio.denominator < union * ratio.numerator:
                                     continue
+                                similarity = overlap / union
                                 candidates += 1
                                 if written < max_pairs:
                                     review_stream.write(json.dumps({
@@ -466,10 +493,8 @@ def near_duplicate_full_scan(
         expected_rows = sum(info["rows"] for info in manifest["splits"].values())
         if compared != expected_rows:
             raise ValueError("full-scan did not cover every manifest row")
-        os.link(temporary, candidate_path)  # Publish without replacing another report.
-        candidate_published = True
         report = {
-            "method": "character-5gram-jaccard-prefix-full-scan-v1",
+            "method": FULL_SCAN_METHOD,
             "source_manifest_sha256": sha256_file(manifest_path),
             "threshold": threshold, "max_docs": max_docs, "max_pairs": max_pairs,
             "min_chars": 1, "max_chars": max_chars,
@@ -485,23 +510,11 @@ def near_duplicate_full_scan(
             "candidate_pairs": candidates, "review_pairs": written,
             "review_truncated": candidates > written,
             "auto_removed": 0, "manual_review_required": True,
-            "review_file": candidate_path.name,
-            "review_candidates_sha256": sha256_file(candidate_path),
         }
-        with report_temporary.open("x", encoding="utf-8") as report_stream:
-            report_stream.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-            report_stream.flush()
-            os.fsync(report_stream.fileno())
-        os.link(report_temporary, report_path)
-        report_published = True
-        return report
-    except Exception:
-        if candidate_published and not report_published:
-            candidate_path.unlink(missing_ok=True)
-        raise
+        return _publish_near_review(directory, temporary, report)
     finally:
         temporary.unlink(missing_ok=True)
-        report_temporary.unlink(missing_ok=True)
+        temporary.with_suffix(".json").unlink(missing_ok=True)
 
 
 def audit_split_contamination(
@@ -622,7 +635,7 @@ def audit_split_contamination(
     near_parameters_valid = bool(
         near_report is not None
         and near_method in ("character-5gram-jaccard-experimental",
-                            "character-5gram-jaccard-prefix-full-scan-v1")
+                            "character-5gram-jaccard-prefix-full-scan-v1", FULL_SCAN_METHOD)
         and isinstance(near_report.get("threshold"), (int, float))
         and not isinstance(near_report["threshold"], bool)
         and math.isfinite(near_report["threshold"])
@@ -643,7 +656,7 @@ def audit_split_contamination(
              and near_report["max_docs"] <= 5000
              and near_report["max_chars"] <= 100000)
             or
-            (near_method == "character-5gram-jaccard-prefix-full-scan-v1"
+            (near_method in ("character-5gram-jaccard-prefix-full-scan-v1", FULL_SCAN_METHOD)
              and near_report["min_chars"] == 1
              and all(type(near_report.get(key)) is int and near_report[key] > 0
                      for key in ("max_index_docs", "max_index_postings", "max_index_shingles",
@@ -663,6 +676,7 @@ def audit_split_contamination(
     )
     near_scope_complete = bool(
         near_report is not None
+        and near_method != "character-5gram-jaccard-prefix-full-scan-v1"
         and near_parameters_valid
         and near_report.get("compared_documents") == sum(
             info["rows"] for info in manifest["splits"].values())

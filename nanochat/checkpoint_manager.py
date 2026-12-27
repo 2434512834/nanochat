@@ -787,7 +787,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
 
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                 precision_policy=None, qsa_overrides=None,
-                allow_precision_change=False, expert_group=None):
+                allow_precision_change=False, expert_group=None, attention_selector=None):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -859,6 +859,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     model.init_rotary_embeddings()
     if phase == "train" and attention_backend is None:
         attention_backend = os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
+    if attention_selector is not None and attention_backend in (None, "auto"):
+        attention_backend = attention_selector(model.config, model.compute_dtype)
     backend = model.configure_attention_backend(device, attention_backend)
     from nanochat.context_policy import resolve_context_policy
     # Serving limits and validation records must never constrain a training load.
@@ -1350,7 +1352,7 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
                         precision_policy=None, qsa_overrides=None,
-                        allow_precision_change=False):
+                        allow_precision_change=False, attention_selector=None):
     from nanochat.qwen_runtime import resolve_qwen, load_qwen
     hf_path = resolve_qwen(Path(checkpoints_dir) / (model_tag or ""), step)
     if hf_path is not None:
@@ -1375,6 +1377,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     model, tokenizer, meta_data = build_model(
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
         precision_policy=precision_policy, allow_precision_change=allow_precision_change,
+        **({"attention_selector": attention_selector} if attention_selector is not None else {}),
         **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )
     if automatic:

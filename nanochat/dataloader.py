@@ -760,10 +760,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     packing rotates tails and takes the oldest fitting filler. Continuations
     replay up to context_overlap prior tokens as input only. Saved offsets
     always identify the first unseen token, even for overlapping windows.
+    Batch metrics count omitted body history once per continuation segment
+    and count fresh body targets in segments with omitted history.
 
     The state yielded with a batch replays that batch on resume. This lets the
     trainer save its prefetched, unconsumed batch without copying tokens off the device.
-    With independent_documents=True, yield a fourth B x T document_ids tensor.
+    With independent_documents=True, yield a fourth B x T tensor of packed source boundaries.
+    Each visible portion of a source row shares one ID. A continuation fills a different
+    training row when it cannot fit the current context. These IDs do not set RoPE positions.
     The IDs identify the document containing each input position; targets whose
     shifted token belongs to the next document are set to -1.
 
@@ -1152,6 +1156,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             for tokens, ref in zip(token_lists, valid_refs):
                 if tokens is not None:
                     doc_buffer.append(prepare_document(tokens, ref))
+                    batch_metrics["source_body_tokens_accepted"] += len(tokens) - 1
                     doc_offsets.append(1)
                     if _track_state:
                         doc_refs.append(ref)
@@ -1234,7 +1239,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         adjacent_pairs = same_group_pairs = 0
         batch_read_refs = [] if track_packed_refs and _track_state else None
         overlap_spans = []
-        batch_metrics.update(long_body_tokens=0, overlap_tokens=0)
+        batch_metrics.update(
+            long_body_tokens=0, overlap_tokens=0, source_body_tokens_accepted=0,
+            packed_segment_bos_tokens=0, omitted_history_tokens=0,
+            omitted_history_token_target_pairs=0, targets_with_omitted_history=0,
+        )
         for row_idx in range(B):
             pos = 0
             document_index = 0
@@ -1317,6 +1326,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if not doc:
                     raise ValueError("Tokenizer produced an empty document; packing cannot advance.")
                 fresh = len(doc) - 1 - overlap
+                omitted_history = offset - 1 - overlap
+                batch_metrics["omitted_history_tokens"] += omitted_history
+                if omitted_history:
+                    batch_metrics["targets_with_omitted_history"] += fresh
+                    batch_metrics["omitted_history_token_target_pairs"] += omitted_history * fresh
                 batch_metrics["document_body_tokens"] += fresh
                 if is_long:
                     batch_metrics["long_body_tokens"] += fresh
@@ -1333,6 +1347,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if not is_long and (offset > 1 or len(doc) < original_length):
                     batch_metrics["short_fragments"] += 1
                 end = pos + len(doc)
+                batch_metrics["packed_segment_bos_tokens"] += 1
                 if packed_refs is not None:
                     # In continuous mode the previous segment predicts this BOS.
                     if pos and not independent_documents:
@@ -1387,6 +1402,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         pending_tail += batch_metrics["pending_tail_delta"]
         batch_metrics["pending_tail_tokens"] = pending_tail
 
+        padding_tokens = int((~real_token_buffer[:, :-1]).sum().item())
         batch_metrics.update({
             "packed_adjacent_pairs": adjacent_pairs,
             "packed_same_group_pairs": same_group_pairs,
@@ -1395,7 +1411,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "boundary_targets_masked": boundary_count,
             "input_bos_tokens": int((cpu_inputs == bos_token).sum().item()),
             "target_bos_tokens": int((cpu_targets == bos_token).sum().item()),
-            "padding_tokens": int((~real_token_buffer[:, :-1]).sum().item()),
+            "padding_tokens": padding_tokens,
+            "body_input_tokens": B * T - padding_tokens - batch_metrics["packed_segment_bos_tokens"],
             "synthetic_targets_masked": int(synthetic_targets.sum().item()),
             "rejected_rows_during_batch": bad_sample_stats["rejected_rows"] - rejected_before,
         })

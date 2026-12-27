@@ -114,7 +114,7 @@ def test_4060_yaml_reader(tmp_path):
     path.write_text(yaml.safe_dump(config))
     result = subprocess.check_output([sys.executable, "-c", "import sys\nfrom pathlib import Path\n"+reader,
                                       str(path)], text=True)
-    assert result.splitlines()[20:] == ["--ffn-expansion=8/3", "--ffn-align=64"]
+    assert result.splitlines()[19:] == ["--ffn-expansion=8/3", "--ffn-align=64"]
 
 
 @pytest.mark.parametrize("device", DEVICES)

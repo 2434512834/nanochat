@@ -287,7 +287,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     precision = resolve_precision_policy(device, args.compute_dtype)
     from nanochat.gpu_profiles import detect, attention as gpu_attention
     gpu_profile = detect.select(args, device, parser)
-    args.attention_backend = gpu_attention.stage_backend(gpu_profile, args.attention_backend, precision.dtype)
+    backend_selection = gpu_attention.stage_selector(gpu_profile, args.attention_backend)
     ep = getattr(args, "expert_parallel", False)
     if ep and (getattr(args,"on_policy_fraction",0) or (mode == "dpo" and getattr(args,"online_reward",None))):
         parser.error("Expert parallel preference/distillation stages require offline examples")
@@ -298,7 +298,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         parser.error("--expert-parallel requires torchrun --parallel data without other sharding")
     ep_args = {"expert_group": group} if ep else {}
     model, tokenizer, source = build_model(
-        args.source_dir, args.source_step, device, "train", **ep_args,
+        args.source_dir, args.source_step, device, "train", **ep_args, **backend_selection,
         attention_backend=args.attention_backend, precision_policy=precision, allow_precision_change=True,
     )
     mx_qat = getattr(args, "mx_qat", False)
@@ -319,7 +319,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         # Release source weights before allocating the resumed policy.
         del model
         model, resumed_tokenizer, resume_meta = build_model(
-            args.output_dir, args.resume_step, device, "train", **ep_args, attention_backend=args.attention_backend, precision_policy=precision,
+            args.output_dir, args.resume_step, device, "train", **ep_args, **backend_selection,
+            attention_backend=args.attention_backend, precision_policy=precision,
         )
         if selected_run:
             from nanochat.run_manager import validate_selected_checkpoint
@@ -351,7 +352,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         directory, step = ((args.source_dir, args.source_step) if mode in ("dpo", "rlvr")
                            else (args.teacher_dir, args.teacher_step))
         reference, reference_tokenizer, reference_meta = build_model(
-            directory, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision,
+            directory, step, device, "eval", **backend_selection,
+            attention_backend=args.attention_backend or "auto", precision_policy=precision,
         )
         same_tokenizer = tokenizer_sha256(reference_tokenizer) == tokenizer_sha256(tokenizer)
         if not same_tokenizer and not cross_tokenizer:
@@ -405,9 +407,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         from scripts.rlvr_train import rollout, backward_group, learned_score
         from nanochat.rollout import InvalidReward, specification, stream_groups
         from nanochat.training_routes.policy import choose_difficulty, policy_update
-        advanced = (evidence is not None or ep or args.joint_policy or args.advantage in ("dapo", "gspo", "ppo")
-                    or args.policy_epochs > 1 or beta or args.dynamic_retries
-                    or args.normalize_tasks or args.length_mode != "sequence")
+        plain_sequence_objective = not (ep or args.joint_policy or args.advantage in ("dapo", "gspo", "ppo")
+                                        or args.policy_epochs > 1 or beta or args.dynamic_retries
+                                        or args.normalize_tasks or args.length_mode != "sequence")
+        advanced = evidence is not None or not plain_sequence_objective
         tasks = {}
         domains = {}
         declared_tasks = {}
@@ -426,6 +429,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             head, head_hash, ranking_weight = load_head(
                 reward_path, source["checkpoint_id"], device, kinds, width=reference.config.n_embd)
             reward_prompts = set(head["prompts"])
+            from nanochat.training_routes.admission import reward_question_inventory
+            normalized_reward_prompts = reward_question_inventory(head)
         except Exception as exc:
             # A rank-local deserialization error must reach the same collective as a bad score.
             if group.size == 1:
@@ -434,6 +439,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         if group.size > 1:
             from nanochat.dataloader import raise_if_distributed_loader_error
             raise_if_distributed_loader_error(load_error, "Invalid reward head")
+        if group.rank == 0 and not normalized_reward_prompts:
+            print("Reward isolation uses legacy prompt keys. This head lacks the normalized question inventory.",
+                  flush=True)
         if mode == "rlvr":
             scorer = partial(learned_score, tokenizer, reference, head=head, weight=ranking_weight)
 
@@ -451,6 +459,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         return encode_row(row, mode, tokenizer, limit, overlap=overlap, validation=validation)
 
     def encode(row, split="train"):
+        from nanochat.training_routes.admission import validate_declared_split
+
+        validate_declared_split(row, False)
         if guard:
             guard.check(row, False)
         register_agent(row, False)
@@ -480,9 +491,16 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         return [bind_task(example, row, task, tasks, domains, declared_tasks)]
 
     def encode_validation(row, split="validation"):
+        from nanochat.training_routes.admission import validate_declared_split
+
+        validate_declared_split(row, True)
         if reward_path:
+            from nanochat.training_routes.admission import reward_question_key
+
             prompts = rlvr_messages(row) if mode == "rlvr" else row["prompt"]
-            if any(key.hex() in reward_prompts for key in questions(prompts)):
+            if (any(key.hex() in reward_prompts for key in questions(prompts))
+                    or any(key.hex() in normalized_reward_prompts
+                           for key in questions(prompts, key=reward_question_key))):
                 raise ValueError("Online validation requires prompts unseen by the reward model")
         if guard:
             guard.check(row, True)
@@ -599,10 +617,13 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         rlvr_chunk = effective_projection_chunk(args.loss_chunk_size, saved, "rlvr_loss_chunk_size")
         if rlvr_chunk:
             settings["rlvr_loss_chunk_size"] = rlvr_chunk
-    if mode == "rlvr" and (args.advantage in ("gspo", "ppo") or args.overlong_buffer
-                           or args.advantage == "dapo" and getattr(args, "temperature", 1.) != 1.):
-        # Older DAPO checkpoints used temperature only for sampling.
-        settings["policy_objective_version"] = 2
+    if mode == "rlvr":
+        changed_temperature = (getattr(args, "temperature", 1.) != 1.
+                               and args.advantage not in ("gspo", "ppo", "dapo"))
+        if changed_temperature or (evidence is not None and plain_sequence_objective):
+            settings["policy_objective_version"] = 3
+        elif args.advantage in ("gspo", "ppo") or args.overlong_buffer:
+            settings["policy_objective_version"] = 2
     if conditioned or cross_tokenizer:
         settings["distillation_format_version"] = 1
         settings["teacher_tokenizer_sha256"] = tokenizer_sha256(reference_tokenizer)
@@ -630,10 +651,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         from scripts.chat_rl_state import stage_provenance
         binding["chat_binding"] = chat_resume_binding(tokenizer_sha256(tokenizer))
         provenance = stage_provenance(source, binding)
+    from nanochat.common import portable_precision
     contract = {
-        "version": 1,
+        "version": 2,
         "training": binding,
-        "precision": precision.as_dict(),
+        "precision": portable_precision(precision.as_dict()),
         "torch_version": str(torch.__version__),
         "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "cpu_threads": torch.get_num_threads(),
@@ -690,6 +712,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         ops_flops = model.estimate_flops(sequence_len=limit)
         ops_samples = args.accumulation_steps * group.size * (args.group_size if mode == "rlvr" else 1)
         ops_tokens = ops_samples * limit * (2 if mode == "dpo" else getattr(args, "policy_epochs", 1))
+        max_sample_multiplier = 1 + args.dynamic_retries if mode == "rlvr" else 1
     policy_budget = None
     if hasattr(args, "min_active_trajectories"):
         policy_budget = dict(planned_active_trajectories=args.min_active_trajectories,
@@ -697,8 +720,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                              optimizer_update_tokens=0, successful_updates=0, skipped_updates=0)
     exposure = None
     if mode == "cpt":
+        primary_exposure = hasattr(args, "min_train_tokens") or extend or getattr(args, "require_full_length", False)
         exposure = Exposure(limit, domain_supervision=args.audit_domain_supervision,
-                            primary=hasattr(args, "min_train_tokens"))
+                            primary=primary_exposure)
     if resume_meta is not None:
         # Keep this block rank-local. One shared error check covers the shard,
         # optional stage state, master weights and RNG before training resumes.
@@ -716,7 +740,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 from nanochat.training_routes.stage_options import rollout_resume_settings
                 previous_settings = rollout_resume_settings(settings, saved)
                 expected = dict(contract, training=dict(binding, settings=previous_settings))
-            if resume.get("contract") != expected or resume.get("completed") != completed:
+            saved_contract = resume.get("contract")
+            if isinstance(saved_contract, dict) and saved_contract.get("version") == 1:
+                saved_contract = dict(saved_contract, version=2,
+                                      precision=portable_precision(saved_contract["precision"]))
+            if saved_contract != expected or resume.get("completed") != completed:
                 raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
             state = load_optimizer_checkpoint(
                 args.output_dir, completed, torch.device("cpu"), rank=group.rank,
@@ -747,7 +775,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                         not counters or counters.get("sequences") != completed * args.accumulation_steps):
                     raise ValueError("CPT budget counters inconsistent with completed updates")
                 exposure = Exposure(limit, counters, domain_supervision=args.audit_domain_supervision,
-                                    primary=hasattr(args, "min_train_tokens"))
+                                    primary=primary_exposure)
             optimizer.load_state_dict(state)
             rng.setstate(rng_state["sampler"])
             if fair:
@@ -850,6 +878,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             "stage_resume": {"contract": contract, "completed": update,
                              "rank_states": [{"rank": i} for i in range(group.size)]},
         }
+        if args.retention_every:
+            metadata["stage_training"]["retention_pending"] = metrics is None
         if run_identity is not None:
             metadata.update(run_identity=run_identity, run_status="complete" if update == args.steps else "in_progress")
         if fair:
@@ -892,9 +922,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 from nanochat.training_routes.exposure import supervision_report
                 metadata["stage_training"]["budget"] = supervision_report(
                     summary, windows, fair, args, update, coverage=exposure.coverage)
-            if update == args.steps and (extend or getattr(args, "require_full_length", False)) and not summary.get(
-                    "train_full_length_sequences", summary["full_length_sequences"]):
-                raise ValueError("No full-length sequence trained during context extension")
+            if (update == args.steps and (extend or getattr(args, "require_full_length", False))
+                    and not summary["train_full_length_sequences"]):
+                raise ValueError("No full-length primary training sequence consumed during context extension")
             metadata["stage_training"]["exposure"] = summary
             metadata["stage_training"]["corpus_windows"] = windows.stats
             state["cpt_exposure"] = exposure.counts.copy()
@@ -921,7 +951,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                  if path.stem[5:].isdigit()]
         if max(steps, default=0) != completed or (not completed and steps):
             raise ValueError("Resume the latest published update or choose a new output directory")
-        if mode == "dpo" and not args.checkpoint_preflight:
+        if args.checkpoint_preflight:
+            publish(completed, None, probe=True)
+            if group.rank == 0:
+                print(json.dumps(dict(checkpoint_preflight="read_back", step=completed, ranks=group.size)), flush=True)
+        if mode == "dpo":
             from nanochat.run_identity import RunRecorder
             from nanochat.run_manager import record_lock_owner
             with optimizer_restore_guard("DPO run record"):
@@ -942,10 +976,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     if resume_meta is not None:
                         recorder.log("resumed", step=completed, source_checkpoint=resume_meta["checkpoint_id"],
                                      run_identity_verified=selected_run is not None)
-        if args.checkpoint_preflight:
-            publish(completed, None, probe=True)
-            if group.rank == 0:
-                print(json.dumps(dict(checkpoint_preflight="read_back", step=completed, ranks=group.size)), flush=True)
         if evidence:
             evidence.open_log(completed)
         signals = StopSignals()
@@ -963,7 +993,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 )
                 ops_step_start = time.monotonic() if controls.timed else None
                 if not (stopping or budget_stopped) and controls.timed:
-                    budget_stopped = not controls.reserve(ops_tokens, ops_samples, ops_flops)
+                    budget_stopped = not controls.reserve(ops_tokens * max_sample_multiplier,
+                                                          ops_samples * max_sample_multiplier, ops_flops)
                 if stopping or budget_stopped:
                     if step > last_saved_step:
                         publish(step, None)
@@ -999,7 +1030,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
                             joint=joint, splits=sampled_splits, sampler=sampler,
-                            continual=continual, evidence=evidence, actor_critic=actor_critic, chunk_size=rlvr_chunk)
+                            continual=continual, evidence=evidence, actor_critic=actor_critic, chunk_size=rlvr_chunk,
+                            plain_sequence_objective=plain_sequence_objective)
                         if args.joint_rollout_audit:
                             metrics["policy_version"] = getattr(sampler, "version", f"{source['checkpoint_id']}:before-{update}")
                             metrics["rollout_rank"] = group.rank
@@ -1022,7 +1054,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                 if policy_budget is not None or controls.timed:
                                     policy_tokens += sum(t != -100 for (_, labels), adv in batch if adv for t in labels)
                                 backward_group(model, batch, device, 1 / (group.size * len(examples)),
-                                               active_only=args.rlvr_active_only, chunk_size=rlvr_chunk)
+                                               active_only=args.rlvr_active_only, chunk_size=rlvr_chunk,
+                                               temperature=getattr(args, "temperature", 1.))
                     except InvalidReward as exc:
                         invalid = exc
                     active, hits, failures = group.totals((active, hits, invalid is not None))
@@ -1130,14 +1163,16 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 if controls.timed:
                     if mode == "rlvr":
                         # Sampled completion work has no fixed teacher-forced length.
-                        consumed = ops_tokens
+                        samples = metrics["sampled_groups"] * args.group_size
+                        consumed = (ops_tokens // ops_samples) * samples
                         targets = metrics["policy_tokens"] * getattr(args, "policy_epochs", 1)
                     else:
+                        samples = ops_samples
                         consumed, targets = group.totals((
                             sum(len(ids) for ex in examples for ids, _ in ex),
                             sum(y != -100 for ex in examples for _, labels in ex for y in labels),
                         ))
-                    controls.complete(time.monotonic()-ops_step_start, consumed, targets, ops_samples, ops_flops)
+                    controls.complete(time.monotonic()-ops_step_start, consumed, targets, samples, ops_flops)
                 elif ops_config:
                     controls.progress()
                 if policy_budget is not None:
@@ -1177,7 +1212,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     publish(update, after)
                     print(json.dumps({"after": after}), flush=True)
                 elif stopping or periodic_save:
-                    publish(update, None)
+                    publish(update, after)
                     last_saved_step = update
                     last_saved_at = time.monotonic()
                 if stopping and update < args.steps:

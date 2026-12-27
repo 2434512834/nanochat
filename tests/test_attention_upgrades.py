@@ -55,7 +55,7 @@ def test_latent_cache():
     dict(qsa_budget=8, qsa_multiscale=True),
     dict(attention_variant="csa2", sparse_budget=3, csa_learned_pool=True),
 ])
-def test_adaptive_cache_and_packing(options):
+def test_adaptive_cache_and_packing(options, monkeypatch):
     m = make(**options)
     x = torch.randint(64, (2, 85))
     m(x, targets=x).backward()
@@ -66,8 +66,12 @@ def test_adaptive_cache_and_packing(options):
         out = [m(part, kv_cache=cache) for part in x.split([16, 68, 1], 1)]
         torch.testing.assert_close(torch.cat(out, 1), m(x), atol=3e-6, rtol=1e-4)
         docs = (torch.arange(85) >= 17).long().expand(2, -1)
-        packed = m(x, document_ids=docs, reset_document_positions=True)
-        torch.testing.assert_close(packed[:, 17:], m(x[:, 17:]), atol=3e-6, rtol=1e-4)
+        packed = m(x, document_ids=docs)
+        with monkeypatch.context() as positions:
+            positions.setattr(m, "cos", m.cos[:, 17:])
+            positions.setattr(m, "sin", m.sin[:, 17:])
+            separate = m(x[:, 17:])
+        torch.testing.assert_close(packed[:, 17:], separate, atol=3e-6, rtol=1e-4)
 
 
 @pytest.mark.parametrize("cls", [KimiDeltaAttention, GatedDeltaNet, GatedDeltaProduct])

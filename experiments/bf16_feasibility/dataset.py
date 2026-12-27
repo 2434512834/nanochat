@@ -38,10 +38,9 @@ def prepare(raw, target, cfg):
 
 
 def load(target):
-    metadata = json.loads((target / "metadata.json").read_text(encoding="utf-8"))
-    for name, digest in metadata["files_sha256"].items():
-        if sha(target / name) != digest:
-            raise ValueError(f"Dataset checksum mismatch: {name}")
+    from .evidence import data_identity
+
+    data_identity(target)
     return tuple(torch.from_numpy(np.fromfile(target / f"{split}.bin", dtype="<u2").astype(np.int64))
                  for split in ("train", "val"))
 

@@ -322,7 +322,9 @@ class _Snapshot:
             if row.get("blockers"):
                 self.warnings.append(f"存在预检阻塞项 {source}")
                 self.add("errors", source, _select(row, "blockers"))
-        elif name.startswith(("quality", "data_quality")) or row.get("version") == "training-quality-v1":
+        elif name.startswith(("quality", "data_quality")) or row.get("version") in (
+            "training-quality-v1", "training-quality-v2", "training-quality-v3",
+        ):
             self.add("quality", source, row)
         elif name.startswith(("decision-", "best.", "promoted.", "selection.", "training_candidates.")):
             self.add("promotion", source, row)

@@ -16,7 +16,6 @@
     "max-seq-len": 2048,
     "window-pattern": "L",
     "independent-documents": true,
-    "reset-document-positions": true,
     "ngram-buckets": 0,
     "ffn-activation": "swiglu",
     "ffn-hidden-dim": 2048,

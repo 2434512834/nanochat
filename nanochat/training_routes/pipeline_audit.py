@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from data.session_identity import SESSION_VERSION
-from .admission import SplitGuard, document_ids, parse_training_row
+from .admission import SplitGuard, document_ids, parse_training_row, reward_question_inventory
 
 
 def imported_reward(stage, *, session_isolation=False):
@@ -23,6 +23,7 @@ def imported_reward(stage, *, session_isolation=False):
     raw = parser.parse_known_args(args)[0].online_reward.read_bytes()
     state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     prompts = hashes(state.get("prompts"))
+    prompts.update("reward_question:" + key for key in reward_question_inventory(state))
     if session_isolation:
         if (state.get("session_isolation") != SESSION_VERSION or
                 not isinstance(state.get("compact_prompts"), list) or
@@ -83,7 +84,12 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
     if type(session_isolation) is not bool or (parquet_view is not None and not session_isolation):
         raise ValueError("Parquet session checks require session_isolation")
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
-    check_rewards = any(stage.get("kind") in ("pair", "outcome", "process") for stage, *_ in sources)
+    reward_prompts = set(reward_prompts)
+    normalized = {bytes.fromhex(key.removeprefix("reward_question:"))
+                  for key in reward_prompts if key.startswith("reward_question:")}
+    plain_prompts = {key for key in reward_prompts if not key.startswith("reward_question:")}
+    check_rewards = bool(normalized) or any(stage.get("kind") in ("pair", "outcome", "process")
+                                             for stage, *_ in sources)
     held_out = set()
     guard = SplitGuard("dpo", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
     for case in dev_cases:
@@ -121,9 +127,10 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                 else:
                     entry["source_document"] = list(document_ids(row))
                 local.check(entry, validation)
-        if not validation and any(("prompt", bytes.fromhex(k)) in held_out or
-                                  (session_isolation and ("compact_prompt", k) in held_out)
-                                  for k in reward_prompts):
+        if not validation and (any(("reward_question", key) in held_out for key in normalized)
+                               or any(("prompt", bytes.fromhex(key)) in held_out
+                                      or (session_isolation and ("compact_prompt", key) in held_out)
+                                      for key in plain_prompts)):
             raise ValueError("Imported reward head overlaps held-out prompts")
         for cfg in plans:
             from .continual import files, register
@@ -131,7 +138,8 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                 if (split == "validation") == validation:
                     for line in file.read_bytes().splitlines():
                         if line.strip():
-                            register(held_out, parse_training_row(line), validation, session_isolation=session_isolation)
+                            register(held_out, parse_training_row(line), validation,
+                                     session_isolation=session_isolation, reward=check_rewards)
         for stage, name, path, held in sources:
             if validation != held:
                 continue
@@ -156,8 +164,9 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                             raise ValueError("Forbidden validation split")
                         if held and reward:
                             # Head selection must not use the promotion suite.
+                            dev_row = {key: value for key, value in row.items() if key != "split"}
                             SplitGuard("dpo", held_out=dev_keys, reward=True,
-                                       session_isolation=session_isolation).check(row, False)
+                                       session_isolation=session_isolation).check(dev_row, False)
                         guard.check(row, held)
                     except (KeyError, ValueError, TypeError) as exc:
                         raise ValueError(f"{stage['name']} {path}:{number}: {exc}") from exc

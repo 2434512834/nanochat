@@ -43,7 +43,7 @@ def produce(kind,p,ready,stop,count):
             source.close()
             yield from ()
         with patch.object(stage_prefetch,"batches",drain):
-            next(training_batches(p,"cpu",isolate=False,track_regions=False),None)
+            next(training_batches(p,"cpu",include_document_ids=False,track_regions=False),None)
         return
     original=type(p).__next__
     def counted(self):
@@ -54,7 +54,7 @@ def produce(kind,p,ready,stop,count):
         return item
     # Use the same background producer and shmem writer in both placements.
     with patch.object(type(p),"__next__",counted), patch.object(stage_prefetch,"depth",lambda _: DEFAULT_BATCHES):
-        stream=training_batches(p,"cpu",isolate=False,track_regions=False)
+        stream=training_batches(p,"cpu",include_document_ids=False,track_regions=False)
         try:
             next(stream)
             ready.set()

@@ -66,13 +66,18 @@ def test_strict_profile_refuses_partial_activation(monkeypatch):
     for env in ("NANOCHAT_MOE_GROUPED", "NANOCHAT_MOE_FUSED", "NANOCHAT_FUSED_CE", "NANOCHAT_CUDA_GRAPH"):
         monkeypatch.setenv(env, "0")
     monkeypatch.setattr(tiles, "tune", lambda *a: ((64, 64), {"skipped": "probe memory budget"}))
+    args.tune_gemm = "on"
     with pytest.raises(ValueError, match="probe memory budget"):
         runtime.configure(model, args, device, False, profile)
     args.tune_gemm = "off"
     last = model.transformer.h[-1].mlp
     last.k = 3
-    with pytest.raises(ValueError, match="moe-fusion=on unavailable on expert layer 1"):
+    args.moe_fusion = "on"
+    with pytest.raises(ValueError, match="moe-fusion=on unavailable.*layer 1"):
         runtime.configure(model, args, device, False, profile)
+    args.moe_fusion = None
+    report = runtime.configure(model, args, device, False, profile)
+    assert report["fused"] == 0 and report["moe_fallbacks"]["moe_fusion"]
     last.k = 2
     report = runtime.configure(model, args, device, False, profile)
     assert report["grouped"] == report["fused"] == 2 and report["graph"] and report["fused_ce"]

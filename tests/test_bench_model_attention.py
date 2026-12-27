@@ -21,7 +21,8 @@ def test_profiles_cover_supplied_mechanisms_and_do_not_guess_unavailable_models(
     with pytest.raises(ValueError, match="No configured attention"):
         resolve_models(jobs, ["OpenAI GPT-4"])
     for key, (_, args) in jobs.items():
-        assert args.independent_documents and args.reset_document_positions
+        assert args.independent_documents is None
+        assert not hasattr(args, "reset_document_positions")
         assert (args.max_seq_len, args.device_batch_size, args.model_seed, args.data_shuffle_seed) == (2048, 2, 42, 42)
         assert args.text_profile == "native"
         assert args.ffn_activation == "relu2"
@@ -59,12 +60,9 @@ def test_paired_schedule_does_not_tag_unimplemented_acceleration():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU-resident benchmark inputs")
-def test_batches_skip_only_document_transitions_and_share_one_seed():
-    x, y, docs = batches(42, 3)
+def test_batches_supervise_all_positions_and_share_one_seed():
+    x, y = batches(42, 3)
     assert x.shape == y.shape == (3, 2, 2048)
     assert torch.equal(x, batches(42, 3)[0])
-    assert torch.equal((y[:, :, :-1] == -1), (docs[:, :-1] != docs[:, 1:]).expand(3, -1, -1))
-    assert torch.all(y[:, :, -1] >= 0)
-    assert (y != -1).sum() == 4094 * 3
-    selected = y[:, :, :-1] != -1
-    assert torch.equal(y[:, :, :-1][selected], x[:, :, 1:][selected])
+    assert torch.all(y >= 0)
+    assert torch.equal(y[:, :, :-1], x[:, :, 1:])

@@ -57,32 +57,34 @@ def choose_device(family, requested, *, live):
 
 
 def probe_gqa(device):
-    """Check grouped KV, independent document masking and backward without consuming RNG."""
+    """Check causal grouped KV and backward without consuming RNG."""
     import torch
     from torch.nn.functional import scaled_dot_product_attention
     with torch.enable_grad():
-        # Uniform scores, distinct values and keys give an exact derivative oracle.
-        # The two documents use disjoint value ranges. Each KV head serves two Q heads.
+        # All scores in each causal prefix are equal. Each KV head serves two Q heads.
         q = torch.ones((1, 4, 4, 64), dtype=torch.bfloat16, device=device, requires_grad=True)
         k = q.new_ones((1, 2, 4, 64))
         k[:, :, ::2, :2] = q.new_tensor([2, 0])
         k[:, :, 1::2, :2] = q.new_tensor([0, 2])
         k.requires_grad_()
-        values = q.new_tensor([2, 4, 10, 14])[:, None] + q.new_tensor([0, 20])[None, :, None, None]
-        v = values.expand_as(k).contiguous().requires_grad_()
-        pairs = torch.eye(2, dtype=torch.bool, device=device)
-        mask = pairs.repeat_interleave(2, 0).repeat_interleave(2, 1).tril()
-        out = scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        values = torch.tensor([2., 4., 12., 14.], device=device)
+        offsets = values.new_tensor([0., 20.])
+        v = (values[None, None, :, None] + offsets[None, :, None, None]).expand_as(k)
+        v = v.to(q.dtype).contiguous().requires_grad_()
+        out = scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         dq, dk, dv = torch.autograd.grad(out.sum(), (q, k, v))
-        expected = q.new_tensor([2, 3, 10, 12])[:, None] + q.new_tensor([0, 0, 20, 20])[None, :, None, None]
-        # Equal scores. For a pair, softmax gives d(score₂) = 64 * delta(V) / 4.
-        # Q sees delta(K) = (-2, 2, 0, ...). K accumulates two Q heads at scale 1/8.
-        expected_q = torch.zeros_like(q)
-        expected_q[:, :, 1, :2] = q.new_tensor([-8, 8])
-        expected_q[:, :, 3, :2] = q.new_tensor([-16, 16])
-        checks = [(out, expected), (dq, expected_q), (dk, q.new_tensor([-8, 8, -16, 16])[:, None]),
-                  (dv, q.new_tensor([3, 1, 3, 1])[:, None])]
-        if not all(torch.equal(value, ref.expand_as(value)) for value, ref in checks):
+
+        counts = torch.arange(1, 5, device=device)
+        weights = (counts[None, :] <= counts[:, None]).float() / counts[:, None]
+        means = weights @ values
+        expected = means[None, None, :, None] + offsets.repeat_interleave(2)[None, :, None, None]
+        score_grad = weights * (values[None, :] - means[:, None]) * 64
+        expected_q = score_grad @ k[0, 0].detach().float() / 8
+        expected_k = (2 * score_grad.sum(dim=0) / 8)[:, None]
+        expected_v = (2 * weights.sum(dim=0))[:, None]
+        checks = [(out, expected), (dq, expected_q), (dk, expected_k), (dv, expected_v)]
+        if not all(torch.allclose(value.float(), ref.expand_as(value), atol=.04, rtol=.015)
+                   for value, ref in checks):
             raise ValueError("Invalid BF16 GQA output or gradients")
 
 
@@ -146,7 +148,7 @@ def build_plan(options, gpu):
             "--dataset-path=data/base", "--model-type=dense", f"--depth={depth}", "--aspect-ratio=128",
             "--head-dim=64", "--attention=gqa-2", "--ffn-activation=relu2", "--max-seq-len=2048",
             "--window-pattern=L", "--device-batch-size=1", "--total-batch-size=2048",
-            "--independent-documents", "--reset-document-positions", "--compute-dtype=bfloat16",
+            "--compute-dtype=bfloat16",
             "--warmup-steps=2", "--weight-decay=0", "--eval-every=10", "--eval-tokens=4096",
             "--sample-every=-1", "--core-metric-every=-1",
         ])
@@ -168,7 +170,6 @@ def build_plan(options, gpu):
             base["args"].append(f"{flag}{value}")
     if options.stage_promotion:
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
-    # Independent documents + continual replay cannot capture the BASE graph.
     profile = "auto" if options.shared_ampere_plan else gpu
     common = [f"--gpu-model={profile}", "--cuda-graph=off", "--attention-backend=sdpa"]
     if options.family in SM80_DEVICES and attention == "dsa":

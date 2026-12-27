@@ -177,13 +177,43 @@ def validation_capacity(batch_rows, context, dataset_examples):
     return examples, targets
 
 
-def validate_sft_final_eval_report(report, step, checkpoint_id):
-    if not isinstance(report, dict) or report.get("step") != step or report.get("checkpoint_id") != checkpoint_id:
+def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata=None, require_qualified=False):
+    if (not isinstance(report, dict) or type(report.get("step")) is not int or report["step"] != step
+            or not isinstance(checkpoint_id, str) or not checkpoint_id
+            or report.get("checkpoint_id") != checkpoint_id):
         raise ValueError("SFT final evaluation report belongs to a different checkpoint")
     if (not isinstance(report.get("chatcore"), dict)
             or any(name not in report or (report[name] is not None and not isinstance(report[name], dict))
                    for name in ("validation", "test"))):
         raise ValueError("SFT final evaluation report is incomplete")
+    def valid_metrics(metrics):
+        return (isinstance(metrics, dict) and type(metrics.get("bpb")) in (int, float)
+                and 0 <= metrics["bpb"] < math.inf
+                and all(type(metrics.get(key)) is int and metrics[key] > 0
+                        for key in ("valid_targets", "valid_bytes")))
+
+    val = report["validation"]
+    qualification = val.get("qualification") if isinstance(val, dict) else None
+    if not valid_metrics(val) or not isinstance(qualification, dict) or type(qualification.get("accepted")) is not bool:
+        raise ValueError("SFT final validation needs finite BPB, positive counts and qualification evidence")
+    if require_qualified and not qualification["accepted"]:
+        raise ValueError("SFT final validation did not qualify")
+    protocol = (metadata or {}).get("sft_eval_protocol", {})
+    if protocol.get("test_steps", 0) and not valid_metrics(report["test"]):
+        raise ValueError("SFT final evaluation is missing required test metrics")
+    if protocol.get("chatcore_required"):
+        chatcore = report["chatcore"]
+        tasks = chatcore.get("tasks")
+        if (not isinstance(tasks, dict) or not tasks
+                or any(type(chatcore.get(key)) not in (int, float) or not math.isfinite(chatcore[key])
+                       for key in ("overall", "categorical"))
+                or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in tasks.values())):
+            raise ValueError("SFT final evaluation is missing required ChatCORE metrics")
+    if protocol.get("version") == 2:
+        expected = (metadata.get("sft_resume") or {}).get("data_fingerprint")
+        if (not isinstance(expected, str) or not expected
+                or report.get("evaluation_data_fingerprint") != expected):
+            raise ValueError("SFT final evaluation belongs to different validation data")
 
 
 def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
@@ -334,6 +364,37 @@ def suffix_answer_token_mask(ids, tokenizer, assistant_end_id, text, start_char,
     return flags
 
 
+def mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_end_id, *, verifiable=False):
+    """Apply the same aligned final-answer regions before train and validation packing."""
+    if rendered is None or rendered[3] or not (verifiable or task in ("MMLU", "GSM8K")):
+        return rendered
+    from nanochat.reasoning.protocol import REGION_IDS
+
+    ids, mask, regions, cropped = rendered
+    if REGION_IDS["answer"] in regions:
+        return rendered
+    answer = conversation["messages"][-1]["content"]
+    if task == "GSM8K":
+        if not isinstance(answer, list) or not answer or answer[-1].get("type") != "text":
+            raise ValueError("GSM8K answer needs a final text part")
+        text = answer[-1]["text"]
+        delimiter = text.rfind("####")
+        if delimiter < 0:
+            raise ValueError("GSM8K answer needs a final number delimiter")
+        start = delimiter + 4
+        while start < len(text) and text[start].isspace():
+            start += 1
+        end = len(text.rstrip())
+    else:
+        if not isinstance(answer, str) or not answer:
+            raise ValueError("Verifiable answer needs nonempty final text")
+        text, start, end = answer, 0, len(answer)
+    flags = suffix_answer_token_mask(ids, tokenizer, assistant_end_id, text, start, end)
+    if any(flag and not allowed for flag, allowed in zip(flags, mask, strict=True)):
+        raise ValueError("Answer span is outside supervised targets")
+    return ids, mask, [REGION_IDS["answer"] if flag else region for flag, region in zip(flags, regions)], cropped
+
+
 def supervision_labels(source_info):
     """Return stable task and source labels for a committed logical item."""
     if "task" in source_info:
@@ -354,7 +415,10 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
         raise ValueError("SFT checkpoint step and loader state disagree")
     if state.get("data_fingerprint") != data_fingerprint:
         raise ValueError("SFT training data changed since the checkpoint")
-    if state.get("config") != config:
+    saved_config = state.get("config")
+    if isinstance(saved_config, dict) and saved_config.get("reset_conversation_positions"):
+        raise ValueError("Segmented SFT checkpoints with position resets cannot resume with continuous RoPE")
+    if saved_config != config:
         raise ValueError("SFT training configuration or distributed layout differs")
     if state.get("optimizer_groups") != optimizer_groups:
         raise ValueError("SFT optimizer group policy differs from the checkpoint")
@@ -418,7 +482,7 @@ class PackedBatch:
                            self.item_target_counts, trim(self.document_ids), trim(self.region_ids))
 
 
-def training_batches(packer, device, *, isolate, track_regions, region=nullcontext):
+def training_batches(packer, device, *, include_document_ids, track_regions, region=nullcontext):
     """Pack speculatively, committing only the state of a consumed batch."""
     from nanochat.stage_prefetch import Supervised, batches
 
@@ -450,7 +514,7 @@ def training_batches(packer, device, *, isolate, track_regions, region=nullconte
                     return
                 exposures = tuple(zip(packed.epoch_ids, packed.item_ids, packed.item_target_counts))
                 yield (snapshot, exposures), Supervised(
-                    packed.rows, packed.masks, packed.document_ids if isolate else None,
+                    packed.rows, packed.masks, packed.document_ids if include_document_ids else None,
                     packed.region_ids if track_regions else None)
         finally:
             if store is not None:
@@ -483,7 +547,7 @@ class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
                  source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None,
-                 prepared_examples=None):
+                 prepared_examples=None, indexed_render=False):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
@@ -492,6 +556,7 @@ class ConversationPacker:
             raise ValueError("Unknown SFT packing policy")
         self.dataset = dataset
         self.render = render
+        self.indexed_render = indexed_render
         self.source_info = source_info or (lambda index: {"logical_index": index})
         self.bos_token = bos_token
         self.row_capacity = row_capacity
@@ -601,7 +666,7 @@ class ConversationPacker:
         if conversation is None:
             return None, "empty"
         try:
-            rendered = self.render(conversation)
+            rendered = self.render(conversation, index) if self.indexed_render else self.render(conversation)
         except OversizedConversationError:
             return None, "character_limit"
         except UnsupportedChatFieldError as error:

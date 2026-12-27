@@ -2,10 +2,10 @@
 
 from .code import PYTHON_SYNTAX
 from .common.text import DEFAULT_RULES
-from .dataset import DIALOGUE_PAIR, REQUIRED_FIELDS_ID, required_fields_rule
+from .dataset import DIALOGUE_PAIR, PREFERENCE_INTEGRITY, REQUIRED_FIELDS_ID, required_fields_rule
 
 
-OPTIONAL_RULES = {rule.rule_id: rule for rule in (PYTHON_SYNTAX, DIALOGUE_PAIR)}
+OPTIONAL_RULES = {rule.rule_id: rule for rule in (PYTHON_SYNTAX, DIALOGUE_PAIR, PREFERENCE_INTEGRITY)}
 RULES = (*DEFAULT_RULES, *OPTIONAL_RULES.values())
 RULE_IDS = frozenset(rule.rule_id for rule in RULES) | {REQUIRED_FIELDS_ID}
 

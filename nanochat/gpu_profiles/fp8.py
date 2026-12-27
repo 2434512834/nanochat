@@ -1,8 +1,13 @@
 from contextlib import contextmanager
 
 from torch import nn
+from torch.nn import functional as F
 
-from nanochat.attention_common import Linear
+
+class EvaluationLinear(nn.Linear):
+    def forward(self, inputs):
+        bias = None if self.bias is None else self.bias.to(inputs.dtype)
+        return F.linear(inputs, self.weight.to(inputs.dtype), bias)
 
 
 def eligible_linear(module, fqn):
@@ -33,7 +38,9 @@ def disable_fp8(model):
     """
     # Find all Float8Linear modules and their locations
     fp8_locations = []  # list of (parent_module, attr_name, fp8_module)
-    for name, module in model.named_modules():
+    for name, module in model.named_modules(remove_duplicate=False):
+        if not name:
+            continue
         if 'Float8' in type(module).__name__:
             if '.' in name:
                 parent_name, attr_name = name.rsplit('.', 1)
@@ -49,8 +56,11 @@ def disable_fp8(model):
 
     # Swap Float8Linear -> Linear (our custom class that casts weights to match input dtype)
     # Use device="meta" to avoid VRAM spike - the weight tensor will be swapped in afterwards
+    replacements = {}
     for parent, attr_name, fp8_module in fp8_locations:
-        linear = Linear(
+        if fp8_module in replacements:
+            continue
+        linear = EvaluationLinear(
             fp8_module.in_features,
             fp8_module.out_features,
             bias=fp8_module.bias is not None,
@@ -60,9 +70,12 @@ def disable_fp8(model):
         linear.weight = fp8_module.weight  # share, don't copy
         if fp8_module.bias is not None:
             linear.bias = fp8_module.bias
-        setattr(parent, attr_name, linear)
+        linear.train(fp8_module.training)
+        replacements[fp8_module] = linear
 
     try:
+        for parent, attr_name, fp8_module in fp8_locations:
+            setattr(parent, attr_name, replacements[fp8_module])
         yield
     finally:
         # Restore Float8Linear modules

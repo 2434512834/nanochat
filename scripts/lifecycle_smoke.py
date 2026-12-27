@@ -42,15 +42,14 @@ def fixture(root):
         dict(mode="base", steps=1, args=[*cpu, data, "--depth=1", "--aspect-ratio=64",
              "--head-dim=64", "--attention=dsa", "--dsa-top-k=4", "--window-pattern=L",
              "--max-seq-len=64", "--ffn-align=64", "--embedding-precision=C",
-             "--independent-documents", "--total-batch-size=64", "--packing-buffer-size=4",
+             "--total-batch-size=64", "--packing-buffer-size=4",
              "--eval-tokens=0", "--core-metric-every=-1"]),
         dict(mode="indexer", steps=1, train=row("idx", text="abcdefghij"),
              validation=row("idx_val", text="qrstuvwxyz"), min_mass=.01, initial_k=8),
         dict(mode="sft", steps=1, args=[*cpu[:-1], f"--sft-dataset-path={root/'data'}",
              "--max-seq-len=128", "--total-batch-size=128", "--eval-tokens=128",
              "--chatcore-every=-1", "--min-val-examples=1", "--min-val-targets=1",
-             "--min-val-task-examples=1", "--mmlu-epochs=0", "--gsm8k-epochs=0",
-             "--isolate-conversations=1", "--reset-conversation-positions=1"])]
+             "--min-val-task-examples=1", "--mmlu-epochs=0", "--gsm8k-epochs=0"])]
     mid = json.loads(Path("runs/mid_training.json").read_bytes())
     mid.update(runtime_args=["--device=cpu"], max_replay_increase=1.,
                replay=row("replay", text="early language"),

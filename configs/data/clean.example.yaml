@@ -23,3 +23,5 @@ profiles:
   code:
     repeat_chars: 1000
     max_digit_ratio: 1.0
+  web:
+    reject: [duplicate_raw, advertising, html, repeated_chars, max_replacement_ratio]

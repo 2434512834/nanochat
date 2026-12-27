@@ -26,7 +26,7 @@ from scripts.optimization_experiments import base_cli_preflight_args
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-_UNPROBED_OPTIONS = {"--device-type", "--resume-from-step", "--train-profile-dir"}
+_UNPROBED_OPTIONS = {"--device-type", "--resume-from-step", "--train-profile-dir", "--resume", "--run-id"}
 _PREFLIGHT_OPTIONS = {
     "--depth", "--aspect-ratio", "--head-dim", "--max-seq-len", "--attention",
     "--window-pattern", "--long-window", "--short-window", "--ffn-expansion",
@@ -35,7 +35,8 @@ _PREFLIGHT_OPTIONS = {
     "--data-shuffle-seed", "--embedding-lr", "--unembedding-lr", "--scalar-lr",
     "--matrix-lr", "--weight-decay", "--independent-documents",
     "--no-independent-documents", "--reset-document-positions",
-    "--no-reset-document-positions", "--fp8", "--fp8-recipe",
+    "--no-reset-document-positions", "--fa2-deterministic", "--no-fa2-deterministic",
+    "--fp8", "--fp8-recipe",
     "--compute-dtype", "--strict-fp32",
     "--max-grad-norm",
 }
@@ -75,8 +76,6 @@ def _expected_base_args(report: dict, trial: dict, world_size: int) -> list[str]
         nproc_per_node=world_size, model_seed=spec["model_seed"],
         data_shuffle_seed=report["planned_seeds"]["data_shuffle_seed"],
         long_window=config["long_window"], short_window=config["short_window"],
-        independent_documents=spec["independent_documents"],
-        reset_document_positions=spec["reset_document_positions"],
         fp8=spec["fp8"], fp8_recipe=spec["fp8_recipe"], **optimizer,
     )
     return base_cli_preflight_args(
@@ -137,7 +136,9 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
              "recommendation must pin the backend actually resolved by the trial")
     _require(spec["attention_backend"] == "auto" or backend == spec["attention_backend"],
              "explicitly requested Attention backend differs from the resolved backend")
-    expected_effective = ("segmented_sdpa" if spec["independent_documents"] else backend)
+    _require(spec["independent_documents"] is False and spec["reset_document_positions"] is False,
+             "Segmented preflight reports cannot launch continuous BASE training")
+    expected_effective = backend
     _require(recommendation["effective_training_backend"] == expected_effective
              == trial["effective_training_backend"],
              "effective Attention path differs from the admitted trial")
@@ -148,16 +149,16 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
              "top-level GPU recommendation differs from the selected trial")
     _require(spec["model_seed"] == report["planned_seeds"]["model_seed"],
              "model seed differs from the preflight report")
-    _require(spec["fp8_recipe"] == "tensorwise"
-             and (not spec["reset_document_positions"] or spec["independent_documents"]),
-             "FP8 recipe or document policy is invalid")
+    _require(spec["fp8_recipe"] == "tensorwise", "FP8 recipe is invalid")
     clip_threshold = spec.get("max_grad_norm")
     _require(clip_threshold is None or (
         not isinstance(clip_threshold, bool) and math.isfinite(float(clip_threshold))
         and float(clip_threshold) > 0
     ), "gradient clipping policy is invalid")
     expected_args = _expected_base_args(report, trial, world_size)
-    _require(recommendation["base_cli_args"] == expected_args,
+    recorded_args = recommendation["base_cli_args"]
+    # Continuous reports from before boundary protection was restored omit the negative flag.
+    _require(recorded_args in (expected_args, [arg for arg in expected_args if arg != "--no-independent-documents"]),
              "Base argv differs from the admitted trial configuration")
 
     attempts = trial["attempts"]
@@ -211,7 +212,7 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
                  >= _finite_nonnegative(rank["peak_reserved_mib"], "probed peak GPU memory")
                  + required_reserve,
                  f"GPU {rank_index} no longer has preflight peak plus reserved memory")
-    return recommendation, world_size
+    return dict(recommendation, base_cli_args=expected_args), world_size
 
 
 def build_base_command(reports: list[dict], candidate_index: int,
@@ -223,11 +224,26 @@ def build_base_command(reports: list[dict], candidate_index: int,
         reports, candidate_index, compute_dtype=compute_dtype, devices=devices,
         precision_policy=precision_policy,
     )
+    from scripts.training_cli import base_parser
+
+    # Compare the parsed configuration, including defaults and option aliases.
+    operational = {
+        "dataset_path", "model_tag", "run", "num_iterations", "target_train_tokens", "target_flops",
+        "eval_every", "eval_tokens", "eval_final_only", "core_metric_every", "core_metric_max_per_task",
+        "sample_every", "save_every", "save_every_seconds", "timing_warmup_steps",
+    }
+    admitted = [*recommendation["base_cli_args"], "--cuda-graph=off", "--compile-projection=off",
+                "--compile-rmsnorm=off", "--recompute=off", "--fused-ce=off"]
+    parser = base_parser()
+    expected = vars(parser.parse_args(admitted))
+    actual = vars(parser.parse_args([*admitted, *extra_args]))
+    changed = sorted(key for key in actual if key not in operational and actual[key] != expected[key])
+    _require(not changed, f"Base options would override or bypass GPU preflight: {', '.join(changed)}")
     prefix = ([python, "-m", "scripts.base_train"] if world_size == 1 else
               [python, "-m", "torch.distributed.run", "--standalone",
                f"--nproc_per_node={world_size}", "--max_restarts=0",
                "-m", "scripts.base_train"])
-    return [*prefix, *recommendation["base_cli_args"], *extra_args]
+    return [*prefix, *admitted, *extra_args]
 
 
 def current_cuda_devices() -> list[dict]:
@@ -276,7 +292,20 @@ def main(argv: list[str] | None = None) -> int:
     print("Validated Base preflight command:", shlex.join(command), flush=True)
     if args.print_command:
         return 0
-    return subprocess.call(command, cwd=PROJECT_ROOT)
+    import os
+
+    recommendation, _ = validated_recommendation(
+        reports, args.candidate_index, compute_dtype=str(precision.dtype),
+        devices=current_cuda_devices(), precision_policy=precision.as_dict(),
+    )
+    from nanochat.model_config import GPTConfig, bind_model_config
+
+    model_binding = bind_model_config(GPTConfig(**recommendation["expected_model_config"]))
+    contract = {"version": 1, "model_config": model_binding["model_config"],
+                "backend": recommendation["attention_backend"],
+                "world_size": reports[args.candidate_index]["gpu_preflight"]["world_size"]}
+    return subprocess.call(command, cwd=PROJECT_ROOT,
+                           env=dict(os.environ, NANOCHAT_GPU_PREFLIGHT_CONTRACT=json.dumps(contract)))
 
 
 if __name__ == "__main__":

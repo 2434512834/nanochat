@@ -146,7 +146,7 @@ def sft_arguments(config, common, corpus):
             "--num-iterations", config.sft_steps, "--load-optimizer", 0,
             "--total-batch-size", config.batch_size * config.context * config.sft_accumulation,
             "--sparse-lm-head-capacity", 0, "--sft-packing-policy", "epoch_first",
-            "--isolate-conversations", 1, "--reset-conversation-positions", 1, "--sft-test-tokens", 0,
+            "--sft-test-tokens", 0,
             "--chatcore-every=-1", "--eval-every=-1", "--save-every", 1, "--min-val-examples", 1,
             "--min-val-targets", 1, "--min-val-task-examples", 1, "--early-stop-patience", 0)
 
@@ -193,8 +193,8 @@ def _run(config, inputs, pretrain, root, manifest):
                "--head-dim", config.head_dim, "--attention", "gqa-2", "--window-pattern", "L",
                "--ffn-activation", "swiglu", "--ffn-hidden-dim", config.ffn_hidden_dim, "--embedding-precision", "C",
                "--model-seed", config.seed, "--data-shuffle-seed", config.seed, "--num-iterations", config.base_steps,
-               "--total-batch-size", config.batch_size * config.context, "--independent-documents",
-               "--reset-document-positions", "--warmup-steps", 0, "--packing-buffer-size", 32,
+               "--total-batch-size", config.batch_size * config.context,
+               "--warmup-steps", 0, "--packing-buffer-size", 32,
                "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only")
     base_metadata = verify_completed(base, "base", config.base_steps, config.vocab_size)
     base_weights, _, _ = load_state(base, config.base_steps, base=True)

@@ -2,36 +2,42 @@
 
 import argparse
 from contextlib import redirect_stdout
+from hashlib import sha256
 import json
 import statistics
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
 from nanochat.attention.config import BUDGETED, VARIANTS, VENDORS
 from nanochat.attention_report import hybrid_execution, package_version
 from nanochat.gpt import GPT, GPTConfig
+import nanochat.attention.qsa as qsa_source
+import nanochat.attention.dsa as dsa_source
+import nanochat.attention.csa2 as csa_source
+import nanochat.attention.fla_train as fla_source
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("route", choices=("mha", "gqa-2", "gqa-4", "mla", *VENDORS))
     parser.add_argument("--length", type=int, default=1024)
-    parser.add_argument("--doc-length", type=int, default=256)
     parser.add_argument("--full", choices=("standard", "torch", "fla", "experimental-indexed", "experimental-compact"),
                         default="standard")
     parser.add_argument("--dense", choices=("sdpa", "fa2"), default="sdpa")
     parser.add_argument("--qsa", choices=("legacy", "compact", "triton", "triton-block"), default="legacy")
     parser.add_argument("--refresh", type=float)
-    parser.add_argument("--continuous", action="store_true")
+    parser.add_argument("--graph-pair", choices=("eager", "graph"),
+                        help="Use the same summed-loss microstep for a CUDA Graph A/B")
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
     t = args.length
-    if t < 8 or (t < 4096 and 4096 % t) or min(args.doc_length, args.warmup, args.steps) < 2:
+    if t < 8 or (t < 4096 and 4096 % t) or min(args.warmup, args.steps) < 2:
         parser.error("Require T >= 8, a divisor of 4096 for T < 4096, and at least two warmup/measurement steps")
     benchmark(args)
 
@@ -67,19 +73,30 @@ def benchmark(args):
 
     gen = torch.Generator().manual_seed(1024)
     tokens = torch.randint(config.vocab_size, (b, t + 1), generator=gen)
-    docs = (torch.arange(t) // args.doc_length).expand(b, t).contiguous()
-    targets = tokens[:, 1:].clone()
-    if not args.continuous:
-        targets[:, :-1].masked_fill_(docs[:, 1:] != docs[:, :-1], -1)
-        targets[:, -1] = -1
-    valid = int(targets.ne(-1).sum())
-    x, y = tokens[:, :-1].cuda(), targets.cuda()
-    docs = None if args.continuous else docs.cuda()
+    x, y = tokens[:, :-1].cuda(), tokens[:, 1:].contiguous().cuda()
+    valid = y.numel()
+    graph_mode = getattr(args, "graph_pair", None)
+    graph_step = None
+    if graph_mode == "graph":
+        from nanochat.gpu_profiles.graph import GraphedTrainStep, graph_blocker
+        launch = SimpleNamespace(cuda_graph="on", fp8=False, continual_config=None,
+                                 device_batch_size=b)
+        reason = graph_blocker(model, launch, x.device, False)
+        if reason:
+            raise ValueError(f"CUDA Graph unavailable: {reason}")
+        model.require_graph = True
+        graph_step = GraphedTrainStep(model, {}, single_backward=True, preserve_none=True)
 
     def step():
         optim.zero_grad(set_to_none=True)
-        loss = model(x, y, document_ids=docs)
-        loss.backward()
+        if graph_step is not None:
+            loss = graph_step(x, y, valid) / valid
+        else:
+            if graph_mode == "eager":
+                loss = model(x, y, loss_reduction="sum") / valid
+            else:
+                loss = model(x, y)
+            loss.backward()
         optim.step()
         return loss.detach()
 
@@ -90,12 +107,14 @@ def benchmark(args):
     events = [torch.cuda.Event(enable_timing=True) for _ in range(args.steps + 1)]
     loss_samples = []
     start = time.perf_counter()
+    cpu_start = time.process_time()
     for event in events[:-1]:
         event.record()
         loss_samples.append(step())
     events[-1].record()
     events[-1].synchronize()
     seconds = time.perf_counter() - start
+    cpu_seconds = time.process_time() - cpu_start
     peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
     steps_ms = [a.elapsed_time(z) for a, z in zip(events, events[1:])]
     losses = torch.stack(loss_samples)
@@ -108,13 +127,20 @@ def benchmark(args):
         "trace": str(args.trace) if args.trace else None,
         "gpu": torch.cuda.get_device_name(), "torch": str(torch.__version__), "cuda": torch.version.cuda,
         "versions": {key: package_version(key) for key in ("triton", "flash-attn", "fla-core")},
+        "source_sha256": {
+            Path(module.__file__).name: sha256(Path(module.__file__).read_bytes()).hexdigest()
+            for module in (qsa_source, dsa_source, csa_source, fla_source)
+        },
         "batch": b, "input": b * t, "valid": valid, "dtype": str(model.compute_dtype),
         "kv_heads": config.n_kv_head, "budget": 128 if name in (*BUDGETED, "dsa", "gdn+qsa") else None,
         "parameters": sum(p.numel() for p in model.parameters()),
         "attention_parameters": sum(p.numel() for block in model.transformer.h for p in block.attn.parameters()),
         "layers": [type(block.attn).__name__ for block in model.transformer.h],
         "selected_dense": model.attention_backend, "observed": hybrid_execution(model),
-        "seconds": seconds, "wall_input_tps": b * t * args.steps / seconds,
+        "seconds": seconds, "process_cpu_seconds": cpu_seconds,
+        "graph_replays": graph_step.replays if graph_step is not None else 0,
+        "graph_fallbacks": graph_step.fallbacks if graph_step is not None else 0,
+        "wall_input_tps": b * t * args.steps / seconds,
         "wall_valid_tps": valid * args.steps / seconds,
         "event_valid_tps": valid * args.steps * 1000 / sum(steps_ms),
         "p50_ms": statistics.median(steps_ms),

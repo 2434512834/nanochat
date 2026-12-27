@@ -68,7 +68,7 @@ def test_long_packed_prefix_matches_dense_and_sparse_tail_matches_legacy(full, g
     def backward(model, positions):
         model.zero_grad(set_to_none=True)
         with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-            logits = model(ids, document_ids=docs, reset_document_positions=True)
+            logits = model(ids, document_ids=docs)
             logits[:, positions].square().sum().backward()
         return logits.detach(), {name: p.grad.clone() for name, p in model.named_parameters()
                                  if p.grad is not None}

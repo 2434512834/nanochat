@@ -100,7 +100,7 @@ def test_base_mtp_block_policy_bound_to_resume(tmp_path, blocked):
     base = tmp_path / "base"
     _make_tokenizer(base / "tokenizer")
     args = _periodic_args(tmp_path / "data", validate=False, steps=2, save_every=1)
-    opts = ["--mtp-attention", "--mtp-depth=2", "--independent-documents", "--loss-chunk-size=3"]
+    opts = ["--mtp-attention", "--mtp-depth=2", "--loss-chunk-size=3"]
     if blocked:
         opts.append("--mtp-block-attention")
     first = _run_training(args + opts, base_dir=base, send_signal=True)

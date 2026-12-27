@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+from data.text_signals import has_visible_text
 from nanochat.reasoning.protocol import (
     HEADINGS, MODE_INSTRUCTIONS, REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION,
     normalize_part_text, structured_answer_mode,
@@ -11,7 +12,7 @@ from nanochat.reasoning.protocol import (
 CHAT_PROTOCOL_VERSION = 3
 SFT_RESUME_VERSION = 3
 RL_RESUME_VERSION = 3
-CHAT_ADMISSION_VERSION = 2
+CHAT_ADMISSION_VERSION = 3
 _DESCRIPTOR = {
     "version": CHAT_PROTOCOL_VERSION,
     "roles": ["system", "user", "assistant"],
@@ -68,15 +69,17 @@ def checkpoint_chat_protocol(metadata):
         tokenizer = metadata.get("tokenizer")
         if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("sha256"), str):
             raise ValueError(f"Checkpoint {name} has no bound tokenizer for its chat protocol")
-        verify_training_chat_binding(state["chat_binding"], tokenizer["sha256"])
+        verify_training_chat_binding(state["chat_binding"], tokenizer["sha256"], allow_legacy=True)
     return record
 
 
-def verify_training_chat_binding(binding, tokenizer_sha256):
+def verify_training_chat_binding(binding, tokenizer_sha256, *, allow_legacy=False):
     nested = binding.get("protocol") if isinstance(binding, dict) else None
+    expected = chat_resume_binding(tokenizer_sha256)
+    accepted = (expected, {**expected, "admission_version": 2}) if allow_legacy else (expected,)
     if (not isinstance(nested, dict) or type(nested.get("version")) is not int
             or type(binding.get("admission_version")) is not int
-            or binding != chat_resume_binding(tokenizer_sha256)):
+            or binding not in accepted):
         raise ValueError("Checkpoint chat encoder, message admission policy or tokenizer differs from this run")
 
 
@@ -141,6 +144,55 @@ def validate_chat_fields(conversation):
     return messages
 
 
+def validate_chat_structure(conversation, *, allow_empty_assistant=False):
+    """Validate the renderer's admission contract without a tokenizer."""
+    messages = validate_chat_fields(conversation)
+    first_user = 0
+    while first_user < len(messages) and messages[first_user].get("role") == "system":
+        text = messages[first_user].get("content")
+        if not isinstance(text, str) or not has_visible_text(text):
+            raise ValueError("System messages must contain nonempty text")
+        first_user += 1
+    if first_user == len(messages):
+        raise ValueError("System messages must be followed by a user message")
+    modes = {}
+    for i, message in enumerate(messages[first_user:]):
+        role = "assistant" if i % 2 else "user"
+        if message.get("role") != role:
+            raise ValueError(f"Message {i} must be from {role}, got {message.get('role')!r}")
+        content = message.get("content")
+        if role == "user":
+            if not isinstance(content, str) or not has_visible_text(content):
+                raise ValueError("User messages must contain nonempty text")
+            continue
+        if isinstance(content, str):
+            visible = has_visible_text(content) or allow_empty_assistant
+        elif isinstance(content, list):
+            if any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in content):
+                raise ValueError("Assistant parts must contain a type and string text")
+            metadata = message.get("metadata")
+            mode = metadata.get("answer_mode") if isinstance(metadata, dict) else None
+            modes[i] = structured_answer_mode([part["type"] for part in content], mode)
+            previous, visible = None, False
+            for part in content:
+                kind, text = part["type"], part["text"]
+                if kind == "python_output" and previous != "python":
+                    raise ValueError("A tool result must immediately follow its tool call")
+                if kind == "python" and not has_visible_text(text):
+                    raise ValueError("A tool call must contain a nonempty expression")
+                if kind in HEADINGS:
+                    if not has_visible_text(text):
+                        raise ValueError("A structured assistant section cannot be empty")
+                    normalize_part_text(text)
+                visible |= kind != "python_output" and has_visible_text(text)
+                previous = kind
+        else:
+            raise ValueError(f"Unknown content type: {type(content)}")
+        if not visible:
+            raise ValueError("Assistant messages must contain nonempty text or a tool call")
+    return messages, first_user, modes
+
+
 def render_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty_assistant=False):
     """
     Tokenize a single Chat conversation (which we call a "doc" or "document" here).
@@ -169,18 +221,9 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
 
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
         raise ValueError("max_tokens must be a nonnegative integer or None")
-    messages = validate_chat_fields(conversation)
-    system_parts = []
-    first_user = 0
-    while first_user < len(messages) and messages[first_user].get("role") == "system":
-        text = messages[first_user].get("content")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("System messages must contain nonempty text")
-        system_parts.append(text)
-        first_user += 1
-    if first_user == len(messages):
-        raise ValueError("System messages must be followed by a user message")
-    messages = messages[first_user:]
+    messages, first_user, modes = validate_chat_structure(
+        conversation, allow_empty_assistant=allow_empty_assistant,
+    )
 
     # fetch all the special tokens we need
     bos = tokenizer.get_bos_token_id()
@@ -191,27 +234,24 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
 
     # now we can tokenize the conversation
     add_tokens(bos)
+    if "instruction_phase" in conversation:
+        from nanochat.reasoning.instruction_normalization import phase_id
+        if first_user or len(messages) > 2 or any(not isinstance(m["content"], str) for m in messages):
+            raise ValueError("Instruction phases require one plain user/assistant pair")
+        add_tokens(phase_id(tokenizer, conversation["instruction_phase"]))
     version = getattr(tokenizer, "chat_protocol_version", CHAT_PROTOCOL_VERSION)
     if version != CHAT_PROTOCOL_VERSION:
         raise ValueError("Unsupported chat protocol version")
     # Ordinary BPE text cannot emit control IDs, even for literal marker strings.
-    for text in system_parts:
+    for message in messages[:first_user]:
         add_tokens([user_start, user_start])
-        add_tokens(tokenizer.encode(text))
+        add_tokens(tokenizer.encode(message["content"]))
         add_tokens([user_end, user_end])
-    for i, message in enumerate(messages):
-
-        # some sanity checking here around assumptions, to prevent footguns
-        must_be_from = "user" if i % 2 == 0 else "assistant"
-        if message.get("role") != must_be_from:
-            raise ValueError(f"Message {i} must be from {must_be_from}, got {message.get('role')!r}")
-
+    for i, message in enumerate(messages[first_user:]):
         # content can be either a simple string or a list of parts (e.g. containing tool calls)
         content = message.get("content")
 
         if message["role"] == "user":
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("User messages must contain nonempty text")
             value_ids = tokenizer.encode(content)
             add_tokens(user_start)
             add_tokens(value_ids)
@@ -220,25 +260,13 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
             add_tokens(assistant_start)
             if isinstance(content, str):
                 # simple string => simply add the tokens
-                if not content.strip() and not allow_empty_assistant:
-                    raise ValueError("Assistant messages must contain nonempty text or a tool call")
                 value_ids = tokenizer.encode(content)
                 add_tokens(value_ids, "general")
             elif isinstance(content, list):
-                if any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in content):
-                    raise ValueError("Assistant parts must contain a type and string text")
-                metadata = message.get("metadata")
-                mode = metadata.get("answer_mode") if isinstance(metadata, dict) else None
-                mode = structured_answer_mode([part["type"] for part in content], mode)
-                previous_part = None
-                has_assistant_content = False
+                mode = modes[i]
                 started_sections = False
                 for part in content:
                     kind, text = part["type"], part["text"]
-                    if kind == "python_output" and previous_part != "python":
-                        raise ValueError("A tool result must immediately follow its tool call")
-                    if kind == "python" and not text.strip():
-                        raise ValueError("A tool call must contain a nonempty expression")
                     if kind == "text":
                         add_tokens(tokenizer.encode(text), "general")
                     elif kind == "python":
@@ -257,12 +285,6 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
                             add_tokens(tokenizer.encode(HEADINGS[kind] + "\n"), "format")
                             started_sections = True
                         add_tokens(tokenizer.encode(body), "answer" if kind == "final" else kind)
-                    has_assistant_content |= (kind != "python_output" and bool(text.strip()))
-                    previous_part = kind
-                if not has_assistant_content:
-                    raise ValueError("Assistant messages must contain nonempty text or a tool call")
-            else:
-                raise ValueError(f"Unknown content type: {type(content)}")
             add_tokens(assistant_end, "end")
 
     # truncate to max_tokens tokens MAX (helps prevent OOMs)
@@ -280,7 +302,10 @@ def render_for_completion(tokenizer, conversation, *, max_tokens=None):
     _validate_message_fields(messages[-1], len(messages) - 1)
     # A generated response can be empty. Its history still has an assistant
     # turn boundary, but it is not a valid supervised training response.
-    ids, _ = tokenizer.render_conversation({"messages": messages[:-1]}, allow_empty_assistant=True)
+    prefix = {"messages": messages[:-1]}
+    if "instruction_phase" in conversation:
+        prefix["instruction_phase"] = conversation["instruction_phase"]
+    ids, _ = tokenizer.render_conversation(prefix, allow_empty_assistant=True)
     ids.append(tokenizer.encode_special("<|assistant_start|>"))
     if max_tokens is not None:
         if type(max_tokens) is not int or max_tokens < 1:

@@ -209,14 +209,14 @@ def model(vocab=64):
     return net
 
 
-@pytest.mark.parametrize("arm", "ABC")
-def test_isolation(arm):
+@pytest.mark.parametrize("independent", [False, True])
+def test_isolation(independent):
     net = model()
 
     def compute(prefix):
         x = torch.tensor([prefix + [0, 4, 5, 6, 7, 8, 9, 10]])
-        docs = torch.tensor([[0]*len(prefix) + [1]*8]) if arm != "A" else None
-        opts = dict(document_ids=docs, reset_document_positions=arm == "C")
+        docs = torch.tensor([[0]*len(prefix) + [1]*8]) if independent else None
+        opts = dict(document_ids=docs)
         y = torch.full_like(x, -1)
         y[0, -3:] = torch.tensor([11, 12, 13])
         net.zero_grad()
@@ -228,7 +228,7 @@ def test_isolation(arm):
     original = compute([0, 1, 2, 3])
     changed = compute([0, 22, 33, 44])
     separate = compute([])
-    if arm == "A":
+    if not independent:
         assert not torch.allclose(original[0], changed[0])
         assert not torch.allclose(original[0], separate[0])
     else:
@@ -273,8 +273,8 @@ def test_recipe_restart(tok, tmp_path, monkeypatch):
             f"--sft-sampling-recipe={file}", "--max-seq-len=64", "--device-batch-size=1",
             "--total-batch-size=64", "--num-iterations=-1", "--eval-every=-1", "--eval-tokens=64",
             "--chatcore-every=-1", "--save-every=1", "--load-optimizer=0", "--min-val-examples=1",
-            "--min-val-targets=1", "--min-val-task-examples=1", "--isolate-conversations=1",
-            "--reset-conversation-positions=1", "--loss-mode=token_weighted", "--region-loss-weight=end=2"]
+            "--min-val-targets=1", "--min-val-task-examples=1",
+            "--loss-mode=token_weighted", "--region-loss-weight=end=2"]
     hook = """
 import json, os, scripts.chat_sft_core as core
 original = core.training_batches

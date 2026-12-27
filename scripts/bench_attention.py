@@ -10,6 +10,7 @@ import torch
 
 from nanochat.attention.config import ATTENTION_CHOICES, ATTENTION_KV_HEADS, BLOCKS, BUDGETED, VARIANTS, VENDORS
 from nanochat.engine import KVCache
+from nanochat.attention_report import profile_attention_call
 from nanochat.gpt import GPT, GPTConfig
 
 
@@ -81,9 +82,10 @@ def build_case(name, length, dtype="bfloat16"):
     for block in model.transformer.h:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=0.02)
     row = dict(name=name, length=length, query_heads=cfg.n_head, configured_kv_heads=cfg.n_kv_head,
-               windows=model.window_sizes, block_size=cfg.attention_block_size,
+               windows=model.window_sizes, block_size=cfg.attention_block_size, model_seed=2026,
                sparse_budget=cfg.sparse_budget if variant in BUDGETED else None,
                attention_layers=[type(block.attn).__name__ for block in model.transformer.h],
+               compute_estimate=model.compute_estimate_report(length),
                params=sum(p.numel() for p in model.parameters()))
 
     def train():
@@ -103,8 +105,14 @@ def run(name, length, repeats, *, prefill_chunk_size=None, inference_batch_size=
         raise ValueError("length, repeats, prefill_chunk_size and inference_batch_size must be positive integers")
     model, tokens, train, row = build_case(name, length, dtype)
     row.update(inference_batch_size=batch, prefill_chunk_size=min(length, chunk), dtype=dtype,
-               attention_backend=model.attention_backend)
+               training_batch_size=2, training_timing_scope="synthetic_forward_backward",
+               attention_backend=model.attention_backend,
+               decode_compute_estimate=model.compute_estimate_report(length, decode=True))
     if not inference_only:
+        with torch.no_grad():
+            row["training_execution"] = profile_attention_call(
+                model, lambda: model(tokens[:, :length], targets=tokens[:, 1:length+1]), requested="sdpa",
+            )
         row["train"] = measure(train, repeats)
         row["train_tps"] = 2000 * length / row["train"]["ms"]
         model.zero_grad(set_to_none=True)

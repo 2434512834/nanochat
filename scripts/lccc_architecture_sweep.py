@@ -33,23 +33,70 @@ def metrics(root, module, family, tag):
     log = (root / f"{module}.log").read_text(encoding="utf-8")
     validation = [dict(step=int(s), bpb=float(v)) for s, v in VALIDATION.findall(log)]
     memory = MEMORY.findall(log)
-    if not validation or not memory:
-        raise ValueError(f"{module} did not publish validation and CUDA peak statistics")
-    labels = json.loads((root / family / tag / "labels.json").read_text(encoding="utf-8"))
-    final = labels["final"]["step"]
-    metadata = json.loads((root / family / tag / f"meta_{final:06d}.json").read_text(encoding="utf-8"))
+    if not memory:
+        raise ValueError(f"{module} did not publish CUDA peak statistics")
+    directory = root / family / tag
+    labels = json.loads((directory / "labels.json").read_text(encoding="utf-8"))
+    ref = labels["final"]
+    final, identity = ref.get("step"), ref.get("checkpoint_id")
+    if type(final) is not int or final < 0 or not isinstance(identity, str) or not identity.strip():
+        raise ValueError(f"{module} final label is missing step or checkpoint identity")
+    metadata = json.loads((directory / f"meta_{final:06d}.json").read_text(encoding="utf-8"))
+    if type(metadata.get("step")) is not int or metadata["step"] != final or metadata.get("checkpoint_id") != identity:
+        raise ValueError(f"{module} final label disagrees with checkpoint metadata")
+    if module == "chat_sft":
+        from scripts.chat_sft_core import validate_sft_final_eval_report
+
+        evaluated = json.loads((directory / f"sft_eval_{final:06d}.json").read_text(encoding="utf-8"))
+        validate_sft_final_eval_report(evaluated, final, identity, metadata=metadata)
+        if type(evaluated["step"]) is not int:
+            raise ValueError("SFT evaluation step must be an integer")
+        evidence = evaluated["validation"]
+        final_validation = {**(evidence or {}), "step": final}
+        if not qualified_validation(final_validation):
+            raise ValueError("SFT final validation is unqualified or missing finite BPB")
+        best = final_validation
+    else:
+        bpb = metadata.get("val_bpb")
+        if not finite_bpb(bpb):
+            raise ValueError(f"{module} did not publish valid final validation BPB")
+        final_validation = {"step": final, "bpb": bpb}
+        best = min([*validation, final_validation], key=lambda row: row["bpb"])
     test = TEST.findall(log)
     rates = [int(s.replace(",", "")) for s in re.findall(r"(?:input|supervised) tok/sec: ([\d,]+)", log)]
-    if validation[-1]["step"] != final:
-        raise ValueError(f"{module} final validation does not match checkpoint step")
-    best = min(validation, key=lambda row: row["bpb"])
     return dict(median_tokens_per_second=statistics.median(rates) if rates else None,
                 throughput_unit="input" if module == "base_train" else "supervised",
-                validation=validation, final=validation[-1], best_validation=best,
+                validation=validation, final=final_validation, best_validation=best,
                 peak_allocated_mib=float(memory[-1][0]), peak_reserved_mib=float(memory[-1][1]),
                 test_bpb=float(test[-1]) if test else None, checkpoint_id=metadata["checkpoint_id"],
                 model_config=metadata["model_config"],
                 early_stopping=metadata.get("sft_resume", {}).get("early_stop_state"))
+
+
+def finite_bpb(value):
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def qualified_validation(record):
+    qualification = record.get("qualification")
+    return (isinstance(qualification, dict) and qualification.get("accepted") is True
+            and finite_bpb(record.get("bpb")))
+
+
+def rank_arms(arms, seeds):
+    """Rank only complete, qualified validation sets; break exact ties by arm tag."""
+    expected = {str(seed) for seed in seeds}
+    ranked = []
+    for tag, arm in arms.items():
+        runs = arm["runs"]
+        if not expected or set(runs) != expected or not all(
+            run.get("status") == "complete" and qualified_validation(run.get("sft", {}).get("final", {}))
+            for run in runs.values()
+        ):
+            continue
+        scores = [runs[seed]["sft"]["final"]["bpb"] for seed in sorted(expected)]
+        ranked.append((statistics.mean(scores), tag))
+    return [tag for _, tag in sorted(ranked)]
 
 
 @dataclass(frozen=True)
@@ -89,7 +136,7 @@ def train_arm(root, dataset, reference, arm, seed, base_steps, sft_steps, *, sft
     run(root, "scripts.base_train", *common, "--dataset-path", dataset, "--depth", depth,
         "--aspect-ratio", width // depth, "--head-dim", head_dim, "--attention", f"gqa-{kv}",
         "--ffn-activation", arm.activation, "--ffn-hidden-dim", arm.ffn_hidden_dim, "--ffn-align", 8,
-        "--window-pattern", "L", "--independent-documents", "--reset-document-positions",
+        "--window-pattern", "L",
         "--num-iterations", base_steps, "--warmup-steps", 40, "--eval-every", 200,
         "--save-every", 400, "--core-metric-every=-1", "--sample-every=-1",
         "--packing-buffer-size", 128, "--model-seed", seed, "--data-shuffle-seed", seed)
@@ -99,7 +146,7 @@ def train_arm(root, dataset, reference, arm, seed, base_steps, sft_steps, *, sft
         return dict(status="over_memory_limit", base=base)
     run(root, "scripts.chat_sft", *common, "--sft-dataset-path", sft_dataset,
         "--model-step", base_steps, "--num-iterations", sft_steps, "--load-optimizer", 0,
-        "--sft-shuffle-seed", seed, "--isolate-conversations", 1, "--reset-conversation-positions", 1,
+        "--sft-shuffle-seed", seed,
         "--eval-every", 200, "--sft-test-tokens", 8 * tokens if test else 0, "--chatcore-every=-1",
         "--mmlu-epochs", 0, "--gsm8k-epochs", 0, "--min-val-examples", 32,
         "--min-val-task-examples", 32, "--min-val-targets", 2048, "--save-every", 400,
@@ -210,14 +257,17 @@ def main(argv=None):
                 record["status"] = result["status"]
                 break
         else:
-            scores = [r["sft"]["final"]["bpb"] for r in runs.values()]
-            record.update(status="complete", mean_bpb=statistics.mean(scores),
-                          std_bpb=statistics.pstdev(scores))
+            if rank_arms({tag: record}, seeds):
+                scores = [r["sft"]["final"]["bpb"] for r in runs.values()]
+                record.update(status="complete", mean_bpb=statistics.mean(scores),
+                              std_bpb=statistics.pstdev(scores))
+            else:
+                record["status"] = "unqualified"
         save(root, report)
-    eligible = [tag for tag, row in report["arms"].items() if row["status"] == "complete"]
+    eligible = rank_arms(report["arms"], seeds)
     if not eligible:
         raise SystemExit("No candidate completed within budget. See report.json")
-    winner = min(eligible, key=lambda key: report["arms"][key]["mean_bpb"])
+    winner = eligible[0]
     report["winner"] = winner
     save(root, report)
     if args.confirm:

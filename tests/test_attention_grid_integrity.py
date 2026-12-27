@@ -48,6 +48,7 @@ def grid(tmp_path, monkeypatch):
     monkeypatch.setattr("nanochat.common.get_base_dir", lambda: str(base))
     monkeypatch.setattr("nanochat.checkpoint_manager._verify_candidate_checkpoint", checkpoint)
     monkeypatch.setattr("scripts.scaling_law.subprocess.run", launch)
+    monkeypatch.setattr("scripts.scaling_law._verify_planned_trial", lambda *args: None)
 
     def run(*, checked=True, resume=False, seeds=(42, 42)):
         spec = dict(base={"attention": "gqa-2"}, variants={"longnet": {"attention": "longnet"}})

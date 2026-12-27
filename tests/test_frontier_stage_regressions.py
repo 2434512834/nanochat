@@ -141,5 +141,9 @@ def test_finite_epoch_waits_for_evaluation_at_committed_step(frozen_epoch, tmp_p
     assert calls == [(-1, 2, None)]
     report = dict(step=2, checkpoint_id="final", validation={}, test=None, chatcore={})
     training_cycle.publish(output / "sft_eval_000002.json", report)
+    with pytest.raises(ValueError, match="positive counts and qualification"):
+        training_cycle.train_direct(stage, output, parent)
+    report["validation"] = dict(bpb=1.8, valid_targets=2, valid_bytes=8, qualification={"accepted": True})
+    training_cycle.publish(output / "sft_eval_000002.json", report)
     assert training_cycle.train_direct(stage, output, parent) == 2
     assert calls == [(-1, 2, None)]

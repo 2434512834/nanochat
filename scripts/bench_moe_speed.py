@@ -70,13 +70,13 @@ def _measure(model, mode, data, initial, rng, steps, rounds):
     samples = []
     peak = 0
     for i in range(rounds):
-        if i == 1:
+        if i:
             rewind()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
         for j in range(steps):
-            value = run(data[(steps * i + j) % len(data)])
+            value = run(data[j % len(data)])
         torch.cuda.synchronize()
         elapsed = (perf_counter() - start) * 1000 / steps
         if not torch.isfinite(value).item():
@@ -116,7 +116,7 @@ def benchmark(experts, k, width):
         samples, peak = _measure(model, mode, data, initial, rng, steps, rounds)
         ms = median(samples)
         print(mode, experts, k, width, params, round(ms, 2), round(bs*1024000/ms),
-              round(peak/2**20) if mode != "graph" else "-",
+              round(peak/2**20),
               [round(t, 2) for t in samples], flush=True)
 
 

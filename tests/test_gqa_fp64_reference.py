@@ -21,8 +21,7 @@ def reference(p, tokens, targets, docs, kv, activation):
     same = segment[:, :, None] == segment[:, None, :]
     distance = positions[:, :, None] - positions[:, None, :]
     causal = same & (distance >= 0)
-    local = causal.sum(-1) - 1
-    angle = local[..., None, None] * (100000.0 ** (-torch.arange(4, dtype=torch.float64) / 4))
+    angle = positions[..., None, None] * (100000.0 ** (-torch.arange(4, dtype=torch.float64) / 4))
 
     def rotate(v):
         a, z = v.chunk(2, dim=-1)
@@ -107,7 +106,7 @@ def compare(kv, activation, packed, nonzero):
     if packed:
         docs = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2],
                              [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]])
-    kwargs = dict(document_ids=docs, reset_document_positions=packed)
+    kwargs = dict(document_ids=docs)
     rows = []
     for step in range(4):
         batch = torch.randint(0, 67, (2, 14))

@@ -50,6 +50,7 @@ class ContinuousBatch:
         prefill_chunk_size=None,
         pool_bytes=0,
         cache_budget=None,
+        total_cache_budget=None,
         kv_dtype="none",
         token_budget=None,
     ):
@@ -93,7 +94,7 @@ class ContinuousBatch:
             or pool_bytes < 0
             or any(
                 v is not None and (type(v) is not int or v < 1)
-                for v in (cache_budget, token_budget)
+                for v in (cache_budget, total_cache_budget, token_budget)
             )
         ):
             raise ValueError("Invalid scheduler budget")
@@ -103,8 +104,10 @@ class ContinuousBatch:
             token_budget,
         )
         self.free, self.errors = {}, {}
+        self.total_cache_budget = total_cache_budget
         self.pooled_bytes = 0
         self.stats = dict(allocations=0, copy_bytes=0, hits=0, oom=0)
+        self.peak_cache_storage_bytes = 0
         template = KVCache(batch_size=1, seq_len=0, **self.cache_options)
         template.max_seq_len = 1
         import math
@@ -175,6 +178,47 @@ class ContinuousBatch:
             size += cache.ks.nbytes + cache.vs.nbytes
         return size
 
+    @staticmethod
+    def _storages(caches):
+        """Measure resident tensor storage, counting views and aliases once."""
+        storages = {}
+
+        def visit(value):
+            if torch.is_tensor(value):
+                storage = value.untyped_storage()
+                if storage.nbytes():
+                    storages[value.device, storage.data_ptr()] = storage.nbytes()
+            elif isinstance(value, dict):
+                for item in value.values():
+                    visit(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    visit(item)
+
+        for cache in caches:
+            if cache is None:
+                continue
+            for name in ("k_cache", "v_cache", "cache_seqlens", "ks", "vs",
+                         "prev_embedding", "prev_token", "hybrid", "pending_hybrid"):
+                visit(getattr(cache, name, None))
+            pages = getattr(cache, "qsa_pages", None)
+            if pages is not None:
+                visit(pages.index)
+                visit(pages.gdn)
+        return sum(storages.values())
+
+    def _check_total_storage(self, temporary=None, reserved=0):
+        if self.total_cache_budget is None:
+            return
+        live = [r.cache for r in self.active.values()] + [temporary]
+        resident = self._storages([*live, *(c for bucket in self.free.values() for c in bucket)])
+        if resident + reserved > self.total_cache_budget and self.free:
+            self.clear_pool()
+            resident = self._storages(live)
+        self.peak_cache_storage_bytes = max(self.peak_cache_storage_bytes, resident)
+        if resident + reserved > self.total_cache_budget:
+            raise MemoryError("Total request cache storage budget exhausted")
+
     def clear_pool(self):
         self.free.clear()
         self.pooled_bytes = 0
@@ -188,11 +232,11 @@ class ContinuousBatch:
                 ((capacity + stride - 1) // stride) * stride,
             )
             # Do not reject a request solely because of bucket padding.
-            if self.cache_budget is None:
+            if self.cache_budget is None and self.total_cache_budget is None:
                 capacity = rounded
             # At the next prefill, reuse the previous decode scratch instead
             # of retaining an extra larger buffer on every request wave.
-            if rows > 1 and self.cache_budget is None:
+            if rows > 1 and self.cache_budget is None and self.total_cache_budget is None:
                 capacity = min(
                     (n for b, n in self.free if b == rows and n >= capacity),
                     default=capacity,
@@ -204,6 +248,7 @@ class ContinuousBatch:
                 self.pooled_bytes -= self._bytes(cache)
                 if not bucket:
                     del self.free[rows, capacity]
+                self._check_total_storage(cache)
                 return cache
             # A growing gather buffer supersedes its smaller buckets.
             if rows > 1:
@@ -211,6 +256,7 @@ class ContinuousBatch:
                     if key[0] == rows and key[1] < capacity:
                         self.pooled_bytes -= sum(self._bytes(c) for c in self.free.pop(key))
         size = self.row_bytes * rows * capacity + 4 * rows
+        self._check_total_storage(reserved=size)
         if self.cache_budget is not None:
             live = sum(self._bytes(r.cache) for r in self.active.values())
             if live + size + self.pooled_bytes > self.cache_budget:
@@ -222,11 +268,12 @@ class ContinuousBatch:
             from nanochat.quantization.cache import make_cache
             return make_cache(self.model, rows, capacity, self.kv_dtype)
         cache = KVCache(batch_size=rows, seq_len=capacity, **self.cache_options)
-        if cache.qsa_paged_cache and self.cache_budget is not None:
+        if cache.qsa_paged_cache and (self.cache_budget is not None or self.total_cache_budget is not None):
             # A hard KV budget includes old and new pages during migration.
             # Reserve all admitted pages up front so even a later decode or
             # pooled reuse cannot transiently exceed the checked limit.
             cache.reserve_qsa(0, capacity)
+        self._check_total_storage(cache)
         return cache
 
     def _fail(self, key, error):
@@ -294,6 +341,7 @@ class ContinuousBatch:
             batch = self._cache(len(caches), end) if shared else caches[0]
             if shared and pos:
                 _gather_cache(batch, caches, pos)
+                self._check_total_storage(batch)
                 self.stats["copy_bytes"] += self.row_bytes * pos * len(caches)
             inputs = [
                 (r.last_token,) if phase == "decode" else r.tokens[pos:end]
@@ -303,6 +351,7 @@ class ContinuousBatch:
             logits = self.model(
                 ids, kv_cache=batch, logits_mode="none" if phase == "chunk" else "last"
             )
+            self._check_total_storage(batch)
         except (ValueError, MemoryError, torch.cuda.OutOfMemoryError) as exc:
             if not shared:
                 self._fail(requests[0][0], exc)
@@ -371,10 +420,11 @@ class ContinuousBatch:
                         continue
                 if shared:
                     _scatter_cache(batch, row, r.cache, pos, end)
+                    self._check_total_storage(batch)
                     self.stats["copy_bytes"] += self.row_bytes * (end - pos)
                 if phase != "chunk":
                     events.append(event)
-            except (ValueError, torch.cuda.OutOfMemoryError) as exc:
+            except (ValueError, MemoryError, torch.cuda.OutOfMemoryError) as exc:
                 self._fail(key, exc)
         if shared:
             self._release(batch)

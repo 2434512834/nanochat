@@ -134,6 +134,12 @@ def test_protocol_binding_refuses_legacy_exact_resume_and_partial_records():
     with pytest.raises(ValueError, match="does not match"):
         protocol.checkpoint_chat_protocol({"chat_protocol": {"version": 2, "protocol_sha256": "c" * 64}})
 
+    legacy = copy.deepcopy(metadata)
+    legacy["sft_resume"]["chat_binding"]["admission_version"] = 2
+    assert protocol.checkpoint_chat_protocol(legacy) == protocol.chat_protocol_record()
+    with pytest.raises(ValueError, match="differs"):
+        protocol.require_training_chat_binding(legacy, "sft_resume", tokenizer_sha)
+
 
 @pytest.mark.parametrize("extra, role, match", [
     ({}, "assistant", None),

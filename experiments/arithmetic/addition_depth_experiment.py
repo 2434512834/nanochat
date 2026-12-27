@@ -241,13 +241,11 @@ def main():
               "--head-dim", args.hidden_size // 2, "--attention", "mha", "--ffn-activation", "relu2",
               "--ffn-hidden-dim", ffn_size, "--ffn-align", 8, "--window-pattern", "L",
               "--model-seed", SEED, "--data-shuffle-seed", SEED, "--warmup-steps", 2,
-              "--independent-documents", "--reset-document-positions",
               "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only",
               "--save-every", 500)),
             ("sft", "chatsft_checkpoints", args.sft_steps, "scripts.chat_sft",
              ("--sft-dataset-path", dataset, "--model-step", args.base_steps,
               "--sft-shuffle-seed", SEED, "--sft-packing-policy", "epoch_first",
-              "--isolate-conversations", 1, "--reset-conversation-positions", 1,
               "--load-optimizer", 0, "--eval-every=-1", "--chatcore-every=-1",
               "--save-every", 250)),
         ):

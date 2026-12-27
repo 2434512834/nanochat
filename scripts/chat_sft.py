@@ -29,6 +29,7 @@ import wandb
 import torch
 import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
+from nanochat.gpt_compile import compile_gpt
 from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow)
@@ -65,7 +66,7 @@ from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_pha
 from eval.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
-from eval.gsm8k import GSM8K, extract_answer
+from eval.gsm8k import GSM8K
 from tasks.lccc import LCCC
 from eval.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
@@ -78,7 +79,7 @@ from scripts.chat_sft_core import (
     update_objective_ema,
     effective_token_scale, lr_multiplier, peak_learning_rates,
     record_sft_event, resolve_sft_value, restore_training_rng,
-    split_task_holdout, supervision_labels, suffix_answer_token_mask, validate_resume_metadata,
+    split_task_holdout, supervision_labels, mark_verifiable_answer, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
@@ -161,8 +162,6 @@ if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
     parser.error("SFT task repeat counts must be nonnegative")
 if args.max_sft_chars < 1:
     parser.error("--max-sft-chars must be positive")
-if args.reset_conversation_positions and not args.isolate_conversations:
-    parser.error("--reset-conversation-positions=1 requires --isolate-conversations=1")
 if args.conditional_embedding and args.resume_step is None and args.init_source == "base":
     if args.load_optimizer and cli_supplied("load_optimizer"):
         parser.error("Adding conditional embeddings changes the BASE optimizer layout. Use --load-optimizer=0")
@@ -219,8 +218,6 @@ try:
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
-if requested_backend == "auto" and gpu_profile:
-    requested_backend = gpu_attention.stage_backend(gpu_profile, None, precision.dtype)
 if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
     parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
 if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
@@ -285,6 +282,7 @@ model, tokenizer, meta = load_model(
     attention_backend=requested_backend,
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
+    **gpu_attention.stage_selector(gpu_profile, requested_backend, independent=args.isolate_conversations != 0),
 )
 if selected_run:
     with optimizer_restore_guard("SFT checkpoint selection"):
@@ -301,6 +299,16 @@ if selected_run is None:
     )
     if lock_error:
         parser.error(lock_error)
+if args.isolate_conversations is None:
+    saved_sft_config = ((meta.get("sft_resume") or {}).get("config") or {}) if resuming else {}
+    args.isolate_conversations = saved_sft_config.get("isolate_conversations", 1)
+if type(args.isolate_conversations) is not int or args.isolate_conversations not in (0, 1):
+    parser.error("SFT checkpoint has an invalid conversation isolation policy")
+if args.isolate_conversations and model.attention_backend in ("fa3", "fa2-torch"):
+    if requested_backend != "auto":
+        parser.error("Packed conversation isolation requires SDPA or external FA2")
+    model.configure_attention_backend(device, "sdpa")
+    print0("[SFT] Using SDPA for packed conversation isolation.")
 if args.conditional_embedding is None:
     args.conditional_embedding = model.config.conditional_embedding
 if args.conditional_embedding != model.config.conditional_embedding:
@@ -308,8 +316,6 @@ if args.conditional_embedding != model.config.conditional_embedding:
         parser.error("--conditional-embedding conflicts with the checkpoint architecture")
     model.enable_conditional_embedding()
 if args.conditional_embedding:
-    if not args.isolate_conversations:
-        parser.error("Conditional SFT requires --isolate-conversations=1")
     if model.control_embedding.numel() >= 1024 and model.config.n_embd % ddp_world_size:
         parser.error("Conditional AdamW sharding requires model width divisible by world size")
 print0(f"[SFT] {'Resume' if resuming else 'Base source'} | step {meta['step']} | "
@@ -442,6 +448,8 @@ loss_policy = {
     "mode": args.loss_mode, "normalization": "global-update-weight-sum-v1",
     "region_schema_version": REGION_SCHEMA_VERSION, "region_weights": dict(zip(REGION_NAMES, region_weights)),
 }
+if args.loss_mode != "uniform":
+    loss_policy["answer_alignment_version"] = 2
 if resuming and loss_policy != saved_loss_policy:
     parser.error("The effective SFT loss policy differs from the checkpoint")
 recipe = local_recipe.read_recipe(args.sft_sampling_recipe, snapshot=recipe_snapshot)
@@ -552,7 +560,7 @@ if graph_enabled(args, device, ddp_world_size):
         parser.error("Activation sampling requires eager execution with --cuda-graph=off")
     enable_training_graphs(model)
 elif not args.expert_parallel and not activation_sampling(ops_config):
-    model = torch.compile(model, dynamic=False)
+    model = compile_gpt(model, dynamic=False)
 # Variable validation shapes need not create new specializations of the training graph.
 sft_eval_model = orig_model if args.sft_eval_trim_padding else model
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)
@@ -648,6 +656,8 @@ if not resuming:
 validation_partition = None
 if local_mix:
     train_dataset, val_dataset = local_recipe.replay(recipe, tokenizer, args.max_seq_len + 1)
+    if not args.isolate_conversations and any("instruction_phase" in row for row in train_dataset):
+        raise ValueError("ISN supervision requires --isolate-conversations=1")
 elif args.reasoning_corpus:
     from data.reasoning_corpus import load_split as load_reasoning_split
     train_dataset = load_reasoning_split(args.reasoning_corpus, "train")
@@ -836,7 +846,8 @@ if args.verify_rl_holdout:
             _, dev, boundary = split_task_holdout(GSM8K(subset="main", split="train"), max_holdout=420)
             gsm_hash = fingerprint_manifested_parquet(
                 Path(base_dir) / "task_data" / "openai--gsm8k" / "main" / "train" / "manifest.json")
-            result[0] = local_proof(datasets, dev, boundary, gsm_hash, data_fingerprint)
+            result[0] = local_proof(datasets, dev, boundary, gsm_hash, data_fingerprint,
+                                    continual_path=args.continual_config)
             if training_data_fingerprint() != data_fingerprint:
                 raise ValueError("Local data changed during RL holdout check")
         except Exception as error:
@@ -876,7 +887,6 @@ resume_config = {
         "init_lr_frac", "warmup_ratio", "warmdown_ratio", "final_lr_frac",
         "sft_dataset_path", "verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe",
         "mmlu_epochs", "gsm8k_epochs",
-        "isolate_conversations", "reset_conversation_positions",
         "attention_backend", "sft_shuffle_seed", "max_sft_chars",
         "sft_packing_policy", "max_empty_windows_per_update",
         "reject_cross_split_duplicates",
@@ -889,7 +899,9 @@ resume_config = {
         "chatcore_top_k", "chatcore_seed", "chatcore_tools",
     )
 }
-resume_config["world_size"] = ddp_world_size
+# Keep the legacy metadata keys so checkpoints without position resets can replay exactly.
+resume_config.update(world_size=ddp_world_size, isolate_conversations=args.isolate_conversations,
+                     reset_conversation_positions=0)
 if args.sft_eval_chunk_size:
     resume_config["sft_eval_chunk_size"] = args.sft_eval_chunk_size
 if args.sft_eval_trim_padding:
@@ -967,7 +979,7 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
     dataset = datasets[split]
     capacity = args.max_seq_len + 1
     assistant_end = assistant_end_id
-    def render(conversation):
+    def render(conversation, index):
         source_chars = 0
         for message in conversation["messages"]:
             content = message.get("content")
@@ -992,7 +1004,12 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
             args.reasoning_corpus or conversation.get("generator_version") == CAPABILITY_TASK_VERSION
         ):
             return None  # Keep the full problem or memory episode.
-        return rendered
+        if isinstance(dataset, TaskMixture):
+            task = type(dataset.tasks[dataset.index_map[index][0]]).__name__
+        else:
+            task = type(dataset).__name__
+        return mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_end,
+                                      verifiable=bool(args.verifiable_task_dir))
     def source_info(index):
         if local_mix:
             row = dataset[index]
@@ -1026,6 +1043,7 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
         repeat=(split == "train" and args.num_iterations > 0) if repeat is None else repeat,
         seed=args.sft_shuffle_seed,
         source_info=source_info,
+        indexed_render=True,
         data_binding={"chat": chat_binding, "data_fingerprint": data_fingerprint, "split": split},
         vocab_size=tokenizer.get_vocab_size(),
         packing_policy=packing_policy or (args.sft_packing_policy if split == "train" else "best_fit"),
@@ -1040,7 +1058,7 @@ def packed_to_tensors(packed):
     masks = torch.tensor(packed.masks, dtype=torch.bool, pin_memory=use_cuda)
     masks = masks[:, 1:].to(device=device, non_blocking=use_cuda)
     targets[~masks] = -1
-    if args.isolate_conversations:
+    if args.isolate_conversations or args.conditional_embedding:
         document_ids = torch.tensor(packed.document_ids, dtype=torch.int32, pin_memory=use_cuda)
         document_ids = document_ids[:, :-1].to(device=device, non_blocking=use_cuda).contiguous()
     else:
@@ -1053,61 +1071,10 @@ def packed_to_tensors(packed):
     return inputs, targets, exposures, document_ids, regions
 
 
-def packed_answer_mask(split, packed):
-    """Align verifiable final answers to the same packed target positions."""
-    dataset = datasets[split]
-    doc_tokens = [[] for _ in packed.item_ids]
-    for row, doc_row in zip(packed.rows, packed.document_ids):
-        for token_id, document in zip(row, doc_row):
-            if document >= 0:
-                doc_tokens[document].append(token_id)
-    doc_flags = []
-    for document, index in enumerate(packed.item_ids):
-        task = (type(dataset.tasks[dataset.index_map[index][0]]).__name__
-                if isinstance(dataset, TaskMixture) else
-                dataset[index]["task"] if args.verifiable_task_dir else type(dataset).__name__)
-        flags = [False] * len(doc_tokens[document])
-        if task in {"MMLU", "GSM8K"} or args.verifiable_task_dir:
-            content = dataset[index]["messages"][-1]["content"]
-            if task != "GSM8K":
-                if not isinstance(content, str) or not content:
-                    raise ValueError("Verifiable validation answer is missing")
-                text, start, end = content, 0, len(content)
-            else:
-                if (not isinstance(content, list) or not content
-                        or content[-1].get("type") != "text"):
-                    raise ValueError("GSM8K validation answer has no final text part")
-                text = content[-1]["text"]
-                if extract_answer(text) is None:
-                    raise ValueError("GSM8K validation answer has no valid final number")
-                start = text.rfind("####") + 4
-                while start < len(text) and text[start] in " \t":
-                    start += 1
-                end = len(text.rstrip())
-            flags = suffix_answer_token_mask(
-                doc_tokens[document], tokenizer, assistant_end_id, text, start, end,
-            )
-        doc_flags.append(flags)
-    cursors = [0] * len(doc_flags)
-    answer_rows = []
-    for doc_row, supervision in zip(packed.document_ids, packed.masks):
-        answer_row = []
-        for document, target_allowed in zip(doc_row, supervision):
-            answer = False
-            if document >= 0:
-                answer = doc_flags[document][cursors[document]]
-                cursors[document] += 1
-            if answer and not target_allowed:
-                raise ValueError("answer span is outside supervised targets")
-            answer_row.append(answer)
-        answer_rows.append(answer_row)
-    if any(cursor != len(flags) for cursor, flags in zip(cursors, doc_flags)):
-        raise ValueError("packed answer span did not cover its source document")
+def packed_answer_mask(packed):
     use_cuda = device_type == "cuda"
-    return torch.tensor(answer_rows, dtype=torch.bool, pin_memory=use_cuda)[:, 1:].to(
-        device=device, non_blocking=use_cuda,
-    )
-
+    regions = torch.tensor(packed.region_ids, dtype=torch.int8, pin_memory=use_cuda)
+    return regions[:, 1:].to(device=device, non_blocking=use_cuda).eq(REGION_IDS["answer"])
 
 train_packer = build_packer("train")
 if args.sft_dataset_path or local_mix:
@@ -1230,7 +1197,8 @@ mark_startup_phase("optimizer_restore")
 from scripts.chat_sft_core import training_batches
 
 train_loader = training_batches(
-    train_packer, device, isolate=args.isolate_conversations, track_regions=track_regions,
+    train_packer, device, include_document_ids=bool(args.isolate_conversations or args.conditional_embedding),
+    track_regions=track_regions,
     region=lambda name: profile_region(name),
 )
 atexit.register(train_loader.close)
@@ -1262,7 +1230,8 @@ def empty_batch():
     shape = (args.device_batch_size, args.max_seq_len)
     inputs = torch.full(shape, tokenizer.get_bos_token_id(), dtype=torch.int32, device=device)
     targets = torch.full(shape, -1, dtype=torch.int64, device=device)
-    docs = torch.full(shape, -1, dtype=torch.int32, device=device) if args.isolate_conversations else None
+    docs = (torch.full(shape, -1, dtype=torch.int32, device=device)
+            if args.isolate_conversations or args.conditional_embedding else None)
     regions = torch.full_like(targets, REGION_IDS["ignore"]) if track_regions else None
     return inputs, targets, (), docs, regions
 
@@ -1279,12 +1248,12 @@ def evaluation_batches(split):
                     return val_task_for_index(index)
                 return dataset[index].get("task", type(dataset).__name__)
             profile = describe(packed, dataset, label, tokenizer)
-            answers = regions.eq(REGION_IDS["answer"]) if regions is not None else packed_answer_mask(split, packed)
+            answers = regions.eq(REGION_IDS["answer"]) if regions is not None else packed_answer_mask(packed)
             yield x, y, exposures, docs, answers, regions, profile
         elif regions is not None:
             yield x, y, exposures, docs, regions.eq(REGION_IDS["answer"]), regions
         else:
-            yield x, y, exposures, docs, packed_answer_mask(split, packed)
+            yield x, y, exposures, docs, packed_answer_mask(packed)
 
 def build_val_loader():
     return evaluation_batches("val")
@@ -1470,9 +1439,28 @@ first_update_reported = False
 first_update_memory = None
 training_window = TrainingStepWindow(args.timing_warmup_steps)
 from nanochat.training_routes.continual import create as create_continual
-continual = create_continual(args.continual_config, orig_model, tokenizer, "sft", meta, meta if resuming else None)
+continual_held = None
+continual_primary = None
+if args.continual_config:
+    from nanochat.training_routes.holdout import holdout_keys
+
+    continual_held = holdout_keys(val_dataset)
+    if "test" in datasets:
+        continual_held.update(holdout_keys(datasets["test"]))
+    if validation_partition and "local_overlap_check" not in validation_partition:
+        continual_held.update(holdout_keys(gsm_dev))
+    if not validation_partition or "local_overlap_check" not in validation_partition:
+        continual_primary = holdout_keys(train_dataset)
+continual = create_continual(args.continual_config, orig_model, tokenizer, "sft", meta,
+                             meta if resuming else None, held_out=continual_held, primary_train=continual_primary)
+if continual and validation_partition and (proof := validation_partition.get("local_overlap_check")):
+    actual = {domain: {split: entry["sha256"] for split, entry in splits.items()}
+              for domain, splits in continual.contract["files"].items()}
+    if proof.get("continual_files_sha256") != actual:
+        raise ValueError("Continual data changed after the SFT holdout audit")
 launch_step = step
 launch_input_tokens = processed_input_tokens
+launch_committed_targets = committed_targets
 train_profiler = (TrainingStepProfiler(
     Path(args.train_profile_dir) / run_identity["attempt_id"] / f"rank{ddp_rank}",
     active_steps=args.train_profile_steps, use_cuda=device_type == "cuda",
@@ -1556,7 +1544,7 @@ def validation_label(metrics):
         "protocol": {
             "data_fingerprint": data_fingerprint,
             "val_steps": val_eval_steps,
-            "reset_conversation_positions": bool(args.reset_conversation_positions),
+            "reset_conversation_positions": False,
             "tokenizer_sha256": tokenizer_sha256(tokenizer),
         },
     }
@@ -1737,11 +1725,13 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "val_bpb": last_val_bpb,
             "val_sft_metrics": last_val_metrics,
             "sft_eval_protocol": {
+                "version": 2,
+                "chatcore_required": args.chatcore_every > 0,
                 "val_steps": val_eval_steps,
                 "test_steps": test_eval_steps,
                 **({"trim_padding": True} if args.sft_eval_trim_padding else {}),
                 "assistant_end_id": assistant_end_id,
-                "reset_conversation_positions": bool(args.reset_conversation_positions),
+                "reset_conversation_positions": False,
                 "finite_once": True,
             },
             "sft_coverage": {
@@ -1751,7 +1741,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "effective_targets": committed_targets,
                 "skipped_empty_windows": skipped_empty_windows,
                 "conversation_isolation": bool(args.isolate_conversations),
-                "reset_conversation_positions": bool(args.reset_conversation_positions),
+                "reset_conversation_positions": False,
             },
             "sft_exposures": exposure_counts,
             "sft_content_exposures": global_content_exposures,
@@ -1828,8 +1818,9 @@ def read_final_eval_report():
         try:
             path = final_eval_report_path()
             if path.is_file():
-                report = json.loads(path.read_text(encoding="utf-8"))
-                validate_sft_final_eval_report(report, step, meta["checkpoint_id"])
+                from nanochat.training_routes.admission import parse_training_row
+                report = parse_training_row(path.read_bytes())
+                validate_sft_final_eval_report(report, step, meta["checkpoint_id"], metadata=meta)
                 result[0] = report
         except Exception as error:
             result[1] = f"{type(error).__name__}: {error}"
@@ -1846,15 +1837,18 @@ def publish_final_eval_report(validation, chatcore, test):
         try:
             path = final_eval_report_path()
             meta_path = path.with_name(f"meta_{step:06d}.json")
-            checkpoint_id = json.loads(meta_path.read_text(encoding="utf-8"))["checkpoint_id"]
+            saved = json.loads(meta_path.read_text(encoding="utf-8"))
+            checkpoint_id = saved["checkpoint_id"]
             report = {
                 "step": step, "checkpoint_id": checkpoint_id,
+                "evaluation_data_fingerprint": data_fingerprint,
                 "validation": validation, "chatcore": chatcore, "test": test,
             }
+            validate_sft_final_eval_report(report, step, checkpoint_id, metadata=saved)
             temporary = path.with_name(f".{path.name}.{uuid4().hex}")
             try:
                 with temporary.open("x", encoding="utf-8") as stream:
-                    json.dump(report, stream, ensure_ascii=False, indent=2)
+                    json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, path)
@@ -1876,9 +1870,9 @@ def run_final_test():
         eval_chunk_size=args.sft_eval_chunk_size,
         control_codes=control_by_split.get("test"),
         task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
+        isolate_conversations=bool(args.isolate_conversations),
         region_weights=region_weights if track_regions else None,
         content_accuracy=args.sft_content_accuracy,
-        reset_document_positions=bool(args.reset_conversation_positions),
         should_stop=lambda: stop_reason() is not None,
     )
     model.train()
@@ -1941,9 +1935,11 @@ while True:
     if final_eval_due and resuming and step == args.resume_step:
         previous_report = read_final_eval_report()
         if previous_report is not None:
-            publish_checkpoint_labels(
-                checkpoint_dir, step, best_metric=validation_label(previous_report["validation"]), final=True,
-            )
+            last_val_metrics = previous_report["validation"]
+            if last_val_metrics["qualification"]["accepted"]:
+                publish_checkpoint_labels(
+                    checkpoint_dir, step, best_metric=validation_label(last_val_metrics), final=True,
+                )
             break
         restore_training_rng(rank_states[ddp_rank]["rng"], device)
 
@@ -1967,9 +1963,9 @@ while True:
             control_codes=control_by_split.get("val"),
             task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
             content_accuracy=args.sft_content_accuracy,
-            reset_document_positions=bool(args.reset_conversation_positions),
             task_for_index=val_task_for_index,
             should_stop=lambda: stop_reason() is not None,
+            isolate_conversations=bool(args.isolate_conversations),
             region_weights=region_weights if track_regions else None,
         )
         if val_metrics is not None:
@@ -2006,6 +2002,8 @@ while True:
             answer_ce = val_metrics.get("answer_target_ce")
             print0(f"  answer CE: {answer_ce:.4f} ({val_metrics['answer_target_count']} targets)"
                    if answer_ce is not None else "  answer CE: n/a (no aligned answer targets)")
+            if region_weights[REGION_IDS["answer"]] != 1.0 and not val_metrics.get("answer_target_count"):
+                print0("WARNING: weighted answer policy had no aligned answer targets in validation")
             if val_verdict["accepted"] and val_bpb < min_val_bpb:
                 min_val_bpb = val_bpb
             print0(f"  validation eligibility: {val_verdict['reason']} | distinct examples: "
@@ -2103,11 +2101,12 @@ while True:
         stop_status = stop_reason()
         if stop_status is None:
             publish_final_eval_report(last_val_metrics, chatcore_results, test_result)
-            publish_checkpoint_labels(
-                checkpoint_dir, step,
-                best_metric=validation_label(last_val_metrics) if already_validated or early_stop_improved else None,
-                final=True,
-            )
+            if last_val_metrics["qualification"]["accepted"]:
+                publish_checkpoint_labels(
+                    checkpoint_dir, step,
+                    best_metric=validation_label(last_val_metrics) if already_validated or early_stop_improved else None,
+                    final=True,
+                )
     if stop_status is not None and step != last_saved_step:
         last_saved_step, last_checkpoint_saved_at = save_sft_boundary(
             final_eval_pending=final_eval_due, stop_status=stop_status,
@@ -2271,8 +2270,8 @@ while True:
                     if args.conditional_embedding:
                         control["control_level"] = packed_control_levels(control_by_split["train"], exposures, docs)
                     loss_sum = model(
-                        x, y, loss_reduction="none" if track_regions else "sum", document_ids=docs,
-                        reset_document_positions=bool(args.reset_conversation_positions),
+                        x, y, loss_reduction="none" if track_regions else "sum",
+                        document_ids=docs if args.isolate_conversations else None,
                         sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
                         sparse_lm_head_targets_verified=use_sparse,
                         **control,
@@ -2573,8 +2572,12 @@ print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
 report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(
     "finished", step=step, status=stop_status or (
-        "early_stopped" if early_stop_state["stopped"] else "complete"),
+        "evaluation_unqualified" if last_val_metrics and not last_val_metrics["qualification"]["accepted"]
+        else "early_stopped" if early_stop_state["stopped"] else "complete"),
     nominal_tokens=processed_input_tokens - launch_input_tokens,
+    valid_targets=committed_targets - launch_committed_targets,
+    attempt_updates=step - launch_step,
+    attempt_update_seconds=training_window.all_seconds,
     peak_memory_bytes=int(peak_memory[0].item()) if device_type == "cuda" else None,
     attempt_wall_seconds=time.monotonic() - launch_started,
     committed_examples=committed_examples,

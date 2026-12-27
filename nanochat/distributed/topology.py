@@ -142,7 +142,8 @@ class ParallelConfig(ParallelLayout):
             # Every rank must see the same newest *published* complete checkpoint.
             # A launch without a checkpoint must fail rather than silently rewind.
             args.resume_from_step = find_last_step(directory, purpose="resume")
-        elif args.resume_from_step == -1 and directory.exists() and any(directory.iterdir()):
+        elif (args.resume_from_step == -1 and not getattr(args, "resume", False)
+              and directory.exists() and any(directory.iterdir())):
             raise ValueError("use a fresh --model-tag or explicitly resume an existing checkpoint")
 
     def check_model(self, args, model, dtype):

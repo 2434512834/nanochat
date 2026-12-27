@@ -135,8 +135,8 @@ def error_stats(
         raise ValueError("result shape differs from the FP32 reference")
     if max_stat_elements < 1:
         raise ValueError("max_stat_elements must be positive")
-    actual = actual.float()
-    reference = reference.float()
+    actual = actual.double()
+    reference = reference.double()
     finite = torch.isfinite(actual) & torch.isfinite(reference)
     nonfinite = finite.numel() - int(finite.sum().item())
     if nonfinite:
@@ -147,7 +147,7 @@ def error_stats(
     difference = (actual - reference).abs()
     reference_rms = reference.square().mean().sqrt()
     rms_difference = difference.square().mean().sqrt()
-    denominator = reference_rms.clamp_min(1e-12)
+    denominator = reference_rms if reference_rms > 0 else None
     actual_norm = torch.linalg.vector_norm(actual)
     reference_norm = torch.linalg.vector_norm(reference)
     if actual_norm == 0 and reference_norm == 0:
@@ -155,15 +155,15 @@ def error_stats(
     elif actual_norm == 0 or reference_norm == 0:
         cosine = 0.0
     else:
-        cosine = float(F.cosine_similarity(actual.reshape(1, -1),
-                                           reference.reshape(1, -1)).item())
+        cosine = float(((actual / actual_norm) * (reference / reference_norm)).sum().clamp(-1, 1).item())
     flat = difference.reshape(-1)
     sample = flat[::max(1, math.ceil(flat.numel() / max_stat_elements))]
-    quantiles = torch.quantile(sample, torch.tensor(QUANTILES, device=sample.device))
+    quantiles = torch.quantile(sample, torch.tensor(QUANTILES, device=sample.device, dtype=sample.dtype))
     return {
         "elements": actual.numel(), "nonfinite": 0,
         "reference_rms": float(reference_rms.item()),
-        "rms_relative": float((rms_difference / denominator).item()),
+        "rms_relative": (float((rms_difference / denominator).item()) if denominator is not None
+                         else 0.0 if rms_difference == 0 else None),
         "cosine": cosine,
         "abs_p50_sampled": float(quantiles[0].item()),
         "abs_p99_sampled": float(quantiles[1].item()),
@@ -214,6 +214,10 @@ def judge_case(case: dict, thresholds: dict | None) -> list[str]:
         for output_name, stats in comparisons.items():
             if stats["nonfinite"]:
                 failures.append(f"{variant}.{output_name}: nonfinite={stats['nonfinite']}")
+                continue
+            if any(stats.get(key) is None or not math.isfinite(stats[key])
+                   for key in ("rms_relative", "cosine")):
+                failures.append(f"{variant}.{output_name}: undefined or nonfinite derived metrics")
                 continue
             if thresholds is None or not variant.startswith("fp8"):
                 continue

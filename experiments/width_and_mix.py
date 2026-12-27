@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from experiments.packing_ab import corpus, evaluate, example
+from experiments.packing_metrics import corpus, evaluate, example
 from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.layer_monitor import LayerMonitor
@@ -53,7 +53,7 @@ def train(tok, rows, width, kv, lr, candidate):
 
 
 def score(model, tok):
-    return evaluate(model, tok, corpus()[1], lambda docs: dict(document_ids=docs, reset_document_positions=True))
+    return evaluate(model, tok, corpus()[1])
 
 
 def run(tok, out):

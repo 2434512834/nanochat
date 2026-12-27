@@ -184,8 +184,8 @@ class _Float8Matmul(torch.autograd.Function):
     def forward(ctx, input_2d, weight, cast):
         ctx.cast = cast
         # Quantize both operands to e4m3 (higher precision format)
-        input_fp8, input_inv = cast(input_2d, torch.float8_e4m3fn)
-        weight_fp8, weight_inv = cast(weight, torch.float8_e4m3fn)
+        input_fp8, input_inv = cast(input_2d.contiguous(), torch.float8_e4m3fn)
+        weight_fp8, weight_inv = cast(weight.contiguous(), torch.float8_e4m3fn)
         ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
 
         # output = input @ weight.T
@@ -212,7 +212,7 @@ class _Float8Matmul(torch.autograd.Function):
         # === GEMM 1: grad_input = grad_output @ weight ===
         # Shapes: [B, N] @ [N, K] -> [B, K]
         # Gradients use e5m2 (wider range), weights use e4m3 (higher precision)
-        go_fp8, go_inv = ctx.cast(grad_output, torch.float8_e5m2)
+        go_fp8, go_inv = ctx.cast(grad_output.contiguous(), torch.float8_e5m2)
         # go_fp8 is [B, N] contiguous = row-major, good for first arg
         # w_fp8 is [N, K] contiguous = row-major, need column-major for second arg
         w_col = _to_col_major(w_fp8)

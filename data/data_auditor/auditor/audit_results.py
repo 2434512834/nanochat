@@ -6,6 +6,9 @@ from typing import BinaryIO
 
 from ..data_reader.schemas import RuleFinding
 
+_INTEGER_METRICS = {'replacement_characters', 'control_characters', 'surrogates', 'missing_required_fields',
+                    'blank_columns', 'invalid_columns', 'unicode_columns', 'identical_raw', 'identical_normalized'}
+
 
 class FindingWriter:
     """Append complete JSON lines, flushing each batch and on exit."""
@@ -50,7 +53,7 @@ class FindingWriter:
         reason = "[REDACTED]" if finding.reason else None
         if finding.status == "error":
             reason = "rule_execution_error"
-        self._append({
+        event = {
             "event": "rule_finding",
             "sample_id": finding.sample_id,
             "source_id": finding.source_id,
@@ -66,7 +69,12 @@ class FindingWriter:
             "evidence_summary": "[REDACTED]" if finding.evidence_summary else None,
             "rule_version": finding.rule_version,
             "audit_run_id": finding.audit_run_id,
-        })
+        }
+        metrics = {k: v for k, v in finding.metrics.items()
+                   if k in _INTEGER_METRICS and type(v) is int and 0 <= v <= 2**63 - 1}
+        if metrics:
+            event["metrics"] = metrics
+        self._append(event)
 
     def write_record_error(
         self,
@@ -77,6 +85,7 @@ class FindingWriter:
         audit_run_id: str,
         stage: str,
         sample_id: str | None = None,
+        error_scope: str | None = None,
     ) -> None:
         reasons = {
             "read": "malformed_record",
@@ -93,6 +102,7 @@ class FindingWriter:
             "stage": stage,
             "reason": reasons[stage],
             "audit_run_id": audit_run_id,
+            **({"error_scope": error_scope} if error_scope else {}),
         })
 
     def flush(self) -> None:

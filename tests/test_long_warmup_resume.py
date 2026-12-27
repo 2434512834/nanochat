@@ -31,7 +31,7 @@ def test_real_context_resume(tmp_path, monkeypatch):
     assert backend in ("sdpa", "fa2")
     args = ["--device-type=cuda", "--cuda-graph=off", f"--attention-backend={backend}", "--compute-dtype=bfloat16",
             "--depth=2", "--aspect-ratio=64", "--head-dim=64", "--attention=mha", "--ffn-activation=swiglu",
-            "--window-pattern=L", "--max-seq-len=12288", "--device-batch-size=1", "--independent-documents",
+            "--window-pattern=L", "--max-seq-len=12288", "--device-batch-size=1",
             "--length-warmup=steps:0=2048,1=4096,2=8192,3=12288", "--total-batch-size=24576",
             "--num-iterations=4", "--packing-buffer-size=32", "--eval-every=2", "--eval-tokens=12288",
             "--core-metric-every=-1", "--sample-every=-1", "--save-every=1", "--model-tag=trajectory",

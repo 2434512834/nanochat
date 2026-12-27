@@ -13,22 +13,18 @@ mkdir -p results/bf16-feasibility
 python -m experiments.bf16_feasibility.dataset \
   /path/to/tinyshakespeare/input.txt results/bf16-feasibility/data
 
-python -m unittest experiments.bf16_feasibility.tests.test_precision \
-  > results/bf16-feasibility/tests.log 2>&1
-
 python -u -m experiments.bf16_feasibility.run_all \
   --data results/bf16-feasibility/data --output results/bf16-feasibility
 
-python -m experiments.bf16_feasibility.verify_resume \
-  --data results/bf16-feasibility/data --output results/bf16-feasibility
-
 python -m experiments.bf16_feasibility.summarize \
-  --config experiments/bf16_feasibility/config.yaml --output results/bf16-feasibility
+  --config experiments/bf16_feasibility/config.yaml \
+  --data results/bf16-feasibility/data --output results/bf16-feasibility \
+  --report-output results/bf16-feasibility-recomputed
 ```
 
 语料预处理只需一次。训练从二进制 token 文件读取数据并核验 SHA256，不需要联网。评估按长度 128 的无重叠完整窗口覆盖验证集的 9,984 个目标 token。训练指标使用固定的 8 个评估 batch。
 
-相同输出目录下重跑 `run_all` 会跳过已完成的实验，并从最近一次验证时保存的 `latest.pt` 恢复未完成的组。修改配置或数据后应选择新的输出目录。普通 BF16 就近舍入组为 P，历史 `embedding_precision=B` 与本实验 B 无关。
+相同输出目录下重跑 `run_all` 会校验并复用完整实验结果，从最近一次验证时保存的 `latest.pt` 恢复未完成的组。全组结束后自动运行数值测试和 checkpoint 回放。修改配置或数据后应选择新的输出目录。普通 BF16 就近舍入组为 P，历史 `embedding_precision=B` 与本实验 B 无关。重算历史报告请指定 `--report-output`，证据不足的旧结果会标记为未验证。
 
 ## BF16 更新算术复测
 

@@ -13,6 +13,11 @@ from nanochat.tokenizer import RustBPETokenizer
 from scripts.ampere_bench import command, write
 from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
+from nanochat.attention.fa2_train import configure_training_layers
+
+
+def reference_backend(dtype, candidate):
+    return "sdpa" if dtype == "float32" else candidate
 
 
 def measure(a, folder):
@@ -32,12 +37,12 @@ def measure(a, folder):
     )
     try:
         x, y, _, docs = next(loader)
-        x, y, docs = (t.clone() for t in (x, y, docs))
+        x, y, docs = (tensor.clone() for tensor in (x, y, docs))
     finally:
         loader.close()
     count = int(y.ne(-1).sum())
-    if not count or not (docs[:, 1:] != docs[:, :-1]).any():
-        raise ValueError("Need supervised targets and document boundaries")
+    if not count or x.size(1) < 2:
+        raise ValueError("Need supervised targets and at least two input positions")
     result = {
         "valid": count,
         "batch_sha256": hashlib.sha256(
@@ -50,6 +55,11 @@ def measure(a, folder):
         flags = command(a, a.depth, a.length, a.batch, case, 100)[4:]
         args = base_parser().parse_args(flags)
         model = preview_model(args, token.get_vocab_size(), dtype)
+        selected_backend = reference_backend(dtype, a.backend)
+        if dtype == "float32":
+            args.fa2_mode = "full"
+            args.fa2_deterministic = False
+        configure_training_layers(model, args)
         if args.attention == "dsa":
             # Match BASE's normalized layer setting before forward and backward.
             for block in model.transformer.h:
@@ -64,7 +74,7 @@ def measure(a, folder):
         for name, v in model.named_parameters():
             if name.endswith("c_proj.weight"):
                 torch.nn.init.normal_(v, std=0.01)
-        model.configure_attention_backend("cuda", a.backend)
+        model.configure_attention_backend("cuda", selected_backend)
         report = runtime.configure(model, args, device, False, detect.lookup(a.gpu))
         opt = model.setup_optimizer()
         for g in opt.param_groups:
@@ -72,24 +82,19 @@ def measure(a, folder):
         graph = GraphedTrainStep(model, {}) if report["graph"] else None
         with torch.no_grad():
             logits = model(x, document_ids=docs)
+            prefix = x.size(1) // 2
             modified = x.clone()
-            modified[docs == 0] = 0
+            modified[:, prefix:] = (modified[:, prefix:] + 1) % model.config.vocab_size
             other = model(modified, document_ids=docs)
-            if (
-                not (docs == 0).any()
-                or not (docs != 0).any()
-                or not torch.equal(logits[docs != 0], other[docs != 0])
-            ):
-                raise AssertionError(
-                    "Document isolation failed or probe has no coverage"
-                )
+            if not torch.equal(logits[:, :prefix], other[:, :prefix]):
+                raise AssertionError("Future tokens changed causal prefix logits")
         before = [v.detach().clone() for v in model.parameters()]
         for _ in range(4 if graph else 1):
             model.zero_grad(set_to_none=True)
             if graph:
                 loss = graph(x, y, count, docs) / count
             else:
-                loss = model(x, y, document_ids=docs, loss_reduction="sum") / count
+                loss = model(x, y, loss_reduction="sum", document_ids=docs) / count
                 loss.backward()
         grads = [v.grad.detach() for v in model.parameters() if v.requires_grad]
         opt.step()
@@ -123,6 +128,8 @@ def measure(a, folder):
             raise ValueError("Zero gradient or update")
         return out
 
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
     ref = run("baseline", "bfloat16")
     result["baseline_norms"] = {k: float(v.norm()) for k, v in ref.items()}
     # BF16 has ~0.8% unit spacing. Allow accumulated rounding in gradients and
@@ -142,7 +149,13 @@ def measure(a, folder):
         ("fp32", "baseline", "float32"),
         ("candidate", a.case, "bfloat16"),
     ):
-        trial = run(case, dtype)
+        if dtype == "float32":
+            if torch.backends.cuda.matmul.allow_tf32:
+                raise ValueError("FP32 reference requires TF32 disabled")
+            with sdpa_kernel(SDPBackend.MATH):
+                trial = run(case, dtype)
+        else:
+            trial = run(case, dtype)
         result[label] = {
             k: {
                 "norm": float(v.norm()),

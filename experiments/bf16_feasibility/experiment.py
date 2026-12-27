@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from .dataset import batch, load, sha
+from .evidence import read, terminal_boundary, validate_result
 from .evaluate import evaluate, fixed_offsets
 from .optimizer import make_optimizer
 from .precision import build_model, storage
@@ -23,16 +24,16 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def checkpoint(path, model, optimizer, sampler, step, history, identity):
+def checkpoint(path, model, optimizer, sampler, step, history, identity, *, report=None):
     temporary = path.with_suffix(".tmp")
     torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
                 "sampling_rng": sampler.get_state(), "cpu_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state(), "step": step, "history": history,
-                "identity": identity}, temporary)
+                "identity": identity, "report": report}, temporary)
     temporary.replace(path)
 
 
-def restore(path, model, optimizer, sampler, identity):
+def restore(path, model, optimizer, sampler, identity, *, report=None):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state["identity"] != identity:
         raise ValueError("Checkpoint experiment identity differs")
@@ -43,6 +44,8 @@ def restore(path, model, optimizer, sampler, identity):
     sampler.set_state(state["sampling_rng"])
     torch.set_rng_state(state["cpu_rng"])
     torch.cuda.set_rng_state(state["cuda_rng"])
+    if report is not None and state.get("report") is not None:
+        report.update(state["report"])
     return state["step"], state["history"]
 
 
@@ -86,7 +89,7 @@ def run(cfg, data_dir, run_dir, arm, *, resume=False, gpu="cuda:0"):
     report = {"arm": arm, "status": "running", "nan_events": 0, "inf_events": 0,
               "parameter_anomaly_events": 0, "loss_spikes": 0, "steps": 0, "history": [],
               "model_config": cfg, "lr_scale": cfg["arms"][arm][0],
-              "sr": cfg["arms"][arm][1], "platform": {"torch": torch.__version__,
+              "sr": cfg["arms"][arm][1], "platform": {"torch": str(torch.__version__),
               "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(gpu)}}
     report["optimizer_arithmetic"] = "native" if arm == "A" else cfg.get("optimizer_arithmetic", "fp32")
     phase = "initialization"
@@ -100,6 +103,7 @@ def run(cfg, data_dir, run_dir, arm, *, resume=False, gpu="cuda:0"):
         assert (len(train), len(val)) == (cfg["train_tokens"], cfg["val_tokens"])
         report["data"] = json.loads((data_dir / "metadata.json").read_text())
         identity = {"data": sha(data_dir / "metadata.json"), "arm": arm, "config": cfg}
+        report["identity"] = identity
         train_eval, val_eval = fixed_offsets(train, val, cfg)
         sampler = torch.Generator().manual_seed(cfg["seed"])
         model = build_model(cfg, device, arm == "A")
@@ -112,12 +116,14 @@ def run(cfg, data_dir, run_dir, arm, *, resume=False, gpu="cuda:0"):
         history = report["history"]
         latest = run_dir / "latest.pt"
         if resume:
-            step, history = restore(latest, model, optimizer, sampler, identity)
-            if report_path.is_file():
-                old_report = json.loads(report_path.read_text())
-                report["prior_wall_seconds"] = old_report.get("wall_seconds", 0)
-                for name in ("loss_spikes", "nan_events", "inf_events", "parameter_anomaly_events"):
-                    report[name] = old_report.get(name, 0)
+            snapshot = {}
+            step, history = restore(latest, model, optimizer, sampler, identity, report=snapshot)
+            if snapshot.get("identity") == identity and snapshot.get("steps") == step:
+                report.update(snapshot, status="running")
+            elif report_path.is_file():
+                old_report = read(report_path)
+                if old_report.get("identity") == identity and old_report.get("steps") == step:
+                    report.update(old_report, status="running")
             report["history"] = history
         else:
             history.append({"step": 0, "train_loss": evaluate(model, train, train_eval, cfg, device),
@@ -130,25 +136,27 @@ def run(cfg, data_dir, run_dir, arm, *, resume=False, gpu="cuda:0"):
         target = cfg["steps"]
         end = cfg["extension_steps"]
         if step >= target:
-            phase_one = next(row for row in history if row["step"] == cfg["steps"])
-            phase_one_gap = phase_one["validation_loss"] - phase_one["train_loss"]
-            report["overfit_at_3000"] = (phase_one["train_loss"] <= cfg["overfit_max_train_loss"]
-                                         and phase_one_gap >= cfg["overfit_min_gap"])
-            report["step_3000"] = phase_one
-            if not report["overfit_at_3000"]:
-                target = end
+            target, report["overfit_at_3000"] = terminal_boundary(cfg, history)
+            report["step_3000"] = next(row for row in history if row["step"] == cfg["steps"])
+            if step == target:
+                report.update(steps=step, best_validation_loss=best_val, best_step=best_step,
+                              final_validation_loss=history[-1]["validation_loss"],
+                              final_train_loss=history[-1].get("train_loss"))
         elapsed = 0.0
         timed_tokens = 0
+        prior_wall = report.get("wall_seconds", 0.)
+        prior_step_seconds = report.get("timed_step_seconds", 0.)
+        prior_timed_tokens = report.get("timed_tokens", 0)
         elapsed_total_start = time.monotonic()
-        activation_peak = 0
-        peak = 0
+        activation_peak = report.get("activation_forward_proxy_bytes", 0)
+        peak = report.get("peak_training_allocated_bytes", 0)
         recent_loss = None
         while step < target:
             step += 1
             phase = "data"
             starts = torch.randint(len(train) - delta, (batches,), generator=sampler)
             x, y = batch(train, starts, delta, device)
-            monitor = step == 1 or step % cfg["train_every"] == 0
+            monitor = step == 1 or step == target or step % cfg["train_every"] == 0
             phase = "forward"
             optimizer.zero_grad(set_to_none=True)
             if monitor:
@@ -222,15 +230,19 @@ def run(cfg, data_dir, run_dir, arm, *, resume=False, gpu="cuda:0"):
                     target = end
             if "validation_loss" in row:
                 phase = "checkpoint"
-                checkpoint(latest, model, optimizer, sampler, step, history, identity)
+                total_elapsed = prior_step_seconds + elapsed
+                total_timed_tokens = prior_timed_tokens + timed_tokens
                 report.update(steps=step, best_validation_loss=best_val, best_step=best_step,
                               final_validation_loss=row["validation_loss"], final_train_loss=row.get("train_loss"),
                               peak_training_allocated_bytes=peak, activation_forward_proxy_bytes=activation_peak,
-                              tokens_per_second=timed_tokens / elapsed if elapsed else None,
-                              mean_step_seconds=elapsed * batches * delta / timed_tokens if timed_tokens else None,
-                              wall_seconds=time.monotonic() - elapsed_total_start)
+                              timed_step_seconds=total_elapsed, timed_tokens=total_timed_tokens,
+                              tokens_per_second=total_timed_tokens / total_elapsed if total_elapsed else None,
+                              mean_step_seconds=total_elapsed * batches * delta / total_timed_tokens if total_timed_tokens else None,
+                              wall_seconds=prior_wall + time.monotonic() - elapsed_total_start)
+                checkpoint(latest, model, optimizer, sampler, step, history, identity, report=report)
                 write_json(report_path, report)
         report["status"] = "complete"
+        validate_result(report, cfg, identity["data"], arm)
     except Exception as error:
         report.update(status="failed", failed_step=step, failed_phase=phase, error=str(error))
         report["nan_events"] += int("nan=True" in str(error))

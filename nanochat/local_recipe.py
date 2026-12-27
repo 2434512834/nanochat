@@ -60,11 +60,14 @@ def _source(source, split):
     if kind == "verifiable":
         from data.verifiable_tasks import load_split
         return load_split(root, split, for_training=split == "train")
-    if kind == "jsonl":
+    if kind in ("jsonl", "instruction"):
         file = root / (split + ".jsonl")
         if file.resolve() != file:
             raise ValueError(f"unexpected split link {file}")
         with file.open(encoding="utf-8") as stream:
+            if kind == "instruction":
+                from nanochat.reasoning.instruction_normalization import supervision_rows
+                return [row for line in stream for row in supervision_rows(parse_training_row(line))]
             return [parse_training_row(line) for line in stream]
     raise ValueError(f"unknown source kind {kind}")
 

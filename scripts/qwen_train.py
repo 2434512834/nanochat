@@ -5,7 +5,9 @@ import json
 import math
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 import torch
 from nanochat import fp8
@@ -14,6 +16,38 @@ from nanochat.qwen_runtime import distributed, load_qwen_tokenizer, training_sta
 from scripts.qwen_quant_check import batches, conversations, conversation_text, evaluate
 from nanochat.stage_objectives import distillation_loss
 from scripts.qwen_eval_cases import guarded_kd_rate
+
+
+@contextmanager
+def attempt_metrics(workers, output, step):
+    stream = None
+    error = None
+    if not workers.rank:
+        try:
+            try:
+                stream = (output / f"metrics-{step}.jsonl").open("x", encoding="utf-8")
+            except FileExistsError:
+                stream = (output / f"metrics-{step}-{uuid4().hex}.jsonl").open("x", encoding="utf-8")
+        except OSError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    if failure := workers.gather(error)[0]:
+        raise OSError(f"Cannot open Qwen attempt metrics: {failure}")
+    try:
+        yield stream
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+def write_attempt_metric(workers, stream, row):
+    error = None
+    if stream is not None:
+        try:
+            print(json.dumps(row, allow_nan=False), file=stream, flush=True)
+        except (OSError, ValueError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    if failure := workers.gather(error)[0]:
+        raise OSError(f"Cannot write Qwen attempt metrics: {failure}")
 
 
 class CapturedBackward:
@@ -206,7 +240,7 @@ def train_model(args, workers):
     wrapped.train()
     captured = None
     start = time.perf_counter()
-    with open(os.devnull, "w") if workers.rank else (args.output/f"metrics-{first}.jsonl").open("x") as log:
+    with attempt_metrics(workers, args.output, first) as log:
         for i in range(first, args.steps):
             if i == first+10:
                 start = time.perf_counter()
@@ -249,7 +283,7 @@ def train_model(args, workers):
                 for key in ("loss", "norm"):
                     averages[key] = .95 * averages.get(key, row[key]) + .05 * row[key]
             opt.step()
-            print(json.dumps(row), file=log, flush=True)
+            write_attempt_metric(workers, log, row)
             if workers.rank == 0 and (step % 100 == 0 or step == args.steps):
                 tokens = (step-first-(10 if i>=first+10 else 0))*x.numel()*workers.size
                 print(row, "tokens/s", tokens/(time.perf_counter()-start), flush=True)

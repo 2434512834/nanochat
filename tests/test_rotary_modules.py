@@ -151,7 +151,7 @@ def test_dynamic_growth_chunked_decode_and_training(device):
         decoded = torch.cat([model(part, kv_cache=cache) for part in parts], dim=1)
         torch.testing.assert_close(decoded, model(tokens), atol=2e-5, rtol=1e-4)
         docs = torch.arange(12, device=device).div(6, rounding_mode="floor").expand_as(tokens)
-        packed = model(tokens, document_ids=docs, reset_document_positions=True)
+        packed = model(tokens, document_ids=docs)
         separate = torch.cat([model(part) for part in tokens.split(6, dim=1)], dim=1)
         torch.testing.assert_close(packed, separate, atol=2e-5, rtol=1e-4)
         with pytest.raises(ValueError, match="configured limit 12"):

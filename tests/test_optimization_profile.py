@@ -73,11 +73,11 @@ def test_profiler_trace_covers_successful_optimizer_steps(tmp_path, device, size
 def test_event_summary_separates_steady_step_and_end_to_end_time(tmp_path):
     path = tmp_path / "events.jsonl"
     rows = [
-        {"attempt_id": "a", "event": "update", "step_seconds": 10.0,
+        {"attempt_id": "a", "event": "update", "step": 1, "step_seconds": 10.0,
          "nominal_tokens": 100, "valid_targets": 80, "profiled": False},
-        {"attempt_id": "a", "event": "update", "step_seconds": 2.0,
+        {"attempt_id": "a", "event": "update", "step": 2, "step_seconds": 2.0,
          "nominal_tokens": 100, "valid_targets": 90, "profiled": False},
-        {"attempt_id": "a", "event": "update", "step_seconds": 4.0,
+        {"attempt_id": "a", "event": "update", "step": 3, "step_seconds": 4.0,
          "nominal_tokens": 100, "valid_targets": 70, "profiled": False},
         {"attempt_id": "a", "event": "finished", "status": "complete",
          "attempt_wall_seconds": 20.0, "nominal_tokens": 300},

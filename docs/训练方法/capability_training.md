@@ -20,7 +20,7 @@ python -m scripts.chat_sft --model-tag MODEL --model-step BASE_STEP --verifiable
 
 `manifest.json` 记录生成器版本、种子、组合顺序、行数及文件 SHA-256。加载训练数据时会复核文件哈希，并从版本与种子重建该分区的样本，校验题目和标签。记忆对话作为完整训练样本处理，超出上下文时整例跳过。
 
-生成时加 `--binding` 可在每组增加 8 条单轮样本，也可与 `--everyday` 同用。单跳和两跳各有一对原问及一对改写，记录顺序随机。各分区使用不同的姓名、四位码和改写句式，保留共同的原问句式作对照。训练时使用 `--isolate-conversations=1 --reset-conversation-positions=1` 隔离装箱中的各条对话。
+生成时加 `--binding` 可在每组增加 8 条单轮样本，也可与 `--everyday` 同用。单跳和两跳各有一对原问及一对改写，记录顺序随机。各分区使用不同的姓名、四位码和改写句式，保留共同的原问句式作对照。训练时使用 `--isolate-conversations=1` 隔离装箱中的各条对话。
 
 配合 `--binding --varied-queries` 可从 8 种训练问法中采样。对照实验应使用相同种子、样本数量和父检查点。生成器固定每份材料、问题对象和答案，开发集与测试集的哈希可直接对照。问法长度会影响装箱和每步监督量，比较时还需记录实际监督 Token 数。
 

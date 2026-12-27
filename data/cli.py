@@ -219,13 +219,15 @@ def main(argv=None):
                 if not isinstance(selected, Mapping):
                     raise ValueError(f"Unknown cleaning profile {args.profile}")
                 options = dict(options) | dict(selected)
-            if args.audit_only or args.dry_run:
+            if args.audit_only:
                 options = dict(options) | {"policy": "report_only"}
             resolved = []
-            for source in sources:
+            for index, source in enumerate(sources):
                 if not isinstance(source, Mapping) or not isinstance(source.get("path"), str):
-                    raise ValueError("Each cleaning source needs a path string")
+                    raise ValueError(f"sources[{index}].path must be a nonempty string")
                 path = Path(source["path"])
+                if not source["path"].strip():
+                    raise ValueError(f"sources[{index}].path must be a nonempty string")
                 resolved.append(dict(source, path=path if path.is_absolute() else args.config.parent / path))
             output = args.output_dir or spec.get("output_dir")
             if output is not None:
@@ -234,7 +236,8 @@ def main(argv=None):
                     output = args.config.parent / output
             if not args.dry_run and output is None:
                 raise ValueError("clean needs --output-dir or output_dir in YAML")
-            report = audit_sources(resolved, options=dict(options), output=None if args.dry_run else output)
+            report = audit_sources(resolved, options=dict(options), output=None if args.dry_run else output,
+                                   dry_run=args.dry_run)
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             return 2 if report["status"] == "BLOCKED" else 0
         if args.command == "verify":

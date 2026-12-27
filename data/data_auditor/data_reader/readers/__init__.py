@@ -16,6 +16,7 @@ class ReaderItem:
     position: int | None
     raw: Any = None
     error: str | None = None
+    error_scope: str = 'record'
 
 
 def has_undecoded_bytes(text: str) -> bool:

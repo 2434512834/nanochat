@@ -139,8 +139,8 @@ def _run(device, fsdp):
                 result = wrapped(x, y, loss_reduction="sum")
                 (result / 4).backward()
             else:
-                result = ddp_microbatch(wrapped, x, y, None, {}, 4, sync=micro == 1,
-                                        reset_positions=False, profile=False)
+                result = ddp_microbatch(wrapped, x, y, {}, 4, sync=micro == 1,
+                                        profile=False)
             _same(result, loss.detach(), f"step.{step}.loss.{micro}")
         # Check the gradient before normalization, independently of either optimizer.
         expected = sum((1 + 2 * (r % 2)) * (r + 1) + (step + 1) * (r % 2) for r in range(world)) / 4

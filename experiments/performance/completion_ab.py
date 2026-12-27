@@ -16,7 +16,9 @@ from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.stage_optimizer import make_optimizer
 
 
-def original(logits, targets):
+def original(logits, targets, *, flat_ce=False):
+    if flat_ce:
+        raise ValueError("The legacy completion objective requires flat_ce=False")
     return -F.cross_entropy(logits.float().transpose(1, 2), targets, reduction="none").sum(dim=1)
 
 

@@ -10,7 +10,7 @@ from scripts.training_cli import base_parser
 
 @pytest.mark.parametrize("name", VARIANTS)
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-def test_vendor_attention(name, dtype):
+def test_vendor_attention(name, dtype, monkeypatch):
     torch.manual_seed(21)
     args = base_parser().parse_args(["--attention", name])
     assert VENDORS[name]
@@ -34,8 +34,12 @@ def test_vendor_attention(name, dtype):
         parts = [model(chunk, kv_cache=cache) for chunk in ids.split([5, 11, 12, 1], 1)]
         torch.testing.assert_close(torch.cat(parts, 1), model(ids), atol=1e-6, rtol=1e-4)
         docs = (torch.arange(29) >= 5).long().expand(2, -1)
-        packed = model(ids, document_ids=docs, reset_document_positions=True)
-        torch.testing.assert_close(packed[:, 5:], model(ids[:, 5:]), atol=1e-6, rtol=1e-4)
+        packed = model(ids, document_ids=docs)
+        with monkeypatch.context() as positions:
+            positions.setattr(model, "cos", model.cos[:, 5:])
+            positions.setattr(model, "sin", model.sin[:, 5:])
+            separate = model(ids[:, 5:])
+        torch.testing.assert_close(packed[:, 5:], separate, atol=1e-6, rtol=1e-4)
 
 
 @torch.no_grad()

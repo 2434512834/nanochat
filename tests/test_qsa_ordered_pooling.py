@@ -14,7 +14,7 @@ def test_qsa_packed_keys_match_cache_group_mean(monkeypatch, device, dtype):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA pooling")
     cfg = GPTConfig(sequence_len=513, vocab_size=32, n_layer=4, n_embd=64, n_head=4,
-                    n_kv_head=4, qsa_budget=8)
+                    n_kv_head=4, qsa_budget=8, qsa_attention_backend="compact")
     layer = QwenSparseAttention(cfg, 3).to(device)
     generator = torch.Generator(device=device).manual_seed(17)
     ik = torch.randn(2, 513, 16, device=device, generator=generator).to(dtype)

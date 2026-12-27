@@ -47,7 +47,7 @@ def gpu_case(requested, forced, packed, fused, record, refs):
     x, y = tokens[:, :-1], tokens[:, 1:].contiguous()
     docs = (torch.arange(256, device="cuda") // 64).int().repeat(2, 1)
     y[:, 63::64] = -1
-    kw = {"document_ids": docs, "reset_document_positions": True} if packed else {}
+    kw = {"document_ids": docs} if packed else {}
     optimizer = torch.optim.SGD(params, lr=0.125, foreach=False)
 
     def train():

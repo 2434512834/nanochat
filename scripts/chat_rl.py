@@ -263,7 +263,6 @@ try:
         apply_precision_policy(precision)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
-    requested_backend = gpu_attention.stage_backend(gpu_profile, requested_backend, precision.dtype)
     if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
         parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
     if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
@@ -279,6 +278,7 @@ try:
         step=args.resume_from_step if resuming else args.model_step,
         attention_backend=requested_backend,
         precision_policy=precision if args.compute_dtype is not None or args.strict_fp32 else None,
+        **gpu_attention.stage_selector(gpu_profile, requested_backend),
     )
     if selected_run:
         with optimizer_restore_guard("RL checkpoint selection"):
@@ -575,7 +575,11 @@ try:
 
     # Learning rate scheduler: simple rampdown to zero over num_steps
     from nanochat.training_routes.continual import create as create_continual
-    continual = create_continual(args.continual_config, model, tokenizer, "chat_rl", meta, meta if resuming else None)
+    from nanochat.training_routes.holdout import holdout_keys
+    continual_held = holdout_keys(val_task) if args.continual_config else None
+    continual_primary = holdout_keys(train_task) if args.continual_config else None
+    continual = create_continual(args.continual_config, model, tokenizer, "chat_rl", meta,
+                                 meta if resuming else None, held_out=continual_held, primary_train=continual_primary)
 
 
     def get_lr_multiplier(it):

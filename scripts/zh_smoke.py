@@ -54,13 +54,12 @@ def main(argv=None):
            "--attention-backend=sdpa", "--device-batch-size=1", "--cuda-graph=off",
            "--model-tag=" + tag, f"--max-seq-len={length}", f"--total-batch-size={length}"]
     run("base_train", *cpu, "--depth=2", "--aspect-ratio=64", "--head-dim=32",
-        "--attention=gqa-2", "--embedding-precision=C", "--independent-documents",
+        "--attention=gqa-2", "--embedding-precision=C",
         "--num-iterations=2", "--warmup-steps=1", "--model-seed=42", "--data-shuffle-seed=42",
         "--eval-every=-1", "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1",
         "--packing-buffer-size=8", f"--dataset-path={corpus}")
     stage = dict(mode="sft", args=[*cpu, "--eval-every=2", f"--eval-tokens={length * 12}",
-                 "--chatcore-every=-1", "--save-every=1", "--isolate-conversations=1",
-                 "--reset-conversation-positions=1"])
+                 "--chatcore-every=-1", "--save-every=1"])
     bind(stage, recipe, conditional_embedding=a.conditional_embedding)
     run("chat_sft", *stage["args"], "--init-source=base", "--model-step=2", "--load-optimizer=0",
         "--num-iterations=-1")

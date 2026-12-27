@@ -3,10 +3,10 @@
 import argparse
 import csv
 import json
-import re
 import statistics
 from pathlib import Path
 
+from .evidence import data_identity, digest, read, validate_result, verified_replays
 
 def mean(values):
     values = list(values)
@@ -52,12 +52,25 @@ def plots(rows, output):
     plt.close(fig)
 
 
-def summarize(config, output):
+def summarize(config, output, *, data_dir=None, report_output=None):
+    source = output
+    output = report_output or output
+    output.mkdir(parents=True, exist_ok=True)
+    data = data_identity(data_dir) if data_dir is not None else None
     runs = []
     for arm in config["arms"]:
-        path = output / arm / "result.json"
+        path = source / arm / "result.json"
         if path.is_file():
-            row = json.loads(path.read_text())
+            try:
+                row = read(path)
+                if row["status"] == "complete":
+                    if data is None:
+                        raise ValueError("Verified dataset is required to qualify the result")
+                    validate_result(row, config, data, arm)
+                elif row["arm"] != arm:
+                    raise ValueError("Result arm differs from its directory")
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                row = {"arm": arm, "status": "unverified", "error": str(error)}
             runs.append(row)
     baseline = next((r for r in runs if r["arm"] == "A" and r["status"] == "complete"), None)
     for row in runs:
@@ -75,18 +88,30 @@ def summarize(config, output):
         row["comparable_best_validation_loss"] = min((x["validation_loss"] for x in row.get("history", [])
                                                       if 0 < x["step"] <= config["steps"] and "validation_loss" in x),
                                                      default=None)
-        if baseline and row.get("best_validation_loss") is not None:
+        if baseline and row["status"] == "complete":
             row["best_val_delta_vs_a"] = row["best_validation_loss"] - baseline["best_validation_loss"]
             row["common_budget_val_delta_vs_a"] = (row["comparable_best_validation_loss"] -
                                                     baseline["comparable_best_validation_loss"])
-            row["common_budget_val_relative_vs_a"] = (row["comparable_best_validation_loss"] /
-                                                       baseline["comparable_best_validation_loss"] - 1)
-    tests_path = output / "tests.log"
-    tests_text = tests_path.read_text(errors="replace") if tests_path.exists() else ""
-    tests_status = bool(re.search(r"^OK\s*$", tests_text, re.MULTILINE)) if tests_text else None
-    resume_path = output / "resume_verification.json"
-    replay = json.loads(resume_path.read_text()) if resume_path.exists() else []
-    replay_passed = len(replay) == len(config["arms"]) and all(r["passed"] for r in replay)
+            if baseline["comparable_best_validation_loss"] > 0:
+                row["common_budget_val_relative_vs_a"] = (row["comparable_best_validation_loss"] /
+                                                           baseline["comparable_best_validation_loss"] - 1)
+    tests_path = source / "tests_verification.json"
+    tests = read(tests_path) if tests_path.is_file() else {}
+    counters = tests.get("counters")
+    log = source / "tests.log"
+    tests_status = (data is not None and tests.get("config") == config and tests.get("data") == data
+                    and tests.get("suite") == "bf16-precision-v2"
+                    and type(tests.get("exit_code")) is int and tests["exit_code"] == 0
+                    and isinstance(counters, dict) and type(counters.get("tests_run")) is int
+                    and counters["tests_run"] > 0
+                    and all(type(counters.get(key)) is int and counters[key] == 0
+                            for key in ("skipped", "failures", "errors"))
+                    and log.is_file() and tests.get("log_sha256") == digest(log))
+    resume_path = source / "resume_verification.json"
+    replay = read(resume_path) if resume_path.is_file() else []
+    eligible = {row["arm"]: row for row in runs if row["status"] == "complete"}
+    verified = verified_replays(replay, eligible, source)
+    replay_passed = set(verified) == set(config["arms"])
     valid = [r for r in runs if r["arm"] != "A" and r["status"] == "complete"]
     winner = min(valid, key=lambda r: r["comparable_best_validation_loss"], default=None)
     neutral = next((r for r in valid if r["arm"] == "P"), None)
@@ -100,8 +125,11 @@ def summarize(config, output):
                                   and row["nan_events"] == row["inf_events"] == row["parameter_anomaly_events"] == 0)
         status = ("PASS" if stable_fit(neutral) else
                   "CONDITIONAL PASS" if any(stable_fit(r) for r in valid) else "FAIL")
+    if status == "INCOMPLETE":
+        winner = None
     (output / "results.json").write_text(json.dumps({"status": status, "winner_common_budget": winner["arm"] if winner else None,
-                                                     "tests_passed": tests_status, "config": config, "runs": runs},
+                                                     "tests_passed": tests_status, "verified_replays": sorted(verified),
+                                                     "config": config, "runs": runs},
                                                     indent=2, allow_nan=False) + "\n")
     keys = ("arm", "status", "steps", "lr_scale", "sr", "comparable_best_validation_loss", "common_budget_val_delta_vs_a",
             "common_budget_val_relative_vs_a", "bf16_parameter_fraction", "fp32_parameter_fraction",
@@ -139,7 +167,7 @@ def summarize(config, output):
                      f"{fmt(r.get('final_validation_loss'))} | {fmt(r.get('final_train_loss'))} | "
                      f"{fmt(r['mean_zero_update_nonzero_grad_ratio'])} |")
     lines += ["", f"自动化测试通过状态为 {tests_status}。正式 checkpoint 的下一步回放核验通过 "
-              f"{sum(r['passed'] for r in replay)}/{len(config['arms'])} 组。", ""]
+              f"{len(verified)}/{len(config['arms'])} 组。", ""]
     if winner and baseline:
         lines.append(f"纯 BF16 组在共同预算下验证 loss 最低的是 **{winner['arm']}**，"
                      f"与 A 的差值为 {winner['common_budget_val_delta_vs_a']:+.4f} nats。")
@@ -149,7 +177,8 @@ def summarize(config, output):
                      f"减少 {1-b_mem/a_mem:.1%}。峰值另外包含 FP32 临时张量、SDPA 工作区和诊断复制。")
     lookup = {r["arm"]: r for r in runs if r["status"] == "complete"}
     metric = "comparable_best_validation_loss"
-    if "P" in lookup and "B" in lookup:
+    if ("P" in lookup and "B" in lookup
+            and all(lookup[key]["mean_zero_update_nonzero_grad_ratio"] is not None for key in ("P", "B"))):
         plain, sr = lookup["P"], lookup["B"]
         lines.append(f"固定 1× 学习率时，SR 相对就近舍入的最佳验证 loss 差为 "
                      f"{sr[metric] - plain[metric]:+.4f} nats，有梯度但未改变权重的比例分别为 "
@@ -188,5 +217,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--data", type=Path)
+    parser.add_argument("--report-output", type=Path)
     args = parser.parse_args()
-    summarize(json.loads(args.config.read_text()), args.output)
+    summarize(json.loads(args.config.read_text()), args.output,
+              data_dir=args.data, report_output=args.report_output)

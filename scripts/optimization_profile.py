@@ -203,42 +203,86 @@ def summarize_training_events(paths, *, warmup_per_attempt=0) -> dict:
     """
     if warmup_per_attempt < 0:
         raise ValueError("warmup_per_attempt must be nonnegative")
+    from datetime import datetime
+    from nanochat.training_routes.admission import parse_training_row
+
     attempts = []
+    seen_attempts = set()
+    streams = set()
     modes = set()
+    clocks = set()
     total_valid = 0
     for path in paths:
-        rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+        rows = [parse_training_row(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
                 if line.strip()]
         attempt_ids = {row.get("attempt_id") for row in rows}
-        if len(attempt_ids) != 1:
+        if len(attempt_ids) != 1 or not all(isinstance(value, str) and value.strip() for value in attempt_ids):
             raise ValueError(f"event file must contain exactly one attempt_id: {path}")
+        if seen_attempts & attempt_ids:
+            raise ValueError(f"duplicate attempt_id: {path}")
+        seen_attempts.update(attempt_ids)
+        streams.update((row.get("run_id"), row.get("phase"), row.get("rank")) for row in rows)
         updates = [row for row in rows if row.get("event") == "update"]
+        clocks.update(row.get("timing_scope", "legacy_step_clock") for row in updates)
+        steps = [row.get("step") for row in updates]
+        if (any(type(step) is not int or step < 1 for step in steps)
+                or any(right != left + 1 for left, right in zip(steps, steps[1:]))):
+            raise ValueError(f"update steps must be consecutive and unique: {path}")
+        for row in updates:
+            tokens, valid, seconds = (row[key] for key in ("nominal_tokens", "valid_targets", "step_seconds"))
+            if (type(tokens) is not int or type(valid) is not int or not 0 <= valid <= tokens
+                    or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
+                    or any(type(row.get(key, False)) is not bool for key in ("profiled", "compiled"))):
+                raise ValueError(f"invalid update counts, timing or flags: {path}")
         modes.update(row.get("profiled", False) for row in updates)
         total_valid += sum(row["valid_targets"] for row in updates)
         finished = [row for row in rows if row.get("event") == "finished"]
-        if len(finished) > 1:
-            raise ValueError(f"event file has multiple finished events: {path}")
+        if finished:
+            if len(finished) != 1 or rows[-1] is not finished[0]:
+                raise ValueError(f"event file must have one terminal finished event: {path}")
+            last = finished[0]
+            counts = {"attempt_updates": len(updates),
+                      "nominal_tokens": sum(row["nominal_tokens"] for row in updates),
+                      "valid_targets": sum(row["valid_targets"] for row in updates)}
+            if any(key in last and (type(last[key]) is not int or last[key] != value)
+                   for key, value in counts.items()):
+                raise ValueError(f"terminal event counters disagree with updates: {path}")
+            if steps and "step" in last and last["step"] != steps[-1]:
+                raise ValueError(f"terminal event step differs from the last update: {path}")
         attempts.append(([row for row in updates[warmup_per_attempt:] if not row.get("compiled")],
-                         finished[0] if finished else None))
-    selected = [row for updates, _ in attempts for row in updates]
-    if not selected:
-        raise ValueError("no measured updates remain after warmup")
-    if len(modes) != 1:
+                         finished[0] if finished else None, steps))
+    if len(streams) > 1:
+        raise ValueError("different runs, phases or ranks must be reported separately")
+    observed_steps = [step for _, _, steps in attempts for step in steps]
+    if len(observed_steps) != len(set(observed_steps)):
+        raise ValueError("attempts contain overlapping update steps")
+    selected = [row for updates, _, _ in attempts for row in updates]
+    if len(modes) > 1:
         raise ValueError("profiled and unprofiled updates must be reported separately")
+    if len(clocks) > 1:
+        raise ValueError("updates with different timing scopes must be reported separately")
     seconds = [float(row["step_seconds"]) for row in selected]
     tokens = [int(row["nominal_tokens"]) for row in selected]
     valid = [int(row["valid_targets"]) for row in selected]
-    if any(not math.isfinite(value) or value <= 0 for value in seconds):
-        raise ValueError("measured step seconds must be positive and finite")
-    if any(value < 0 for value in tokens + valid):
-        raise ValueError("token counts must be nonnegative")
-    finished_rows = [row for _, row in attempts if row is not None]
+    finished_rows = [row for _, row, _ in attempts if row is not None]
     complete_wall = len(finished_rows) == len(attempts) and all(
-        isinstance(row.get("attempt_wall_seconds"), (int, float))
+        type(row.get("attempt_wall_seconds")) in (int, float)
+        and math.isfinite(row["attempt_wall_seconds"])
         and row["attempt_wall_seconds"] > 0
         and isinstance(row.get("nominal_tokens"), int)
         for row in finished_rows
     )
+    if complete_wall and len(attempts) > 1:
+        try:
+            spans = sorted((datetime.fromisoformat(row["at_utc"]).timestamp() - row["attempt_wall_seconds"],
+                            datetime.fromisoformat(row["at_utc"]).timestamp(), steps)
+                           for _, row, steps in attempts)
+            prior_steps = [step for _, _, steps in spans for step in steps]
+            complete_wall = (all(left[1] <= right[0] for left, right in zip(spans, spans[1:]))
+                             and all(right == left + 1
+                                     for left, right in zip(prior_steps, prior_steps[1:])))
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            complete_wall = False
     end_to_end = (
         sum(row["nominal_tokens"] for row in finished_rows)
         / sum(row["attempt_wall_seconds"] for row in finished_rows)
@@ -246,13 +290,15 @@ def summarize_training_events(paths, *, warmup_per_attempt=0) -> dict:
     )
     return {
         "attempts": len(attempts), "measured_updates": len(selected),
+        "steady_timing_scope": next(iter(clocks), None),
         "warmup_per_attempt": warmup_per_attempt, "profiled": True in modes,
-        "step_seconds_mean": statistics.mean(seconds),
-        "step_seconds_stdev": statistics.stdev(seconds) if len(seconds) > 1 else 0.0,
-        "step_seconds_p50": statistics.median(seconds),
-        "step_seconds_p95": _p95(seconds),
-        "steady_nominal_tokens_per_second": sum(tokens) / sum(seconds),
-        "steady_valid_tokens_per_second": sum(valid) / sum(seconds),
+        "step_seconds_mean": statistics.mean(seconds) if seconds else None,
+        "step_seconds_stdev": statistics.stdev(seconds) if len(seconds) > 1 else (0.0 if seconds else None),
+        "step_seconds_p50": statistics.median(seconds) if seconds else None,
+        "step_seconds_p95": _p95(seconds) if seconds else None,
+        "steady_nominal_tokens_per_second": sum(tokens) / sum(seconds) if seconds else None,
+        "steady_valid_tokens_per_second": sum(valid) / sum(seconds) if seconds else None,
+        "steady_unavailable_reason": None if seconds else "no measured updates remain after warmup",
         "end_to_end_nominal_tokens_per_second": end_to_end,
         "end_to_end_valid_tokens_per_second": (
             total_valid / sum(row["attempt_wall_seconds"] for row in finished_rows)

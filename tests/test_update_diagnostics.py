@@ -85,9 +85,8 @@ def test_learned_gain_distribution_and_cleanup():
         first.gate[16:].fill_(10)
         second.gate.zero_()
     inputs = torch.arange(8).unsqueeze(0)
-    docs = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 2]])
     rng = torch.get_rng_state()
-    report = probe_residual_gates(model, inputs, document_ids=docs, reset_document_positions=True)
+    report = probe_residual_gates(model, inputs)
     assert torch.equal(torch.get_rng_state(), rng)
     assert report["transformer.h.0.mixer.gate"] == dict(
         gain_mean=1., gain_p05=0., gain_p50=1., gain_p95=2.,
@@ -134,7 +133,7 @@ def test_base_learned_probe_reports_real_updates_without_changing_resume(tmp_pat
     import test_base_signal_resume as base
 
     full, resumed, args = trajectory._prepare(tmp_path, monkeypatch, trajectory._OBSERVE)
-    args.extend(["--residual-mode=learned", "--ffn-activation=swiglu", "--reset-document-positions"])
+    args.extend(["--residual-mode=learned", "--ffn-activation=swiglu"])
     probe = ["--residual-gate-probe-every=2", "--residual-gate-probe-tokens=5"]
     for root, extra in ((full, []), (resumed, probe), (resumed, [*probe, "--resume-from-step=2"])):
         with monkeypatch.context() as env:

@@ -16,11 +16,12 @@ from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report
 
 
+ATTEMPT_FIELDS = ("attempt_updates", "attempt_tokens", "attempt_wall_seconds", "attempt_tokens_per_second")
 SERIES_FIELDS = ("depth", "model_dim", "num_params", "num_scaling_params", "num_iterations",
-                 "tokens_trained", "param_data_ratio", "val_bpb", "core_score", "train_time_sec")
+                 "tokens_trained", "param_data_ratio", "val_bpb", "core_score", "train_time_sec", *ATTEMPT_FIELDS)
 SCALING_FIELDS = ("flops_budget", "depth", "model_dim", "params_wte",
                   "params_lm_head", "params_transformer", "params_scalars", "params_total",
-                  "num_iterations", "tokens_trained", "val_bpb", "core_score", "train_time_sec")
+                  "num_iterations", "tokens_trained", "val_bpb", "core_score", "train_time_sec", *ATTEMPT_FIELDS)
 
 
 def _model_tag(tag):
@@ -55,7 +56,7 @@ def _completed_checkpoint(root, tag, stage):
     else:
         report = directory / f"sft_eval_{step:06d}.json"
         validate_sft_final_eval_report(parse_training_row(report.read_text(encoding="utf-8")),
-                                       step, meta["checkpoint_id"])
+                                       step, meta["checkpoint_id"], metadata=meta, require_qualified=True)
     return step, meta, event
 
 
@@ -88,6 +89,11 @@ def _sweep_row(root, tag, depth, budget):
             or scaling != params["lm_head"] + params["transformer_matrices"]):
         raise ValueError("invalid scaling parameter count")
     tokens = step * batch
+    updates = event.get("attempt_updates")
+    attempt_tokens = event.get("nominal_tokens")
+    if (type(updates) is not int or not 0 <= updates <= step or type(attempt_tokens) is not int
+            or attempt_tokens != updates * batch or seconds <= 0):
+        raise ValueError("invalid sweep attempt duration or token counts")
     return {
         "flops_budget": budget, "depth": depth, "model_dim": meta["model_config"]["n_embd"],
         "num_params": params["total"], "num_scaling_params": scaling,
@@ -95,7 +101,9 @@ def _sweep_row(root, tag, depth, budget):
         "params_lm_head": params["lm_head"], "params_transformer": params["transformer_matrices"],
         "params_scalars": params["scalars"], "params_total": params["total"],
         "num_iterations": step, "tokens_trained": tokens, "param_data_ratio": tokens / scaling,
-        "val_bpb": bpb, "core_score": core, "train_time_sec": seconds,
+        "val_bpb": bpb, "core_score": core, "train_time_sec": seconds if updates == step else None,
+        "attempt_updates": updates, "attempt_tokens": attempt_tokens, "attempt_wall_seconds": seconds,
+        "attempt_tokens_per_second": attempt_tokens / seconds,
         "checkpoint_id": meta["checkpoint_id"], "run_dir": str(root.resolve()),
     }
 
@@ -114,7 +122,10 @@ def _verified_row(path, kind, *, depth=None, budget=None):
         raise ValueError(f"mismatched sweep kind or budget: {path}")
     expected = _sweep_row(Path(saved["run_dir"]), path.stem, depth, budget)
     # Do not let Python's True == 1 or a truncated row masquerade as an exact replay.
-    if (saved != expected or any(type(saved[k]) is not type(v) for k, v in expected.items())):
+    comparison = expected
+    if not set(saved).intersection(ATTEMPT_FIELDS) and expected["attempt_updates"] == expected["num_iterations"]:
+        comparison = {key: value for key, value in expected.items() if key not in ATTEMPT_FIELDS}
+    if (saved != comparison or any(type(saved[k]) is not type(v) for k, v in comparison.items())):
         raise ValueError(f"inconsistent sweep record: {path}")
     return expected
 

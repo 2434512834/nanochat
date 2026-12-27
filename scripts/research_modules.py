@@ -76,8 +76,6 @@ def components(spec):
 
 def describe(args, vocab_size):
     """Resolve the actual model layout before touching an experiment directory."""
-    if args.reset_document_positions and args.independent_documents is False:
-        raise ValueError("reset-document-positions requires independent-documents")
     for option, supported in (("qsa_budget", ("gdn+qsa",)), ("dsa_top_k", ("dsa",)),
                               ("sparse_budget", BUDGETED)):
         if getattr(args, option) is not None and args.attention not in supported:
@@ -103,6 +101,7 @@ def describe(args, vocab_size):
     binding = bind_model_config(cfg)
     return dict(model_config_sha256=binding["model_config_sha256"], model_config=binding["model_config"],
                 window_sizes=model.window_sizes,
+                dense_ffn_layers=sum(not hasattr(block.mlp, "experts") for block in model.transformer.h),
                 layers=dict(layers), kv_heads=cfg.n_kv_head, activation=cfg.ffn_activation,
                 ffn_width=cfg.ffn_hidden_dim, residual=cfg.residual_mode, residual_span=cfg.residual_span,
                 position=binding["model_config"].get("position"), rope=cfg.rope_mode,
@@ -121,6 +120,9 @@ def check_distinct(layouts):
             config.pop("depth_init")
         for option in ("long_window", "short_window", "window_pattern"):
             config.pop(option, None)
+        if not layout["dense_ffn_layers"] and (config.get("expert_hidden_dim") or
+                config.get("expert_latent_dim") and not config.get("shared_expert")):
+            config.pop("ffn_hidden_dim", None)
         if layout["rope_factor"] == 1 and layout["rope"] in ("linear", "ntk"):
             config.pop("rope_mode")
         settings = (config, layout["window_sizes"], *(layout[k] for k in TRAINING_CONTROLS))
@@ -135,9 +137,9 @@ def verify_module_schedule(row, meta, options):
     for key in TRAINING_CONTROLS:
         if meta["user_config"].get(key) != getattr(options, key):
             raise ValueError(f"Checkpoint differs from the selected module on {key}")
-    for key, default in (("independent_documents", True), ("reset_document_positions", False)):
-        requested = getattr(options, key)
-        if meta["training_policy"].get(key) is not (default if requested is None else requested):
+    independent = True if options.independent_documents is None else options.independent_documents
+    for key, expected in (("independent_documents", independent), ("reset_document_positions", False)):
+        if meta["training_policy"].get(key) is not expected:
             raise ValueError(f"Checkpoint differs from the planned document policy on {key}")
     schedule = meta["training_schedule"]
     if schedule.get("matrix_optimizer", "muon") != options.matrix_optimizer:

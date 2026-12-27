@@ -52,7 +52,7 @@ def packer(data,rate=0,prepared=None):
 
 
 def stream(p):
-    return training_batches(p,"cuda",isolate=False,track_regions=False)
+    return training_batches(p,"cuda",include_document_ids=False,track_regions=False)
 
 
 def model_opt(capturable=False):

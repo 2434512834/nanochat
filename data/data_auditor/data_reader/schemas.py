@@ -26,6 +26,7 @@ class SourceRecord:
     raw: Any = field(default=None, repr=False)
     read_error: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    read_error_scope: str = 'record'
 
     @property
     def sample_id(self) -> str:

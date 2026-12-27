@@ -114,21 +114,19 @@ def batch(a, seed):
     if rows < a.batch or rows % a.batch:
         raise ValueError("global rows must be divisible by microbatch")
     tokens = torch.randint(13000, (rows, a.length+1), device="cuda", generator=generator)
-    segments = torch.arange(a.length+1, device="cuda")[None, :] // (torch.arange(rows, device="cuda")[:, None] + 253)
-    y = tokens[:, 1:].masked_fill(segments[:, :-1] != segments[:, 1:], -1)
-    return tokens[:, :-1], y, segments[:, :-1]
+    return tokens[:, :-1], tokens[:, 1:].contiguous()
 
 
 def run(a, mode, seed):
     gc.collect()
     torch.cuda.empty_cache()
     model, opt = build(a, mode, seed)
-    x, y, docs = batch(a, seed+1)
-    valid = int(y.ne(-1).sum())
+    x, y = batch(a, seed+1)
+    valid = y.numel()
     if not valid:
         raise ValueError("No supervision")
-    micro = list(zip(*(z.split(a.batch) for z in (x, y, docs)), strict=True))
-    inputs = hashlib.sha256(b"".join(z.cpu().numpy().tobytes() for z in (x, y, docs))).hexdigest()
+    micro = list(zip(*(z.split(a.batch) for z in (x, y)), strict=True))
+    inputs = hashlib.sha256(b"".join(z.cpu().numpy().tobytes() for z in (x, y))).hexdigest()
     p = next(layer.attn.c_proj.weight for layer in model.transformer.h
              if isinstance(layer.attn, DeepSeekSparseAttention))
     p0 = p.detach().clone()
@@ -138,8 +136,8 @@ def run(a, mode, seed):
         events[0].record()
         opt.zero_grad(set_to_none=True)
         sums = []
-        for i, (mx, my, md) in enumerate(micro):
-            loss = model(mx, my, document_ids=md, loss_reduction="sum") / valid
+        for i, (mx, my) in enumerate(micro):
+            loss = model(mx, my, loss_reduction="sum") / valid
             events[2*i+1].record()
             loss.backward()
             events[2*i+2].record()

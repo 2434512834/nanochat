@@ -1,4 +1,5 @@
 from importlib.util import find_spec
+from functools import partial
 
 import torch
 
@@ -21,3 +22,10 @@ def choose(profile, requested, config, dtype, independent, mode):
             and (config.n_embd // config.n_head) % 8 == 0 and find_spec("kernels")):
         return "fa3"
     return stage_backend(profile, requested, dtype)
+
+
+def stage_selector(profile, requested, *, independent=False):
+    """Resolve advisory profiles against each loaded model's native config."""
+    if not profile or requested not in (None, "auto"):
+        return {}
+    return {"attention_selector": partial(choose, profile, requested, independent=independent, mode="full")}

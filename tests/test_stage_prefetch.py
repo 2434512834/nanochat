@@ -54,14 +54,14 @@ def test_sft_replay_and_accounting(monkeypatch, repeat, device, policy):
 
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "4")
     reference, consumer = make(), make()
-    stream = training_batches(consumer, device, isolate=True, track_regions=True)
+    stream = training_batches(consumer, device, include_document_ids=True, track_regions=True)
     for step in range(25):
         if step == 3:
             state = consumer.state_dict()
             stream.close()
             consumer = make()
             consumer.load_state_dict(state)
-            stream = training_batches(consumer, device, isolate=True, track_regions=True)
+            stream = training_batches(consumer, device, include_document_ids=True, track_regions=True)
         expected, batch = next(reference, None), next(stream, None)
         assert reference.state_dict() == consumer.state_dict()
         if expected is None:

@@ -392,31 +392,78 @@ def _training_data_contract(meta, options, workers):
     return training_data
 
 
-def _verify_matched_trial(row, meta, options, workers):
-    """Bind a new or resumed trial to its planned model, data, seeds and schedule."""
+def _verify_planned_trial(row, meta, options):
+    """Bind any new or reused BASE trial to the resolved model and horizon."""
     from nanochat.model_config import bind_model_config, parse_model_config
+    from nanochat.training_config import flops_budget_steps
     from scripts.model_scale import preview_model
 
     schedule = meta["training_schedule"]
-    for field in ("model_seed", "data_shuffle_seed", "num_iterations", "total_batch_size"):
-        if type(schedule.get(field)) is not int or schedule[field] != getattr(options, field):
+    for field in ("model_seed", "data_shuffle_seed"):
+        planned = getattr(options, field)
+        if planned is None:
+            planned = 42
+        if type(schedule.get(field)) is not int or schedule[field] != planned:
             raise ValueError(f"Trial {field} differs from the plan")
-    if meta["model_init_seed"] != options.model_seed:
+    if type(meta["model_init_seed"]) is not int or meta["model_init_seed"] != schedule["model_seed"]:
         raise ValueError("Model initialization seed differs from the plan")
 
     config = parse_model_config(meta, require_digest=True)
     if options.compute_dtype not in (None, "auto", config.compute_dtype):
         raise ValueError("Trial compute dtype differs from the plan")
+    precision = meta.get("precision_policy")
+    if precision is not None and precision.get("compute_dtype") != config.compute_dtype:
+        raise ValueError("Trial precision policy disagrees with the model dtype")
+    if getattr(options, "strict_fp32", False) and config.compute_dtype != "float32":
+        raise ValueError("Trial compute dtype differs from strict FP32 plan")
+    user_config = meta.get("user_config", {})
+    planned_data = getattr(options, "dataset_path", None)
+    if planned_data is not None:
+        def roots(paths):
+            if isinstance(paths, (str, Path)):
+                paths = [paths]
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, (str, Path)) and p for p in paths):
+                raise ValueError("Trial dataset paths must be an ordered nonempty list")
+            return [Path(path).expanduser().resolve() for path in paths]
+
+        if roots(user_config.get("dataset_path")) != roots(planned_data):
+            raise ValueError("Trial dataset path differs from the plan")
     model = preview_model(options, config.vocab_size, config.compute_dtype)
     if bind_model_config(model.config)["model_config_sha256"] != meta["model_config_sha256"]:
-        raise ValueError("Trial architecture differs from the plan")
+        planned = model.config
+        raise ValueError("Trial architecture differs from the plan: "
+                         f"planned {planned.n_layer} layers, width {planned.n_embd}, "
+                         f"{planned.n_head} Q/{planned.n_kv_head} KV, {planned.attention_variant}; "
+                         f"actual {config.n_layer} layers, width {config.n_embd}, "
+                         f"{config.n_head} Q/{config.n_kv_head} KV, {config.attention_variant}")
     counts = model.num_scaling_params()
-    expected = dict(params=counts["total"], scaling_params=counts["transformer_matrices"] + counts["lm_head"],
+    scaling_params = counts["transformer_matrices"] + counts["lm_head"]
+    batch = schedule["total_batch_size"]
+    if (type(batch) is not int or batch <= 0
+            or options.total_batch_size not in (None, -1, batch)):
+        raise ValueError("Trial total_batch_size differs from the plan")
+    if "device_batch_size" in meta:
+        world = len(meta.get("dataloader", {}).get("states", ()))
+        micro = meta["device_batch_size"] * config.sequence_len * world
+        if micro <= 0 or batch != micro * schedule["grad_accum_steps"]:
+            raise ValueError("Trial batch size disagrees with its accumulation and data ranks")
+    steps = options.num_iterations
+    if steps <= 0:
+        steps = (flops_budget_steps(options.target_flops, model.estimate_flops(), batch)
+                 if options.target_flops > 0 else int(options.target_param_data_ratio * scaling_params) // batch)
+    if schedule["num_iterations"] != steps or row["tokens"] != steps * batch:
+        raise ValueError("Trial num_iterations differs from the planned budget")
+    expected = dict(params=counts["total"], scaling_params=scaling_params,
                     active_matmul_params=model.num_matmul_params(), estimated_flops=row["tokens"] * model.estimate_flops())
     for key, value in expected.items():
         if type(row.get(key)) is not int or row[key] != value:
             raise ValueError(f"Trial {key} differs from the bound model")
+    return config
 
+
+def _verify_matched_trial(row, meta, options, workers, *, model_config=None):
+    """Also verify the controls which must be shared by matched comparisons."""
+    config = model_config if model_config is not None else _verify_planned_trial(row, meta, options)
     training_data = _training_data_contract(meta, options, workers)
     supervised = meta["loop_state"]["cumulative_data_metrics"]["supervised_tokens"]
     if type(supervised) is not int or not 0 < supervised <= row["tokens"]:
@@ -510,8 +557,16 @@ def execute_grid(root, jobs, config, ablation, resume, chunk_steps=None, *, tria
             row["checkpoint_id"] = meta["checkpoint_id"]
             if meta["step"] != row["steps"]:
                 raise ValueError("Trial step does not match checkpoint")
+            try:
+                model_config = _verify_planned_trial(row, meta, trial_options[name])
+                if "vocab_size" in config and model_config.vocab_size != config["vocab_size"]:
+                    raise ValueError("Trial vocabulary size differs from the plan")
+            except (ValueError, KeyError) as error:
+                write_record(root/"progress.json", dict(state="failed", trial=name,
+                             completed=list(rows), error=str(error)))
+                raise
             if "matched_pairs" in config or "modules" in config:
-                current += _verify_matched_trial(row, meta, trial_options[name], workers)
+                current += _verify_matched_trial(row, meta, trial_options[name], workers, model_config=model_config)
             elif verify_data:
                 loader = _training_data_contract(meta, trial_options[name], workers)
                 if training_contract is not None and loader != training_contract:

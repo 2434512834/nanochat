@@ -584,7 +584,7 @@ def test_gpt_reuses_one_document_attention_mask_for_each_window(monkeypatch):
     monkeypatch.setattr(attention_module, "_document_attention_mask", count_masks)
     tokens = torch.arange(12).unsqueeze(0)
     documents = torch.tensor([[0] * 7 + [1] * 5], dtype=torch.int32)
-    model(tokens, document_ids=documents, reset_document_positions=True)
+    model(tokens, document_ids=documents)
     assert created == [3, 12]
 
 
@@ -612,12 +612,10 @@ def test_gpt_b_logits_loss_and_gradients_ignore_changed_a(monkeypatch, sliding):
     ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]], dtype=torch.int32)
     targets = torch.tensor([[-1, -1, -1, -1, 6, 7, 8, 9]])
 
-    def run(inputs, *, reset_positions=False):
+    def run(inputs):
         model.zero_grad(set_to_none=True)
-        logits = model(inputs, document_ids=ids,
-                       reset_document_positions=reset_positions)[:, 4:].detach().clone()
-        loss = model(inputs, targets, document_ids=ids,
-                     reset_document_positions=reset_positions)
+        logits = model(inputs, document_ids=ids)[:, 4:].detach().clone()
+        loss = model(inputs, targets, document_ids=ids)
         loss.backward()
         grads = {name: param.grad.detach().clone() for name, param in model.named_parameters()
                  if param.grad is not None}
@@ -631,23 +629,40 @@ def test_gpt_b_logits_loss_and_gradients_ignore_changed_a(monkeypatch, sliding):
     for name in grads_1:
         torch.testing.assert_close(grads_1[name], grads_2[name], atol=1e-6, rtol=1e-6)
 
-    # Position reset is a separate opt-in experiment. Moving B earlier in the
-    # packed row leaves its outputs unchanged only when that policy is selected.
-    reset_logits, reset_loss, reset_grads = run(first, reset_positions=True)
+    # Changing a legal past token still affects the same document's final logits.
+    changed_past = first.clone()
+    changed_past[:, 5] = 11
+    assert not torch.allclose(model(changed_past, document_ids=ids)[:, -1:], logits_1[:, -1:])
+
+    # The future is invisible, even within the same document.
+    changed_future = first.clone()
+    changed_future[:, -1] = 11
+    torch.testing.assert_close(model(changed_future, document_ids=ids)[:, 4:-1], logits_1[:, :-1],
+                               atol=1e-6, rtol=1e-6)
+
+    # Packed document boundaries do not change the phases sent to attention.
+    observed = []
+    hook = model.transformer.h[0].attn.register_forward_pre_hook(
+        lambda _, args: observed.append(args[1]))
+    try:
+        model(first, document_ids=ids)
+    finally:
+        hook.remove()
+    torch.testing.assert_close(observed[0], (model.cos[:, :8], model.sin[:, :8]), rtol=0, atol=0)
+
+    # A uniform position shift preserves within-document relative phases in FP32.
     shifted = torch.tensor([[0, 3, 4, 0, 6, 7, 8, 0]])
     shifted_ids = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 2]], dtype=torch.int32)
     shifted_targets = torch.tensor([[-1, -1, -1, 6, 7, 8, 9, -1]])
     model.zero_grad(set_to_none=True)
-    shifted_logits = model(shifted, document_ids=shifted_ids,
-                           reset_document_positions=True)[:, 3:7]
-    shifted_loss = model(shifted, shifted_targets, document_ids=shifted_ids,
-                         reset_document_positions=True)
+    shifted_logits = model(shifted, document_ids=shifted_ids)[:, 3:7]
+    shifted_loss = model(shifted, shifted_targets, document_ids=shifted_ids)
     shifted_loss.backward()
-    torch.testing.assert_close(shifted_logits, reset_logits, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(shifted_loss, reset_loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(shifted_logits, logits_1, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(shifted_loss, loss_1, atol=1e-6, rtol=1e-6)
     for name, param in model.named_parameters():
-        if name in reset_grads:
-            torch.testing.assert_close(param.grad, reset_grads[name], atol=1e-6, rtol=1e-6)
+        if name in grads_1:
+            torch.testing.assert_close(param.grad, grads_1[name], atol=1e-6, rtol=1e-6)
 
     # This setup has real cross-token mixing; the invariant would fail without
     # boundary handling, so a degenerate zero projection cannot pass this test.

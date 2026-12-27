@@ -49,8 +49,8 @@ def main():
         loader=tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tok,b,t,'train',data_dir=[os.environ['D']],device='cuda',independent_documents=True,fim_rate=.1,shuffle_seed=42)
         try:
-            x,y,_,docs=next(loader)
-            x,y,docs=(v.clone() for v in (x,y,docs))
+            x, y, _, docs = next(loader)
+            x, y, docs = (tensor.clone() for tensor in (x, y, docs))
         finally:
             loader.close()
         captured=[]
@@ -60,7 +60,7 @@ def main():
         h=layer.register_forward_pre_hook(hook,with_kwargs=True)
         try:
             with torch.no_grad():
-                model(x,y,document_ids=docs)
+                model(x, y, document_ids=docs)
         except Captured:
             pass
         finally:

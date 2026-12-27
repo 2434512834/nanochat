@@ -67,12 +67,20 @@ class DifferentialAttention(ReferenceAttention):
         # Even and odd channels form separate query/key streams.
         q1, q2 = q[..., ::2], q[..., 1::2]
         k1, k2 = k[..., ::2], k[..., 1::2]
-        a, b, c, d = self.lambda_vectors.float().unbind()
-        positive, negative = a @ b, c @ d
-        first = masked_attention(q1.float(), k1.float(), v, visible)
-        second = masked_attention(q2.float(), k2.float(), v, visible)
+        dtype = torch.promote_types(q.dtype, torch.float32)
+        a, b, c, d = self.lambda_vectors.to(dtype).unbind()
+        positive, negative = (a * b).sum(), (c * d).sum()
+        first = masked_attention(q1.to(dtype), k1.to(dtype), v, visible)
+        second = masked_attention(q2.to(dtype), k2.to(dtype), v, visible)
         diff = _differential_mix(first, second, positive, negative, self.lambda_init)
         return (1 - self.lambda_init) * diff
+
+    def project_output(self, x, y):
+        if y.dtype == torch.float32 and y.device.type in ("cpu", "cuda"):
+            # This projection also determines the upstream gradient of both
+            # softmax streams. Round once after the dot product.
+            return F.linear(y.double(), self.c_proj.weight.double()).to(y.dtype)
+        return super().project_output(x, y)
 
 
 class TensorProductAttention(AttentionBase):

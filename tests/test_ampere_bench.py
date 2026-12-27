@@ -69,7 +69,7 @@ def test_budget_and_architecture():
         command(opts, 32, 1024, 2, "joint", 20)
     for batch in (1, 2, 4, 8):
         args = base_parser().parse_args(command(opts, 32, 1024, batch, "ce", 20)[4:])
-        assert args.independent_documents and args.fim_rate == 0.1
+        assert args.fim_rate == 0.1
         assert args.total_batch_size == 8192 and args.device_batch_size == batch
         assert args.attention == "dsa" and args.dsa_top_k == 128
         assert args.full_sequence_backend == "torch"
@@ -92,7 +92,7 @@ def test_dsa_plan_matches_ampere_command(tmp_path, capsys, gpu, backend):
     bench = base_parser().parse_args(command(options, 32, 2048, 2, "baseline", 20)[4:])
     for key in ("attention", "attention_backend", "full_sequence_backend", "dsa_top_k", "dsa_score_gap",
                 "max_seq_len", "device_batch_size", "total_batch_size", "compute_dtype", "embedding_precision",
-                "independent_documents", "fim_rate", "ffn_activation", "matrix_optimizer", "cuda_graph", "fused_ce"):
+                "fim_rate", "ffn_activation", "matrix_optimizer", "cuda_graph", "fused_ce"):
         assert getattr(plan, key) == getattr(bench, key), key
 
 

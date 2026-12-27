@@ -234,7 +234,7 @@ def _real_epoch(tmp_path, monkeypatch, device, *, interrupt=False):
         f"--device-type={device}", "--compute-dtype=float32", "--attention-backend=sdpa", "--cuda-graph=off",
         "--device-batch-size=1", "--total-batch-size=128", "--eval-every=-1", "--eval-tokens=512",
         "--chatcore-every=-1", "--save-every=1", "--min-val-examples=1", "--min-val-targets=1",
-        "--min-val-task-examples=1", "--isolate-conversations=1", "--reset-conversation-positions=1",
+        "--min-val-task-examples=1",
     ])
     sft_cycle.bind(stage, path)
     output = tmp_path / "chatsft_checkpoints" / "mixed"

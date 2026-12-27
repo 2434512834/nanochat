@@ -65,8 +65,6 @@ def bind(stage, path, *, conditional_embedding=False):
     if integer(stage, "max-seq-len") is None:
         args.append(f"--max-seq-len={binding['capacity'] - 1}")
     if conditional_embedding:
-        if integer(stage, "isolate-conversations") is None:
-            args.append("--isolate-conversations=1")
         args.append("--conditional-embedding")
     args.append(f"--sft-sampling-recipe={binding['path']}")
     candidate = dict(stage, steps=-1, local_recipe=binding, args=args)
@@ -79,9 +77,8 @@ def validate(stage):
     args = stage["args"]
     flags = {a.split("=", 1)[0] for a in args}
     if "--conditional-embedding" in flags:
-        if ("--no-conditional-embedding" in flags or args.count("--conditional-embedding") != 1
-                or integer(stage, "isolate-conversations") != 1):
-            raise ValueError("Conditional SFT requires one explicit flag and isolated conversations")
+        if "--no-conditional-embedding" in flags or args.count("--conditional-embedding") != 1:
+            raise ValueError("Conditional SFT requires one explicit flag")
     paths = [a for a in args if a.split("=", 1)[0] == "--sft-sampling-recipe"]
     if (stage["mode"] != "sft" or type(stage["steps"]) is not int or stage["steps"] != -1
             or flags & {"--sft-dataset-path", "--verifiable-task-dir", "--reasoning-corpus", "--verify-rl-holdout",

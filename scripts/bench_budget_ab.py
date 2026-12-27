@@ -83,7 +83,7 @@ def trial(args):
             import old_stage
             sys.modules["nanochat.stage_prefetch"] = old_stage
             from old_sft import training_batches
-        loader = training_batches(packer, "cuda", isolate=False, track_regions=False)
+        loader = training_batches(packer, "cuda", include_document_ids=False, track_regions=False)
     else:
         kw = dict(split="train", data_dir=root, device="cuda", buffer_size=128, shuffle_seed=seed)
         if mode == "off":

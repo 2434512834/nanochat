@@ -143,6 +143,21 @@ def reward_question_key(text):
     return prompt_key(core or text)
 
 
+REWARD_QUESTION_NORMALIZATION = "nfkc-reward-question-v1"
+
+
+def reward_question_inventory(state):
+    from eval.strict import hashes
+
+    if "reward_question_normalization" not in state and "reward_prompts" not in state:
+        return set()
+    values = state.get("reward_prompts")
+    if (state.get("reward_question_normalization") != REWARD_QUESTION_NORMALIZATION
+            or not isinstance(values, list) or len(values) != len(state["prompts"])):
+        raise ValueError("Invalid normalized reward prompt inventory")
+    return hashes(values)
+
+
 def questions(messages, *, key=prompt_key):
     if isinstance(messages, str):
         yield key(messages)
@@ -218,6 +233,16 @@ def document_ids(row):
                 yield str(item).strip()
 
 
+def validate_declared_split(row, validation):
+    """Legacy rows may omit split; an explicit label must match its data role."""
+    if "split" not in row:
+        return
+    allowed = ("val", "valid", "validation", "dev") if validation else ("train",)
+    if row["split"] not in allowed:
+        raise ValueError(f"Forbidden declared split {row['split']!r} for "
+                         f"{'validation' if validation else 'training'} input")
+
+
 class SplitGuard:
     """Register all validation identities before admitting any training source."""
     def __init__(self, mode, *, held_out=None, include_documents=False, reward=False,
@@ -229,6 +254,7 @@ class SplitGuard:
         self.session_isolation = session_isolation
 
     def check(self, row, validation):
+        validate_declared_split(row, validation)
         keys = {("document", value) for value in document_ids(row)}
         messages = None
         agent = row.get("agent_metadata")

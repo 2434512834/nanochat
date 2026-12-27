@@ -469,7 +469,8 @@ class Engine:
                        top_k=None, seed=42, *, top_p=1.0, prefill_chunk_size=None, prefill_observer=None,
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
-                       images=None, mtp_draft_cache=False, control_level=None, repetition_penalty=1.0):
+                       images=None, mtp_draft_cache=False, control_level=None, repetition_penalty=1.0,
+                       full_prefix=False):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -478,6 +479,8 @@ class Engine:
         Supply a trusted, server-derived per-user cache_scope to opt in. Never use
         client-supplied scopes. prefix_length selects a stable shared boundary.
         Clear engine.prefix_cache before untracked weight changes (e.g. .data).
+        full_prefix uses a whole-prefix forward for each active row on each
+        step, matching the single-sequence input layout of GPT.generate.
         """
         if not isinstance(tokens, list):
             raise ValueError("tokens must be a list")
@@ -510,6 +513,12 @@ class Engine:
             raise ValueError("Action logp audit requires a callable and unmodified full-policy sampling")
         if not isinstance(stop_on_terminal, bool) or not isinstance(enable_tools, bool):
             raise TypeError("stop_on_terminal and enable_tools must be bool")
+        if type(full_prefix) is not bool:
+            raise ValueError("full_prefix must be a bool")
+        if full_prefix and (speculative or mtp_draft_cache or images is not None
+                            or prefill_chunk_size is not None or cache_scope is not None
+                            or prefix_length is not None):
+            raise ValueError("full_prefix requires text generation without cache-specific options")
         if type(pure_llm_mode) is not bool:
             raise TypeError("pure_llm_mode must be bool")
         if type(mtp_draft_cache) is not bool or (mtp_draft_cache and not speculative):
@@ -575,7 +584,7 @@ class Engine:
                 if reason:
                     break
             return
-        kv_cache_prefill = KVCache(
+        kv_cache_prefill = None if full_prefix else KVCache(
             batch_size=1,
             seq_len=len(tokens) + max_tokens - 1 if num_samples == 1 else len(tokens),
             device=device,
@@ -595,6 +604,8 @@ class Engine:
             if prefill_calls:
                 raise RuntimeError("prefill_observer may run the prompt forward only once")
             prefill_calls += 1
+            if full_prefix:
+                return self.model.forward(ids, logits_mode="last", **control)
             size = prefill_chunk_size or len(tokens)
             start = 0
             scope = cache_scope if control_level is None else (cache_scope, control_level)
@@ -702,6 +713,20 @@ class Engine:
             )
             if not any(next_active):
                 break
+
+            if full_prefix:
+                outputs = []
+                for state in row_states:
+                    if state.completed:
+                        outputs.append(logits[:1])
+                    else:
+                        history = torch.tensor([state.current_tokens], dtype=torch.long, device=device)
+                        outputs.append(self.model.forward(history, logits_mode="last", **control)[:, -1, :])
+                logits = torch.cat(outputs, dim=0)
+                if seen is not None:
+                    next_ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
+                    seen.scatter_(1, next_ids, True)
+                continue
 
             # Sampling the first token changes no cache state. Only now do we
             # replicate the prompt prefix for candidates that will decode.

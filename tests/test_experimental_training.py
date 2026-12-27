@@ -11,8 +11,9 @@ from nanochat.offline_mixture import bounded_weights
 def test_warmup_real_tail_and_accounting():
     plan = LengthPlan.parse("tokens:0=2048,24576=4096,49152=8192,73728=12288", 12288, 5, 24576)
     x = torch.arange(12288).view(1, -1)
-    y, docs = x+1, x//1500
+    y = x + 1
     for step in range(5):
+        docs = x // 1500
         batch = list(plan.split(step, x, y, docs))
         for k, t in enumerate((x, y, docs)):
             assert torch.equal(torch.cat([r[k].flatten() for r in batch]), t.flatten())

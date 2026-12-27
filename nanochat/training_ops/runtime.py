@@ -198,9 +198,13 @@ class Controls:
                     if reason:
                         self.window.report(self.budget, reason)
                         return reason
+                admitted_epoch = epoch if "max_epoch" in self.config["training_budget"] else None
+                if self.stage == "base" and admitted_epoch is not None:
+                    # Buffered documents can be committed out of read order.
+                    admitted_epoch = max(admitted_epoch, self.budget.state["epoch"])
                 if not self.budget.reserve(input_tokens=tokens, supervised_tokens=tokens, samples=samples,
                                            flops=int(tokens*per_token),
-                                           epoch=epoch if "max_epoch" in self.config["training_budget"] else None):
+                                           epoch=admitted_epoch):
                     return self.budget.reason or "budget exhausted"
             self.reason = self._primary(attempt)
             if self.reason and not self.rank:

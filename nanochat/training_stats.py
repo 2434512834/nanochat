@@ -33,11 +33,15 @@ class TrainingStepWindow:
         self.warmup_remaining = warmup_steps
         self.samples = []
         self.tokens = []
+        self.all_samples = []
+        self.all_seconds = 0.0
+        self.all_steps = 0
         self.steps = 0
         self.seconds = 0.0
         self.input_tokens = self.supervised_tokens = 0
 
     def record_step(self, seconds, *, compiled=False, input_tokens=0, supervised_tokens=0):
+        self.all_samples.append(seconds)
         if self.warmup_remaining:
             self.warmup_remaining -= 1
             return False
@@ -48,11 +52,16 @@ class TrainingStepWindow:
             return not compiled
 
     def summarize(self, max_across_ranks):
-        if not self.samples:
+        if not self.all_samples:
             return 0, 0.0
+        all_count = len(self.all_samples)
+        reduced = max_across_ranks(self.all_samples + self.samples)
+        self.all_steps += all_count
+        self.all_seconds += sum(reduced[:all_count])
+        self.all_samples.clear()
         # Counts are already global. Filter them with exactly the same mask as time.
         accepted = [(dt, inputs, targets) for dt, (inputs, targets) in
-                    zip(max_across_ranks(self.samples), self.tokens, strict=True)
+                    zip(reduced[all_count:], self.tokens, strict=True)
                     if math.isfinite(dt) and dt > 0]
         self.samples.clear()
         self.tokens.clear()
@@ -64,9 +73,14 @@ class TrainingStepWindow:
         return len(accepted), elapsed
 
     def metrics(self):
+        result = {"train/launch_update_steps": self.all_steps,
+                  "train/launch_update_seconds": self.all_seconds}
         if not self.steps:
-            return {}
-        return {
+            return result | {"train/run_steady_steps": 0, "train/run_steady_seconds": None,
+                             "train/run_steady_tok_per_sec": None,
+                             "train/run_steady_supervised_tok_per_sec": None,
+                             "train/run_steady_unavailable_reason": "no updates after warmup and compile filtering"}
+        return result | {
             "train/run_steady_steps": self.steps,
             "train/run_steady_seconds": self.seconds,
             "train/run_steady_step_ms": 1000 * self.seconds / self.steps,

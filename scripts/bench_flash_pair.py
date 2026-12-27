@@ -9,6 +9,7 @@ import torch
 from nanochat.flash_attention import flash_attn_func, flash_attn_with_kvcache, resolve_attention_backend
 from nanochat.gpt import GPT, GPTConfig
 from scripts.verify_flash import verify
+from experiments.summarize_flash_pair import PAIR_SEED, REPLAY_COUNTS, formal_rounds
 
 
 def capture(fn):
@@ -82,7 +83,7 @@ def attention_pair(batch, length, heads, kv_heads, dim, backends, rounds):
                 q[:, pos:], kc, vc, k=k[:, pos:], v=v[:, pos:], cache_seqlens=lengths,
                 causal=True, backend=backend, _validated_pos=pos),)
 
-        repeats = 100 if phase == "decode" else (3 if length > 4096 else 20)
+        repeats = REPLAY_COUNTS[f"{phase}_{length}"]
         yield dict(phase=phase, batch=batch, length=length, heads=heads, kv_heads=kv_heads, head_dim=dim,
                    **measure([task(b) for b in backends], rounds, repeats))
 
@@ -110,21 +111,31 @@ def gpt_pair(rounds):
             return loss, gradients[embedding_index]
         return run
     return dict(phase="gpt_forward_backward", length=2048, batch=1, layers=6, width=768, vocab=512,
-                heads=12, kv_heads=2, head_dim=64, **measure([step(k) for k in ("fa2", "fa3")], rounds, 5))
+                heads=12, kv_heads=2, head_dim=64,
+                **measure([step(k) for k in ("fa2", "fa3")], rounds, REPLAY_COUNTS["gpt_forward_backward_2048"]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--rounds", default=12, type=int)
+    parser.add_argument("--rounds", type=int)
+    parser.add_argument("--formal", action="store_true")
     args = parser.parse_args()
+    if args.rounds is None:
+        args.rounds = 68 if args.formal else 12
     if args.rounds < 4 or args.rounds % 2:
         parser.error("Use an even number of rounds >= 4")
+    if args.formal:
+        try:
+            formal_rounds(args.rounds, min(REPLAY_COUNTS.values()))
+        except ValueError as error:
+            parser.error(str(error))
     with args.output.open("x", encoding="utf-8") as f, torch.cuda.stream(torch.cuda.Stream()):
-        torch.manual_seed(42)
+        torch.manual_seed(PAIR_SEED)
         names = ("fa2", "fa3")
         checks = [verify(k) for k in names]
-        print(json.dumps(dict(seed=42, rounds=args.rounds, verification=checks), allow_nan=False),
+        print(json.dumps(dict(seed=PAIR_SEED, rounds=args.rounds, verification=checks,
+                              measurement_mode="formal" if args.formal else "exploratory"), allow_nan=False),
               file=f, flush=True)
         backends = [resolve_attention_backend("cuda", torch.bfloat16, 64, k) for k in names]
 

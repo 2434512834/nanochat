@@ -67,8 +67,7 @@ def _learned_gate_report(measurements, captured):
 
 
 @torch.inference_mode()
-def probe_residual_gates(model, inputs, *, document_ids=None, reset_document_positions=False,
-                         threshold=.05, learned_updates=None):
+def probe_residual_gates(model, inputs, *, document_ids=None, threshold=.05, learned_updates=None):
     """Probe one eager evaluation after the update. BASE logs the rank-zero row.
 
     Learned gates report the actual gain in [0, 2]. Saturation refers to the
@@ -117,8 +116,7 @@ def probe_residual_gates(model, inputs, *, document_ids=None, reset_document_pos
         if not hooks:
             raise ValueError("Residual gate probe requires learned or four-stream gated residual layers")
         with evaluating(model):
-            model(inputs, logits_mode="hidden", document_ids=document_ids,
-                  reset_document_positions=reset_document_positions)
+            model(inputs, logits_mode="hidden", document_ids=document_ids)
     finally:
         for hook in hooks:
             hook.remove()

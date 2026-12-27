@@ -42,7 +42,7 @@ def test_default_graph_accumulation(backend, aux):
             batches[0] = (batches[0][0], torch.arange(128, device="cuda").repeat(2, 1))
         m.zero_grad(set_to_none=True)
         for x, ids in batches:
-            ref = m(x, x, document_ids=ids, reset_document_positions=True,
+            ref = m(x, x, document_ids=ids,
                     loss_reduction="sum", **options)
             (ref / 512).backward()
             ref = ref.detach()
@@ -51,7 +51,7 @@ def test_default_graph_accumulation(backend, aux):
         finish_routing(m, discard=True)
         m.zero_grad(set_to_none=True)
         for x, ids in batches:
-            actual = graph(x, x, 512, ids, True)
+            actual = graph(x, x, 512, ids)
         torch.testing.assert_close(ref.detach(), actual)
         torch.testing.assert_close(layer.pending_counts, counts)
         for a, b in zip(expected, (p.grad for p in m.parameters() if p.grad is not None), strict=True):

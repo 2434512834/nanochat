@@ -4,6 +4,9 @@ from torch import nn
 from nanochat.mx_quant import PackedMXLinear
 
 
+LEGACY_FLOPS_ESTIMATE = "matmul-plus-dense-window-v1"
+
+
 def _window_key_count(left, context_len):
     """A left window counts earlier keys; the current position is also visible."""
     return context_len if left < 0 else min(context_len, left + 1)
@@ -12,7 +15,7 @@ def _window_key_count(left, context_len):
 class ModelStats:
     def estimate_flops(self, *, sequence_len=None):
         """
-        Return the estimated FLOPs per token for the model (forward + backward).
+        Return the legacy matmul-plus-dense-window-v1 estimate used for BASE schedules.
         Each matmul weight parameter contributes 2 FLOPs (multiply *, accumulate +) in forward, and 2X that in backward => 2+4=6.
         Cleanest explanation of this: https://medium.com/@dzmitrybahdanau/the-flops-calculus-of-language-model-training-3b19c1f025e4
         On top of that, 12 * h * q * effective_seq_len accounts for key @ query matmul flops inside attention.
@@ -36,6 +39,49 @@ class ModelStats:
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
+    def compute_estimate_report(self, context_len=None, *, decode=False):
+        """Describe comparable components without assigning fake costs to hybrid kernels."""
+        from nanochat.attention.dense import CausalSelfAttention
+        from nanochat.attention.gdn import GatedDeltaNet
+        from nanochat.attention.dsa import DeepSeekSparseAttention
+        from nanochat.attention.qsa import QwenSparseAttention
+
+        length = self.config.sequence_len if context_len is None else context_len
+        if type(length) is not int or length < 1 or (not decode and length > self.config.sequence_len):
+            raise ValueError("Invalid context length for FLOPs reporting")
+        matmul_factor, attention_factor = (2, 4) if decode else (6, 12)
+        layers = []
+        for block, (window, _) in zip(self.transformer.h, self.window_sizes, strict=True):
+            attention = block.attn
+            row = {"kind": type(attention).__name__, "dense_window_flops": None, "unestimated": []}
+            if type(attention) is CausalSelfAttention:
+                row["dense_window_flops"] = (attention_factor * self.config.n_head *
+                                             self.config.attention_head_dim * _window_key_count(window, length))
+            elif isinstance(attention, GatedDeltaNet):
+                row["unestimated"] = ["recurrent_state_update"]
+            elif isinstance(attention, (DeepSeekSparseAttention, QwenSparseAttention)):
+                row["selection_budget"] = getattr(attention, "top_k", getattr(attention, "budget", None))
+                row["unestimated"] = ["index_scoring", "selection", "sparse_aggregation"]
+            else:
+                row["unestimated"] = ["attention_kernel"]
+            layers.append(row)
+        partial = any(layer["unestimated"] for layer in layers)
+        linear = matmul_factor * self.num_matmul_params()
+        routed = shared = 0
+        for block in self.transformer.h:
+            if hasattr(block.mlp, "experts"):
+                routed += matmul_factor * block.mlp.k * self._linear_matmul_params(block.mlp.experts[0])
+                if block.mlp.shared is not None:
+                    shared += matmul_factor * self._linear_matmul_params(block.mlp.shared)
+        dense = sum(layer["dense_window_flops"] or 0 for layer in layers)
+        legacy = self.estimate_decode_flops(length) if decode else self.estimate_flops(sequence_len=length)
+        return dict(legacy_formula=LEGACY_FLOPS_ESTIMATE, legacy_flops=legacy,
+                    phase="decode" if decode else "train", context_len=length,
+                    active_projection_flops=linear, dense_window_flops=dense,
+                    routed_expert_projection_flops=routed, shared_expert_projection_flops=shared,
+                    estimated_flops=None if partial else linear + dense,
+                    eligible_for_cross_architecture_flops_ranking=False, layers=layers)
+
     def num_matmul_params(self):
         """
         The number of parameters that participate in matmuls with the token stream,
@@ -44,19 +90,20 @@ class ModelStats:
         """
         # FP8 conversion replaces our Linear with another nn.Linear subclass;
         # the model FLOPs must not change with the chosen matmul precision.
-        def count(module):
-            return sum(layer.in_features * layer.out_features for layer in module.modules()
-                       if isinstance(layer, (nn.Linear, PackedMXLinear)))
-
-        matmul_params = count(self)
+        matmul_params = self._linear_matmul_params(self)
         matmul_params += sum(block.mixer.extra_matmul_params() for block in self.transformer.h
                              if block.mixer is not None)
         if self.config.experts:
             matmul_params -= sum(
-                (len(block.mlp.experts) - self.config.expert_top_k) * count(block.mlp.experts[0])
+                (len(block.mlp.experts) - self.config.expert_top_k) * self._linear_matmul_params(block.mlp.experts[0])
                 for block in self.transformer.h if hasattr(block.mlp, "experts")
             )
         return matmul_params
+
+    @staticmethod
+    def _linear_matmul_params(module):
+        return sum(layer.in_features * layer.out_features for layer in module.modules()
+                   if isinstance(layer, (nn.Linear, PackedMXLinear)))
 
     def estimate_decode_flops(self, context_len):
         """

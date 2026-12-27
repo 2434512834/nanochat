@@ -164,8 +164,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             wk, wv = self.kv_up.weight.to(qc.dtype).view(self.n_head, -1, latent.size(-1)).split(
                 (self.content_dim, self.head_dim), dim=1)
             if not self.reuse:
-                mean_key = F.linear(latent, wk.mean(0))
-                new_index = self.index_k(torch.cat((mean_key, kr.squeeze(2)), -1))
+                # Build the index from projected keys just as in the expanded
+                # path. Only expand the newly appended tokens, keeping the
+                # stored history compressed and reusing its committed index.
+                projected = self.kv_up(latent).view(b, t, self.n_head, -1)
+                keys = torch.cat((projected[..., :self.content_dim], kr.expand_as(qr)), -1)
+                new_index = self.index_k(keys.mean(dim=2))
                 ik = torch.cat((kv_cache.hybrid[self.layer_idx][0][:, first:], new_index), 1) if offset else new_index
                 # Preserve absolute index layout for prefix copies and batching.
                 kv_cache.pending_hybrid[self.layer_idx] = (F.pad(ik, (0, 0, first, 0)) if first else ik,)
@@ -217,14 +221,14 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         outputs = []
         # Bound gathered K/V temporaries and recompute them during backward.
         kv_width = max(k.size(2) * k.size(3), v.size(2) * v.size(3))
-        chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * kv_width * min(self.top_k, k.size(1)))))
+        gather_chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * kv_width * min(self.top_k, k.size(1)))))
         full = kv_cache is None and self.use_full_sequence(b, t)
-        # Dynamic refresh uses the gathered path in both the producer and
-        # consumer. Keep their shared chunk keys aligned and bound each gather.
-        if shared is not None and (self.latent_projection or self.refresh_threshold is not None):
+        if shared is not None and self.latent_projection:
             full = False
-        if full:
-            chunk = t
+        chunk = t if full else gather_chunk
+        # A shared dynamic selector can remain whole under its score workspace
+        # cap, but it cannot use the dense-mask attention implementation.
+        full_attention = full and (shared is None or self.refresh_threshold is None)
         attend = self._attend
         gather = self._gather
         if (self.training or self.recompute_in_eval) and torch.is_grad_enabled() and kv_cache is None:
@@ -255,7 +259,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     attn_mask=visible.unsqueeze(-3),
                     scale=self.head_dim ** -0.5 if kv_cache is not None and kv_cache.latent else None,
                 ).transpose(1, 2)
-            elif full:
+            elif full_attention:
                 if self.reuse:
                     ids, scores = shared[start]
                 else:
@@ -308,7 +312,16 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     prior, indexer = shared["source"]
                     shared[start] = self._refresh(x[:, start:stop], k[:, :end], visible,
                                                   prior[:, start:stop], indexer, shared[start])
-                out = gather(q[:, start:stop], k, v, *shared[start])
+                selected_ids, selected_scores = shared[start]
+                query = q[:, start:stop]
+                if query.size(1) <= gather_chunk:
+                    out = gather(query, k, v, selected_ids, selected_scores)
+                else:
+                    out = torch.cat([
+                        gather(query[:, left:left+gather_chunk], k, v,
+                               selected_ids[:, left:left+gather_chunk], selected_scores[:, left:left+gather_chunk])
+                        for left in range(0, query.size(1), gather_chunk)
+                    ], dim=1)
             if kv_cache is not None and kv_cache.latent:
                 out = torch.einsum("bthl,hdl->bthd", out, wv)
             outputs.append(out)

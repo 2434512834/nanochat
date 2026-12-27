@@ -54,7 +54,7 @@ def test_only_first_user_instruction_controls_packed_input_positions():
     assert levels.tolist() == [[3, 3, -1, -1], [0, 0, 0, -1]]
     padding = packed_control_levels(b"", [], torch.full_like(docs, -1))
     assert padding.eq(-1).all()
-    with pytest.raises(ValueError, match="isolated"):
+    with pytest.raises(ValueError, match="packed example IDs"):
         packed_control_levels(b"", [], None)
 
 
@@ -86,7 +86,7 @@ def test_packed_documents_isolate_levels_and_gradients():
     ids = torch.tensor([[1, 3, 4, 1, 3, 4]])
     docs = torch.tensor([[0, 0, 0, 1, 1, 1]])
     levels = torch.tensor([[0, 0, 0, 3, 3, 3]])
-    options = dict(document_ids=docs, reset_document_positions=True, control_level=levels)
+    options = dict(document_ids=docs, control_level=levels)
     logits = model(ids, **options)
     for part, level in ((slice(0, 3), 0), (slice(3, 6), 3)):
         torch.testing.assert_close(logits[:, part], model(ids[:, part], control_level=level))
@@ -185,7 +185,7 @@ def test_formal_sft_requires_bound_epoch_and_matching_checkpoint(tmp_path, capsy
     assert plan["run_dir"].endswith("-conditional")
     stage = next(s for s in plan["stages"] if s["mode"] == "sft")
     assert "--conditional-embedding" in stage["args"]
-    assert "--isolate-conversations=1" in stage["args"]
+    assert "--isolate-conversations=1" not in stage["args"]
     assert all("--conditional-embedding" not in s.get("args", []) for s in plan["stages"] if s is not stage)
     train, _ = sft_cycle.audit_rows(stage)
     assert sorted(control_codes(train)) == [1, 2, 3, 4]
@@ -206,7 +206,6 @@ def test_sft_conditional_resume_matches_continuous(tmp_path):
         rows = [{"text": f"{split} {i}", "turns": [f"精简等级 {i%4}。{split} sample {i}", f"reply {i}"]}
                 for i in range(16)]
         pq.write_table(pa.Table.from_pylist(rows), tmp_path / "data" / split / "tiny.parquet")
-    args.extend(["--isolate-conversations=1", "--reset-conversation-positions=1"])
     result = _run([*args, "--conditional-embedding"], continuous)
     assert result.returncode == 0, result.stdout + result.stderr
     result = _run([*args, "--conditional-embedding"], resumed, crash=True)

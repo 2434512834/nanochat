@@ -3,6 +3,8 @@ import functools
 
 import torch
 
+from nanochat.gpt_compile import compile_isolated
+
 
 def graph_enabled(args, device, world_size=1):
     return (getattr(args, "cuda_graph", "on") == "on" and torch.device(device).type == "cuda"
@@ -16,7 +18,7 @@ def enable_training_graphs(model):
         return
     # Preserve parameter names and keep sampling, reference scoring and evaluation eager.
     forward = model.forward
-    compiled = torch.compile(forward, mode="reduce-overhead", dynamic=False)
+    compiled = compile_isolated(forward, mode="reduce-overhead", dynamic=False)
 
     @functools.wraps(forward)
     def dispatch(*args, **kwargs):

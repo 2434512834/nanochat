@@ -1,4 +1,4 @@
-"""Compare scaled attention mechanisms on the same nanochat backbone, with packed documents."""
+"""Compare scaled attention mechanisms on the same nanochat backbone and continuous sequences."""
 import argparse
 import gc
 import hashlib
@@ -95,12 +95,7 @@ def make_model(key, args, backend):
 def batches(seed, count):
     rnd = torch.Generator(device="cuda").manual_seed(seed)
     tokens = torch.randint(32768, (count, 2, 2049), device="cuda", generator=rnd)
-    boundaries = torch.tensor([[734], [1009]], device="cuda")
-    docs = (torch.arange(2048, device="cuda")[None] >= boundaries).long()
-    targets = tokens[:, :, 1:].clone()
-    # Preserve all inputs, exclude predictions across document boundaries.
-    targets[:, 0, 733] = targets[:, 1, 1008] = -1
-    return tokens[:, :, :-1], targets, docs
+    return tokens[:, :, :-1], tokens[:, :, 1:].contiguous()
 
 
 @torch.no_grad()
@@ -130,11 +125,10 @@ def run_case(key, job, backend, repeats):
     labels, args = job
     model = make_model(key, args, backend)
     cfg = model.config
-    if ((cfg.n_layer, cfg.n_head, cfg.n_embd, cfg.sequence_len, args.device_batch_size) != (8, 8, 512, 2048, 2)
-            or not args.independent_documents or not args.reset_document_positions):
-        raise ValueError("This comparison requires a fixed packed D8 B2 T2048 model")
+    if (cfg.n_layer, cfg.n_head, cfg.n_embd, cfg.sequence_len, args.device_batch_size) != (8, 8, 512, 2048, 2):
+        raise ValueError("This comparison requires a fixed D8 B2 T2048 model")
     opt = model.setup_optimizer()
-    inputs, targets, docs = batches(args.data_shuffle_seed, repeats + 2)
+    inputs, targets = batches(args.data_shuffle_seed, repeats + 2)
     row = dict(key=key, models=labels, backend=backend, sdpa_policy=model.attention_backend,
                params=sum(p.numel() for p in model.parameters()), sink=key == "gpt-oss",
                layers=[type(b.attn).__name__ for b in model.transformer.h],
@@ -144,7 +138,7 @@ def run_case(key, job, backend, repeats):
     def step():
         i = len(history)
         opt.zero_grad(set_to_none=True)
-        loss = model(inputs[i], targets=targets[i], document_ids=docs, reset_document_positions=True)
+        loss = model(inputs[i], targets=targets[i])
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
         opt.step()
@@ -156,7 +150,7 @@ def run_case(key, job, backend, repeats):
     stop = time.time()
     row.update(stats, start=start, stop=stop, history=torch.stack(history).tolist(),
                cpu_pct=100*(time.process_time()-cpu)/(stop-start),
-               tokens_s=4096000/stats["ms"], supervised_s=4094000/stats["ms"])
+               tokens_s=4096000/stats["ms"], supervised_s=4096000/stats["ms"])
     with torch.no_grad():
         norms = [b.attn.c_proj.weight.float().norm() for b in model.transformer.h]
         row["projection_norm"] = torch.stack(norms).tolist()

@@ -46,21 +46,21 @@ def run(name, steps, rounds, capture_stream):
     torch.cuda.reset_peak_memory_stats()
     torch.manual_seed(2026)
     bs, backend, grouped, fused, ce, graph, chunk, recompute = CASES[name]
+    warmup_steps = max(steps, (4 + (8 // bs) - 1) // (8 // bs))
     cfg = GPTConfig(sequence_len=1024, vocab_size=8192, n_layer=4, n_embd=512,
                     n_head=8, n_kv_head=8, compute_dtype="bfloat16",
                     experts=4, expert_top_k=2, expert_hidden_dim=1024)
     with torch.device("cuda"):
         model = GPT(cfg)
         model.init_weights()
-        data = torch.randint(8192, (steps * (rounds + 1), 8, 1025))
-        docs = (torch.arange(1024)[None, :] >= torch.arange(8)[:, None] * 64 + 256).long()
+        data = torch.randint(8192, (warmup_steps + steps * rounds, 8, 1025))
     if name == "profile":
         from scripts.training_cli import base_parser
         parser = base_parser()
         args = parser.parse_args([])
         device = torch.device("cuda")
         profile = detect.select(args, device, parser)
-        backend = attention.choose(profile, None, cfg, model.compute_dtype, True, "full") or backend
+        backend = attention.choose(profile, None, cfg, model.compute_dtype, False, "full") or backend
         bs = args.device_batch_size = memory.select_microbatch(profile, 8192, 1024, 1, 8)
     model.configure_attention_backend("cuda", backend)
     model.fused_softcap_ce = ce
@@ -87,25 +87,29 @@ def run(name, steps, rounds, capture_stream):
         # Reuse one stream so cuBLAS workspaces do not grow between trials.
         capture.stream = capture_stream
     times = []
+    cursor = 0
     for r in range(rounds + 1):
         torch.cuda.synchronize()
         start = time.perf_counter()
-        for j in range(steps):
+        round_steps = steps if r else warmup_steps
+        for _ in range(round_steps):
             model.zero_grad(set_to_none=True)
             total = 0
-            for batch, ids in zip(data[r*steps+j].split(bs), docs.split(bs), strict=True):
+            for batch in data[cursor].split(bs):
                 x, y = batch[:, :-1], batch[:, 1:]
                 if capture:
-                    loss = capture(x, y, 8192, ids, True)
+                    loss = capture(x, y, 8192)
                 else:
-                    loss = model(x, y, document_ids=ids, reset_document_positions=True,
-                                 loss_reduction="sum")
+                    loss = model(x, y, loss_reduction="sum")
                     (loss / 8192).backward()
                 total = total + loss.detach()
             opt.step()
             finish_routing(model)
+            cursor += 1
         torch.cuda.synchronize()
-        elapsed = (time.perf_counter() - start) / steps
+        elapsed = (time.perf_counter() - start) / round_steps
+        if not r and capture and not capture.replays:
+            raise RuntimeError("CUDA Graph did not complete a replay before measurement")
         if r:
             times.append(elapsed)
         assert torch.isfinite(total)

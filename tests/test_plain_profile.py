@@ -59,7 +59,7 @@ def test_plain_forward_backward_and_chunked_cache(device):
     ids = torch.randint(1, 200, (1, 32), device=device)
     documents = torch.arange(32, device=device)[None, :] // 8
     for net in (native, plain):
-        loss = net(ids, ids.roll(-1, 1), document_ids=documents, reset_document_positions=True)
+        loss = net(ids, ids.roll(-1, 1), document_ids=documents)
         assert loss.isfinite()
         loss.backward()
     for name, param in plain.named_parameters():

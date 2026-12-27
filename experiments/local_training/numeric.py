@@ -76,12 +76,12 @@ def main(a):
             if i == 2:
                 # Fork from the exact same post-step state, excluding prior run-to-run noise.
                 models["resume"] = save_load(*models["indexed"], a, "indexed")
-            x, y, docs = batch(a, 700+i)
+            x, y = batch(a, 700+i)
             summaries, values = {}, {}
             for key, (model, opt) in models.items():
                 opt.zero_grad(set_to_none=True)
                 prev = torch.cat([p.detach().flatten().float() for p in model.parameters() if p.requires_grad])
-                loss = model(x, y, document_ids=docs)
+                loss = model(x, y)
                 loss.backward()
                 # Before any optimizer-side processing.
                 raw = torch.cat([p.grad.detach().flatten().float() for p in model.parameters() if p.requires_grad])

@@ -37,6 +37,7 @@ class AuditStatistics:
         self.audit_run_id = audit_run_id
         self._sources: dict[str, _SourceCounts] = defaultdict(_SourceCounts)
         self._source_errors: list[dict] = []
+        self._read_error_scopes: dict[str, Counter] = defaultdict(Counter)
         self._encodings: dict[tuple[str, str], dict] = {}
         self._stages = dict.fromkeys(("read", "normalization", "audit", "total"), 0.0)
         self._sample_types: Counter = Counter()
@@ -73,13 +74,20 @@ class AuditStatistics:
         *,
         source_file: str | Path | None = None,
         error_type: str | None = None,
+        error_scope: str | None = None,
     ) -> None:
         self._sources[source_id].source_errors += 1
         self._source_errors.append({
             "source_id": source_id,
             "source_file": str(source_file) if source_file is not None else None,
             "error_type": error_type,
+            **({"error_scope": error_scope} if error_scope else {}),
         })
+        if error_scope:
+            self.record_error_scope(source_id, error_scope)
+
+    def record_error_scope(self, source_id: str, scope: str) -> None:
+        self._read_error_scopes[source_id][scope] += 1
 
     def record_encoding(
         self,
@@ -182,7 +190,8 @@ class AuditStatistics:
         return {"classified": classified, "count": counts[True], "rate": _rate(counts[True], classified)}
 
     def to_dict(self) -> dict:
-        sources = {source_id: asdict(counts) for source_id, counts in self._sources.items()}
+        sources = {source_id: dict(asdict(counts), read_error_scopes=dict(self._read_error_scopes[source_id]))
+                   for source_id, counts in self._sources.items()}
         read = sum(source.read for source in self._sources.values())
         read_failures = sum(source.read_failures for source in self._sources.values())
         normalization_failures = sum(source.normalization_failures for source in self._sources.values())

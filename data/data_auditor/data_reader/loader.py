@@ -10,7 +10,7 @@ from typing import Any, Callable, Collection, Iterator, Mapping
 from .readers.csv_reader import read_csv
 from .readers.code_reader import read_code
 from .readers.json_reader import read_json
-from .readers.jsonl_reader import read_jsonl
+from .readers.jsonl_reader import jsonl_decode_errors, read_jsonl
 from .readers.parquet_reader import read_parquet
 from .readers.txt_reader import read_txt
 from .schemas import SourceRecord
@@ -59,7 +59,7 @@ def iter_records(
     if not isinstance(path_setting, (str, Path)) or not path_setting:
         raise ValueError('path is required for each source')
     path = _resolve(Path(base_dir) / path_setting)
-    if path in protected_paths:
+    if any(path.is_relative_to(output) for output in protected_paths):
         raise SourcePathConflict(f'Source file is an audit output: {path}')
     if batch_size is None:
         batch_size = source.get('batch_size', 1024)
@@ -68,8 +68,10 @@ def iter_records(
     encoding = _encoding_option(source) if source_format != 'parquet' else None
 
     for source_file in _source_paths(path, source_format, source_extensions(source)):
-        if protected_paths and _resolve(source_file) in protected_paths:
-            raise SourcePathConflict(f'Source file is an audit output: {source_file}')
+        if protected_paths:
+            resolved = _resolve(source_file)
+            if any(resolved.is_relative_to(output) for output in protected_paths):
+                raise SourcePathConflict(f'Source file is an audit output: {source_file}')
         metadata: dict[str, Any] = {}
         try:
             if encoding is None:
@@ -83,14 +85,18 @@ def iter_records(
                     metadata = _encoding_metadata(binary, encoding, source_format)
                     if on_file is not None:
                         on_file(source_file, metadata)
-                    with io.TextIOWrapper(binary, encoding=metadata['encoding'], errors='surrogateescape', newline='') as stream:
+                    lines = source_format in ('jsonl', 'ndjson') or source_format == 'json' and source.get('json_layout') == 'lines'
+                    errors = jsonl_decode_errors(metadata['encoding']) if lines else 'surrogateescape'
+                    with io.TextIOWrapper(binary, encoding=metadata['encoding'], errors=errors, newline='') as stream:
                         with closing(_TEXT_READERS[source_format](stream, source)) as items:
                             for item in items:
                                 yield SourceRecord(
-                                    source_id, str(source_file), item.position, item.raw, item.error, metadata
+                                    source_id, str(source_file), item.position, item.raw, item.error, metadata,
+                                    item.error_scope,
                                 )
         except UnicodeError:
-            yield SourceRecord(source_id, str(source_file), None, read_error='Invalid text encoding', metadata=metadata)
+            yield SourceRecord(source_id, str(source_file), None, read_error='Invalid text encoding',
+                               metadata=metadata, read_error_scope='document')
         except OSError:
             yield SourceRecord(source_id, str(source_file), None, read_error='Could not read source file', metadata=metadata)
 

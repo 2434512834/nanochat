@@ -11,7 +11,6 @@ data_manifest:
   data/base/train/shard_00000.parquet: 054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b
   data/base/train/shard_00001.parquet: d4cfe1de19f4fd976022a9047458655968bc5583582ec5fa714801ec2be2c93c
   data/base/val/shard_06542.parquet: 769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94
-independent_documents: true
 compute_dtype: bfloat16
 attention_backend: sdpa
 full_sequence_backend: torch

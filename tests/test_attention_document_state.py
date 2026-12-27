@@ -82,7 +82,7 @@ def test_input_dependent_scalar_gla_isolates_documents(length):
     assert model.transformer.h[0].attn.key_dim == 1
     tokens = torch.randint(64, (2, length))
     docs = (torch.arange(length)[None] >= torch.tensor([[5], [min(39, length - 2)]])).long()
-    options = dict(document_ids=docs, reset_document_positions=True)
+    options = dict(document_ids=docs)
     expected = model.eval()(tokens, **options)
     changed = model(torch.where(docs == 0, (tokens + 23) % 64, tokens), **options)
     torch.testing.assert_close(expected[docs == 1], changed[docs == 1], rtol=0, atol=0)

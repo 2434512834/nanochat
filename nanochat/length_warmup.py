@@ -45,11 +45,13 @@ class LengthPlan:
                     counts[str(size)] = counts.get(str(size), 0)+rows*size*n
         return dict(next_length=self.active(step), input_tokens=counts)
 
-    def split(self, step, x, y, ids):
+    def split(self, step, x, y, document_ids=None):
         length = self.active(step)
         # Merge equal-length slices in B. A non-divisor (8192 of 12288)
         # produces a separate tail backward under the same global denominator.
         cut = self.maximum // length * length
         for lo, hi, size in ((0, cut, length), (cut, self.maximum, self.maximum-cut)):
             if hi > lo:
-                yield tuple(t[:, lo:hi].reshape(-1, size) if t is not None else None for t in (x, y, ids))
+                bx, by = (tensor[:, lo:hi].reshape(-1, size) for tensor in (x, y))
+                docs = document_ids[:, lo:hi].reshape(-1, size) if document_ids is not None else None
+                yield bx, by, docs

@@ -113,10 +113,8 @@ def prepare_optimizer(config, model, optimizer, device):
     return wrap_ddp(model, optimizer, device, config.bucket_cap_mb)
 
 
-def ddp_microbatch(model, x, y, docs, options, denominator, *, sync, reset_positions, profile):
+def ddp_microbatch(model, x, y, options, denominator, *, sync, profile):
     """DDP.no_sync must enclose both forward and backward of all early microbatches."""
-    if docs is not None:
-        options = dict(options, document_ids=docs, reset_document_positions=reset_positions)
     with nullcontext() if sync else model.no_sync():
         with torch.profiler.record_function("nanochat.train.forward") if profile else nullcontext():
             loss_sum = model(x, y, loss_reduction="sum", **options)

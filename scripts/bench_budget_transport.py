@@ -15,7 +15,7 @@ from scripts.chat_sft_core import training_batches
 
 def worker(out,slots):
     p=bench.packer(bench.corpus())
-    source=training_batches(p,"cpu",isolate=False,track_regions=False)
+    source=training_batches(p,"cpu",include_document_ids=False,track_regions=False)
     try:
         for _ in range(bench.WARM+bench.N):
             slots.acquire()

@@ -13,7 +13,7 @@ from zipfile import BadZipFile
 from .data_auditor.data_reader.readers import JSON_RECORD_TOO_DEEP, ReaderItem
 from .data_auditor.data_reader.readers.csv_reader import read_csv
 from .data_auditor.data_reader.readers.json_reader import read_json
-from .data_auditor.data_reader.readers.jsonl_reader import read_jsonl
+from .data_auditor.data_reader.readers.jsonl_reader import jsonl_decode_errors, read_jsonl
 from .data_auditor.data_reader.readers.parquet_reader import read_parquet
 from .data_auditor.data_reader.readers.txt_reader import read_txt
 from .text_fields import join_text_fields, lookup_field, text_fields, valid_names
@@ -99,7 +99,9 @@ def _read_file(path, source_format, options):
 
     with path.open("rb") as binary:
         encoding = _select_encoding(binary, options.get("encoding", "utf-8-sig"))
-        with io.TextIOWrapper(binary, encoding=encoding, errors="surrogateescape", newline="") as stream:
+        lines = source_format == "jsonl" or source_format == "json" and options.get("json_layout") == "lines"
+        errors = jsonl_decode_errors(encoding) if lines else "surrogateescape"
+        with io.TextIOWrapper(binary, encoding=encoding, errors=errors, newline="") as stream:
             if source_format in ("csv", "tsv"):
                 options.setdefault("delimiter", "\t" if source_format == "tsv" else ",")
                 yield from read_csv(stream, options)

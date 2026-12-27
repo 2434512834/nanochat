@@ -39,17 +39,22 @@ def read_json(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]
         return
 
     next_position = None
+    document_scope = True
     utf8_stream = _UTF8Stream(stream)
     # The pure Python backend preserves escaped lone surrogates instead of replacing them.
     events = json_parser.basic_parse(utf8_stream)
     try:
         first = next(events, None)
         if first is None:
-            yield ReaderItem(None, error=utf8_stream.error or 'Empty JSON document')
+            yield ReaderItem(None, error=utf8_stream.error or 'Empty JSON document', error_scope='document')
             return
         if records_path or layout == 'array' or (layout == 'auto' and first[0] == 'start_array'):
             next_position = 1
+            document_scope = False
             for parts in _array_values(events, first, records_path):
+                if parts is None:
+                    document_scope = True
+                    continue
                 yield _build_item(parts, next_position)
                 next_position += 1
         elif first[0] == 'start_map':
@@ -61,13 +66,16 @@ def read_json(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]
         # Validate closing containers and any trailing input, including content beyond the selected path.
         next(events, None)
         if utf8_stream.error is not None:
-            yield ReaderItem(next_position, error=utf8_stream.error)
+            yield ReaderItem(next_position, error=utf8_stream.error,
+                             error_scope='document' if document_scope else 'record')
     except _InvalidLayout as exc:
-        yield ReaderItem(None, error=str(exc))
+        yield ReaderItem(None, error=str(exc), error_scope='document')
     except UnicodeError:
-        yield ReaderItem(next_position, error='Invalid text encoding in JSON document')
+        yield ReaderItem(next_position, error='Invalid text encoding in JSON document',
+                         error_scope='document' if document_scope else 'record')
     except (JSONError, InvalidOperation, OverflowError, ValueError):
-        yield ReaderItem(next_position, error=utf8_stream.error or 'Invalid JSON document')
+        yield ReaderItem(next_position, error=utf8_stream.error or 'Invalid JSON document',
+                         error_scope='document' if document_scope else 'record')
     finally:
         events.close()
 
@@ -191,6 +199,7 @@ def _array_values(events, first, path):
             raise _InvalidLayout('JSON record list must be an array')
         for element in events:
             if element[0] == 'end_array':
+                yield None  # The selected array closed; only envelope validation remains.
                 return
             yield _value_events(events, element)
         return

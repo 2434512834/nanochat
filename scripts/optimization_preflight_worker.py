@@ -17,6 +17,7 @@ from nanochat.common import (apply_precision_policy, compute_cleanup, compute_in
                              resolve_precision_policy)
 from nanochat.context_policy import resolve_context_policy
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.gpt_compile import compile_gpt
 from scripts.optimization_experiments import optimizer_storage_report
 
 
@@ -83,7 +84,17 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
     sequence_len = spec["model_config"]["sequence_len"]
     vocab_size = spec["model_config"]["vocab_size"]
     accum = spec["grad_accum_steps"]
-    nominal_targets = batch_size * sequence_len * accum
+    documents = None
+    options = {}
+    nominal_targets = batch_size * sequence_len
+    if spec.get("independent_documents"):
+        positions = torch.arange(sequence_len, device=device)
+        stride = torch.arange(batch_size, device=device)[:, None] % 3 + max(2, sequence_len // 4)
+        documents = positions.div(stride, rounding_mode="floor")
+        boundary = documents[:, 1:] != documents[:, :-1]
+        options["document_ids"] = documents
+        nominal_targets -= int(boundary.sum())
+    nominal_targets *= accum
     model.zero_grad(set_to_none=True)
     loss_checks = []
     for _ in range(accum):
@@ -91,14 +102,9 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
                           device=device, dtype=torch.int32)
         y = torch.randint(vocab_size, (batch_size, sequence_len), generator=generator,
                           device=device, dtype=torch.int64)
-        if spec.get("independent_documents"):
-            # Exercise the same segmented SDPA branch as packed training.
-            document_ids = (torch.arange(sequence_len, device=device) // max(1, sequence_len // 2))
-            document_ids = document_ids.to(torch.int32).expand(batch_size, -1)
-            loss_sum = model(x, y, loss_reduction="sum", document_ids=document_ids,
-                             reset_document_positions=spec.get("reset_document_positions", False))
-        else:
-            loss_sum = model(x, y, loss_reduction="sum")
+        if documents is not None:
+            y[:, :-1].masked_fill_(boundary, -1)
+        loss_sum = model(x, y, loss_reduction="sum", **options)
         loss_checks.append(torch.isfinite(loss_sum).all())
         loss = loss_sum / nominal_targets
         (scaler.scale(loss) if scaler is not None else loss).backward()
@@ -136,6 +142,9 @@ def probe(spec: dict) -> dict:
         ddp, rank, local_rank, world_size, device = compute_init("cuda")
         stage = "precision_policy"
         saved_precision = spec.get("precision_policy") or {}
+        independent = bool(spec.get("independent_documents"))
+        if spec.get("reset_document_positions"):
+            raise ValueError("BASE uses continuous RoPE within packed inputs")
         requested_dtype = saved_precision.get("compute_dtype", spec["model_config"].get("compute_dtype"))
         local_precision_error = None
         try:
@@ -166,6 +175,8 @@ def probe(spec: dict) -> dict:
         model.init_weights()
         stage = "attention_resolve"
         resolved_backend = model.configure_attention_backend(device, spec["attention_backend"])
+        if independent and resolved_backend not in ("sdpa", "fa2"):
+            raise ValueError("Document-isolated preflight requires SDPA or external FA2")
         model.context_policy = resolve_context_policy(model.config)
         stage = "fp8_conversion"
         fp8_linear_count = _convert_fp8(model, spec["fp8_recipe"]) if spec.get("fp8") else 0
@@ -181,7 +192,7 @@ def probe(spec: dict) -> dict:
         optimizer.set_gradient_policy(spec.get("max_grad_norm"))
         scaler = torch.amp.GradScaler("cuda") if precision.dtype == torch.float16 else None
         stage = "compile"
-        train_model = torch.compile(model, dynamic=False) if spec["compile_model"] else model
+        train_model = compile_gpt(model, dynamic=False) if spec["compile_model"] else model
         generator = torch.Generator(device=device).manual_seed(spec["model_seed"] + 1_000_003 + rank)
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -216,7 +227,10 @@ def probe(spec: dict) -> dict:
             "compute_dtype": str(precision.dtype), "precision_policy": precision.as_dict(),
             "requested_backend": spec["attention_backend"],
             "resolved_backend": resolved_backend,
-            "effective_training_backend": "segmented_sdpa" if spec.get("independent_documents") else resolved_backend,
+            "effective_training_backend": (
+                ("fa2-varlen" if resolved_backend == "fa2" else "segmented_sdpa")
+                if independent else resolved_backend
+            ),
             "fp8": bool(spec.get("fp8")), "fp8_linear_count": fp8_linear_count,
             "fp8_preflight": fp8_preflight,
             "max_grad_norm": optimizer.max_grad_norm,

@@ -62,16 +62,15 @@ def test_replace_drops_inapplicable_arguments():
 
 def test_explicit_false_survives_planning():
     spec = dict(recipe(), only=["optimizer"], seeds=[42])
-    spec["base"].update({"independent-documents": False, "reset-document-positions": False,
-                         "prefetch": False, "strict-fp32": False})
+    spec["base"].update({"prefetch": False, "strict-fp32": False})
     for _, flags in plan(spec, True):
         parsed = base_parser().parse_args(flags)
-        assert parsed.independent_documents is parsed.reset_document_positions is parsed.prefetch is False
+        assert parsed.prefetch is False
         assert "--strict-fp32" not in flags and parsed.strict_fp32 is False
-    spec["base"]["no-independent-documents"] = True
+    spec["base"]["no-prefetch"] = True
     with pytest.raises(ValueError, match="Conflicting"):
         list(plan(spec, True))
-    del spec["base"]["no-independent-documents"]
+    del spec["base"]["no-prefetch"]
     spec["base"]["matrix-lr"] = False
     with pytest.raises(ValueError, match="boolean"):
         list(plan(spec, True))
@@ -175,7 +174,7 @@ def test_checkpoint_controls_use_effective_decay_and_reject_resume_drift(choice)
     schedule = dict(matrix_optimizer=args.matrix_optimizer, warmup_steps=args.warmup_steps,
                     warmdown_ratio=args.warmdown_ratio, final_lr_frac=args.final_lr_frac, weight_decay_scaled=1.5)
     meta = dict(user_config=vars(args), training_schedule=schedule,
-                training_policy=dict(independent_documents=True, reset_document_positions=True))
+                training_policy=dict(independent_documents=True, reset_document_positions=False))
     for invalid in (None, -1, float("nan"), float("inf"), True):
         schedule[key] = invalid
         with pytest.raises(ValueError, match="effective matrix decay"):

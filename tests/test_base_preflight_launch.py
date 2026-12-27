@@ -21,7 +21,6 @@ def _devices():
 def report(tmp_path, monkeypatch):
     def fake_probe(config, *, batch_size, grad_accum_steps, attention_backend,
                    compile_model, model_seed, fp8, fp8_recipe,
-                   independent_documents, reset_document_positions,
                    optimizer, warmup_updates, steady_updates, world_size,
                    precision_policy=None, max_grad_norm=None, **_kwargs):
         rank_reports = [{
@@ -46,8 +45,8 @@ def report(tmp_path, monkeypatch):
             "attention_backend": attention_backend,
             "compile_model": compile_model, "model_seed": model_seed,
             "fp8": fp8, "fp8_recipe": fp8_recipe,
-            "independent_documents": independent_documents,
-            "reset_document_positions": reset_document_positions,
+            "independent_documents": False,
+            "reset_document_positions": False,
             "optimizer": optimizer, "warmup_updates": warmup_updates,
             "steady_updates": steady_updates,
             "precision_policy": precision_policy,
@@ -82,13 +81,19 @@ def report(tmp_path, monkeypatch):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_report_must_explicitly_disable_document_isolation(report):
+def test_segmented_preflight_cannot_launch_base(report):
     gpu = report[0]["gpu_preflight"]
-    args = gpu["recommendation"]["base_cli_args"]
-    args.remove("--no-independent-documents")
-    gpu["recommended_base_cli_args"] = args
-    with pytest.raises(ValueError, match="Base argv differs"):
+    gpu["trials"][0]["configuration"]["independent_documents"] = True
+    with pytest.raises(ValueError, match="Segmented preflight reports"):
         build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
+
+
+def test_old_continuous_preflight_launches_without_retired_flag(report):
+    gpu = report[0]["gpu_preflight"]
+    args = [arg for arg in gpu["recommendation"]["base_cli_args"] if arg != "--no-independent-documents"]
+    gpu["recommendation"]["base_cli_args"] = gpu["recommended_base_cli_args"] = args
+    command = build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
+    assert command.count("--no-independent-documents") == 1
 
 
 def test_launch_pins_backend_batch_and_torchrun(report):
@@ -135,6 +140,8 @@ def test_stale_or_mixed_recommendation_is_rejected(report, change):
     ["--no-independent-documents"], ["--train-profile-dir=/tmp/trace"],
     ["--max-grad-norm=100"],
     ["--ffn-hidden-dim", "256"], ["--ffn-activation=swiglu"], ["--ffn-h", "256"],
+    ["--model-type=moe"], ["--experts=4"], ["--matrix-optimizer=adamw"],
+    ["--loss-chunk-size=128"], ["--fa2-mode=merged-graph"], ["--cuda-graph=on"],
 ])
 def test_extra_args_cannot_override_probed_configuration(report, extra):
     with pytest.raises(ValueError, match="override or bypass"):
@@ -187,3 +194,26 @@ def test_cli_can_validate_and_print_without_launch(report, tmp_path, monkeypatch
     assert main(["--report", str(path), "--candidate-index", "0", "--print-command",
                  "--", "--eval-every=20"]) == 0
     assert "--attention-backend=sdpa" in capsys.readouterr().out
+
+
+def test_cli_exports_canonical_runtime_model_config(report, tmp_path, monkeypatch):
+    from nanochat.model_config import GPTConfig, bind_model_config
+
+    path = tmp_path / "preflight.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    expected = report[0]["gpu_preflight"]["recommendation"]["expected_model_config"]
+    monkeypatch.setattr("scripts.base_preflight_launch.current_cuda_devices", _devices)
+
+    def fake_launch(command, *, cwd, env):
+        contract = json.loads(env["NANOCHAT_GPU_PREFLIGHT_CONTRACT"])
+        assert contract == {
+            "version": 1,
+            "model_config": bind_model_config(GPTConfig(**expected))["model_config"],
+            "backend": "sdpa",
+            "world_size": 2,
+        }
+        assert contract["model_config"] != expected
+        return 0
+
+    monkeypatch.setattr("scripts.base_preflight_launch.subprocess.call", fake_launch)
+    assert main(["--report", str(path), "--candidate-index", "0"]) == 0

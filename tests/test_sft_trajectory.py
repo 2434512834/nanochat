@@ -266,7 +266,7 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path, chunk_size, t
     if chunk_size:
         args = [*args, f"--sft-eval-chunk-size={chunk_size}"]
     if trim:
-        args = [*args, "--sft-eval-trim-padding", "--isolate-conversations=1", "--reset-conversation-positions=1"]
+        args = [*args, "--sft-eval-trim-padding"]
     result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
                           "--sft-test-tokens=64"], root)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -300,14 +300,14 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path, chunk_size, t
 
 @pytest.mark.skipif(os.environ.get("NANOCHAT_RUN_SFT_TRAJECTORY") != "1",
                     reason="opt-in process comparison; run with NANOCHAT_RUN_SFT_TRAJECTORY=1")
-@pytest.mark.parametrize("termination,isolate,dsa", [
-    ("crash", False, False), ("sigterm", False, False), ("crash", True, False), ("crash", True, True)])
-def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination, isolate, dsa):
+@pytest.mark.parametrize("termination,trim_padding,dsa", [
+    ("crash", False, False), ("sigterm", False, False), ("crash", True, False), ("crash", False, True)])
+def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_path, termination, trim_padding, dsa):
     args, reference_root, resumed_root = _prepare_run(tmp_path, dsa)
     base_dir = reference_root / "base_checkpoints" / "trajectory"
     dataset = tmp_path / "data"
-    if isolate:
-        args.extend(["--isolate-conversations=1", "--reset-conversation-positions=1"])
+    if trim_padding:
+        args.append("--sft-eval-trim-padding")
     profile_args = ([f"--train-profile-dir={tmp_path / 'profile'}", "--train-profile-steps=1",
                      "--profile-compile"] if termination == "sigterm" else [])
     reference = _run([*args, *profile_args], reference_root)

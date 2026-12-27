@@ -44,7 +44,8 @@ def test_sweep_replays_exact_winner_and_seed_grid(tmp_path, monkeypatch):
     def run(root, dataset, reference, arm, seed, base, sft, **options):
         root.mkdir()
         calls.append((arm, seed, base, sft, options["test"]))
-        return dict(status="complete", sft={"final": {"bpb": 1 / arm.head_dim + 1 / arm.ffn_hidden_dim}})
+        return dict(status="complete", sft={"final": {"bpb": 1 / arm.head_dim + 1 / arm.ffn_hidden_dim,
+                                                       "qualification": {"accepted": True}}})
     monkeypatch.setattr(sweep, "train_arm", run)
     output = tmp_path / "search"
     args = [str(tmp_path), str(tmp_path), str(output), "--layout", "96", "6", "6",

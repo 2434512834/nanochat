@@ -1,5 +1,6 @@
 """Local corpus and split audit shared by the training recipe and offline CLI."""
 
+import codecs
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
@@ -13,20 +14,89 @@ from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
-from data.dataset_reader import DatasetRecord, iter_records
+from data.dataset_reader import DatasetRecord, detect_format, iter_records
 from data.parquet.quality import NORMALIZATION_VERSION, normalized_hash, raw_hash, sha256_file
-from data.session_identity import SESSION_VERSION, session_keys
+from data.session_identity import SESSION_VERSION, compact_hash, session_keys
+from data.text_fields import text_fields, valid_names
+from data.text_signals import has_visible_text
 from nanochat.training_routes.admission import document_ids, required_text, reward_question_key
 from .quality_index import QualityIndex
 from .quality_rules import (GROUPS, LONG_TYPES, ORIGINS, SESSION_KEYS, STRICT, STRUCTURAL, configuration,
                             content, invalid_value, python_stats, signals, split_name)
 
-VERSION = "training-quality-v1"
+VERSION = "training-quality-v3"
 PROVENANCE = ("source_id", "dataset_name", "dataset_version", "license", "language", "domain",
               "task", "created_at", "parent_dataset", "origin", "long_type", "stage")
+READER_KEYS = {
+    "json": {"encoding", "records_path", "json_layout"}, "jsonl": {"encoding"},
+    "txt": {"encoding", "text_mode", "separator"},
+    "csv": {"encoding", "delimiter", "quotechar", "column_names", "has_header"},
+    "tsv": {"encoding", "delimiter", "quotechar", "column_names", "has_header"},
+    "parquet": {"columns", "batch_size"},
+    "xlsx": {"sheet", "column_names", "has_header"}, "xls": {"sheet", "column_names", "has_header"},
+}
+COMMON_READER_KEYS = {"format", "record_type", "text_field", "text_columns"}
 
 
-def _serialized(value):
+def validate_file_source(source, label):
+    for field in ("source_id", "split", "path"):
+        value = source.get(field)
+        if field == "path" and isinstance(value, Path):
+            continue
+        required_text(value, f"{label}.{field}")
+    try:
+        split_name(source["split"])
+    except ValueError as error:
+        raise ValueError(f"{label}.split: {error}") from None
+    reader = source.get("reader", {})
+    if not isinstance(reader, dict):
+        raise ValueError(f"{label}.reader must be a mapping")
+    try:
+        fmt = detect_format(source["path"], reader.get("format"))
+        text_fields(reader)
+    except ValueError as error:
+        raise ValueError(f"{label}.reader: {error}") from None
+    for key in sorted((COMMON_READER_KEYS | READER_KEYS[fmt]) & source.keys()):
+        raise ValueError(f"{label}.{key} belongs under {label}.reader")
+    for key in sorted(reader.keys() - (COMMON_READER_KEYS | READER_KEYS[fmt]), key=str):
+        raise ValueError(f"{label}.reader.{key} is unsupported for {fmt}")
+    choices = {"record_type": ("text", "dialogue_turns"), "text_mode": ("line", "file", "full", "separator"),
+               "json_layout": ("auto", "object", "array", "lines")}
+    for key, values in choices.items():
+        if key in reader and reader[key] not in values:
+            raise ValueError(f"{label}.reader.{key} must be one of {', '.join(values)}")
+    for key in ("columns", "column_names"):
+        if key in reader and not valid_names(reader[key]):
+            raise ValueError(f"{label}.reader.{key} must contain distinct nonempty field names")
+    for key in ("delimiter", "quotechar"):
+        if key in reader and (not isinstance(reader[key], str) or len(reader[key]) != 1):
+            raise ValueError(f"{label}.reader.{key} must contain one character")
+    if "batch_size" in reader and (type(reader["batch_size"]) is not int or reader["batch_size"] <= 0):
+        raise ValueError(f"{label}.reader.batch_size must be a positive integer")
+    if "has_header" in reader and type(reader["has_header"]) is not bool:
+        raise ValueError(f"{label}.reader.has_header must be a boolean")
+    if reader.get("has_header") is False and "column_names" not in reader:
+        raise ValueError(f"{label}.reader.column_names is required when has_header is false")
+    if "encoding" in reader:
+        encoding = required_text(reader["encoding"], f"{label}.reader.encoding")
+        if encoding.lower() != "auto":
+            try:
+                codecs.lookup(encoding)
+            except LookupError:
+                raise ValueError(f"{label}.reader.encoding is not a known codec") from None
+    if "records_path" in reader:
+        path = reader["records_path"]
+        keys = (path.split(".") if path else ()) if isinstance(path, str) else path
+        if (not isinstance(keys, (list, tuple)) or any(not isinstance(k, str) or not k for k in keys)
+                or keys and reader.get("json_layout") in ("object", "lines")):
+            raise ValueError(f"{label}.reader.records_path requires named keys and an array layout")
+    if reader.get("text_mode") == "separator" and (
+        not isinstance(reader.get("separator"), str) or not reader["separator"]
+    ):
+        raise ValueError(f"{label}.reader.separator must be a nonempty string")
+
+
+def _serialized(value, field="$"):
     """Keep exact JSON decimals. Do not silently remove or stringify unknown Parquet types."""
     if isinstance(value, Decimal):
         if not value.is_finite():
@@ -34,10 +104,13 @@ def _serialized(value):
         return str(value)
     if isinstance(value, dict):
         if not all(isinstance(k, str) for k in value):
-            raise TypeError("Expected string keys")
-        return "{" + ",".join(json.dumps(k) + ":" + _serialized(v) for k, v in value.items()) + "}"
+            raise ValueError(f"{field}: expected string field names")
+        return "{" + ",".join(json.dumps(k) + ":" + _serialized(v, f"{field}.{k}")
+                              for k, v in value.items()) + "}"
     if isinstance(value, (tuple, list)):
-        return "[" + ",".join(_serialized(v) for v in value) + "]"
+        return "[" + ",".join(_serialized(v, f"{field}[{i}]") for i, v in enumerate(value)) + "]"
+    if type(value) not in (type(None), bool, int, float, str):
+        raise ValueError(f"{field}: unsupported export type {type(value).__name__}")
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
@@ -58,7 +131,7 @@ def _divide(a, b):
     return a / b if b else None
 
 
-def _identities(row, text, pairs, paragraphs, cfg, task, issues):
+def _identities(row, text, pairs, paragraphs, cfg, task, issues, *, selected_text):
     keys = {
         ("raw", raw_hash(text)), ("sample", raw_hash(row)), ("normalized", normalized_hash(text)),
     }
@@ -73,7 +146,9 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
         keys.add(("prompt", raw_hash(row["prompt"])))
     # Joining chat turns with newlines does not turn a short label into a
     # standalone paragraph. Keep prompts, full QA keys and explicit blocks.
-    short_labels = Counter(answer for _, answer in pairs if len(answer.strip()) < cfg["answer_min_chars"])
+    short_labels = Counter()
+    if not selected_text:
+        short_labels.update(answer for _, answer in pairs if len(answer.strip()) < cfg["answer_min_chars"])
     for paragraph in paragraphs:
         if "paragraph" not in cfg["block_cross"] and short_labels[paragraph]:
             short_labels[paragraph] -= 1
@@ -116,13 +191,19 @@ def _identities(row, text, pairs, paragraphs, cfg, task, issues):
 def _extract(item, source, issues, session_isolation):
     raw = item.raw
     row = raw if isinstance(raw, dict) else {"text": raw}
+    reader = source.get("reader") or {}
+    explicit_text = reader.get("record_type") == "text" or any(
+        key in reader for key in ("text_field", "text_columns")
+    )
     if session_isolation and item.turns is not None:
         row = dict(row, turns=list(item.turns))
     if item.error:
         # JSON dialogue rows have no generic "text" column. Only handle that
         # normalization error when an alternate, explicitly recognized schema exists.
         alt = {"messages", "turns", "prompt", "question"} & row.keys()
-        if not (item.error == "Missing text field: text" and alt):
+        fallback = (not explicit_text and reader.get("record_type", "text") == "text"
+                    and not item.fatal and isinstance(raw, dict) and "text" not in raw and alt)
+        if not fallback:
             if "encoding" in item.error:
                 issues.add("invalid_encoding")
             elif "non-empty text" in item.error:
@@ -131,6 +212,10 @@ def _extract(item, source, issues, session_isolation):
                 issues.add("invalid_unicode")
             else:
                 issues.add("invalid_format")
+                if item.error.startswith("Missing text field:"):
+                    issues.add("missing_text_field")
+                elif item.error == "Text fields must contain strings":
+                    issues.add("invalid_text_field_type")
     if issue := invalid_value(raw):
         issues.add(issue)
     if "split" in row:
@@ -141,8 +226,19 @@ def _extract(item, source, issues, session_isolation):
             issues.add("invalid_split")
     if issues & STRUCTURAL:
         return row, "", []
-    text, pairs = content(row, item.text, issues)
-    if not text.strip():
+    if item.turns is not None:
+        text, pairs = content({"turns": list(item.turns)}, item.text, issues)
+    elif explicit_text and item.text is not None:
+        # Named text columns govern admission. Valid auxiliary QA can still
+        # contribute prompt and session identities, even on a text record.
+        auxiliary = set()
+        _, pairs = content(row, item.text, auxiliary)
+        if auxiliary & STRUCTURAL:
+            pairs = []
+        text = item.text
+    else:
+        text, pairs = content(row, item.text, issues)
+    if not has_visible_text(text):
         issues.add("empty_text")
     return row, text, pairs
 
@@ -183,8 +279,8 @@ class _Audit:
                                       cross_split=cross, score=score))
         return cross and kind in self.block_cross
 
-    def _inspect(self, row, text, pairs, ref, source, stats, issues):
-        paragraphs, metrics = signals(text, self.cfg, issues)
+    def _inspect(self, row, text, pairs, ref, source, stats, issues, *, selected_text, alternate_text, tail):
+        paragraphs, metrics = signals(text, self.cfg, issues, row=row)
         stats["signals"].update(metrics)
         origin = row.get("origin", source.get("origin", "UNKNOWN"))
         long_type = row.get("long_type", source.get("long_type", "unknown"))
@@ -193,7 +289,7 @@ class _Audit:
                 or not isinstance(long_type, str) or long_type not in LONG_TYPES
                 or not isinstance(task, str) or not task.strip()):
             issues.add("invalid_metadata")
-            return False
+            return False, (), set()
         if long_type == "concatenated":
             issues.add("concatenated")
         if task == "long" and long_type == "unknown":
@@ -223,16 +319,34 @@ class _Audit:
         if source.get("code_language") == "python":
             def unique(kind, value):
                 stats["code"]["unique_" + kind] += self.index.distinct(str(ref[1]), kind, raw_hash(value))
-            stats["code"].update(python_stats(pairs[-1][1] if pairs else text, row, issues, unique))
-        blocked = False
-        for kind, digest in _identities(row, text, pairs, paragraphs, self.cfg, task, issues):
+            code = pairs[-1][1] if pairs and not selected_text else text
+            stats["code"].update(python_stats(code, row, issues, unique))
+        blocked, admission_issues = False, set()
+        keys = set(_identities(row, text, pairs, paragraphs, self.cfg, task, issues, selected_text=selected_text))
+        if alternate_text is not None:
+            keys.update({("raw", raw_hash(alternate_text)), ("normalized", normalized_hash(alternate_text))})
+        if tail is not None:
+            keys.update({("prompt", raw_hash(tail)), ("normalized_prompt", normalized_hash(tail)),
+                         ("reward_prompt", reward_question_key(tail).hex())})
+            if self.cfg["session_isolation"]:
+                keys.add(("compact_prompt", compact_hash(tail)))
+        for kind, digest in sorted(keys):
             if kind in ("normalized", "template", "document"):
                 bucket["unique_" + kind] += self.index.distinct(bucket_id, kind, digest)
                 stats["distinct"][kind] += self.index.distinct(str(ref[1]), kind, digest)
+            name = "duplicate_" + kind
+            if ref[0] == "train" and name in self.rejected and self.index.accepted_match(kind, digest):
+                admission_issues.add(name)
             for prior in self._register(kind, digest, ref, source):
                 blocked |= self._match(kind, prior, ref, issues)
+                if prior[0] != ref[0]:
+                    admission_issues.add(name)
         if ref[0] == "train":
-            prompts = [p for p, _ in pairs] or [text]
+            prompts = [p for p, _ in pairs]
+            if selected_text or not prompts:
+                prompts.append(text)
+            if tail is not None:
+                prompts.append(tail)
             if isinstance(row.get("generation_prompt"), str):
                 prompts.append(row["generation_prompt"])
             for prompt in prompts:
@@ -243,26 +357,55 @@ class _Audit:
                 self.index.add_answer(answer, ref)
             if isinstance(row.get("answer"), str):
                 self.index.add_answer(row["answer"], ref)
-        for kind, prior, score in self.index.similar(text, row, ref):
+        for kind, prior, score, accepted in self.index.similar(text, row, ref):
             blocked |= self._match(kind, prior, ref, issues, score)
-        return blocked
+            if prior[0] != ref[0] or accepted:
+                admission_issues.add("duplicate_" + kind)
+        return blocked, keys, admission_issues
 
     def _record(self, item, source, stats, writers):
         stats["rows"] += 1
         issues = set()
         ref = (source["split"], stats["index"], item.position)
         row, text, pairs = _extract(item, source, issues, self.cfg["session_isolation"])
-        blocked = False
+        if not issues & STRUCTURAL:
+            layout = ("dialogue_turns" if item.turns is not None else
+                      "selected_text" if stats["selected_text_fields"] else "conversation" if pairs else "text")
+            stats["layouts"][layout] += 1
+        blocked, keys, admission_issues = False, (), set()
         if not issues & STRUCTURAL:
             stats["parsed"] += 1
-            blocked = self._inspect(row, text, pairs, ref, source, stats, issues)
+            turns = item.turns if item.turns is not None else row.get("turns")
+            tail = (turns[-1] if layout != "selected_text" and isinstance(turns, (list, tuple))
+                    and len(turns) % 2 and isinstance(turns[-1], str) else None)
+            messages = row.get("messages")
+            if layout == "conversation" and isinstance(messages, list) and messages[-1]["role"] == "user":
+                tail = messages[-1]["content"]
+            alternate = item.raw if isinstance(item.raw, str) and item.text != item.raw else None
+            blocked, keys, admission_issues = self._inspect(
+                row, text, pairs, ref, source, stats, issues, selected_text=layout == "selected_text",
+                alternate_text=alternate, tail=tail,
+            )
         if "empty_text" in issues or "empty_answer" in issues:
             stats["empty"] += 1
         if item.fatal:
             stats["complete"] = False
         if issues & STRUCTURAL:
             stats["malformed"] += 1
-        reject = blocked or bool(self.rejected & issues)
+        if stats["duplicate_file"]:
+            issues.add("duplicate_file")
+            admission_issues.add("duplicate_file")
+        decisions = issues
+        if ref[0] == "train":
+            decisions = {issue for issue in issues if not issue.startswith("duplicate_")} | admission_issues
+        reject = blocked or bool(self.rejected & decisions)
+        if ref[0] == "train" and not reject:
+            self.index.accept(keys, ref)
+            if self.cfg["policy"] != "report_only":
+                try:
+                    serialized = _serialized(item.raw)
+                except ValueError as error:
+                    raise ValueError(f"{source['source_id']}:{item.position}: {error}") from None
         if reject:
             stats["rejected"] += 1
         stats["findings"].update(sorted(issues))
@@ -275,7 +418,7 @@ class _Audit:
                              record_sha256=raw_hash(item.raw) if item.raw is not None else None)
                 print(json.dumps(entry, sort_keys=True), file=writers["findings"])
             if "accepted" in writers and not reject:
-                print(_serialized(item.raw), file=writers["accepted"])
+                print(serialized, file=writers["accepted"])
             if "quarantine" in writers and reject:
                 # Keep a reproducible origin pointer even for undecodable source bytes.
                 print(json.dumps(entry, sort_keys=True), file=writers["quarantine"])
@@ -289,6 +432,17 @@ class _Audit:
         provenance = {key: source.get(key) for key in PROVENANCE}
         provenance.update(split=split, processing_version=VERSION, filter_policy=self.cfg["policy"],
                           split_policy=self.cfg["task_groups"], reader=source.get("reader", {}))
+        reader = provenance["reader"] or {}
+        selected = reader.get("record_type") == "text" or any(k in reader for k in ("text_field", "text_columns"))
+        fields = text_fields(reader) if files and selected else ()
+        required_columns = self.cfg["rules"].get("required_text_columns", ())
+        if files and required_columns and (
+            reader.get("record_type") == "dialogue_turns"
+            or not set(required_columns) <= set(fields or ("text",))
+        ):
+            raise ValueError("required_text_columns must select columns from structured text fields")
+        provenance["selected_text_fields"] = list(fields)
+        duplicate_file = False
         if files:
             path = Path(source["path"]).absolute()
             if path.is_symlink() or not path.is_file():
@@ -302,6 +456,7 @@ class _Audit:
             provenance.update(source_path=str(path), sha256=digest)
             for prior in self._register("file", digest, (split, idx, 0), source):
                 self._match("file", prior, (split, idx, 0), set())
+                duplicate_file = True
         elif "path" in source:
             provenance["source_path"] = str(source["path"])
         missing = [k for k in ("dataset_name", "dataset_version", "license", "created_at")
@@ -309,8 +464,9 @@ class _Audit:
         if missing:
             self.warnings.append(f"{name}/{split} lacks provenance fields {', '.join(missing)}")
         stats = dict(index=idx, **provenance, rows=0, parsed=0, empty=0, malformed=0, rejected=0, complete=True,
+                     duplicate_file=duplicate_file,
                      examples=[], findings=Counter(), code=Counter(), tokens=Counter(), distinct=Counter(),
-                     signals=Counter(), long_types=Counter(), tasks=Counter())
+                     signals=Counter(), long_types=Counter(), tasks=Counter(), layouts=Counter())
         self.sources.append(stats)
         hasher = hashlib.sha256()
         with ExitStack() as stack:
@@ -333,6 +489,9 @@ class _Audit:
                 os.fsync(stream.fileno())
         if not files:
             stats["rows_sha256"] = hasher.hexdigest()
+        stats["eligible"] = stats["rows"] - stats["rejected"]
+        stats["accepted"] = stats["eligible"] if split == "train" and "accepted" in writers else 0
+        stats["quarantined"] = stats["rejected"] if split == "train" and "quarantine" in writers else 0
         if not stats["complete"] or not stats["rows"] or stats["rejected"]:
             self.blockers.append(f"{name}/{split} rows={stats['rows']}, rejected={stats['rejected']}, "
                                  f"complete={stats['complete']}")
@@ -429,9 +588,19 @@ def audit_rows(sources, *, options=None):
     return _audit(sources, cfg, False, None)
 
 
-def audit_sources(sources, *, options=None, output=None):
+def audit_sources(sources, *, options=None, output=None, dry_run=False):
     """Audit local files, optionally publishing one immutable report and train-only views."""
     cfg = configuration(options)
+    sources = list(sources)
+    for index, source in enumerate(sources):
+        label = f"sources[{index}]"
+        if not isinstance(source, dict):
+            raise ValueError(f"{label} must be a mapping")
+        validate_file_source(source, label)
+    if dry_run:
+        result = _audit(sources, cfg, True, None)
+        result["export_validation"] = "checked" if cfg["policy"] != "report_only" else "not_requested"
+        return result
     if output is None:
         if cfg["policy"] != "report_only":
             raise ValueError("Filtering needs a new output directory")

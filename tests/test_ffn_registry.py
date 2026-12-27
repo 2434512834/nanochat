@@ -108,7 +108,7 @@ def test_geglu_base_updates_roundtrip_and_cached_decode(tmp_path):
         "--head-dim=16", "--attention=gqa-2", "--window-pattern=L", "--max-seq-len=8",
         "--ffn-activation=geglu", "--ffn-align=64", "--embedding-precision=C",
         "--device-batch-size=1", "--total-batch-size=16", "--num-iterations=2",
-        "--packing-buffer-size=4", "--independent-documents", "--weight-decay=0",
+        "--packing-buffer-size=4", "--weight-decay=0",
         "--core-metric-every=-1", "--sample-every=-1", "--save-every=1",
         "--eval-every=2", "--eval-tokens=16", "--model-tag=geglu", f"--dataset-path={data}",
     ]

@@ -46,6 +46,7 @@ import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
 from nanochat.gpt import GPT
+from nanochat.gpt_compile import compile_gpt
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.model_config import bind_model_config
@@ -586,6 +587,11 @@ if not 0 <= args.context_overlap < args.max_seq_len:
 if args.long_doc_fraction is not None and not 0 <= args.long_doc_fraction <= 1:
     parser.error("--long-doc-fraction must be between 0 and 1")
 monitor_context = bool(args.context_overlap or args.long_doc_fraction is not None)
+packed_epoch_budget = "max_epoch" in ops_config.get("training_budget", {})
+if packed_epoch_budget and not resuming:
+    if args.track_packed_refs is False:
+        parser.error("max_epoch requires packed reference tracking")
+    args.track_packed_refs = True
 if args.fair_packing:
     if args.track_packed_refs is False:
         parser.error("--fair-packing requires source tracking")
@@ -606,42 +612,35 @@ for option, default in (("bad_sample_policy", "error"),
         setattr(args, option, saved_value)
     elif getattr(args, option) is None:
         setattr(args, option, default)
+if packed_epoch_budget and not args.track_packed_refs:
+    parser.error("max_epoch requires packed references in the resume checkpoint")
 for option in ("max_document_chars", "max_document_tokens"):
     value = getattr(args, option)
     if value is not None and value <= 0:
         parser.error(f"--{option.replace('_', '-')} must be positive")
 
-# The packed-document objective is part of the training policy, not a property of
-# the model architecture. Never silently switch it when continuing a run.
+# Switching attention and target semantics would invalidate exact replay.
 if resuming:
     saved_policy = meta_data.get("training_policy")
     if (not isinstance(saved_policy, dict) or saved_policy.get("target_weighting") != "global_valid_token"
             or type(saved_policy.get("independent_documents")) is not bool
             or type(saved_policy.get("reset_document_positions")) is not bool):
         parser.error("Missing or unsupported BASE document or target weighting policy")
+    if saved_policy["reset_document_positions"]:
+        parser.error("Segmented BASE checkpoints cannot resume with continuous RoPE when the saved policy resets positions. "
+                     "Start a new BASE run or use the weights in a later stage.")
     saved_independent = saved_policy["independent_documents"]
     if args.independent_documents is not None and args.independent_documents != saved_independent:
         parser.error("--independent-documents conflicts with the checkpoint training policy.")
     args.independent_documents = saved_independent
-else:
-    if args.independent_documents is None:
-        args.independent_documents = True
-if resuming:
-    saved_reset = saved_policy["reset_document_positions"]
-    if args.reset_document_positions is not None and args.reset_document_positions != saved_reset:
-        parser.error("--reset-document-positions conflicts with the checkpoint training policy.")
-    args.reset_document_positions = saved_reset
-else:
-    args.reset_document_positions = False if args.reset_document_positions is None else args.reset_document_positions
-if args.reset_document_positions and not args.independent_documents:
-    parser.error("--reset-document-positions requires --independent-documents")
-if resuming:
     saved_audit_dir = meta_data.get("user_config", {}).get("exposure_audit_dir")
     if saved_policy.get("exposure_audit", bool(saved_audit_dir)) is not bool(saved_audit_dir):
         parser.error("Checkpoint exposure audit policy and path disagree.")
     if args.exposure_audit_dir is not None and args.exposure_audit_dir != saved_audit_dir:
         parser.error("--exposure-audit-dir conflicts with the checkpoint audit path.")
     args.exposure_audit_dir = saved_audit_dir
+elif args.independent_documents is None:
+    args.independent_documents = True
 if args.exposure_audit_dir:
     if resuming and not args.track_packed_refs:
         parser.error("Checkpoint did not track packed references; cannot resume exact exposure audit.")
@@ -897,9 +896,9 @@ for option in ("fa2_mode", "fa2_chunk_size", "full_sequence_backend", "fa2_deter
         if supplied and prior_policy[option] != getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint training policy")
         setattr(args, option, prior_policy[option])
-if args.fa2_deterministic and (requested_backend != "fa2" or not args.independent_documents
-                               or args.fa2_mode != "full"):
-    parser.error("--fa2-deterministic requires packed full FA2 with independent documents")
+if args.fa2_deterministic and (requested_backend != "fa2" or args.fa2_mode != "full"
+                               or args.attention not in ("mha", "mqa", "gqa-2", "gqa-4")):
+    parser.error("--fa2-deterministic requires full FA2 with MHA, MQA or GQA")
 if cli_supplied("fa2_chunk_size") and args.fa2_mode == "full":
     parser.error("--fa2-chunk-size requires --fa2-mode chunked or merged-graph")
 if (not resuming and not cli_supplied("full_sequence_backend")
@@ -944,11 +943,8 @@ try:
                   args.independent_documents, args.fp8)
 except (ValueError, ImportError) as error:
     parser.error(str(error))
-for block in model.transformer.h:
-    block.attn.fa2_mode = args.fa2_mode
-    block.attn.fa2_deterministic = bool(args.fa2_deterministic)
-    block.attn.full_sequence_backend = args.full_sequence_backend
-    block.attn.fa2_chunk_size = args.fa2_chunk_size
+from nanochat.attention.fa2_train import configure_training_layers
+configure_training_layers(model, args)
 attention_report = configure_training_attention(
     model, device, requested_backend, args.device_batch_size, args.independent_documents,
     Path(checkpoint_dir), ddp_rank,
@@ -966,12 +962,24 @@ if resuming:
 print0(f"Attention backend: {backend}")
 if backend == "fa2":
     print0(f"FA2 training mode: {args.fa2_mode}, backend: {attention_report['training_backend']}")
-elif args.independent_documents:
-    print0(f"Independent packed documents enabled. Training backend: {attention_report['training_backend']}")
 if backend == "sdpa" and device.type == "cuda" and "S" in model.config.window_pattern.upper():
     print0("SDPA uses an explicit mask for sliding-window attention, which may reduce training throughput.")
 
 model_config_binding = bind_model_config(model.config)
+if launch_contract := os.environ.get("NANOCHAT_GPU_PREFLIGHT_CONTRACT"):
+    admitted = json.loads(launch_contract)
+    observed = {"version": 1, "model_config": model_config_binding["model_config"],
+                "backend": backend, "world_size": ddp_world_size}
+    if admitted != observed:
+        expected_config = admitted.get("model_config", {})
+        actual_config = observed["model_config"]
+        changed = sorted(key for key in expected_config.keys() | actual_config.keys()
+                         if expected_config.get(key) != actual_config.get(key))
+        parser.error("Effective BASE configuration differs from the admitted GPU preflight "
+                     f"(model fields: {', '.join(changed) or 'none'}; "
+                     f"backend: {backend}; world size: {ddp_world_size})")
+    if strict_replay or args.cuda_graph != "off":
+        parser.error("Effective BASE configuration differs from the admitted GPU preflight")
 model_config_kwargs = model_config_binding["model_config"]
 if args.experts and args.fp8:
     parser.error("Sparse expert dispatch does not support FP8 padding yet")
@@ -990,6 +998,8 @@ if type(args.mtp_block_attention) is not bool or (args.mtp_block_attention and m
 model.mtp_block_attention = args.mtp_block_attention
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
+if model.mtp_layer is not None and args.mtp_weight == 0:
+    parser.error("A dedicated MTP decoder requires positive MTP weight")
 user_config = vars(args).copy()  # for logging
 if not args.mtp_block_attention:
     user_config.pop("mtp_block_attention")
@@ -1070,6 +1080,11 @@ if args.gap_every:
         parser.error("GAP sampling requires positive frequency and single-device BASE training")
     layer_monitor = LayerMonitor(orig_model, meta_data["loop_state"]["gap_history"] if resuming else None)
 remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
+isolated_length_warmup = (length_plan is not None and precision.dtype != torch.float16
+                          and not orig_model.config.mx_qat
+                          and (not resuming or saved_user_config.get("graph_length_warmup") == "isolated-v1"))
+if isolated_length_warmup:
+    user_config["graph_length_warmup"] = "isolated-v1"
 if strict_eager_model:
     if args.compile_graph_model or args.compile_projection == "on" or args.compile_rmsnorm == "on":
         parser.error("Strict replay requires eager model execution. Disable model compilation options.")
@@ -1079,7 +1094,8 @@ if strict_eager_model:
     print0("Strict replay: eager model execution")
 try:
     gpu_report = runtime.configure(model, args, device, distributed, gpu_profile,
-                                   remaining_microsteps=remaining_microsteps)
+                                   remaining_microsteps=remaining_microsteps,
+                                   isolated_length_warmup=isolated_length_warmup)
 except ValueError as error:
     parser.error(str(error))
 if args.attention == "dsa" and not model.config.dsa_index_pattern:
@@ -1107,10 +1123,10 @@ if args.compile_graph_model:
     if graph_reason:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
-    model = torch.compile(model, dynamic=False, options={"triton.cudagraphs": False})
+    model = compile_gpt(model, dynamic=False, options={"triton.cudagraphs": False})
 elif (not strict_eager_model and parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
       and not orig_model.config.mx_qat and not activation_sampling(ops_config)):
-    model = torch.compile(model, dynamic=False)
+    model = compile_gpt(model, dynamic=False)
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -1222,12 +1238,13 @@ if not resuming:
         if is_matrix_group(group):
             group["weight_decay"] = effective_matrix_decay
 graph_step = None
+prior_graph_counts = {"replays": 0, "fallbacks": 0, "captures": 0}
 if not graph_reason:
     # A length plan can split even one microbatch into multiple backwards.
     single_backward = (grad_accum_steps == 1 and length_plan is None
                        and precision.dtype == torch.bfloat16 and not args.compile_graph_model)
-    isolated_warmup = resuming and 0 < remaining_microsteps <= 3
-    if isolated_warmup:
+    isolated_warmup = isolated_length_warmup or (resuming and 0 < remaining_microsteps <= 3)
+    if isolated_warmup and resuming:
         print0("CUDA Graph: isolated resume warmup on the first batch, then replay")
     graph_step = GraphedTrainStep(model, mtp_options, scaler, single_backward=single_backward,
                                   preserve_none=True, isolated_warmup=isolated_warmup)
@@ -1303,12 +1320,7 @@ with measure_phase("data_init"):
         with (torch.profiler.record_function("nanochat.data.next_batch")
               if args.train_profile_dir else nullcontext()):
             batch = next(train_loader)
-        if args.independent_documents:
-            x, y, state, document_ids = batch
-        else:
-            x, y, state = batch
-            document_ids = None
-        return x, y, state, document_ids
+        return batch if args.independent_documents else (*batch, None)
 
     initialization_error = None
     try:
@@ -1339,7 +1351,7 @@ if args.exposure_audit_dir:
         "tokenizer_sha256": tokenizer_sha256(tokenizer),
         "model_config": model_config_kwargs,
         "total_batch_size": total_batch_size,
-        "reset_document_positions": args.reset_document_positions,
+        "reset_document_positions": False,
     }
     audit_fingerprint = hashlib.sha256(
         json.dumps(audit_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1421,7 +1433,7 @@ if not resuming:
     val_bpb = None # will be set if eval_every > 0
     min_val_bpb = None
     smooth_train_loss = 0 # EMA of training loss
-    total_training_time = 0 # cumulative measured training time across launches
+    total_training_time = 0 # cumulative steady-state time across launches
     total_overflows = 0
     cumulative_data_metrics = {}
     source_supervised_tokens = {}
@@ -1445,6 +1457,8 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 context_bins = tuple(f"context_bin_{i}" for i in range(32)) if monitor_context else ()
 DATA_METRIC_NAMES = (
     *context_bins, "document_body_tokens", "long_body_tokens", "overlap_tokens",
+    "omitted_history_tokens", "targets_with_omitted_history", "omitted_history_token_target_pairs",
+    "source_body_tokens_accepted", "body_input_tokens", "packed_segment_bos_tokens",
     "short_fragments", "long_cropped_tokens", "pending_tail_tokens", "fetch_ns",
     "wait_turns", "long_chunks", "short_chunks", "continuation_chunks", "pending_tail_delta",
     "packed_adjacent_pairs", "packed_same_group_pairs",
@@ -1463,6 +1477,31 @@ if continual is not None:
         replay_error = f"{type(error).__name__}: {error}"
     raise_if_distributed_loader_error(replay_error, "BASE continual data initialization failed")
 first_step = step
+previous_update_seconds = loop_state.get("cumulative_update_seconds") if resuming and step else 0.0
+flops_by_length = {}
+
+
+def flops_rate(length):
+    if length not in flops_by_length:
+        flops_by_length[length] = orig_model.estimate_flops(sequence_len=length)
+    return flops_by_length[length]
+
+
+def projected_update_flops(update):
+    if not length_plan:
+        return total_batch_size * flops_rate(args.max_seq_len)
+    length = length_plan.active(update)
+    full, tail = divmod(args.max_seq_len, length)
+    row_flops = full * length * flops_rate(length) + (tail * flops_rate(tail) if tail else 0)
+    return row_flops * (total_batch_size // args.max_seq_len)
+
+
+modeled_training_flops = (loop_state.get("modeled_training_flops") if resuming else None)
+if modeled_training_flops is None:
+    modeled_training_flops = (sum(int(tokens) * flops_rate(int(length))
+                                  for length, tokens in length_plan.state(step)["input_tokens"].items())
+                              if length_plan else step * projected_update_flops(step))
+launch_valid_targets = 0
 resume_quality_work = bool(
     resuming
     and meta_data.get("optimization_run", {}).get("status") in ("signal_stopped", "budget_stopped")
@@ -1696,7 +1735,7 @@ while True:
     eval_now = (args.eval_every > 0 and not (budget_stopped or signal_stopped or already_evaluated)
                 and (last_step or (not args.eval_final_only and step % args.eval_every == 0)))
     val_improved = False
-    flops_so_far = num_flops_per_token * total_batch_size * step
+    flops_so_far = modeled_training_flops
 
     # Reduce timings at reporting and checkpoint boundaries, outside the training step.
     if step == first_timing_report or step % 100 == 0 or eval_now or save_now or last_step or signal_stopped or budget_stopped:
@@ -1732,7 +1771,8 @@ while True:
                 with disable_fp8(model):
                     validation_details = evaluate_bpb(
                         model, val_loader, eval_steps, token_bytes,
-                        reset_document_positions=args.reset_document_positions, return_details=True,
+                        return_details=True,
+                        expert_parallel=args.expert_parallel,
                         context_bos_id=tokenizer.get_bos_token_id() if monitor_context or layer_monitor else None,
                     )
                 val_bpb = validation_details["bpb"]
@@ -1831,7 +1871,7 @@ while True:
             "validation_protocol": validation_protocol,
             "validation_data_fingerprint": validation_data_fingerprint,
             "eval_steps": args.eval_tokens // world_tokens_per_fwdbwd,
-            "reset_document_positions": args.reset_document_positions,
+            "reset_document_positions": False,
             "tokenizer_sha256": tokenizer_sha256(tokenizer),
         },
     } if val_improved or (last_step and already_evaluated and final_evaluation_complete) else None
@@ -1926,7 +1966,7 @@ while True:
                     "attention_preflight": attention_report,
                     "max_grad_norm": args.max_grad_norm,
                     "independent_documents": args.independent_documents,
-                    "reset_document_positions": args.reset_document_positions,
+                    "reset_document_positions": False,
                     "target_weighting": "global_valid_token",
                     "exposure_audit": bool(exposure_audit),
                 },
@@ -1940,6 +1980,9 @@ while True:
                     **({"gap_history": layer_monitor.history} if layer_monitor else {}),
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
+                    "cumulative_update_seconds": (None if previous_update_seconds is None else
+                                                  previous_update_seconds + training_window.all_seconds),
+                    "modeled_training_flops": modeled_training_flops,
                     "total_overflows": total_overflows,
                     "cumulative_data_metrics": cumulative_data_metrics,
                     "source_supervised_tokens": source_supervised_tokens,
@@ -2013,8 +2056,33 @@ while True:
         continue
 
     # -------------------------------------------------------------------------
-    if controls.timed and not controls.reserve(total_batch_size, total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size,
-                                               num_flops_per_token, epoch=dataloader_state_dict.get("epoch")):
+    update_flops = projected_update_flops(step)
+    update_flops_rate = update_flops / total_batch_size
+    staged_batches = None
+    packed_epoch = None
+    if packed_epoch_budget:
+        # A batch can contain buffered documents from earlier epochs. Inspect
+        # every microbatch before the first forward or optimizer mutation.
+        staged_batches = []
+        batch = x, y, dataloader_state_dict, document_ids
+        staging_error = None
+        try:
+            for micro_step in range(grad_accum_steps):
+                batch_x, batch_y, batch_state, batch_docs = batch
+                staged_batches.append((batch_x.clone(), batch_y.clone(), batch_state,
+                                       None if batch_docs is None else batch_docs.clone()))
+                if micro_step + 1 < grad_accum_steps:
+                    batch = next_train_batch()
+            packed_epoch = max(ref["ref"][0] for _, _, state, _ in staged_batches
+                               for ref in state["packed_refs"])
+        except Exception as error:
+            staging_error = f"{type(error).__name__}: {error}"
+        raise_if_distributed_loader_error(staging_error, f"BASE epoch admission failed at step {step}")
+        x, y, dataloader_state_dict, document_ids = staged_batches[0]
+        packed_epoch = int(max_across_ranks([packed_epoch])[0])
+    if controls.timed and not controls.reserve(
+            total_batch_size, total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size,
+            update_flops_rate, epoch=packed_epoch):
         continue
     # single training step
     # evaluate the gradient
@@ -2060,7 +2128,11 @@ while True:
     if (length_plan and graph_step is not None and step > first_step
             and length_plan.active(step) != length_plan.active(step-1)):
         torch.cuda.synchronize(device)
-        graph_step = GraphedTrainStep(model, mtp_options, scaler, preserve_none=True)
+        prior_graph_counts["replays"] += graph_step.replays
+        prior_graph_counts["fallbacks"] += graph_step.fallbacks
+        prior_graph_counts["captures"] += int(graph_step.graph is not None)
+        graph_step = GraphedTrainStep(model, mtp_options, scaler, preserve_none=True,
+                                     isolated_warmup=isolated_length_warmup)
     probe_due = args.residual_gate_probe_every and (step + 1) % args.residual_gate_probe_every == 0
     gate_stats = None
     for attempt in range(max_window_retries + 1):
@@ -2119,13 +2191,15 @@ while True:
                         window_domain_tokens.get(domain, 0) + packed_ref["supervised_tokens"]
                     )
             try:
-                parts = length_plan.split(step, x, y, document_ids) if length_plan else ((x, y, document_ids),)
+                parts = (length_plan.split(step, x, y, document_ids)
+                         if length_plan else ((x, y, document_ids),))
                 for part, (bx, by, docs) in enumerate(parts):
+                    options = mtp_options if docs is None else dict(mtp_options, document_ids=docs)
                     if ddp_reducer:
                         loss_sum = parallel_runtime.ddp_microbatch(
-                            train_model, bx, by, docs, mtp_options, nominal_local_targets,
+                            train_model, bx, by, options, nominal_local_targets,
                             sync=micro_step + 1 == grad_accum_steps,
-                            reset_positions=args.reset_document_positions, profile=args.train_profile_dir,
+                            profile=args.train_profile_dir,
                         )
                         window_nats += loss_sum.to(torch.float64)
                         window_targets += (by != -1).sum()
@@ -2135,15 +2209,11 @@ while True:
                           if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()), (
                               health.forward() if health else nullcontext()):
                         if graph_step is not None:
-                            loss_sum = graph_step(bx, by, nominal_local_targets, docs,
-                                                  args.reset_document_positions)
+                            loss_sum = graph_step(bx, by, nominal_local_targets, docs)
                             if graph_step.replays == 1:
                                 print0("CUDA Graph: first forward/backward replay completed")
-                        elif docs is None:
-                            loss_sum = model(bx, by, loss_reduction="sum", **mtp_options)
                         else:
-                            loss_sum = model(bx, by, loss_reduction="sum", document_ids=docs,
-                                             reset_document_positions=args.reset_document_positions, **mtp_options)
+                            loss_sum = model(bx, by, loss_reduction="sum", **options)
                     window_nats += loss_sum.detach().to(torch.float64)
                     window_targets += (by != -1).sum()
                     if graph_step is None:
@@ -2163,7 +2233,10 @@ while True:
                 break
             try:
                 fetch_start = time.perf_counter_ns()
-                x, y, dataloader_state_dict, document_ids = next_train_batch()
+                if staged_batches is not None and not attempt and micro_step + 1 < grad_accum_steps:
+                    x, y, dataloader_state_dict, document_ids = staged_batches[micro_step + 1]
+                else:
+                    x, y, dataloader_state_dict, document_ids = next_train_batch()
                 window_data_metrics["fetch_ns"] = (
                     window_data_metrics.get("fetch_ns", 0) + (time.perf_counter_ns() - fetch_start)
                 )
@@ -2265,8 +2338,7 @@ while True:
             probe_error = None
             try:
                 gate_stats = probe_residual_gates(
-                    orig_model, probe_tokens, document_ids=probe_docs,
-                    reset_document_positions=args.reset_document_positions, learned_updates=gate_updates,
+                    orig_model, probe_tokens, document_ids=probe_docs, learned_updates=gate_updates,
                 )
             except Exception as error:
                 probe_error = f"{type(error).__name__}: {error}"
@@ -2346,7 +2418,8 @@ while True:
                 source_supervised_tokens[source] = source_supervised_tokens.get(source, 0) + value
             for domain, value in domain_map.items():
                 domain_supervised_tokens[domain] = domain_supervised_tokens.get(domain, 0) + value
-    # This blocking scalar copy is queued after the optimizer on the current stream.
+    # The loss scalar was reduced before the optimizer. Normal single-device
+    # logging therefore measures host submission unless CUDA timing is enabled.
     train_loss_f = loss_nats_sum / valid_targets
     if sample_layers:
         prefixes = (validation_details or {}).get("prefix_loss", {}).values()
@@ -2370,9 +2443,11 @@ while True:
     if isolate_step:
         synchronize()
     dt = time.perf_counter() - t0
+    launch_valid_targets += int(valid_targets)
+    modeled_training_flops += update_flops
     if ops_config:
         controls.complete(dt, total_batch_size, int(valid_targets),
-                          int(reduced_metrics[DATA_METRIC_NAMES.index("documents_packed")]), num_flops_per_token)
+                          int(reduced_metrics[DATA_METRIC_NAMES.index("documents_packed")]), update_flops_rate)
     if health:
         health_report = health.commit(step + 1, train_loss_f, step_seconds=dt, valid_targets=int(valid_targets),
                                       fetch_seconds=window_data_metrics.get("fetch_ns", 0) / 1e9)
@@ -2402,7 +2477,7 @@ while True:
     tok_per_sec = int(total_batch_size / dt)
     supervised_tok_per_sec = int(valid_targets / dt)
     mfu = modeled_utilization_percent(
-        num_flops_per_token * total_batch_size, dt,
+        update_flops, dt,
         gpu_peak_flops * ddp_world_size if gpu_peak_flops is not None else None,
     )
     mfu_text = f"{mfu:.2f}" if mfu is not None else "N/A"
@@ -2415,7 +2490,10 @@ while True:
     read_epoch = dataloader_state_dict["epoch"] # last refilled document, not every document in the packed batch
     read_position = f"{read_epoch} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
     learning_rates = [group["lr"] for group in optimizer.param_groups]
-    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | input tok/sec: {tok_per_sec:,} | valid tok/sec: {supervised_tok_per_sec:,} | mfu: {mfu_text} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
+    timing_scope = ("synchronized_update" if measure_cuda or isolate_step or device_type != "cuda"
+                    else "host_submission")
+    clock_label = "dt" if timing_scope == "synchronized_update" else "host dt"
+    print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | {clock_label}: {dt * 1000:.2f}ms | input tok/sec: {tok_per_sec:,} | valid tok/sec: {supervised_tok_per_sec:,} | mfu: {mfu_text} | read epoch: {read_position} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step == first_step or (step + 1) % 100 == 0 or step + 1 == num_iterations:
         print0(f"[BASE] Update {step + 1}/{num_iterations} | LR multiplier {lrm:.8g} | "
                f"Group LR {', '.join(f'{rate:.8g}' for rate in learning_rates)}")
@@ -2423,7 +2501,7 @@ while True:
     if (step + 1) % 100 == 0 or (monitor_context and (step == first_step or step + 1 == num_iterations)):
         log_data = {
             "step": step + 1,
-            "total_training_flops": flops_so_far,
+            "total_training_flops": modeled_training_flops,
             "total_training_time": total_training_time,
             "train/loss": debiased_smooth_loss,
             "train/lrm": lrm,
@@ -2476,6 +2554,8 @@ while True:
                         log_data[f"data/segment_p{percentile}_upper"] = (i + 1) * args.max_seq_len // 32
                         break
         for key in ("long_chunks", "short_chunks", "short_fragments", "continuation_chunks",
+                    "omitted_history_tokens", "targets_with_omitted_history", "omitted_history_token_target_pairs",
+                    "source_body_tokens_accepted", "body_input_tokens", "packed_segment_bos_tokens",
                     "long_cropped_tokens", "pending_tail_tokens"):
             log_data["data/" + key] = cumulative_data_metrics[key]
         if args.track_packed_refs:
@@ -2503,10 +2583,15 @@ while True:
         **(dict(cuda_ms=event_start.elapsed_time(event_end), compile_s=step_compile_seconds,
                 fetch_ns=reduced_metrics[fetch_index], allocated=torch.cuda.memory_allocated(device),
                 reserved=torch.cuda.memory_reserved(device),
-                graph_replays=graph_step.replays if graph_step else 0,
-                graph_fallbacks=graph_step.fallbacks if graph_step else 0,
-                graph_captures=int(graph_step is not None and graph_step.graph is not None),
                 optimizer_stats=optimizer.last_step_stats) if measure_cuda else {}),
+        graph_replays=prior_graph_counts["replays"] + (graph_step.replays if graph_step else 0),
+        graph_fallbacks=prior_graph_counts["fallbacks"] + (graph_step.fallbacks if graph_step else 0),
+        graph_captures=prior_graph_counts["captures"] + int(graph_step is not None and graph_step.graph is not None),
+        graph_shape_replays=graph_step.replays if graph_step else 0,
+        graph_offset_capacity=(graph_step.offsets.numel() if graph_step and hasattr(graph_step, "offsets") else None),
+        graph_offset_count=graph_step.offset_count if graph_step else None,
+        training_sequence_length=length_plan.active(step - 1) if length_plan else args.max_seq_len,
+        timing_scope=timing_scope,
         packing_stats=packing_stats,
         **({"length_state": length_plan.state(step)} if length_plan else {}),
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
@@ -2520,6 +2605,7 @@ while True:
         **({"residual_gate_probe": gate_stats} if gate_stats is not None else {}),
         fp8_weight_scale_samples=fp8_scale_stats,
         step_seconds=dt, nominal_tokens=total_batch_size,
+        modeled_update_flops=update_flops, modeled_training_flops=modeled_training_flops,
         compiled=step_compile_seconds > 0,
         profiled=bool(args.train_profile_dir),
     )
@@ -2621,6 +2707,11 @@ log_run_event("finished", step=step, status=run_status,
               attempt_updates=step - first_step,
               attempt_wall_seconds=time.monotonic() - process_started,
               nominal_tokens=(step - first_step) * total_batch_size,
+              valid_targets=launch_valid_targets,
+              attempt_update_seconds=training_window.all_seconds,
+              cumulative_update_seconds=(None if previous_update_seconds is None else
+                                         previous_update_seconds + training_window.all_seconds),
+              modeled_training_flops=modeled_training_flops,
               parameter_counts=param_counts, scaling_parameters=num_scaling_params,
               peak_memory_bytes=int(allocated) if device_type == "cuda" else None,
               total_batch_size=total_batch_size, model_width=orig_model.config.n_embd,
@@ -2633,9 +2724,11 @@ if master_process and os.getenv("NANOCHAT_TRIAL_RESULT") and not grid_pause:
     with Path(os.environ["NANOCHAT_TRIAL_RESULT"]).open("x", encoding="utf8") as stream:
         json.dump(dict(tag=output_dirname, params=num_params, scaling_params=num_scaling_params,
                        tokens=step * total_batch_size, steps=step, bpb=val_bpb,
-                       estimated_flops=step * total_batch_size * num_flops_per_token,
+                       estimated_flops=modeled_training_flops,
                        active_matmul_params=orig_model.num_matmul_params(),
-                       seconds=total_training_time, checkpoint_dir=checkpoint_dir,
+                       seconds=(None if previous_update_seconds is None else
+                                previous_update_seconds + training_window.all_seconds),
+                       steady_seconds=total_training_time, checkpoint_dir=checkpoint_dir,
                        checkpoint_saved=bool(save_now or (resuming and step == first_step))), stream, allow_nan=False)
 
 # cleanup

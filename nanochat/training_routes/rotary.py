@@ -59,7 +59,7 @@ def validate_rotary(c):
         raise ValueError("Unknown qsa_rope_type")
     if multi_axis and (c.qsa_budget is None or c.text_profile != "native"
                        or c.rope_mode != "native" or c.mtp_attention
-                       or min(width, c.qsa_index_dim or width) < 6):
+                       or min(width, c.qsa_rope_dim or width, c.qsa_index_dim or width) < 6):
         raise ValueError("mrope requires native QSA and at least three rotary pairs per head and index")
     if p is not None or c.rope_mode == "yarn":
         if (c.text_profile not in ("native", "plain") or c.use_mla or c.attention_variant is not None

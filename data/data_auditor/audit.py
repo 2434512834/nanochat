@@ -2,10 +2,10 @@
 
 import argparse
 from collections.abc import Mapping, Sequence
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -28,13 +28,13 @@ from .auditor.structure import SourceStructure
 from .data_reader.loader import SUPPORTED_FORMATS, SourcePathConflict, iter_records, source_extensions
 from .data_reader.normalizer import normalize_record, validate_normalizer_config
 from .data_reader.schemas import NormalizedSample, RuleFinding
+from .publication import GENERATIONS, OUTPUT_NAMES, publish_reports
 from .rules import Rule
 from .rules.registry import RULE_IDS, rules_for_source
 
 
 AUDITOR_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = AUDITOR_DIR.parent
-OUTPUT_NAMES = ("findings.jsonl", "statistics.json", "report.xlsx")
 DEFAULT_BATCH_SIZE = 1024
 FINDING_STATUSES = {"hit", "pass", "not_applicable", "error"}
 
@@ -87,7 +87,8 @@ def _protect_inputs(
         outputs.update((output_dir.resolve() / name) for name in OUTPUT_NAMES)
     except (OSError, RuntimeError) as exc:
         raise AuditConfigError(f"无法解析审计输出路径：{output_dir}") from exc
-    if config_path.resolve() in outputs:
+    versions = output_dir.resolve() / GENERATIONS
+    if config_path.resolve() in outputs or config_path.resolve().is_relative_to(versions):
         raise AuditConfigError("审计输出和数据源配置路径重叠，请指定其他输出目录")
     for source in sources:
         configured_path = source.get("path")
@@ -105,11 +106,11 @@ def _protect_inputs(
         except (OSError, RuntimeError, ValueError):
             # The reader reports the invalid path with its source identifier.
             continue
-        if path in outputs or scans_outputs:
+        if path in outputs or path.is_relative_to(versions) or scans_outputs:
             raise AuditConfigError(
                 f"审计输出和数据源 {source['source_id']} 的路径重叠，请指定其他输出目录"
             )
-    return outputs
+    return outputs | {versions}
 
 
 def _validate_source(source: Mapping[str, Any]) -> None:
@@ -121,8 +122,20 @@ def _validate_source(source: Mapping[str, Any]) -> None:
         raise AuditConfigError(f"format 必须为 {', '.join(sorted(SUPPORTED_FORMATS))} 之一")
     if not isinstance(source.get("source_metadata", {}), dict):
         raise AuditConfigError("source_metadata 必须是映射")
+    dataset = source.get("conversion_dataset", source["source_id"])
+    if not isinstance(dataset, str) or not dataset.strip():
+        raise AuditConfigError("conversion_dataset 必须是数据集名称")
     source_extensions(source)
     validate_normalizer_config(source)
+    if file_format.lower() == "parquet" and (columns := source.get("columns")) is not None:
+        from data.text_fields import valid_names
+
+        if not valid_names(columns):
+            raise AuditConfigError("columns 必须包含互不重复的非空列名")
+        required = source.get("required_fields", ())
+        if isinstance(required, (list, tuple)) and all(isinstance(field, str) for field in required):
+            if any(field not in columns for field in required):
+                raise AuditConfigError("Parquet 投影缺少 required_fields 所需列")
 
 
 def _evaluate(rule: Rule, sample: NormalizedSample, run_id: str) -> RuleFinding:
@@ -167,30 +180,18 @@ def _record_source_error(
     run_id: str,
     error: str,
     error_type: str,
+    *,
+    error_scope: str | None = None,
 ) -> None:
-    print(f"数据源 {source_id} 读取失败 [{source_file or '未配置路径'}]：{error}", file=sys.stderr)
-    stats.record_source_error(source_id, source_file=source_file, error_type=error_type)
+    reason = error if error_type == "configuration" else error_type
+    print(f"数据源 {source_id} 读取失败 [{source_file or '未配置路径'}]：{reason}", file=sys.stderr)
+    stats.record_source_error(source_id, source_file=source_file, error_type=error_type,
+                              error_scope=error_scope)
     if writer is not None:
         writer.write_record_error(
             source_id=source_id, source_file=source_file, source_record=None,
-            audit_run_id=run_id, stage="source",
+            audit_run_id=run_id, stage="source", error_scope=error_scope,
         )
-
-
-def _publish_reports(staging: Path, output_dir: Path) -> None:
-    # WSL runs the audit on Linux. Serialize publication without leaving a lock file.
-    import fcntl
-
-    directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        for name in OUTPUT_NAMES:
-            if (output_dir / name).is_dir():
-                raise IsADirectoryError(f"报告输出路径已被目录占用：{output_dir / name}")
-        for name in OUTPUT_NAMES:
-            (staging / name).replace(output_dir / name)
-    finally:
-        os.close(directory)
 
 
 def run_audit(
@@ -204,11 +205,20 @@ def run_audit(
     stop_on_rule_error: bool = False,
     write_reports: bool = True,
     collect_structure: bool = False,
+    findings_mode: str = "all",
+    strict_coverage: bool = False,
+    conversion_config: Path | None = None,
+    conversion_root: Path | None = None,
+    conversion_output: Path | None = None,
 ) -> dict[str, Any]:
     started_at = perf_counter()
     if batch_size is not None and batch_size < 1:
         raise AuditConfigError("批次大小必须为正整数")
     sources = load_sources(config_path)
+    if findings_mode not in ("all", "hits"):
+        raise AuditConfigError("findings_mode 必须为 all 或 hits")
+    if conversion_config is None and (conversion_root is not None or conversion_output is not None):
+        raise AuditConfigError("转换路径选项需要 conversion_config")
     if rule_ids is not None:
         if rules is not None:
             raise AuditConfigError("rules 与 rule_ids 不能同时指定")
@@ -221,10 +231,22 @@ def run_audit(
     stats = AuditStatistics(run_id)
     structures = {source['source_id']: SourceStructure() for source in sources} if collect_structure else {}
     aborted = False
+    coverage = {source["source_id"]: {} for source in sources}
 
     for source in sources:
         stats.register_source(source["source_id"])
     with ExitStack() as stack:
+        reconciliation = None
+        if conversion_config is not None:
+            from .reconciliation import open_reconciliation
+
+            if write_reports and conversion_config.resolve() in protected_paths:
+                raise AuditConfigError("转换配置与报告路径重叠")
+            try:
+                reconciliation = stack.enter_context(open_reconciliation(
+                    conversion_config, conversion_root, conversion_output, protected_paths))
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                raise AuditConfigError(f"转换对账无法初始化 [{type(exc).__name__}]") from exc
         staging = None
         if write_reports:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +259,7 @@ def run_audit(
                 aborted = _audit_source(
                     source, project_root, protected_paths, batch_size, rules, rule_ids,
                     stop_on_rule_error, stats, writer, run_id, structures.get(source['source_id']),
+                    findings_mode, coverage[source["source_id"]], reconciliation,
                 )
                 if aborted:
                     break
@@ -246,11 +269,39 @@ def run_audit(
         result["aborted"] = aborted
         for source_id, structure in structures.items():
             result["sources"][source_id].update(structure.to_dict())
+        for source_id, counts in result["sources"].items():
+            counts["coverage"] = _coverage_summary(coverage[source_id], counts)
+        result["coverage_failed"] = strict_coverage and (
+            aborted or not sources or any(not source["coverage"]["complete"] for source in result["sources"].values())
+        )
+        result["findings_mode"] = findings_mode
+        result["report_schema_version"] = 2
+        if reconciliation is not None:
+            try:
+                result["reconciliation"] = reconciliation.result()
+            except (OSError, ValueError) as exc:
+                raise AuditConfigError("转换对账期间输入发生变化或无法读取") from exc
         if staging is not None:
             write_statistics(staging / "statistics.json", result)
             write_report(staging / "report.xlsx", result)
-            _publish_reports(staging, output_dir)
+            publish_reports(staging, output_dir)
     return result
+
+
+def _coverage_summary(coverage, counts):
+    rules = {}
+    for rule_id, outcomes in coverage.items():
+        rules[rule_id] = dict(
+            runs=outcomes.total(), applicable=outcomes["pass"] + outcomes["hit"],
+            errors=outcomes["error"], unchecked=counts["normalized"] - outcomes.total(),
+        )
+    incomplete = bool(counts["read_failures"] or counts["source_errors"])
+    return dict(
+        rules=rules, incomplete_read=incomplete,
+        unnormalized=counts["read_failures"] + counts["normalization_failures"],
+        complete=not incomplete and not counts["normalization_failures"] and bool(rules)
+        and all(rule["applicable"] and not rule["errors"] for rule in rules.values()),
+    )
 
 
 def _audit_source(
@@ -265,6 +316,9 @@ def _audit_source(
     writer: FindingWriter | None,
     run_id: str,
     structure: SourceStructure | None,
+    findings_mode: str,
+    coverage: dict,
+    reconciliation,
 ) -> bool:
     source_id = source["source_id"]
     configured_path = source.get("path")
@@ -272,6 +326,7 @@ def _audit_source(
     try:
         _validate_source(source)
         selected = rules_for_source(source, rules=rules, rule_ids=rule_ids)
+        coverage.update({rule.rule_id: Counter() for rule in selected})
         rules_by_type = {
             sample_type: tuple(rule for rule in selected if rule.rule_type in ("common", sample_type))
             for sample_type in ("single", "multi", "unknown")
@@ -281,6 +336,8 @@ def _audit_source(
         return False
 
     def capture_file_metadata(path: Path, metadata: Mapping[str, Any]) -> None:
+        if reconciliation is not None:
+            reconciliation.observe_file(source, path)
         if metadata:
             stats.record_encoding(
                 source_id,
@@ -314,18 +371,21 @@ def _audit_source(
                 stats.add_elapsed("read", perf_counter() - read_started)
 
             if record.read_error:
+                if reconciliation is not None:
+                    reconciliation.observe_record(source, record, None)
                 if record.source_record is None:
                     _record_source_error(
                         stats, writer, source_id, record.source_file, run_id,
-                        record.read_error, "read_error",
+                        record.read_error, "read_error", error_scope=record.read_error_scope,
                     )
                 else:
                     stats.record_read_error(source_id)
+                    stats.record_error_scope(source_id, record.read_error_scope)
                     if writer is not None:
                         writer.write_record_error(
                             source_id=source_id, source_file=record.source_file,
                             source_record=record.source_record, sample_id=record.sample_id,
-                            audit_run_id=run_id, stage="read",
+                            audit_run_id=run_id, stage="read", error_scope=record.read_error_scope,
                         )
                 continue
 
@@ -336,6 +396,8 @@ def _audit_source(
                 structure.observe(normalized, source)
             stats.add_elapsed("normalization", perf_counter() - normalization_started)
             sample = normalized.sample
+            if reconciliation is not None:
+                reconciliation.observe_record(source, record, sample)
             if not normalized.success or sample is None:
                 stats.record_normalization_failure(source_id)
                 if writer is not None:
@@ -350,9 +412,10 @@ def _audit_source(
             findings = []
             for rule in rules_by_type[sample.sample_type]:
                 finding = _evaluate(rule, sample, run_id)
+                coverage[rule.rule_id][finding.status] += 1
                 if structure is not None and finding.status == "hit":
                     structure.rule_hits[rule.rule_id] += 1
-                if writer is not None:
+                if writer is not None and (findings_mode == "all" or finding.status in ("hit", "error")):
                     writer.write(finding)
                 findings.append(finding)
                 if stop_on_rule_error and finding.status == "error":
@@ -374,6 +437,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--on-rule-error", choices=("continue", "stop"), default="continue", help="规则异常处理方式")
     parser.add_argument("--no-reports", action="store_true", help="执行审计但不生成报告文件")
     parser.add_argument("--structure", action="store_true", help="在终端显示各来源的字段类型、角色、轮次与规则命中，不写报告")
+    parser.add_argument("--findings-mode", choices=("all", "hits"), default="all")
+    parser.add_argument("--strict-coverage", action="store_true")
+    parser.add_argument("--conversion-config", type=Path)
+    parser.add_argument("--conversion-root", type=Path)
+    parser.add_argument("--conversion-output", type=Path)
+    parser.add_argument("--audit-root", type=Path, default=PROJECT_ROOT)
     args = parser.parse_args(argv)
     started_at = perf_counter()
     try:
@@ -385,6 +454,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             stop_on_rule_error=args.on_rule_error == "stop",
             write_reports=not (args.no_reports or args.structure),
             collect_structure=args.structure,
+            project_root=args.audit_root,
+            findings_mode=args.findings_mode, strict_coverage=args.strict_coverage,
+            conversion_config=args.conversion_config, conversion_root=args.conversion_root,
+            conversion_output=args.conversion_output,
         )
     except (AuditConfigError, OSError) as exc:
         parser.exit(2, f"审计无法完成：{exc}\n")
@@ -393,14 +466,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     source_errors = sum(source["source_errors"] for source in result["sources"].values())
     elapsed = perf_counter() - started_at
     if args.structure:
-        summary = json.dumps(result["sources"], ensure_ascii=False, indent=2)
+        view = result["sources"]
+        if "reconciliation" in result:
+            view = {"sources": view, "reconciliation": result["reconciliation"]}
+        summary = json.dumps(view, ensure_ascii=False, indent=2)
         print(summary.encode("utf-8", errors="backslashreplace").decode("utf-8"))
     elif not args.no_reports:
         print(
             f"总样本 {records['total']}，成功 {records['processed']}，失败 {records['failed']}，"
             f"未执行规则 {result['samples']['no_rules']}，来源错误 {source_errors}，耗时 {elapsed:.2f} 秒"
         )
-    return int(bool(records["failed"] or source_errors or result["aborted"]))
+    if "reconciliation" in result and not args.structure:
+        print(json.dumps(result["reconciliation"], ensure_ascii=False, sort_keys=True))
+    return int(bool(records["failed"] or source_errors or result["aborted"] or result["coverage_failed"]
+                    or result.get("reconciliation", {}).get("status") == "mismatch"))
 
 
 if __name__ == "__main__":

@@ -138,9 +138,10 @@ try:
     if backend not in ATTENTION_BACKENDS:
         raise ValueError(f"unknown attention backend: {backend!r}")
     isolate = model.get("independent_documents", True)
-    reset_positions = model.get("reset_document_positions", isolate)
-    if type(isolate) is not bool or type(reset_positions) is not bool or (reset_positions and not isolate):
-        raise ValueError("document isolation and position reset must be booleans, with reset requiring isolation")
+    if type(isolate) is not bool:
+        raise ValueError("independent_documents must be a boolean")
+    if "reset_document_positions" in model:
+        raise ValueError("Remove the retired reset_document_positions field")
     sft_eval = tuple(evaluation.get(key, default) for key, default in (
         ("sft_every", 2), ("sft_min_examples", 16), ("sft_min_targets", 512),
         ("sft_min_task_examples", 8), ("sft_early_stop_patience", 0),
@@ -157,7 +158,7 @@ try:
 except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
     raise SystemExit(f"{path}: {error}") from error
 print(*paths, vocab, max_chars, depth, aspect, head, context, eval_tokens, attention, ffn, backend,
-      int(isolate), int(reset_positions), *sft_eval, sparse_capacity, *ffn_args, sep="\n")
+      int(isolate), *sft_eval, sparse_capacity, *ffn_args, sep="\n")
 PY
 ) || fail 'Invalid 4060 YAML configuration.'
 mapfile -t config <<<"$config_values"
@@ -171,14 +172,13 @@ context=${config[7]} eval_tokens=${config[8]}
 stage "Profile $profile, planned token positions BASE=$((base_steps * context)) SFT=$((sft_steps * context)) before masking"
 attention=${config[9]} ffn_activation=${config[10]}
 requested_backend=${config[11]}
-isolate=${config[12]} reset_positions=${config[13]}
-sft_eval_every=${config[14]} sft_min_examples=${config[15]} sft_min_targets=${config[16]}
-sft_min_task_examples=${config[17]} sft_early_stop_patience=${config[18]}
-sft_sparse_capacity=${config[19]}
-ffn_args=("${config[@]:20}")
-base_document_args=(--no-independent-documents --no-reset-document-positions)
-if (( isolate )); then base_document_args[0]=--independent-documents; fi
-if (( reset_positions )); then base_document_args[1]=--reset-document-positions; fi
+isolate=${config[12]}
+sft_eval_every=${config[13]} sft_min_examples=${config[14]} sft_min_targets=${config[15]}
+sft_min_task_examples=${config[16]} sft_early_stop_patience=${config[17]}
+sft_sparse_capacity=${config[18]}
+ffn_args=("${config[@]:19}")
+base_document_arg=--no-independent-documents
+if (( isolate )); then base_document_arg=--independent-documents; fi
 if command -v nvidia-smi >/dev/null; then
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 elif [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
@@ -322,7 +322,7 @@ stage "Checkpoint estimate: $params parameters, $versions versions including sta
 settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_ratio/head$head_dim/context$context" \
     "save-base-$base_save/sft-$sft_save/base-eval-$base_eval/timer-off" \
     "attention-$attention/backend-$backend/ffn-$ffn_activation/eval-tokens-$eval_tokens" \
-    "documents-isolate-$isolate/reset-positions-$reset_positions" \
+    "documents-isolate-$isolate/reset-positions-0" \
     "sft-eval-every-$sft_eval_every/min-examples-$sft_min_examples/min-targets-$sft_min_targets/min-task-examples-$sft_min_task_examples/patience-$sft_early_stop_patience" \
     "sft-sparse-lm-head-$sft_sparse_capacity" \
     "tokenizer-pattern-$tokenizer_pattern_hash" \
@@ -418,7 +418,7 @@ for ((transition=0; transition<12; transition++)); do
                 "${budget_args[@]}" \
                 --depth="$depth" --aspect-ratio="$aspect_ratio" --head-dim="$head_dim" \
                 --attention="$attention" --ffn-activation="$ffn_activation" "${ffn_args[@]}" --window-pattern=L --max-seq-len="$context" \
-                --reject-cross-split-duplicates "${base_document_args[@]}" \
+                --reject-cross-split-duplicates "$base_document_arg" \
                 --device-batch-size=1 --total-batch-size="$context" --num-iterations="$base_steps" \
                 --warmup-steps=2 --timing-warmup-steps=2 --eval-every="$base_eval" --eval-tokens="$eval_tokens" \
                 --core-metric-every=-1 --sample-every=-1 --save-every="$base_save" --save-every-seconds=0 \
@@ -452,9 +452,9 @@ for ((transition=0; transition<12; transition++)); do
                 "${sft_holdout_args[@]}" \
                 "${gpu_args[@]}" "${sft_source[@]}" --sft-dataset-path "$parquet_dir" --reject-cross-split-duplicates \
                 "${budget_args[@]}" \
+                --isolate-conversations="$isolate" \
                 --max-seq-len="$context" --device-batch-size=1 --total-batch-size="$context" \
                 --num-iterations="$sft_steps" --eval-tokens="$eval_tokens" --sft-test-tokens="$eval_tokens" \
-                --isolate-conversations="$isolate" --reset-conversation-positions="$reset_positions" \
                 --sparse-lm-head-capacity="$sft_sparse_capacity" \
                 --eval-every="$sft_eval_every" --min-val-examples="$sft_min_examples" --min-val-targets="$sft_min_targets" \
                 --min-val-task-examples="$sft_min_task_examples" --early-stop-patience="$sft_early_stop_patience" \

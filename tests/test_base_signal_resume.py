@@ -136,7 +136,8 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
     )
     try:
         batch = next(loader)
-        return tuple(value.clone() for value in (batch[0], batch[1], batch[3]))
+        assert len(batch) == 4
+        return batch[0].clone(), batch[1].clone(), batch[3].clone()
     finally:
         loader.close()
 
@@ -162,7 +163,7 @@ def test_base_overlap_training(tmp_path):
         "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
-        "--embedding-precision=C", "--device-batch-size=1", "--independent-documents",
+        "--embedding-precision=C", "--device-batch-size=1",
         "--total-batch-size=16", "--num-iterations=2", "--context-overlap=2",
         "--long-doc-fraction=0.6", "--track-packed-refs", "--packing-buffer-size=4",
         "--eval-every=1", "--eval-tokens=16", "--core-metric-every=-1",
@@ -177,6 +178,11 @@ def test_base_overlap_training(tmp_path):
     assert counters["overlap_tokens"] == 6
     assert counters["supervised_tokens"] == 26
     assert counters["pending_tail_tokens"] == 19
+    assert counters["omitted_history_tokens"] == 36
+    assert counters["targets_with_omitted_history"] == 18
+    assert counters["omitted_history_token_target_pairs"] == 216
+    assert counters["body_input_tokens"] == 28
+    assert counters["packed_segment_bos_tokens"] == 4
     assert "fetch_ns" not in counters
     identity = meta["run_identity"]
     events = _events(directory / "run_records" / identity["run_id"] / identity["attempt_id"])
@@ -184,6 +190,9 @@ def test_base_overlap_training(tmp_path):
     stats = [e["packing_stats"] for e in events if e["event"] == "update"][-1]
     assert stats["data/segment_p90_upper"] == 8
     assert stats["data/overlap_slot_share"] == 6 / 32
+    assert stats["data/omitted_history_tokens"] == counters["omitted_history_tokens"]
+    assert stats["data/targets_with_omitted_history"] == counters["targets_with_omitted_history"]
+    assert stats["data/omitted_history_token_target_pairs"] == 216
     assert stats["data/long_body_share"] == 1
     assert sum(stats["data/source_token_share"].values()) == 1
 
@@ -200,7 +209,6 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=8", "--ffn-align=64",
         "--embedding-precision=C", "--device-batch-size=1",
-        "--independent-documents",
         "--max-grad-norm=0.1",
         "--total-batch-size=8", "--num-iterations=2",
         "--packing-buffer-size=4", "--eval-every=-1", "--eval-tokens=0",
@@ -317,7 +325,10 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
         resumed_batch = _replay_prefetched_batch(resumed_meta, resumed_tokenizer, dataset_dir)
         reference_batch = _replay_prefetched_batch(reference_at_step, reference_tok, dataset_dir)
         _assert_same_state(resumed_batch, reference_batch)
-        assert (resumed_batch[1] == -1).any(), "short packed documents must exercise target masking"
+        assert (resumed_batch[1] == -1).any()
+        assert not (resumed_batch[1] == resumed_tokenizer.get_bos_token_id()).any()
+        assert resumed_meta["training_policy"]["independent_documents"] is True
+        assert resumed_meta["training_policy"]["reset_document_positions"] is False
     assert final_weights.keys() == reference_weights.keys()
     for name in final_weights:
         torch.testing.assert_close(final_weights[name], reference_weights[name], atol=0, rtol=0)

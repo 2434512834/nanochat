@@ -175,9 +175,18 @@ def validate_resume_state(meta, step, world):
     if any(_count(row["rank"], "rank") != rank for rank, row in enumerate(rows)):
         raise ValueError("misaligned rank state")
     if key == "stage_resume":
+        from nanochat.common import portable_precision
+
         contract = state["contract"]
-        if (_count(state["completed"], "completed updates") != step or contract["version"] != 1
-                or contract.get("world_size", 1) != world or contract["precision"] != precision
+        version = contract["version"]
+        # Older writers can omit informational precision fields. Preserve
+        # exact equality for those records, and require canonical parity
+        # whenever the local device representation differs.
+        same_precision = (version == 1 and contract["precision"] == precision
+                          or portable_precision(contract["precision"]) == portable_precision(precision))
+        if (_count(state["completed"], "completed updates") != step or version not in (1, 2)
+                or contract.get("world_size", 1) != world
+                or not same_precision
                 or not contract["training"] or "before" not in meta["stage_training"]
                 or any(meta["stage_training"].get(k) != v for k, v in contract["training"].items())):
             raise ValueError("invalid stage resume contract")

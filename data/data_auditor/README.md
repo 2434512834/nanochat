@@ -104,7 +104,7 @@ uv run --no-project --with-requirements data/data_auditor/requirements.txt \
 退出码 | 含义
 --- | ---
 `0` | 处理过程没有记录或数据源错误。规则命中本身不会改变退出码。
-`1` | 存在数据源、记录或规则执行错误。此时结构统计只代表已读到的内容。
+`1` | 存在数据源、记录或规则执行错误，或启用的严格覆盖、转换对账未通过。读取不完整时，结构统计只代表已读到的内容。
 `2` | 配置整体无效、输出与输入冲突，或报告发布失败。请查看终端错误。
 
 ## 配置来源
@@ -120,7 +120,7 @@ uv run --no-project --with-requirements data/data_auditor/requirements.txt \
 | `parquet` | 使用 `columns` 投影所需列，可设置来源的 `batch_size`。 |
 | `code` | 每个文件读为一条记录，保留缩进和行尾。目录来源需指定 `extensions`，例如 `[".py", ".pyi"]`。 |
 
-文本来源的 `encoding` 默认为 `utf-8`。`auto` 根据 BOM 或 UTF-8 兼容性选择解码方式，置信度写入统计和 Excel 报告。其他编码可显式指定，例如 `gb18030`。
+文本来源的 `encoding` 默认为 `utf-8`。`auto` 根据 BOM 或 UTF-8 兼容性选择解码方式，置信度写入统计和 Excel 报告。其他编码可显式指定，例如 `gb18030`。UTF-16 JSONL 在字节序明确时会按换行恢复单行内的非法代理码元。无法完成解码时报告来源读取不完整。
 
 `field_mapping` 以原字段为键、目标字段为值，例如 `客户提问: question`。常用目标字段包括 `question`、`answer`、`messages`、`text`、`role` 和 `metadata`。消息子字段可映射到 `messages.role` 和 `messages.text`。通过 `role_mapping` 可声明来源自定义角色。`sample_type` 支持 `single`、`multi` 和 `unknown`。识别到明确的问答边界时，标准化模块可以从 `unknown` 推断样本类型。
 
@@ -143,6 +143,10 @@ sources:
 
 `python_syntax` 适用于完整 Python 样本，使用 AST 做语法检查。包含错误示例或不完整代码片段的数据集可选用自己的规则。`required_fields` 检查原始顶层字段是否存在且有值，数值 `0` 和布尔 `false` 均为有效值。`--rules` 可在各来源已配置的规则中再做筛选。命中质量规则只作标记。
 
+Parquet 使用 `columns` 时应保留 `required_fields` 所需的顶层列，否则该来源在扫描前报告配置错误。`preference_integrity` 可加入 `audit_rules`，独立校验原始字段 `prompt`、`chosen` 和 `rejected`，并报告原文或规范化后相同的正负例。需要指定实际审计正文时，可配置 `text_field` 或 `text_columns`。
+
+`--strict-coverage` 在没有启用来源、来源没有适用规则结果、读取不完整或发生规则错误时返回非零。统计列出各来源的有效规则、运行数、适用数、错误数、未执行数和读取状态。普通规则命中仍只作标记。
+
 从仓库根目录执行以下命令，可运行规则并跳过报告文件和汇总输出。
 
 ```bash
@@ -159,7 +163,38 @@ uv run --no-project --with-requirements data/data_auditor/requirements.txt pytho
 
 报告默认写入 [outputs/](outputs/)，每次运行生成一组新报告。规则命中率以 `hit + pass` 为分母。语言混杂、重复候选和异常率依赖显式分类信号，未分类时比率为空。
 
+`--findings-mode hits` 仅写入命中和错误事件，规则仍完整执行。`--no-reports` 跳过文件发布。在启用了报告的模式下，读取诊断包含 `error_scope`。闭合的 JSON 数组之后或根对象外层的损坏归为 `document`。旧的记录位置和汇总计数继续保留。
+
+报告通过 `.audit-current` 一次发布。顶层历史文件名可继续用于读取单个文件。读取同一次运行的多个文件时，先固定生成目录，便可跨并发发布保持一致。`manifest.json` 提供运行 ID 和三个文件的 SHA256。先前发布的生成目录保留供已固定该目录的读者继续使用。
+
+```bash
+GEN=$(readlink -f "$OUT/.audit-current")
+cat "$GEN/statistics.json"
+```
+
+### 对照独立审计和转换输入
+
+用 `--conversion-config` 启用对账。审计相对路径使用 `--audit-root` 或默认的项目 `data/` 目录。转换相对路径使用 `--conversion-root` 或转换配置所在目录。审计来源可用 `conversion_dataset` 对应转换配置中的数据集名，也可用 `conversion_split` 声明其分区。
+
+```bash
+.venv/bin/python -m data.data_auditor.audit --config audit.yaml --audit-root "$AUDIT_ROOT" \
+  --conversion-config conversion.yaml --conversion-root "$CONVERSION_ROOT" \
+  --conversion-output "$CONVERTED" --output-dir "$OUT"
+```
+
+可省略 `--conversion-output` 只比较双方的文件覆盖、源位置、分区和选中文本摘要。提供转换目录时，也会校验其清单和分片，核对收录、规则拒绝和重复隔离。对账使用临时 SQLite 保存位置和摘要，在结束时复核输入文件的 SHA256。对账结果只包含计数。
+
 ## 检查清洗后的文本
+
+通用训练清洗通过 `python -m data.cli clean` 运行。来源选项放在 `sources[].reader`。`text_field` 和 `text_columns` 优先决定正文，`record_type: dialogue_turns` 声明交替的话轮。含完整问答的尾问可保留在原记录里，SFT 只使用完整的助手回复。TXT 行读取保留原始导出文本的身份，同时也检查读取器去除行分隔符后得到的正文。
+
+`--dry-run` 按原配置执行筛选和训练视图的 JSONL 可导出性检查。成功时 `export_validation: checked` 表明通过这项检查，实际写入时的磁盘和权限故障仍需在正式运行时检查。清洗配置错误退出 1，`BLOCKED` 退出 2。使用报告中的 `findings`、`rejected`、`quarantined`、`accepted` 分别检查规则命中、拒绝条数和实际产物。只有显式拒绝规则和强制隔离或结构条件影响放行。示例的 `web` 配置拒绝广告、HTML、重复字符和替代字符，`code` 配置避免把高数字密度当成拒绝理由。短回复的质量信号仍可单独核查。
+
+Parquet 转换时，自动识别分区需要完整的 `train/`、`val/`、`test/`。不完整或使用 `validation/` 别名的布局需要显式 `split_files` 为三组文件指定归属，转换不会自动重新划入训练。无分区目录仍使用配置的 seed 和比例划分。确有授权对单一目录重新划分时，可明确将数据集路径指向该目录。
+
+转换的 `duplicate_policy: drop` 可配合 `same_split_identity: raw`，让训练集内部按原文去重。对话需要 `--preserve-turns`，按完整话轮序列比较，保留大小写、空白、换行和未答尾问的差异。跨集保护继续使用所配置的规范化或会话隔离策略。旧的同集策略继续作为默认值。
+
+近重复试扫和全扫共用候选 JSONL 与报告 JSON，每个转换版本只发布一组。已有文件或单个残留文件时，命令会保留它们并拒绝写入。报告发布后按报告绑定的 SHA256 读取候选。旧版全扫仍可读取以追溯历史结果，新的完整范围验收要求修正过阈值边界的版本。
 
 从仓库根目录运行。测试在临时目录造数据，逐行核对实际写出的 Parquet、隔离区、拒绝原因、去重代表和加载器看到的问答。
 

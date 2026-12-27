@@ -8,13 +8,34 @@ from pathlib import Path
 import torch
 
 from .dataset import batch, load, sha
+from .evidence import digest
 from .experiment import restore, write_json
 from .optimizer import make_optimizer
 from .precision import build_model, storage
 
 
+def state_leaves(value, path):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from state_leaves(child, (*path, key))
+    elif isinstance(value, (list, tuple)):
+        for key, child in enumerate(value):
+            yield from state_leaves(child, (*path, key))
+    else:
+        yield path, value.detach().cpu() if torch.is_tensor(value) else value
+
+
+def same_value(left, right):
+    if type(left) is not type(right):
+        return False
+    if torch.is_tensor(left):
+        return left.dtype == right.dtype and torch.equal(left, right)
+    return left == right
+
+
 def verify(cfg, data, output, arm):
     path = output / arm / "latest.pt"
+    checksum = digest(path)
     identity = {"arm": arm, "config": cfg, "data": sha(data / "metadata.json")}
     train, _ = load(data)
     device = torch.device("cuda:0")
@@ -30,29 +51,24 @@ def verify(cfg, data, output, arm):
         loss.backward()
         optimizer.step()
         persistent = storage(model, optimizer, arm != "A")
-        tensors = {f"model.{name}": value.detach().cpu()
-                   for name, value in model.state_dict().items()}
-        state = optimizer.state_dict()
-        for index, values in state["state"].items():
-            for key, value in values.items():
-                tensors[f"optimizer.{index}.{key}"] = (value.detach().cpu() if isinstance(value, torch.Tensor)
-                                                         else torch.tensor(value))
-        if "sr_rng" in state:
-            tensors["sr_rng"] = state["sr_rng"]
-        tensors["sampler_rng"] = sampler.get_state()
-        tensors["global_cpu_rng"] = torch.get_rng_state()
-        tensors["global_cuda_rng"] = torch.cuda.get_rng_state()
-        return step, loss.item(), persistent, tensors
+        state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                     gradients={name: parameter.grad for name, parameter in model.named_parameters()},
+                     sampler_rng=sampler.get_state(), global_cpu_rng=torch.get_rng_state(),
+                     global_cuda_rng=torch.cuda.get_rng_state())
+        return step, loss.item(), persistent, dict(state_leaves(state, ()))
 
     step, loss, physical, first = replay(123)
     resumed_step, resumed_loss, second_physical, second = replay(999)
     sets_equal = first.keys() == second.keys()
-    differences = [name for name in sorted(first.keys() & second.keys())
-                   if first[name].dtype != second[name].dtype or not torch.equal(first[name], second[name])]
+    differences = [".".join(map(str, name)) for name in sorted(first.keys() & second.keys(), key=str)
+                   if not same_value(first[name], second[name])]
     passed = (step == resumed_step and loss == resumed_loss and physical == second_physical
+              and digest(path) == checksum
               and sets_equal and not differences)
-    return {"arm": arm, "passed": passed, "saved_step": step, "replayed_loss": loss,
-            "loss_difference": abs(loss - resumed_loss), "tensors_compared": len(first),
+    return {"arm": arm, "passed": passed, "saved_step": step, "replayed_step": step + 1,
+            "replay_count": 2, "identity": identity, "checkpoint_sha256": checksum, "replayed_loss": loss,
+            "loss_difference": abs(loss - resumed_loss),
+            "tensors_compared": sum(torch.is_tensor(value) for value in first.values()),
             "tensor_key_sets_equal": sets_equal, "different_tensors": differences, "storage": physical}
 
 

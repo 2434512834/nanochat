@@ -84,7 +84,7 @@ def test_matched_trial_verifies_checkpoint_data_schedule_and_model():
         **bind_model_config(model.config),
         model_init_seed=137, training_schedule=vars(args).copy(), dataloader=dict(states=states),
         tokenizer=dict(sha256="d" * 64),
-        user_config=dict(eval_tokens=args.eval_tokens),
+        user_config=dict(eval_tokens=args.eval_tokens, dataset_path=args.dataset_path),
         loop_state=dict(cumulative_data_metrics=dict(supervised_tokens=tokens - 42)),
         validation_details=dict(bpb=1.25, scored_bytes=200, unique_documents=2, max_batches=1),
         validation_data_fingerprint="b" * 64, validation_protocol="finite-one-pass-v2",

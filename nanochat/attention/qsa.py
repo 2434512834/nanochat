@@ -99,7 +99,7 @@ class QwenSparseAttention(CausalSelfAttention):
             starts = (F.pad(change, (1, 0)) * pos).cummax(1).values
         local = pos - starts
         tail = starts[:, -t:] + ((local[:, -t:] + 1) // self.group) * self.group
-        if (compact and document_mask is not None and s >= self.group
+        if (compact and self.force_compact and document_mask is not None and s >= self.group
                 and not (self.multiscale or self.upstream_ties or self.reference_selection)):
             # Complete groups are disjoint even when a document starts
             # unaligned. Incomplete groups can only appear in the causal tail.

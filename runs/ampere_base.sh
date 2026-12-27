@@ -140,7 +140,6 @@ PY
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \
         "${rope_args[@]}" \
         --full-sequence-backend=standard --window-pattern=L \
-        --independent-documents --no-reset-document-positions \
         --model-type=dense --ngram-buckets=0 --no-mtp \
         --fused-ce="${FUSED_CE:-off}" --loss-chunk-size="${LOSS_CHUNK_SIZE:-0}" --recompute=off \
         --cuda-graph="$CUDA_GRAPH" --compile-projection=off --compile-rmsnorm=off \

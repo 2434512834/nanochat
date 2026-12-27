@@ -4,7 +4,8 @@ import torch
 from .fa2_train import packed_offsets
 
 
-def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gate=None, save_product=False):
+def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gate=None, save_product=False,
+              kda_chunk_size=64, kda_recompute=None, kda_pack_qkv=False):
     from fla.modules.causal_conv1d import causal_conv1d
     from fla.ops.gated_delta_product import chunk_gated_delta_product
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -21,9 +22,13 @@ def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gat
     batch, length = raw.shape[:2]
     filtered, _ = causal_conv1d(raw, weight=taps.to(raw.dtype), activation="silu", cu_seqlens=offsets)
     features = filtered.view(batch, length, 1 + 2 * updates, heads, dim)
-    q = features[:, :, 0].contiguous()
-    k = features[:, :, 1::2].reshape(batch, length * updates, heads, dim).contiguous()
-    v = features[:, :, 2::2].reshape_as(k).contiguous()
+    if kda_pack_qkv and updates == 1:
+        # One layout transform produces three contiguous inputs for FLA.
+        q, k, v = features.permute(2, 0, 1, 3, 4).contiguous().unbind(0)
+    else:
+        q = features[:, :, 0].contiguous()
+        k = features[:, :, 1::2].reshape(batch, length * updates, heads, dim).contiguous()
+        v = features[:, :, 2::2].reshape_as(k).contiguous()
     beta = beta.reshape(batch, length * updates, heads).contiguous()
     gate = log_decay.reshape(batch, length, heads, -1)
     kwargs = dict(use_qk_l2norm_in_kernel=True, cu_seqlens=offsets)
@@ -38,7 +43,9 @@ def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gat
     elif updates > 1:
         y, _ = chunk_gated_delta_product(q, k, v, gate.squeeze(-1), beta, updates, **kwargs)
     elif gate.size(-1) > 1:
-        y, _ = chunk_kda(q, k, v, gate, beta, disable_recompute=output_gate is not None, **kwargs)
+        disable_recompute = output_gate is not None if kda_recompute is None else not kda_recompute
+        y, _ = chunk_kda(q, k, v, gate, beta, chunk_size=kda_chunk_size,
+                         disable_recompute=disable_recompute, **kwargs)
     else:
         y, _ = chunk_gated_delta_rule(q, k, v, gate.squeeze(-1), beta,
                                      disable_recompute=output_gate is not None, **kwargs)

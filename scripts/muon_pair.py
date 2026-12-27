@@ -157,7 +157,7 @@ def main():
             total = torch.zeros((), device="cuda", dtype=torch.float64)
             for _ in range(a.tokens // 2048):
                 x, y, _, docs = next(loader)
-                loss = model(x, y, document_ids=docs, loss_reduction="sum")
+                loss = model(x, y, loss_reduction="sum", document_ids=docs)
                 (loss / a.tokens).backward()
                 valid += y.ne(-1).sum()
                 total += loss.detach().double()

@@ -116,10 +116,8 @@ def test_mrope_checkpoint_compatibility_and_rejection(tmp_path):
         restored(idx, mrope_position_ids=pos.float())
     with pytest.raises(ValueError, match="shape"):
         restored(idx, mrope_position_ids=pos[..., :2])
-    with pytest.raises(ValueError, match="conflict"):
-        restored(
-            idx, mrope_position_ids=pos, document_ids=idx, reset_document_positions=True
-        )
+    with pytest.raises(TypeError, match="reset_document_positions"):
+        restored(idx, mrope_position_ids=pos, document_ids=idx, reset_document_positions=True)
 
 
 @pytest.mark.parametrize("decay", ["linear", "cosine", "sqrt"])

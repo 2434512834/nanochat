@@ -141,7 +141,7 @@ def test_shell_plan(tmp_path, entry, gpu):
     modes = [s["mode"] for s in spec["stages"]]
     assert set(spec["stage_promotion"]) == ({"base", "cpt", "indexer"} if "indexer" in modes else {"base", "cpt"})
     sft = spec["stages"][modes.index("sft")]["args"]
-    assert sft.count("--isolate-conversations=1") == sft.count("--reset-conversation-positions=1") == 1
+    assert not any(arg.startswith(("--isolate-conversations", "--reset-conversation-positions")) for arg in sft)
     assert modes == ["tokenizer", "base"] + (["indexer"] if gpu.startswith("a") else []) + [
         "sft", "cold_start", "distill", "joint", "agent", "dpo"]
     for s in spec["stages"][1:] + mid:

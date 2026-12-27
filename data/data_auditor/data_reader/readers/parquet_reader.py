@@ -32,8 +32,19 @@ def read_parquet(path: Path, source: Mapping[str, Any], batch_size: int) -> Iter
                 return
             position = 1
             for batch in parquet_file.iter_batches(batch_size=batch_size, columns=columns):
-                for record in batch.to_pylist():
-                    yield ReaderItem(position, record)
-                    position += 1
+                try:
+                    records = batch.to_pylist()
+                except (OverflowError, ValueError):
+                    for offset in range(batch.num_rows):
+                        try:
+                            record, = batch.slice(offset, 1).to_pylist()
+                        except (OverflowError, ValueError):
+                            yield ReaderItem(position + offset, error='Parquet row cannot be converted to Python')
+                        else:
+                            yield ReaderItem(position + offset, record)
+                else:
+                    for offset, record in enumerate(records):
+                        yield ReaderItem(position + offset, record)
+                position += batch.num_rows
     except (pyarrow.ArrowException, OSError):
         yield ReaderItem(position, error='Could not read Parquet metadata or data')

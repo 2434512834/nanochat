@@ -71,7 +71,7 @@ def normalize_record(record: SourceRecord, source: Mapping[str, Any]) -> Normali
         # A list of message objects may use a per-message role/text mapping.
         # A bare string or string list cannot supply named corpus columns.
         targets = set(mapping.values())
-        message_objects = isinstance(raw, list) and any(isinstance(item, Mapping) for item in raw)
+        message_objects = isinstance(raw, (list, tuple)) and raw and all(isinstance(item, Mapping) for item in raw)
         if targets.intersection(('question', 'answer')) or ('text' in targets and not message_objects):
             return NormalizationResult(record, errors=('Missing mapped fields',), issues=('unmapped_record',))
     fields = _fields(raw, mapping, _SAMPLE_FIELDS) if isinstance(raw, Mapping) else {}
@@ -175,7 +175,10 @@ def _count_pairs(messages, issues):
             issues.append('unknown_boundary')
         if role in ('user', 'assistant'):
             if not message.text or not has_visible_text(message.text):
+                if role == 'user' and pending:
+                    issues.append('missing_reply')
                 issues.append('missing_question' if role == 'user' else 'missing_reply')
+                pending = False
             elif role == 'user':
                 if pending:
                     issues.append('missing_reply')
@@ -279,6 +282,11 @@ def _normalizer_config(source):
         if target.startswith('messages.') and target.removeprefix('messages.') in _MESSAGE_FIELDS:
             continue
         raise ValueError('field_mapping contains an unknown standard field')
+    mapped_layouts = [group for group in _CONTENT_GROUPS if set(mapping.values()).intersection(group)]
+    if not columns and len(mapped_layouts) > 1:
+        raise ValueError('field_mapping selects more than one record layout')
+    if source.get('record_type') == 'dialogue_turns' and set(mapping.values()).intersection(('question', 'answer')):
+        raise ValueError('dialogue_turns cannot use question/answer mappings')
     role_mapping = _string_mapping(source, 'role_mapping')
     sample_type = source.get('sample_type', 'unknown')
     if sample_type not in ('single', 'multi', 'unknown'):

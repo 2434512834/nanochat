@@ -42,10 +42,9 @@ def test_target_attribution_uses_shifted_position_and_scored_mask(tmp_path):
     assert target_owners(refs, (1, 5)).tolist() == [[0, 0, 1, 1, 1]]
     x = torch.tensor([[0, 1, 1, 0, 2]])
     y = torch.tensor([[1, 1, -1, 2, 2]])
-    document_ids = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.int32)
     report = evaluate_grouped_bpb(
-        _PositionLossModel(), [(x, y, {"packed_refs": refs}, document_ids)], 1,
-        torch.tensor([0, 1, 2]), reset_document_positions=True,
+        _PositionLossModel(), [(x, y, {"packed_refs": refs})], 1,
+        torch.tensor([0, 1, 2]),
         language_map={"second": "zh"}, length_edges=(4,),
     )
     overall = report["overall"]
@@ -82,8 +81,7 @@ class _ConstantLossModel:
         return torch.ones_like(y, dtype=torch.float32)
 
 
-@pytest.mark.parametrize("independent", [False, True])
-def test_real_packed_parquet_grouped_overall_matches_existing_bpb(tmp_path, independent):
+def test_real_packed_parquet_grouped_overall_matches_existing_bpb(tmp_path):
     val = tmp_path / "val"
     val.mkdir()
     pq.write_table(pa.table({"text": [str(number) for number in range(1, 12)],
@@ -92,7 +90,7 @@ def test_real_packed_parquet_grouped_overall_matches_existing_bpb(tmp_path, inde
     tokenizer = _TinyTokenizer()
     args = (tokenizer, 1, 7, "val")
     options = dict(device="cpu", data_dir=tmp_path, buffer_size=2,
-                   tokenizer_batch_size=2, independent_documents=independent)
+                   tokenizer_batch_size=2)
     ordinary = tokenizing_distributed_data_loader_bos_bestfit(*args, report_eval_stats=True, **options)
     traced = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         *args, track_packed_refs=True, **options,
@@ -220,7 +218,7 @@ def test_cuda_grouped_bpb_matches_cpu_on_reused_loader_buffers(tmp_path):
     def run(device):
         batches = tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenizer, 1, 7, "val", device=device, data_dir=tmp_path,
-            tokenizer_batch_size=2, buffer_size=2, independent_documents=True,
+            tokenizer_batch_size=2, buffer_size=2,
             track_packed_refs=True,
         )
         return evaluate_grouped_bpb(

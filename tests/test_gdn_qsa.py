@@ -58,7 +58,7 @@ def test_packed_documents():
     model = make_model().eval()
     ids = torch.randint(32, (2, 19))
     docs = (torch.arange(19) >= 5).long().expand(2, -1)
-    packed = model(ids, document_ids=docs, reset_document_positions=True)
+    packed = model(ids, document_ids=docs)
     torch.testing.assert_close(packed[:, 5:], model(ids[:, 5:]), atol=1e-6, rtol=1e-4)
 
 

@@ -9,7 +9,8 @@ from decimal import Decimal
 
 from data.parquet.quality import evaluate_quality, validate_quality_rules
 from data.session_identity import SESSION_FIELDS
-from nanochat.chat_protocol import validate_chat_fields
+from data.text_signals import has_visible_text
+from nanochat.chat_protocol import validate_chat_fields, validate_chat_structure
 from nanochat.training_routes.admission import required_text
 
 
@@ -83,8 +84,8 @@ def configuration(options):
         "empty_answer", "repeated_chars", "repeated_paragraph", "identical_qa", "digit_ratio",
         "punctuation_ratio", "language_ratio", "python_syntax", "max_chars", "min_chars",
         "max_control_ratio", "max_replacement_ratio", "gold_in_prompt",
-        "unknown_long_type", "concatenated",
-    } | {"duplicate_" + name for name in names}
+        "unknown_long_type", "concatenated", "required_text_columns",
+    } | {"duplicate_" + name for name in names - {"gold_in_prompt"}}
     for key, choices in (("reject", flags), ("block_cross", names)):
         if (not isinstance(c[key], list) or not all(isinstance(v, str) for v in c[key])
                 or set(c[key]) - choices):
@@ -119,7 +120,9 @@ def invalid_value(value):
                 return issue
     elif isinstance(value, str) and re.search(r"[\ud800-\udfff]", value):
         return "invalid_unicode"
-    elif isinstance(value, (float, Decimal)) and not math.isfinite(value):
+    elif isinstance(value, Decimal) and not value.is_finite():
+        return "invalid_number"
+    elif isinstance(value, float) and not math.isfinite(value):
         return "invalid_number"
     return None
 
@@ -162,7 +165,7 @@ def content(row, text, issues):
     for role, value in turns:
         if role not in ("user", "assistant", "system"):
             issues.add("invalid_role")
-        if not value.strip():
+        if not has_visible_text(value):
             issues.add("empty_answer" if role == "assistant" else "empty_text")
         if role == "system" and not pairs and expected == "user":
             parts.append(value)
@@ -175,13 +178,18 @@ def content(row, text, issues):
                 issues.add("identical_qa")
         parts.append(value)
         expected = "assistant" if role == "user" else "user"
-    if expected == "assistant" or not pairs:
+    if not pairs:
         issues.add("empty_answer")
+    if "messages" in row and not issues & STRUCTURAL:
+        try:
+            validate_chat_structure(row)
+        except ValueError:
+            issues.add("invalid_messages")
     return "\n".join(parts), pairs
 
 
-def signals(text, c, issues):
-    issues.update(item["rule_id"] for item in evaluate_quality(text, c["rules"]))
+def signals(text, c, issues, *, row=None):
+    issues.update(item["rule_id"] for item in evaluate_quality(text, c["rules"], raw=row))
     for name, pattern in SIGNALS.items():
         if re.search(pattern, text):
             issues.add(name)

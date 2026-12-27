@@ -287,7 +287,7 @@ def test_chunked_sft_preserves_regions_content_and_eos(size, detailed):
     if detailed:
         batch += (profile,)
     args = (model, [batch], 2, torch.tensor([0, 1, 1, 2, 0]), 4)
-    opts = dict(reset_document_positions=True, content_accuracy=detailed, task_diagnostics=detailed,
+    opts = dict(isolate_conversations=True, content_accuracy=detailed, task_diagnostics=detailed,
                 region_weights=resolve_region_weights("token_weighted", answer_weight=2.))
     dense = evaluate_sft_metrics(*args, **opts)
     model.widths.clear()
@@ -295,7 +295,7 @@ def test_chunked_sft_preserves_regions_content_and_eos(size, detailed):
     assert result == dense
     assert sum(model.widths) == 6 and max(model.widths) <= size
     assert len(model.inputs) == 2 and model.inputs[-1][1]["document_ids"] is docs
-    assert model.inputs[-1][1]["reset_document_positions"]
+    assert "reset_document_positions" not in model.inputs[-1][1]
     assert result["assistant_end_count"] == 2 and result["answer_target_count"] == 4
 
 

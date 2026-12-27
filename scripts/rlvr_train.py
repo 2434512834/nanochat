@@ -55,7 +55,7 @@ def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=Fals
     return list(zip(seqs, adv.tolist())), sum(r >= 1 for r in rewards)
 
 
-def backward_group(model, group, device, scale, *, active_only=False, chunk_size=0):
+def backward_group(model, group, device, scale, *, active_only=False, chunk_size=0, temperature=1.0):
     # One update per sampled group, no stale-policy reuse. Free each graph immediately.
     from nanochat.stage_prefetch import batches
     from nanochat.training_routes.policy import action_rows, token_logps, trajectory_plan
@@ -63,10 +63,11 @@ def backward_group(model, group, device, scale, *, active_only=False, chunk_size
     source = ((adv, trajectory_plan(action_rows(seq) if active_only else seq)) for seq, adv in group if adv)
     for advantage, rows in batches(source, device):
         if active_only:
-            logps = token_logps(model, rows, device, chunk_size=chunk_size)
+            logps = token_logps(model, rows, device, chunk_size=chunk_size, temperature=temperature)
         else:
             inputs, targets = rows
-            logps = completion_logps(model(inputs), targets)
+            logits = model(inputs)
+            logps = completion_logps(logits if temperature == 1.0 else logits.float() / temperature, targets)
         loss = -logps.sum() * advantage
         if not torch.isfinite(loss):
             raise InvalidReward("Nonfinite policy loss")

@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
+from torch.nn.attention.bias import causal_lower_right
 from torch.utils.checkpoint import checkpoint
 
 
@@ -329,6 +330,15 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
             v = v[:, :, start:, :]
         return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
+    if (causal and Tq < Tk and (left < 0 or left >= Tk - 1)
+            and enable_gqa and k.size(1) == 1 and q.is_cuda and q.dtype == torch.bfloat16
+            and not dropout_p and not torch.is_grad_enabled() and not torch.compiler.is_compiling()):
+        # Preserve the lower-right alignment while letting SDPA use a native
+        # causal kernel. A dense bool mask sends this MQA cache append through
+        # a different reduction path from the full-prefix and single-token calls.
+        bias = causal_lower_right(Tq, Tk)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, enable_gqa=True)
+
     # Unequal query/key lengths align to the lower right, as in FlashAttention.
     device = q.device
     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
@@ -358,7 +368,7 @@ DOCUMENT_QUERY_BLOCK = 512
 
 
 def packed_document_attention_masks(positions, starts, window_sizes):
-    """Build one causal mask per distinct window for a full packed forward."""
+    """Protect packed source boundaries without splitting any visible document prefix."""
     # Count transitions so reused document IDs cannot connect distant segments.
     segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
     if positions.numel() > DOCUMENT_QUERY_BLOCK:
@@ -501,9 +511,9 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
         output = _sdpa_attention(q.float(), k.float(), v.float(), causal, window_size, enable_gqa, dropout_p).bfloat16()
     elif (causal and enable_gqa and not dropout_p and q.is_cuda
           and q.dtype == k.dtype == v.dtype == torch.bfloat16 and 0 < q.size(2) <= k.size(2)
-          # Dynamo cannot trace the inference-mode query. Keep it out of
-          # gradient-enabled training graphs without changing eager dispatch.
-          and not (torch.compiler.is_compiling() and torch.is_grad_enabled())
+          # The stabilized eager reader probes SDPA kernel eligibility at
+          # runtime. Compiled calls use native SDPA in the graph.
+          and not torch.compiler.is_compiling()
           and torch.is_inference_mode_enabled()):
         output = _causal_gqa_inference(q, k, v, window_size)
     else:
@@ -574,7 +584,8 @@ def _validate_cached_attention(q, k_cache, v_cache, k, v, cache_seqlens,
 # Public API: Same interface as FA3
 # =============================================================================
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None,
-                    document_ids=None, _document_mask=None, dropout_p=0.0, _softmax_scale=None):
+                    document_ids=None, _document_mask=None, dropout_p=0.0, _softmax_scale=None,
+                    deterministic=False):
     """
     Flash Attention for training (no KV cache).
 
@@ -597,6 +608,8 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             or q.size(-1) != k.size(-1) or q.size(2) % k.size(2)):
         raise ValueError("Incompatible Q, K and V batch, length or head dimensions")
     if document_ids is not None or _document_mask is not None:
+        if deterministic:
+            raise ValueError("Deterministic FA2 requires a continuous sequence")
         if _softmax_scale is not None:
             raise ValueError("Custom attention scaling requires an unpacked sequence")
         if not causal:
@@ -621,8 +634,10 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
         return _segmented_sdpa_attention(q, k, v, _document_mask, dropout_p)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
+    if deterministic and (backend.name != "fa2" or backend.implementation is None):
+        raise ValueError("Deterministic backward requires the external FA2 backend")
     if backend.implementation is not None:
-        options = {}
+        options = {"deterministic": True} if deterministic else {}
         if dropout_p:
             if backend.name != "fa2":
                 raise ValueError("Attention dropout requires SDPA or FA2")

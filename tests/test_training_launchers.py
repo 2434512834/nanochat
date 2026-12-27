@@ -124,6 +124,7 @@ def test_sweep_uses_structured_metrics_and_effective_batch(tmp_path, monkeypatch
     meta = {"model_config": {"n_layer": 2, "n_embd": 96},
             "training_schedule": {"total_batch_size": 320}, "checkpoint_id": "abc"}
     event = {"validation_bpb": 1.234567, "core_score": 0.2, "attempt_wall_seconds": 3.0,
+             "attempt_updates": 5, "nominal_tokens": 1600,
              "final_evaluation_complete": True, "total_batch_size": 320, "scaling_parameters": 80,
              "parameter_counts": {"total": 110, "wte": 10, "lm_head": 10,
                                   "transformer_matrices": 70, "scalars": 20}}
@@ -227,6 +228,7 @@ def _finished_scaling_attempt(tmp_path):
     meta["user_config"].update(target_flops=1e18, model_tag=tag)
     save_checkpoint(source, step, model.state_dict(), optimizer_fixture(step=step), meta, tokenizer=tokenizer)
     event = {**identity, "event": "finished", "phase": "base", "status": "complete", "step": step,
+             "attempt_updates": step, "nominal_tokens": step * meta["training_schedule"]["total_batch_size"],
              "validation_bpb": 1.1, "core_score": 0.2, "attempt_wall_seconds": 3.0,
              "final_evaluation_complete": True, "total_batch_size": meta["training_schedule"]["total_batch_size"],
              "scaling_parameters": counts["lm_head"] + counts["transformer_matrices"], "parameter_counts": counts}

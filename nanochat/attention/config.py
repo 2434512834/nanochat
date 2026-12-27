@@ -41,6 +41,8 @@ def validate_qsa_options(c):
 
 VENDORS = {
     "gdn": "Gated DeltaNet (recurrent only)",
+    "kda": "Kimi Delta Attention (recurrent only)",
+    "kda+mha": "Kimi Delta Attention with full multi-head attention",
     "gdn+qsa": "Qwen4-style GDN and QSA",
     "dsa": "DeepSeek-style DSA",
     "gated-dsa+indexcache": "Hy4-style gated DSA and shared indices",
@@ -87,7 +89,7 @@ ATTENTION_CHOICES = ("mha", "mqa", "mla", *VENDORS, *GQA_KV_HEADS)
 DEFAULT_TRAIN_ATTENTION = "gqa-2"
 
 VARIANTS = tuple(name for name in VENDORS if name not in ("dsa", "gdn+qsa"))
-RECURRENT = ("gdn", "kda+dsa", "kda+gated-mla", "gdp", "delta-product", "gdp+sparse-mqa",
+RECURRENT = ("gdn", "kda", "kda+mha", "kda+dsa", "kda+gated-mla", "gdp", "delta-product", "gdp+sparse-mqa",
              "gdn+swa", "gdn+gated-full", "kda+mla", "kda+mla+dsa")
 LINEAR_HYBRIDS = {
     "lightning+full": "lightning", "mamba+full": "mamba",
@@ -104,7 +106,7 @@ LATENT = ("kda+mla",)
 LOCAL = ("swa-gqa", "gdn+swa", "mamba+swa", "rg-lru+swa")
 REFERENCE = (*LINEAR, *BLOCKS, *PATTERNS, *SHARED_KV, "chunked+nope", "differential", "tpa")
 MIN_LAYERS = {
-    **dict.fromkeys((*REFERENCE, "gdn", "gdp", "delta-product", "swa-gqa"), 1),
+    **dict.fromkeys((*REFERENCE, "gdn", "kda", "gdp", "delta-product", "swa-gqa"), 1),
     **dict.fromkeys((*LINEAR_HYBRIDS, "gemma-kv", "chunked+nope"), 4),
     "gated-dsa+indexcache": 2, "csa2": 3, "csa+hca+swa": 2, "yoco": 3,
 }

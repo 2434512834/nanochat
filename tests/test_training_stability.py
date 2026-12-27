@@ -60,6 +60,7 @@ def test_nan_in_later_gradient_blocks_entire_update():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.usefixtures("fresh_compilation_cache")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_compiled_gpt_training(dtype):
     from nanochat.common import compute_dtype_name

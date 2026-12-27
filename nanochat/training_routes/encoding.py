@@ -24,6 +24,9 @@ def _hf_reply(tokenizer, messages):
 
 
 def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0):
+    from .admission import validate_declared_split
+
+    validate_declared_split(row, validation)
     if mode == "cpt":
         content = row["text"]
         if not isinstance(content, str) or not content.strip():

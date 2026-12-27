@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from nanochat.training_routes.recompute import recompute
 from .reference import ReferenceAttention, masked_attention as _dot_product
 
 
@@ -113,6 +114,9 @@ class BigBirdAttention(_LocalGlobalAttention):
 class ReformerAttention(ReferenceAttention):
     """Angular LSH over a shared key space with two fixed rotation rounds (arXiv:2001.04451)."""
 
+    routing_mask_elements = 1 << 20
+    training_routing_mask_elements = 8 << 20
+
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
         blocks = (config.sequence_len + self.block_size - 1) // self.block_size
@@ -123,20 +127,88 @@ class ReformerAttention(ReferenceAttention):
         generator = torch.Generator(device=self.hash_rotations.device).manual_seed(1741 + self.layer_idx)
         nn.init.normal_(self.hash_rotations, generator=generator)
 
+    @staticmethod
+    def _linear_for_routing(x, projection):
+        # Keep the original activation and weight representations. A single
+        # rounding after accumulation reduces shape-dependent changes to keys
+        # that feed subsequent routing decisions.
+        return F.linear(x.double(), projection.weight.to(x.dtype).double()).to(x.dtype)
+
+    def _project_qkv(self, x):
+        if self.training or x.device.type not in ("cpu", "cuda"):
+            return super()._project_qkv(x)
+        return tuple(self._linear_for_routing(x, proj) for proj in (self.c_q, self.c_k, self.c_v))
+
+    def project_output(self, x, y):
+        if self.training or y.device.type not in ("cpu", "cuda"):
+            return super().project_output(x, y)
+        return self._linear_for_routing(y, self.c_proj)
+
     @torch.no_grad()
     def _buckets(self, k):
-        scores = (k.float() @ self.hash_rotations.float()).unflatten(-1, (2, self.hash_width))
+        # Routing uses a small projection. Accumulate it in FP64 so neither
+        # autocast nor TF32 can turn distinct scores into exact ties.
+        dtype = torch.float64 if k.device.type in ("cpu", "cuda") else torch.float32
+        with torch.autocast(k.device.type, enabled=False):
+            scores = (k.to(dtype) @ self.hash_rotations.to(dtype)).unflatten(-1, (2, self.hash_width))
+        # argmax takes the first slot at equality, including signed zero.
         return torch.cat((scores, -scores), dim=-1).argmax(dim=-1).permute(0, 2, 1, 3)
 
-    def attend(self, x, q, k, v, positions, visible):
-        first, second = self._buckets(k).unbind(dim=-1)
-        query_length = q.size(1)
-        match = ((first[:, :, -query_length:, None] == first[:, :, None, :])
-                 | (second[:, :, -query_length:, None] == second[:, :, None, :]))
-        self_key = positions[:, -query_length:, None] == positions[:, None, :]
+    def attention_layout(self, x, offset, document_mask):
+        if isinstance(document_mask, tuple):
+            return document_mask[0].unsqueeze(0), document_mask
+        # Self-key exclusion uses token identity, not the number of visible
+        # keys. A sliding window can give several positions the same count.
+        positions = torch.arange(offset + x.size(1), device=x.device)[None]
+        return positions, None if document_mask is None else document_mask[:, 0]
+
+    @staticmethod
+    def _read_block(query, keys, values, buckets, positions, layout, start, stop, offset):
+        left, right = start + offset, stop + offset
+        if keys.dtype == torch.float64 and (layout is None or isinstance(layout, tuple)):
+            # Every query in this tile ends at or before right. Avoid sending
+            # masked future keys through the FP64 score and value products.
+            keys, values = keys[:, :right], values[:, :right]
+            buckets, positions = buckets[:, :, :right], positions[:, :right]
+        if isinstance(layout, tuple):
+            _, segments, window = layout
+            distance = positions[:, left:right, None] - positions[:, None, :]
+            visible = (distance >= 0) & (segments[:, left:right, None] == segments[:, None, :keys.size(1)])
+            if window >= 0:
+                visible = visible & (distance <= window)
+        elif layout is None:
+            visible = positions[:, None, :] <= positions[:, left:right, None]
+        else:
+            visible = layout[:, start:stop]
+
+        first, second = buckets.unbind(dim=-1)
+        match = ((first[:, :, left:right, None] == first[:, :, None, :])
+                 | (second[:, :, left:right, None] == second[:, :, None, :]))
+        self_key = positions[:, left:right, None] == positions[:, None, :]
         allowed = visible[:, None] & match & ~self_key[:, None]
-        fallback = visible[:, None] & self_key[:, None] & ~allowed.any(dim=-1, keepdim=True)
-        return _dot_product(q, k, v, allowed | fallback)
+        support = allowed | (visible[:, None] & self_key[:, None] & ~allowed.any(dim=-1, keepdim=True))
+        return _dot_product(query.to(keys.dtype), keys, values, support).to(query.dtype)
+
+    def attend(self, x, q, k, v, positions, visible):
+        batch, query_length, heads, _ = q.shape
+        offset = k.size(1) - query_length
+        # The training readout uses the native SDPA kernel. Keep typical
+        # training batches fused and checkpoint only larger masks.
+        budget = self.training_routing_mask_elements if self.training else self.routing_mask_elements
+        rows = max(1, budget // (batch * heads * k.size(1)))
+        buckets = self._buckets(k)
+        keys, values = (k.double(), v.double()) if not self.training and q.device.type in ("cpu", "cuda") else (k, v)
+        if query_length <= rows:
+            return self._read_block(q, keys, values, buckets, positions, visible, 0, query_length, offset)
+        # Rebuild each collision mask on backward to avoid retaining all
+        # query/key tiles. Candidate rules and cache behavior remain intact.
+        read = recompute if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad) else None
+        parts = []
+        for start in range(0, query_length, rows):
+            stop = min(start + rows, query_length)
+            args = (q[:, start:stop], keys, values, buckets, positions, visible, start, stop, offset)
+            parts.append(self._read_block(*args) if read is None else read(self._read_block, *args))
+        return torch.cat(parts, dim=1)
 
 
 class LinformerAttention(ReferenceAttention):

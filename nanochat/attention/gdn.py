@@ -16,6 +16,9 @@ class GatedDeltaNet(nn.Module):
     serial_stride = 64
     checkpoint_scan = True
     full_sequence_backend = None
+    kda_chunk_size = 64
+    kda_recompute = None
+    kda_pack_qkv = False
 
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -87,15 +90,22 @@ class GatedDeltaNet(nn.Module):
                 y = fla_delta(raw, log_decay, beta, taps, keep,
                               offsets=fla_offsets,
                               output_gate=self.gate(x),
+                              kda_chunk_size=self.kda_chunk_size, kda_recompute=self.kda_recompute,
+                              kda_pack_qkv=self.kda_pack_qkv,
                               save_product=(self.training and getattr(self, "local_4060_kernels", False)
                                             and b == 2 and t in (512, 2048) and h == 8 and d == 64))
                 self.last_gdn_backend = "fla"
                 return self.c_proj(y.reshape(b, t, self.value_width))
-            y = fla_delta(raw, log_decay, beta, taps, keep, offsets=fla_offsets)
+            y = fla_delta(raw, log_decay, beta, taps, keep, offsets=fla_offsets,
+                          kda_chunk_size=self.kda_chunk_size, kda_recompute=self.kda_recompute,
+                          kda_pack_qkv=self.kda_pack_qkv)
             self.last_gdn_backend = "fla"
             y = F.rms_norm(y, (d,), eps=1e-6)
             return self._output(y, x)
-        if kv_cache is not None and _validated_pos:
+        offset = 0 if kv_cache is None else (
+            kv_cache.get_pos() if _validated_pos is None else _validated_pos
+        )
+        if offset:
             state, history = kv_cache.hybrid[self.layer_idx]
         else:
             state = x.new_zeros(b, h, d, d, dtype=torch.float32)

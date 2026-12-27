@@ -1,4 +1,5 @@
 """Paired next-byte pilots with a separate document split for promotion."""
+import argparse
 import hashlib
 import json
 import math
@@ -15,6 +16,67 @@ VARIANTS = {"dense": {}, "bigram": {"ngram_buckets": 512},
             "moe": {"experts": 4, "expert_top_k": 1},
             "streams": {"residual_mode": "streams", "residual_streams": 4},
             "gdn_qsa": {"qsa_budget": 16}, "kda_dsa": {"attention_variant": "kda+dsa","sparse_budget": 16}}
+PILOT_SEEDS = (41, 83)
+CONFIRMATION_SEEDS = (101, 103, 107)
+
+
+def _stage_evidence(rows, seeds, candidates):
+    indexed = {}
+    for key, results in rows.items():
+        seed = next((seed for seed in seeds if key == str(seed) or type(key) is int and key == seed), None)
+        if seed is None or seed in indexed or not isinstance(results, dict):
+            return {name: {"status": "unverified", "reason": "invalid_seed_records"} for name in candidates}
+        indexed[seed] = results
+    evidence = {}
+    thresholds = {"bpb": (0.99, False), "tokens_per_sec": (0.25, True), "peak_mib": (2, False)}
+    for name in candidates:
+        by_seed = {}
+        for seed in seeds:
+            arms = indexed.get(seed, {})
+            dense, candidate = arms.get("dense"), arms.get(name)
+            if not all(isinstance(record, dict) and all(
+                type(record.get(metric)) in (int, float) and 0 <= record[metric] < math.inf
+                and (metric == "bpb" or record[metric] > 0)
+                for metric in thresholds
+            ) for record in (dense, candidate)):
+                by_seed[seed] = {"status": "unverified", "reason": "missing_or_invalid_measurement"}
+                continue
+            failed = [metric for metric, (factor, lower_bound) in thresholds.items()
+                      if (candidate[metric] < factor * dense[metric] if lower_bound
+                          else candidate[metric] > factor * dense[metric])]
+            by_seed[seed] = dict(status="failed" if failed else "passed", failed_metrics=failed,
+                                 baseline={k: dense[k] for k in thresholds},
+                                 candidate={k: candidate[k] for k in thresholds})
+        states = {row["status"] for row in by_seed.values()}
+        status = "unverified" if "unverified" in states else "failed" if "failed" in states else "passed"
+        evidence[name] = dict(status=status, seeds=by_seed)
+    return evidence
+
+
+def verify_promotion(report):
+    """Recompute promotions from paired measurements, including legacy reports."""
+    pilot, confirmation = (report.get(key) or {} for key in ("pilot", "confirmation"))
+    if not isinstance(pilot, dict) or not isinstance(confirmation, dict):
+        raise ValueError("Promotion stages must be mappings of seeds to results")
+    screened = _stage_evidence(pilot, PILOT_SEEDS, sorted(set(VARIANTS) - {"dense"}))
+    shortlist = [name for name in VARIANTS if name in screened and screened[name]["status"] == "passed"]
+    candidates = set(shortlist)
+    compatible = _combination(shortlist, screened)
+    if len(compatible) > 1:
+        candidates.add("+".join(compatible))
+    confirmed = _stage_evidence(confirmation, CONFIRMATION_SEEDS, sorted(candidates))
+    return dict(evidence_version=2, pilot_shortlist=shortlist, pilot_evidence=screened,
+                confirmation_evidence=confirmed,
+                promoted=[name for name, evidence in confirmed.items() if evidence["status"] == "passed"])
+
+
+def _combination(shortlist, screened):
+    compatible = []
+    for name in sorted(shortlist, key=lambda n: sum(r["candidate"]["bpb"] for r in screened[n]["seeds"].values())):
+        if name in ("gdn_qsa", "kda_dsa") and set(compatible) & {"gdn_qsa", "kda_dsa"}:
+            continue
+        compatible.append(name)
+    return compatible
 
 
 def batches(docs, n, seed):
@@ -61,7 +123,12 @@ def run(options,seed,train,dev,mtp_depth=0):
                 peak_mib=torch.cuda.max_memory_allocated()/2**20)
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT / "architecture.json")
+    output = parser.parse_args(argv).output
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
     source = Path("data/mid_reviewed/knowledge.jsonl")
     docs = sorted({json.loads(s)["text"] for s in source.read_bytes().splitlines()})
     random.Random(2026).shuffle(docs)
@@ -69,8 +136,8 @@ def main():
                   gate="BPB improves >= 1% on every seed, speed >= 25% of dense, peak memory <= 2x dense",
                   pilot={}, confirmation={}, promoted=[])
     options = dict(VARIANTS)
-    for stage,seeds,steps,held in (("pilot",[41,83],40,docs[:240]),
-                                   ("confirmation",[101,103,107],120,docs[240:480])):
+    for stage,seeds,steps,held in (("pilot",PILOT_SEEDS,40,docs[:240]),
+                                   ("confirmation",CONFIRMATION_SEEDS,120,docs[240:480])):
         dev = batches(held,24,991)
         for seed in seeds:
             train = batches(docs[480:],steps,seed)
@@ -80,23 +147,18 @@ def main():
                 print(stage,seed,name,measured[name],flush=True)
             report[stage][seed] = measured
         if stage=="pilot":
-            passed = []
-            for name in list(options)[1:]:
-                if all(m[name]["bpb"] <= .99*m["dense"]["bpb"] and
-                       m[name]["tokens_per_sec"] >= .25*m["dense"]["tokens_per_sec"] and
-                       m[name]["peak_mib"] <= 2*m["dense"]["peak_mib"] for m in report[stage].values()):
-                    passed.append(name)
-            report["promoted"] = passed
+            verified = verify_promotion(report)
+            passed = verified["pilot_shortlist"]
             if not passed:
                 break
             options = {name:VARIANTS[name] for name in ["dense"]+passed}
-            compatible = []
-            for name in sorted(passed,key=lambda n: sum(m[n]["bpb"] for m in report["pilot"].values())):
-                if not (name in ("gdn_qsa","kda_dsa") and set(compatible)&{"gdn_qsa","kda_dsa"}):
-                    compatible.append(name)
+            compatible = _combination(passed, verified["pilot_evidence"])
             if len(compatible)>1:
                 options["+".join(compatible)] = {k:v for n in compatible for k,v in VARIANTS[n].items()}
-    (OUT/"architecture.json").write_text(json.dumps(report,indent=2))
+    report.update(verify_promotion(report))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
 
 
 if __name__=="__main__":

@@ -84,7 +84,7 @@ class OptimizerTest(unittest.TestCase):
             cls.addClassCleanup(torch._dynamo.reset_code, code)
 
     def test_native_a_and_pure_state(self):
-        for arm in ("A", "P", "B", "F1", "F2", "F3", "B+F1", "B+F2", "B+F3"):
+        for arm in CFG["arms"]:
             with self.subTest(arm=arm):
                 self.check_arm(arm)
 
@@ -137,11 +137,16 @@ class OptimizerTest(unittest.TestCase):
             path = Path(temp) / "test.pt"
             checkpoint(path, model, optimizer, sampler, 1, [], identity)
             expected = one(model, optimizer, sampler)
+            expected_rng = sampler.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state()
             model2 = build_model(cfg, device, arm == "A")
             optimizer2 = make_optimizer(model2, cfg, arm)
             sampler2 = gen(999)
             self.assertEqual(restore(path, model2, optimizer2, sampler2, identity)[0], 1)
             self.assertEqual(expected, one(model2, optimizer2, sampler2))
+            actual_rng = sampler2.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state()
+            self.assertTrue(all(torch.equal(left, right) for left, right in zip(expected_rng, actual_rng)))
+            for key, wanted in model.state_dict().items():
+                self.assertTrue(torch.equal(wanted, model2.state_dict()[key]))
             for p, q in zip(model.parameters(), model2.parameters()):
                 self.assertTrue(torch.equal(p, q))
             for state1, state2 in zip(optimizer.state.values(), optimizer2.state.values()):

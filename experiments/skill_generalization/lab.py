@@ -21,7 +21,7 @@ def write(path, data):
 
 
 def vocab_for(groups):
-    return sorted({c for rows in groups.values() for q, a in rows for c in q + a})
+    return sorted({c for q, a in groups["train"] for c in q + a})
 
 
 def tensors(rows, code, width, device):
@@ -143,13 +143,17 @@ def generate(model, prompts, chars, limit=24, batch=256):
 
 def evaluate(model, groups, chars, folder, limit):
     scores = {}
+    alphabet = set(chars)
     with (folder / "predictions.jsonl").open("x", encoding="utf8") as log:
         for group, rows in groups.items():
-            prompts = [q for q, a in rows]
-            predicted = generate(model, prompts, chars, limit)
+            prompts = [q for q, _ in rows if set(q) <= alphabet]
+            predicted = iter(generate(model, prompts, chars, limit))
             good = 0
-            for (q, a), (out, stop) in zip(rows, predicted, strict=True):
-                correct = stop and out == a
+            for q, a in rows:
+                prompt_oov = sorted(set(q) - alphabet)
+                answer_oov = sorted(set(a) - alphabet)
+                out, stop = (None, False) if prompt_oov else next(predicted)
+                correct = not answer_oov and stop and out == a
                 good += correct
                 print(
                     json.dumps(
@@ -160,6 +164,8 @@ def evaluate(model, groups, chars, folder, limit):
                             "prediction": out,
                             "stopped": stop,
                             "exact": correct,
+                            "prompt_oov": prompt_oov,
+                            "answer_oov": answer_oov,
                         },
                         ensure_ascii=False,
                     ),
@@ -189,7 +195,11 @@ def run(
     torch.manual_seed(seed)
     torch.cuda.reset_peak_memory_stats()
     start = time.monotonic()
-    chars = chars or vocab_for(groups)
+    vocab_source = "training_rows" if chars is None else "explicit"
+    training_chars = vocab_for(groups)
+    chars = training_chars if chars is None else chars
+    if not set(training_chars) <= set(chars) or len(chars) != len(set(chars)):
+        raise ValueError("Vocabulary must cover every training character and contain no duplicates")
     code = {c: i + 4 for i, c in enumerate(chars)}
     train = groups["train"]
     test = [q for g, rows in groups.items() if g != "examples" for q, a in rows]
@@ -219,6 +229,7 @@ def run(
         "examples_seen": steps * batch,
         "data_sha256": manifest,
         "chars": chars,
+        "vocabulary_source": vocab_source,
         "params": sum(p.numel() for p in model.parameters()),
         "config": asdict(model.config),
         "gpu": torch.cuda.get_device_name(),

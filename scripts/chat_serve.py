@@ -169,7 +169,9 @@ def main():
     parser.add_argument("--max-pending", type=int)
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--pool-bytes", type=int, default=0)
-    parser.add_argument("--cache-budget", type=int)
+    parser.add_argument("--cache-budget", type=int, help="Legacy KV-only budget in bytes")
+    parser.add_argument("--total-cache-budget", type=int,
+                        help="Limit resident request cache storage along scheduler boundaries in bytes")
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--port", type=int, default=8080)
     add_inference_weight_arguments(parser)
@@ -188,7 +190,8 @@ def main():
     )
     scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
                                 max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size,
-                                pool_bytes=args.pool_bytes, cache_budget=args.cache_budget, token_budget=args.token_budget)
+                                pool_bytes=args.pool_bytes, cache_budget=args.cache_budget,
+                                total_cache_budget=args.total_cache_budget, token_budget=args.token_budget)
     worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), _handler(worker, tokenizer, args.max_new_tokens)) as server:

@@ -56,7 +56,7 @@ def test_dsa_cache_and_documents():
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"))])
-def test_isolated_sft_matches_standalone_logits_gradients_and_update(device):
+def test_isolated_sft_matches_standalone_logits_gradients_and_update(device, monkeypatch):
     model = make_model().to(device)
     model.configure_attention_backend(device, "sdpa")
     with torch.no_grad():
@@ -70,7 +70,7 @@ def test_isolated_sft_matches_standalone_logits_gradients_and_update(device):
         tokens = torch.tensor([prefix + [0, 6, 7, 8]], device=device)
         docs = torch.tensor([[0] * len(prefix) + [1] * 4], device=device)
         targets = torch.tensor([[-1] * len(prefix) + [-1, -1, 8, 9]], device=device)
-        args = dict(document_ids=docs, reset_document_positions=True)
+        args = dict(document_ids=docs)
         logits = model(tokens, **args)[:, -4:].detach()
         loss = model(tokens, targets, **args)
         loss.backward()
@@ -82,7 +82,10 @@ def test_isolated_sft_matches_standalone_logits_gradients_and_update(device):
         assert updates["lm_head.weight"].abs().sum() > 0
         return logits, loss.detach(), grads, updates
 
-    expected = run([])
+    with monkeypatch.context() as positions:
+        positions.setattr(model, "cos", model.cos[:, 4:])
+        positions.setattr(model, "sin", model.sin[:, 4:])
+        expected = run([])
     for prefix in ([0, 3, 4, 5], [0, 12, 13, 14]):
         torch.testing.assert_close(run(prefix), expected, atol=1e-6, rtol=1e-6)
 

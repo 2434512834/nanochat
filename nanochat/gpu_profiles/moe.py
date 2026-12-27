@@ -5,12 +5,53 @@ import torch
 from nanochat.training_routes.experts import SparseExperts
 
 
-def configure(model, args, profile, device, distributed):
+def capability_reasons(model, args, profile, device, distributed):
+    """Describe unsupported routes before any grouped-kernel setup."""
+    layers = [m for m in model.modules() if isinstance(m, SparseExperts)]
+    grouped = None
+    fusion = None
+    if not layers:
+        grouped = "no routed expert layers"
+    for i, layer in enumerate(layers):
+        weight = layer.experts[0].c_fc.weight
+        if layer.sharded or getattr(layer, "cross_rank", False):
+            grouped = grouped or f"layer {i} uses cross-device routing"
+        elif (not 2 <= layer.total_experts <= 16 or any(d % 64 for d in weight.shape)):
+            grouped = grouped or f"layer {i} needs 2–16 experts and 64-aligned projections"
+        if layer.k > 2 or layer.shared is not None or weight.size(1) > 8192:
+            fusion = fusion or f"layer {i} needs top-k <= 2, no shared expert and width <= 8192"
+    if grouped is None:
+        if device.type != "cuda" or not torch.version.cuda or model.compute_dtype not in (torch.float16, torch.bfloat16):
+            grouped = "grouped projections require CUDA FP16/BF16"
+        elif find_spec("triton") is None:
+            grouped = "Triton is unavailable"
+        elif not getattr(args, "fp8", False):
+            for i, layer in enumerate(layers):
+                rows = args.device_batch_size * model.config.sequence_len * layer.k
+                probe = torch.empty((1, layer.experts[0].c_fc.in_features),
+                                    device=device, dtype=model.compute_dtype).expand(rows, -1)
+                # The execution flag is installed by configure after policy resolves.
+                previous = layer.grouped
+                try:
+                    layer.grouped = True
+                    if not layer._can_group(probe):
+                        grouped = f"layer {i} does not support grouped kernel execution"
+                        break
+                finally:
+                    layer.grouped = previous
+        else:
+            grouped = "FP8 projections are incompatible with grouped kernels"
+    return dict(grouped_gemm=grouped, moe_fusion=fusion or grouped,
+                tune_gemm=grouped or ("requires a known single-GPU profile" if profile is None or distributed else None))
+
+
+def configure(model, args, profile, device, distributed, *, required_tune=True):
     enabled = any(getattr(args, key) == "on" for key in ("grouped_gemm", "moe_fusion", "tune_gemm"))
     if not model.config.experts and not enabled:
         return dict(expert_layers=0, grouped=0, fused=0, gemm={})
     layers = [m for m in model.modules() if isinstance(m, SparseExperts)]
     grouped, fused, trials = 0, 0, {}
+    tune_unavailable = None
     if not layers and enabled:
         raise ValueError("MoE optimizations require routed expert layers")
     if args.tune_gemm == "on" and (profile is None or distributed):
@@ -43,8 +84,16 @@ def configure(model, args, profile, device, distributed):
             if key not in trials:
                 tile, timings = tune(m, profile, rows, model.compute_dtype, device)
                 if not timings or "skipped" in timings or len(timings) < 2:
-                    reason = timings.get("skipped", "fewer than two validated candidates")
-                    raise ValueError(f"--tune-gemm=on failed for {key}: {reason}")
+                    reason = (timings or {}).get("skipped", "fewer than two validated candidates")
+                    if required_tune:
+                        raise ValueError(f"--tune-gemm=on failed for {key}: {reason}")
+                    tune_unavailable = reason
+                    args.tune_gemm = "off"
+                    for layer in layers:
+                        layer.gemm_tile = None
+                    continue
                 trials[key] = {"tile": tile, "probe_ms": timings}
             m.gemm_tile = trials[key]["tile"]
-    return dict(expert_layers=len(layers), grouped=grouped, fused=fused, gemm=trials)
+    return dict(expert_layers=len(layers), grouped=grouped, fused=fused,
+                gemm=trials if tune_unavailable is None else {},
+                **({"tune_unavailable": tune_unavailable} if tune_unavailable is not None else {}))

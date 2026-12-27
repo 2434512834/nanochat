@@ -50,9 +50,8 @@ class _Scorer:
     def get_device(self):
         return torch.device("cpu")
 
-    def __call__(self, x, *, document_ids, control_level, reset_document_positions, logits_mode="all"):
-        assert reset_document_positions
-        assert torch.equal(document_ids.long(), control_level)
+    def __call__(self, x, *, control_level, logits_mode="all"):
+        assert torch.equal(self.expected_levels, control_level)
         self.shape = x.shape
         states = torch.nn.functional.one_hot(x.long(), num_classes=5).float()
         return states if logits_mode == "hidden" else self._project_logits(states)
@@ -72,11 +71,12 @@ def _metrics(packed, chunk_size):
     profile = describe(packed, dataset, str, None)
     batch = (x, y, exposures, docs, regions.eq(REGION_IDS["answer"]), regions, profile)
     model = _Scorer()
+    model.expected_levels = docs.long()
     metrics = evaluate_sft_metrics(
         model, [batch], 3, torch.tensor([0, 1, 1, 1, 0]), 4,
         task_for_index=str, task_diagnostics=True, content_accuracy=True,
         region_weights=resolve_region_weights("token_weighted", answer_weight=2.),
-        control_codes=[1, 2, 3], reset_document_positions=True, eval_chunk_size=chunk_size,
+        control_codes=[1, 2, 3], eval_chunk_size=chunk_size,
     )
     return metrics, model.shape
 

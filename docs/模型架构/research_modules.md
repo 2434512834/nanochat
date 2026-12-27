@@ -50,7 +50,7 @@ TORCHDYNAMO_DISABLE=1 .venv/bin/python -m scripts.probe_native_context \
   --device cuda --lengths 12288 131072 1048576 --output context-report.jsonl
 ```
 
-在 BASE 配方中从头训练 12K，可把 `max-seq-len`、`total-batch-size`、`eval-tokens` 同设为 12288，`device-batch-size` 设为 1。128K 和 1M 同理，但务必先确认显存、验证集容量及单个文档的长度分布。对有跨文档注意力许可的连续流才使用 `independent-documents=false`、`reset-document-positions=false`、`attention-backend=fa2-torch` 与全窗口。独立文档保留隔离设置，选择兼容后端。多个短文拼满窗口不能证明长文理解能力。
+在 BASE 配方中从头训练 12K，可把 `max-seq-len`、`total-batch-size`、`eval-tokens` 同设为 12288，`device-batch-size` 设为 1。128K 和 1M 同理，但务必先确认显存、验证集容量及单个文档的长度分布。对有跨文档注意力许可的连续流才使用 `independent-documents=false`、`attention-backend=fa2-torch` 与全窗口。独立文档保留隔离设置，选择兼容后端。多个短文拼满窗口不能证明长文理解能力。
 
 已有短模型可参考 [分阶段扩窗](../../runs/context_curriculum.example.json) 和 [百万长度示例](../../runs/context_million.json)。正式放行前用 [长文评测](../../eval/context_curriculum.py) 检查检索、理解、有效长度和短文回退，保留独立验证集。
 

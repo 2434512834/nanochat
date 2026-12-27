@@ -18,7 +18,7 @@ class Link:
     end: int
 
 
-def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, reset_positions=False):
+def evidence_loss(model, ids, targets, links, *, weight):
     """Return total, token-mean CE and the mean over supervised layers for one eager training batch.
 
     Average links within each layer, then give each supervised layer equal weight.
@@ -42,15 +42,6 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
     B,T = ids.shape
     if T > c.sequence_len or bool(((ids < 0) | (ids >= c.vocab_size)).any()):
         raise ValueError("Input exceeds the configured context or vocabulary")
-    if document_ids is not None:
-        if document_ids.shape != ids.shape or document_ids.device != ids.device:
-            raise ValueError("document_ids mismatch")
-        # A document ID repeated later in a row must not reopen a prior segment.
-        starts = torch.ones_like(document_ids, dtype=torch.bool)
-        starts[:,1:] = document_ids[:,1:] != document_ids[:,:-1]
-        segments = starts.long().cumsum(1)
-    else:
-        segments = None
     groups, seen = {}, set()
     for e in links:
         if not isinstance(e,Link) or any(type(i) is not int for i in vars(e).values()):
@@ -74,8 +65,6 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
         rows, heads, queries, starts, ends = torch.tensor(
             [(e.row, e.head, e.query, e.start, e.end) for e in annotations],
             device=ids.device, dtype=torch.long).unbind(1)
-        if segments is not None and not torch.equal(segments[rows, queries], segments[rows, starts]):
-            raise ValueError("source lies outside this query's document")
         left = model.window_sizes[layer][0]
         def observe(q, k):
             # Never build an all-query by all-key matrix just for the auxiliary loss.
@@ -85,8 +74,6 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
             with torch.autocast(device_type=ids.device.type, enabled=False):
                 scores = torch.einsum("nd,ntd->nt",vec,keys) / math.sqrt(vec.shape[-1])
             valid = positions <= queries[:,None]
-            if segments is not None:
-                valid = valid & (segments[rows] == segments[rows,queries,None])
             if left >= 0:
                 valid = valid & (positions >= queries[:,None] - left)
             gold = valid & (positions >= starts[:,None]) & (positions < ends[:,None])
@@ -108,8 +95,7 @@ def evidence_loss(model, ids, targets, links, *, weight, document_ids=None, rese
                     return args, dict(kwargs, _observe_qk=observer)
             attn = model.transformer.h[layer].attn
             hooks.enter_context(attn.register_forward_pre_hook(attach, with_kwargs=True))
-        main = model(ids, targets, loss_reduction="mean", document_ids=document_ids,
-                     reset_document_positions=reset_positions)
+        main = model(ids, targets, loss_reduction="mean")
     if len(collected) != len(groups):
         raise RuntimeError("the selected layers were not called exactly once")
     aux = torch.stack([values.mean() for values in collected]).mean() if collected else main.new_zeros(())

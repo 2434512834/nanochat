@@ -3,8 +3,6 @@
   "base": {
     "attention": "gqa-2",
     "attention-backend": "sdpa",
-    "independent-documents": true,
-    "reset-document-positions": true,
     "cuda-graph": "off",
     "window-pattern": "L",
     "depth": 8,
@@ -41,6 +39,8 @@
     "gdn-qsa": {"attention": "gdn+qsa", "qsa-budget": 128},
     "gdn-swa": {"attention": "gdn+swa", "short-window": 512},
     "gdn-gated-full": {"attention": "gdn+gated-full"},
+    "kda": {"attention": "kda"},
+    "kda-mha": {"attention": "kda+mha"},
     "kda-dsa": {"attention": "kda+dsa", "sparse-budget": 128},
     "kda-mla": {"attention": "kda+mla"},
     "kda-gated-mla": {"attention": "kda+gated-mla"},

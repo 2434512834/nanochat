@@ -3,7 +3,7 @@
 ## 入口与数据
 
 - 默认词表 32768。4060 默认 20/8 步，2 层 GQA-2、ReLU²，Base 每 5 步、SFT 每 2 步保存，另有 900 秒间隔。当前配置用作冒烟测试。直接训练的 Base/SFT 周期保存默认关闭，验证间隔分别 250/200。
-- width24 使用词表 8192、上下文 256、头维度 2、FP32、SDPA、ReLU²、禁用编译。独立文档和独立对话均重置位置。直接 chat_sft 使用独立对话时传 --isolate-conversations 1 --reset-conversation-positions 1。
+- width24 使用词表 8192、上下文 256、头维度 2、FP32、SDPA、ReLU²、禁用编译。独立文档和独立对话均沿用连续 RoPE 位置。直接运行 `chat_sft` 时可用 `--isolate-conversations 1` 显式保留会话隔离。
 - H100_speedrun.sh 和 reasoning_run 同时读取 NANOCHAT_TOKENIZER_DIR 和 NANOCHAT_TOKENIZER_SHA256。前者指向原 tokenizer 目录，后者为独立确认的快照摘要。未指定时默认重训。reasoning_a100_candidate.yaml 强制复用并要求 13000 词。词表大小本身不能确认 Regex 版本。H100 使用原目录软链接，推理试验保存快照副本。
 - reasoning_pilot 仍为 32768、240 步、权重 1/2/4，每 20 步保存。旧配置省略 sft_save_every 时仍每步保存。reasoning_run 严格使用计划末步，Base 仅末评，SFT 不做周期验证或早停。统一使用同一 Base 来源和样本顺序。
 

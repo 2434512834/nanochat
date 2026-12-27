@@ -154,6 +154,13 @@ def verify_teachers(record):
             raise ValueError(f"Teacher/reference checkpoint changed at {directory}, step {step}")
 
 
+def require_retention_evaluation(metadata, label):
+    training = metadata.get("stage_training", {})
+    if (training.get("retention_pending") is True
+            or (training.get("settings", {}).get("retention_every") and not training.get("after"))):
+        raise ValueError(f"{label} requires its terminal retention evaluation before promotion")
+
+
 def run_pipeline(path, *, on_promotion=None):
     spec = parse_training_row(path.read_bytes())
     if "capabilities_file" in spec:
@@ -177,6 +184,7 @@ def run_pipeline(path, *, on_promotion=None):
                 raise ValueError(f"{stage['name']} data differs from the pinned training views")
     source_dir, source_step = Path(source["dir"]).resolve(), source["step"]
     source_meta = _verify_candidate_checkpoint(source_dir, source_step, purpose="model")
+    require_retention_evaluation(source_meta, "Pipeline source")
     if not source_meta.get("checkpoint_id"):
         raise ValueError("Pipeline requires a versioned source checkpoint with a checkpoint ID")
     if "checkpoint_id" in source and source["checkpoint_id"] != source_meta["checkpoint_id"]:
@@ -242,6 +250,7 @@ def run_pipeline(path, *, on_promotion=None):
 
         metadata = _verify_candidate_checkpoint(output, step, purpose="model")
         training = verify_binding(metadata)
+        require_retention_evaluation(metadata, name)
         enforce_gates(name, training, stage.get("gates", []))
         if gate:
             evaluate_dev(gate, output, step, metadata["checkpoint_id"], reports, baseline)

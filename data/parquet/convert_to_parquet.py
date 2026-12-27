@@ -78,6 +78,7 @@ class _DatasetPlan:
     duplicate_policy: str
     cleaning_fingerprint: str
     session_isolation: bool
+    same_split_identity: str
 
 
 @dataclass
@@ -138,10 +139,14 @@ def _split_source_path(root, value):
 
 
 def _iter_source_files(path, split_files):
-    if split_files is None and all(
-        (path / split).is_dir() and (path / split).resolve().is_relative_to(path) for split in SPLITS
-    ):
-        split_files = {split: split for split in SPLITS}
+    if split_files is None:
+        present = {name for name in (*SPLITS, "validation", "valid")
+                   if (path / name).is_dir() or (path / name).is_symlink()}
+        if present and present != set(SPLITS):
+            raise ValueError(f"Incomplete or ambiguous partition directories {sorted(present)} in {path}; "
+                             "specify split_files for train, val and test")
+        if present:
+            split_files = {split: split for split in SPLITS}
     if split_files is None:
         if path.is_file():
             yield None, path
@@ -261,6 +266,11 @@ def _plan_datasets(config, dataset_path):
         duplicate_policy = options.get("duplicate_policy", config.get("duplicate_policy", "audit"))
         if duplicate_policy not in ("audit", "drop", "error_cross_split"):
             raise ValueError(f"{name}: duplicate_policy must be audit, drop, or error_cross_split")
+        same_split_identity = options.get("same_split_identity", config.get("same_split_identity", "normalized"))
+        if same_split_identity not in ("normalized", "raw") or (
+            same_split_identity == "raw" and duplicate_policy != "drop"
+        ):
+            raise ValueError(f"{name}: same_split_identity must be normalized or raw with duplicate_policy: drop")
         switches = (config.get("session_isolation", False), options.get("session_isolation", False))
         if not all(isinstance(switch, bool) for switch in switches):
             raise ValueError(f"{name}: session_isolation must be a boolean")
@@ -273,11 +283,13 @@ def _plan_datasets(config, dataset_path):
             "domain": domain,
             "quality_rules": quality_rules,
             "duplicate_policy": duplicate_policy,
+            "same_split_identity": same_split_identity,
             **({"session_isolation": _session_policy()} if session_isolation else {}),
         }, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         reader_options = dict(options)
         reader_options.pop("session_isolation", None)
-        for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size", "domain", "quality_rules", "duplicate_policy"):
+        for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size",
+                    "domain", "quality_rules", "duplicate_policy", "same_split_identity"):
             reader_options.pop(key, None)
         group_field = reader_options.get("group_field")
         if group_field is not None and (not isinstance(group_field, str) or not group_field.strip()
@@ -286,6 +298,7 @@ def _plan_datasets(config, dataset_path):
         yield _DatasetPlan(
             name, path, reader_options, files, seed, boundaries, rows_per_shard,
             row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint, session_isolation,
+            same_split_identity,
         )
 
 
@@ -306,7 +319,7 @@ def _conversion_fingerprint(plan, preserve_turns: bool) -> str:
     # Older readers could accept invisible-only text and ambiguous groups
     # even with byte-identical input and unchanged thresholds.
     settings = {
-        "version": 3, "name": plan.name, "options": plan.options,
+        "version": 4, "name": plan.name, "options": plan.options,
         "files": [(split, path.relative_to(plan.path).as_posix() if plan.path.is_dir() else path.name)
                   for split, path in plan.files],
         "seed": plan.seed, "boundaries": plan.boundaries,
@@ -546,7 +559,18 @@ def _drop_exact_duplicates(directory, split_info, shard_integrity, connection, r
                 shard_integrity.pop(shard)
 
 
-def _session_duplicate(connection, row, split):
+def _raw_training_duplicate(connection, text, turns, row):
+    key = raw_hash(["turns", turns] if turns is not None else ["text", text])
+    if connection.execute("INSERT OR IGNORE INTO raw_train VALUES (?,?,?)",
+                          (key, row["sample_id"], row["raw_sha256"])).rowcount:
+        return None
+    sample_id, raw_digest = connection.execute(
+        "SELECT sample_id, raw_digest FROM raw_train WHERE key=?", (key,),
+    ).fetchone()
+    return sample_id, "train", raw_digest, "raw_exact_duplicate"
+
+
+def _session_duplicate(connection, row, split, *, raw_training):
     """Index accepted representatives only. Never include dialogue text in the audit log."""
     text, turns = row.pop("text"), row.pop("turns")
     if (not row["group_id"] or text != "\n".join(turns)
@@ -583,6 +607,8 @@ def _session_duplicate(connection, row, split):
     if session:
         reason = "normalized_exact_duplicate" if session[3] == digest else "complete_session_duplicate"
         return (*session[:3], reason)
+    if raw_training:
+        return _raw_training_duplicate(connection, text, turns, row)
 
     connection.execute(
         "INSERT INTO seen VALUES (?, ?, ?, ?, ?)",
@@ -594,8 +620,16 @@ def _session_duplicate(connection, row, split):
     return None
 
 
-def _normalized_duplicate(connection, row, split):
+def _normalized_duplicate(connection, row, split, *, raw_training):
     digest = row["normalized_sha256"]
+    text, turns = row.pop("text", None), row.pop("turns", None)
+    if raw_training:
+        first = connection.execute(
+            "SELECT sample_id, split, raw_digest FROM seen WHERE digest=?", (digest,),
+        ).fetchone()
+        if first:
+            return (*first, "normalized_exact_duplicate")
+        return _raw_training_duplicate(connection, text, turns, row)
     if connection.execute(
         "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)",
         (digest, row["sample_id"], split, row["raw_sha256"]),
@@ -607,7 +641,8 @@ def _normalized_duplicate(connection, row, split):
     return (*first, "normalized_exact_duplicate")
 
 
-def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_group_size, *, session_isolation):
+def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_group_size, *,
+                            session_isolation, same_split_identity):
     """Audit normalized repeats and optionally exclude all but one sample.
 
     Drop mode keeps validation before test before training, protecting held-out
@@ -630,6 +665,8 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
             connection.execute("CREATE TABLE held (key BLOB PRIMARY KEY, complete BLOB) WITHOUT ROWID")
         else:
             connection.execute("CREATE TABLE seen (digest TEXT PRIMARY KEY, sample_id TEXT, split TEXT, raw_digest TEXT)")
+        if same_split_identity == "raw":
+            connection.execute("CREATE TABLE raw_train (key TEXT PRIMARY KEY, sample_id TEXT, raw_digest TEXT)")
         connection.execute("CREATE TABLE drops (sample_id TEXT PRIMARY KEY, shard TEXT)")
         order = HOLDOUT_FIRST if policy == "drop" else SPLITS
         find_duplicate = _session_duplicate if session_isolation else _normalized_duplicate
@@ -640,9 +677,14 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                         fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
                         if session_isolation:
                             fields += ["text", "turns", "group_id"]
+                        raw_training = same_split_identity == "raw" and split == "train"
+                        if raw_training and not session_isolation:
+                            fields.append("text")
+                            if "turns" in parquet.schema_arrow.names:
+                                fields.append("turns")
                         for batch in parquet.iter_batches(batch_size=4096, columns=fields):
                             for row in batch.to_pylist():
-                                first = find_duplicate(connection, row, split)
+                                first = find_duplicate(connection, row, split, raw_training=raw_training)
                                 if first is None:
                                     continue
                                 first_id, first_split, first_raw, reason = first
@@ -656,7 +698,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                                     "first_split": first_split, "cross_split": cross_split,
                                     "raw_exact": row["raw_sha256"] == first_raw,
                                     "dropped": policy == "drop",
-                                    **({"match": reason} if session_isolation else {}),
+                                    **({"match": reason} if session_isolation or raw_training else {}),
                                 }
                                 stream.write(json.dumps(duplicate, ensure_ascii=False) + "\n")
                                 if policy == "drop":
@@ -667,19 +709,23 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                                         **row, "split": split, "kept_sample_id": first_id,
                                         "kept_split": first_split,
                                         "reason_codes": [reason],
-                                        "reasons": [{"rule_id": reason, "detail": "Repeated normalized SHA256"
-                                                     if reason == "normalized_exact_duplicate" else "Protected session identity"}],
+                                        "reasons": [{"rule_id": reason, "detail": {
+                                            "normalized_exact_duplicate": "Repeated normalized SHA256",
+                                            "raw_exact_duplicate": "Repeated original training text or turns",
+                                        }.get(reason, "Protected session identity")}],
                                     }, ensure_ascii=False) + "\n")
         if policy == "error_cross_split" and duplicates["cross_split"]:
             raise ValueError(f"{duplicates['cross_split']} normalized exact duplicates cross dataset splits")
         if policy == "drop":
-            if session_isolation:
+            if session_isolation or same_split_identity == "raw":
                 total = sum(info["rows"] for info in split_info.values())
                 kept = connection.execute("SELECT count(*) FROM seen").fetchone()[0]
+                if same_split_identity == "raw":
+                    kept += connection.execute("SELECT count(*) FROM raw_train").fetchone()[0]
                 removed = connection.execute("SELECT count(*) FROM drops").fetchone()[0]
                 if (kept + removed != total or removed != duplicates["total"]
                         or connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]):
-                    raise ValueError("Session isolation index failed integrity or row accounting")
+                    raise ValueError("Duplicate index failed integrity or row accounting")
             connection.execute("CREATE INDEX drops_by_shard ON drops(shard)")
             _drop_exact_duplicates(directory, split_info, shard_integrity, connection, row_group_size)
     finally:
@@ -691,6 +737,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
         "within_split": duplicates["within_split"],
         "by_split": {split: duplicates[f"split:{split}"] for split in SPLITS},
         "records_file": duplicates_path.name,
+        "same_split_identity": same_split_identity,
         **({"session_isolation": _session_policy(), "by_match": dict(match_counts)} if session_isolation else {}),
     }, dropped_by_source, dropped_by_source_split
 
@@ -730,7 +777,7 @@ def _finalize_dataset(plan, results, directory, *, preserve_turns=False):
     rows_by_split_after_quality = {split: split_info[split]["rows"] for split in SPLITS}
     duplicate_report, dropped_by_source, dropped_by_source_split = _audit_exact_duplicates(
         directory, split_info, shard_integrity, plan.duplicate_policy, plan.row_group_size,
-        session_isolation=plan.session_isolation,
+        session_isolation=plan.session_isolation, same_split_identity=plan.same_split_identity,
     )
     for result in results:
         reasons = dropped_by_source[result["source_file"]]
@@ -846,6 +893,9 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     plans = list(_plan_datasets(config, dataset_path))
     if any(plan.session_isolation for plan in plans) and not preserve_turns:
         raise ValueError("session_isolation requires --preserve-turns")
+    if not preserve_turns and any(plan.same_split_identity == "raw" and
+                                  plan.options.get("record_type") == "dialogue_turns" for plan in plans):
+        raise ValueError("raw identity for dialogue_turns requires --preserve-turns")
     output = Path(output_dir).expanduser().resolve()
     for plan in plans:
         if plan.path.is_dir() and output.is_relative_to(plan.path):

@@ -168,6 +168,12 @@ def main(argv=None):
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
+    parser.add_argument("--ins-execution-mode", choices=("direct", "two-pass-reference", "two-pass-gpu-resident"),
+                        default="direct")
+    parser.add_argument("--max-understanding-tokens", type=int, default=32)
+    parser.add_argument("--max-execution-tokens", type=int, default=128)
+    parser.add_argument("--ins-total-budget", type=int)
+    parser.add_argument("--show-understanding", type=int, choices=(0, 1), default=0)
     parser.add_argument("--verify-arithmetic", action="store_true",
                         help="Verify explicit integer arithmetic answers and retry one clear mismatch")
     parser.add_argument("--show-reasoning", type=int, choices=(0, 1), default=0,
@@ -181,6 +187,13 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    two_pass = args.ins_execution_mode != "direct"
+    if two_pass and (args.qwen or args.control_level is not None or args.speculative or args.system
+                     or args.answer_mode != "chat" or args.verify_arithmetic or args.prefix_cache_mib
+                     or args.prefill_chunk_size or args.repetition_penalty != 1 or args.tools == "calculator"
+                     or args.enable_tools or args.temperature not in (None, 0) or args.generation_config
+                     or args.max_new_tokens is not None or args.top_p != 1 or args.top_k not in (None, 0)):
+        parser.error("ISN uses independent greedy native requests and dedicated phase budgets")
     overrides = {k: getattr(args, k) for k in QSA_DEFAULTS if getattr(args, k) is not None}
     if overrides and args.qwen:
         parser.error("QSA overrides require a native GDN+QSA checkpoint")
@@ -265,6 +278,27 @@ def main(argv=None):
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
         options = {"prefix_cache_bytes": args.prefix_cache_mib << 20} if args.prefix_cache_mib else {}
         engine = Engine(model, tokenizer, policy, **options)
+    if two_pass:
+        from nanochat.reasoning.gpu_two_stage import InstructionRuntime
+        runtime = InstructionRuntime(engine, args.ins_execution_mode)
+        while True:
+            try:
+                question = args.prompt if one_shot else input("User: ")
+            except (KeyboardInterrupt, EOFError):
+                return 0
+            if not one_shot and question in ("quit", "exit"):
+                return 0
+            result = runtime.generate(question, max_understanding_tokens=args.max_understanding_tokens,
+                                      max_execution_tokens=args.max_execution_tokens,
+                                      total_budget=args.ins_total_budget, show_understanding=args.show_understanding)
+            if args.json or result["status"] != "finished":
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                if args.show_understanding:
+                    print("理解", result["understanding"])
+                print(result["content"])
+            if one_shot:
+                return 0 if result["status"] == "finished" else 3
     # Interactive history needs a synthetic end marker for a length-limited reply.
     generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
     generation_kwargs = generation.engine_kwargs()

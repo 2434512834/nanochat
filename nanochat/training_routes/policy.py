@@ -203,7 +203,7 @@ def _stage_trajectories(groups, device):
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
                   reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None,
-                  evidence=None, actor_critic=None, chunk_size=0):
+                  evidence=None, actor_critic=None, chunk_size=0, plain_sequence_objective=False):
     from .joint import InvalidReward, credit
     ppo = args.advantage == "ppo"
     gspo = args.advantage == "gspo"
@@ -213,7 +213,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         from .advantages import terminal_gae
         from .actor_critic import value_loss
     trainable = actor_critic if ppo else model
-    temperature = getattr(args, "temperature", 1.) if gspo or ppo or args.advantage == "dapo" else 1.
+    temperature = getattr(args, "temperature", 1.)
     audit_tasks = joint is not None and getattr(args, "joint_rollout_audit", False)
     if joint:
         if audit_tasks:
@@ -312,7 +312,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         # read-only policy. Never carry gathered experts into scoring/backward.
         sampler = None
 
-    active, sampled, invalid = group.totals((len(groups), attempts, invalid_rewards))
+    active, sampled, invalid, initial_groups = group.totals((len(groups), attempts, invalid_rewards, len(examples)))
     if invalid:
         raise ValueError("Nonfinite rewards or invalid verifier score")
     if not active:
@@ -392,7 +392,8 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     mode = "token" if ppo or args.advantage == "dapo" else "mean" if gspo else args.length_mode
     if not tokens:
         raise ValueError("No supervised policy tokens")
-    denominator = tokens if mode == "token" else active*args.group_size
+    objective_groups = initial_groups if plain_sequence_objective else active
+    denominator = tokens if mode == "token" else objective_groups * args.group_size
     for epoch in range(args.policy_epochs):
         optimizer.zero_grad(set_to_none=True)
         # Ranks may have different trajectory counts. Report faults at the
@@ -504,6 +505,11 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                     from .experts import finish_routing
                     finish_routing(model)
     return beta, dict(active_groups=active, sampled_groups=sampled,
+                      sampled_trajectories=sampled * args.group_size,
+                      active_trajectories=active * args.group_size,
+                      retry_groups=sampled - initial_groups,
+                      policy_epochs=args.policy_epochs,
+                      objective_normalization={"mode": mode, "denominator": denominator},
                       active_verified_fraction=verified_hits/(active*args.group_size),
                       kl=observed, policy_tokens=tokens,
                       **({"value_loss": diagnostics[2].item()/tokens} if ppo else {}),

@@ -160,7 +160,7 @@ def test_full_qsa_model(monkeypatch, backend, dtype, reference_graph):
     x = torch.randint(32, (2, 67), device=device)
     pos = torch.arange(67, device=device)
     docs = ((pos >= 7) & (pos < 29)).long().expand(2, -1)
-    kw = dict(document_ids=docs, reset_document_positions=True)
+    kw = dict(document_ids=docs)
     tol = dict(atol=2e-5, rtol=1e-4) if dtype == "float32" else dict(atol=2e-3, rtol=.03)
     y = ref(x, **kw)
     loss = ref(x, targets=x, **kw)

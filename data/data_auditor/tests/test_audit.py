@@ -218,7 +218,7 @@ def test_report_generation_failure_keeps_previous_results(tmp_path, monkeypatch)
     config = write_config(tmp_path / "sources.yaml", [])
     output = tmp_path / "outputs"
     audit.run_audit(config, output)
-    original = {path.name: path.read_bytes() for path in output.iterdir()}
+    original = {name: (output / name).read_bytes() for name in audit.OUTPUT_NAMES}
 
     def fail_to_write_report(*args):
         raise OSError("Report could not be written")
@@ -226,4 +226,4 @@ def test_report_generation_failure_keeps_previous_results(tmp_path, monkeypatch)
     monkeypatch.setattr(audit, "write_report", fail_to_write_report)
     with pytest.raises(OSError, match="could not be written"):
         audit.run_audit(config, output)
-    assert {path.name: path.read_bytes() for path in output.iterdir()} == original
+    assert {name: (output / name).read_bytes() for name in audit.OUTPUT_NAMES} == original

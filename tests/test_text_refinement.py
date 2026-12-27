@@ -117,7 +117,7 @@ class TextRefinement(unittest.TestCase):
             alt[:,3:] += 1
             torch.testing.assert_close(m(X)[:,:3],m(alt)[:,:3],atol=1e-6,rtol=1e-5)
             doc=torch.tensor([[0,0,0,1,1,1]]*2)
-            packed=m(X,document_ids=doc,reset_document_positions=True)
+            packed=m(X,document_ids=doc)
             torch.testing.assert_close(packed[:,3:],m(X[:,3:]),atol=2e-5,rtol=2e-4)
 
     def test_depth_init(self):

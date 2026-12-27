@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 import json
 from uuid import uuid4
+from collections import Counter
 
 import torch
 
@@ -13,6 +14,56 @@ def qsa_execution(model):
     """Only include paths observed on completed attention calls."""
     return {str(i): block.attn.last_qsa_backend for i, block in enumerate(model.transformer.h)
             if getattr(block.attn, "last_qsa_backend", None) is not None}
+
+
+def profile_attention_call(model, run, *, requested, document_mask=False):
+    """Observe one untimed forward; tags distinguish live operators from configuration."""
+    layers = [block.attn for block in model.transformer.h]
+    markers = {f"nanochat.attention.{i}": i for i in range(len(layers))}
+    scopes, handles = {}, []
+
+    def enter(index, name):
+        def begin(*_):
+            scope = torch.profiler.record_function(name)
+            scope.__enter__()
+            scopes[index] = scope
+        return begin
+
+    def exit_layer(index):
+        def end(*_):
+            scope = scopes.pop(index, None)
+            if scope is not None:
+                scope.__exit__(None, None, None)
+        return end
+
+    try:
+        for name, index in markers.items():
+            handles.append(layers[index].register_forward_pre_hook(enter(index, name)))
+            handles.append(layers[index].register_forward_hook(exit_layer(index), always_call=True))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            run()
+    finally:
+        for handle in handles:
+            handle.remove()
+    operators = [Counter() for _ in layers]
+    for event in trace.events():
+        op = event.name
+        if not ("scaled_dot_product" in op or "flash_attn" in op or "Triton" in op or "triton" in op
+                or op in ("aten::bmm", "aten::topk", "aten::sort", "aten::gather", "aten::einsum")):
+            continue
+        parent = event.cpu_parent
+        while parent is not None and parent.name not in markers:
+            parent = parent.cpu_parent
+        if parent is not None:
+            operators[markers[parent.name]][op] += 1
+    return dict(requested=requested, resolved=model.attention_backend,
+                document_mask=document_mask, dtype=str(model.compute_dtype),
+                qsa_tie_policy=model.config.qsa_tie_policy if model.config.qsa_budget is not None else None,
+                layers=[dict(layer=i, implementation=type(layer).__name__, operators=dict(operators[i]),
+                             recurrent=getattr(layer, "last_gdn_backend", None),
+                             qsa=getattr(layer, "last_qsa_backend", None),
+                             configured_full_sequence=getattr(layer, "full_sequence_backend", None))
+                        for i, layer in enumerate(layers)], compiled=False, graph=False)
 
 
 def hybrid_execution(model):
@@ -63,10 +114,17 @@ def configure_training_attention(model, device, requested, batch_size, independe
         selected = model.configure_attention_backend(
             device, requested, preflight_batch_size=batch_size, report=report,
         )
+        if independent and selected == "fa2":
+            from nanochat.attention.fa2_train import preflight_packed_fa2
+            packed_checks = preflight_packed_fa2(model, device)
+            report["checks"].append({"kernel": "flash_attn_varlen_func", "forward_backward_shapes": packed_checks,
+                                     "zero_length_offset": True, "document_isolation_checked": True})
         training = ("fa2-varlen" if selected == "fa2" else "sdpa") if independent else selected
         variant = getattr(config, "attention_variant", None)
         if variant in (*LINEAR, *BLOCKS):
             training = "torch+sdpa" if variant in LINEAR_HYBRIDS else "torch"
+        elif variant == "gdn":
+            training = "torch-recurrent"
         attention_layers = [block.attn for block in model.transformer.h]
         report["attention_layers"] = [type(layer).__name__ for layer in attention_layers]
         report["layer_plan"] = [
@@ -84,6 +142,8 @@ def configure_training_attention(model, device, requested, batch_size, independe
         ]
         if getattr(config, "qsa_budget", None) is not None:
             report["qsa"] = {key: getattr(config, key) for key in QSA_DEFAULTS}
+            report["qsa"]["tie_policy"] = config.qsa_tie_policy
+            report["qsa"]["prefix_consistency_eligible"] = config.qsa_tie_policy == "stable"
             report["triton_version"] = package_version("triton")
             report["fla_version"] = package_version("fla-core")
             report["gdn_requested"] = getattr(model.transformer.h[0].attn, "full_sequence_backend", None)
@@ -96,7 +156,8 @@ def configure_training_attention(model, device, requested, batch_size, independe
                 if fused and torch.are_deterministic_algorithms_enabled():
                     raise ValueError("Triton QSA training requires non-deterministic FP32 atomics")
             training = "gdn+qsa/" + config.qsa_attention_backend
-        report.update(training_backend=training,
+        report.update(training_backend=training, training_backend_evidence=(
+                          "packed_forward_backward" if independent and selected == "fa2" else "configured_path"),
                       status="passed" if report["checks"] else "not_applicable", stage="完成")
     except Exception as error:
         report.update(status="failed", error_type=type(error).__name__, error=str(error))

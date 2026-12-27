@@ -250,11 +250,13 @@ class CompressedSparseAttention(nn.Module):
         return self.c_proj(attended.reshape(b, t, c))
 
     def _can_tile_indexed(self, q):
-        return (q.is_cuda and q.dtype == torch.bfloat16 and self.heads <= 16 and self.dim == 64
+        return (q.is_cuda and torch.version.hip is None and q.dtype == torch.bfloat16
+                and self.heads <= 16 and self.dim == 64
                 and not torch.are_deterministic_algorithms_enabled()
                 and torch.cuda.get_device_capability(q.device)[0] >= 8)
 
     @staticmethod
+    @torch.compiler.disable
     def _tiled_indexed(q, shared, ids, bias):
         # Normalize compressed and local slots together without an expanded
         # gather. The indexed kernel also masks loads for absent slots.
@@ -318,6 +320,8 @@ class CompressedSparseAttention(nn.Module):
             out = self._tiled_indexed(q, shared, ids, bias)
         else:
             rows = torch.arange(b, device=x.device)[:, None, None]
-            out = F.scaled_dot_product_attention(q, shared["keys"][rows, ids], shared["values"][rows, ids],
-                                                  attn_mask=bias[:, :, None])
+            hidden = torch.isneginf(bias)[..., None]
+            keys = shared["keys"][rows, ids].masked_fill_(hidden, 0)
+            values = shared["values"][rows, ids].masked_fill_(hidden, 0)
+            out = F.scaled_dot_product_attention(q, keys, values, attn_mask=bias[:, :, None])
         return self.c_proj(out.reshape(b, t, c))

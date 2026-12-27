@@ -35,4 +35,7 @@ class _CorpusLoader(yaml.SafeLoader):
 
 
 def load_corpus_config(stream):
-    return yaml.load(stream, Loader=_CorpusLoader)
+    try:
+        return yaml.load(stream, Loader=_CorpusLoader)
+    except (ValueError, OverflowError):
+        raise yaml.constructor.ConstructorError(None, None, "invalid YAML scalar value", None) from None

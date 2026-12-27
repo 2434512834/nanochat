@@ -40,7 +40,7 @@ def main(output):
     def stream():
         packer = Counted(texts, render, tok.get_bos_token_id(), T+1, B,
                          buffer_size=64, repeat=True, seed=SEED)
-        return training_batches(packer, "cuda", isolate=False, track_regions=False)
+        return training_batches(packer, "cuda", include_document_ids=False, track_regions=False)
 
     os.environ["NANOCHAT_PREFETCH_BATCHES"] = "0"
     source = stream()

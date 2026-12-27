@@ -13,17 +13,12 @@ from eval.loss_eval import evaluate_bpb, evaluate_sft_metrics
 
 
 class _ConstantLossModel:
-    def __init__(self):
-        self.seen_document_ids = None
-        self.seen_position_reset = False
-
     def get_device(self):
         return torch.device("cpu")
 
-    def __call__(self, x, y, *, loss_reduction, document_ids=None, reset_document_positions=False):
+    def __call__(self, x, y, *, loss_reduction, document_ids=None):
         assert loss_reduction == "none"
         self.seen_document_ids = document_ids
-        self.seen_position_reset = reset_document_positions
         return torch.ones_like(y, dtype=torch.float32)
 
 
@@ -58,14 +53,12 @@ def test_bpb_keeps_rank_with_zero_local_bytes_in_global_evaluation():
     assert result == pytest.approx(2 / (10 * math.log(2)))
 
 
-def test_bpb_passes_document_boundaries_to_model():
+def test_bpb_preserves_boundaries_with_continuous_positions():
     model = _ConstantLossModel()
     document_ids = torch.tensor([[0, 1]], dtype=torch.int32)
     batch = [(torch.tensor([[0, 0]]), torch.tensor([[1, -1]]), document_ids)]
-    result = evaluate_bpb(model, batch, 1, torch.tensor([0, 1]), reset_document_positions=True)
-    assert result == pytest.approx(1 / math.log(2))
+    assert evaluate_bpb(model, batch, 1, torch.tensor([0, 1])) == pytest.approx(1 / math.log(2))
     assert model.seen_document_ids is document_ids
-    assert model.seen_position_reset
 
 
 def test_bpb_accepts_noncontiguous_targets_and_token_losses():

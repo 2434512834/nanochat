@@ -2,9 +2,12 @@
 import hashlib
 import json
 from pathlib import Path
+from experiments.architecture_promotion import verify_promotion
+from nanochat.training_routes.admission import parse_training_row
 
 
 ROOT = Path("outputs/paired-posttrain")
+VERIFIED_OUTPUT = Path("outputs/paired-posttrain-verification/decisions.json")
 
 
 def read(path):
@@ -48,11 +51,14 @@ def main():
     for path in sorted(ROOT.rglob("*.json")):
         if path.name != "decisions.json":
             evidence[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    architecture = verify_promotion(parse_training_row((ROOT / "architecture.json").read_bytes()))
     report = dict(runs=runs,posttrain_promoted=[arm for arm,rows in runs.items()
                   if all(r["original"]>=6 and r["rewrite"]>=2 for r in rows)],
-                  architecture_promoted=read(ROOT/"architecture.json")["promoted"],
+                  architecture_promoted=architecture["promoted"], architecture_evidence=architecture,
                   index_confirmation=index,recovery=read(ROOT/"recovery-drill.json"),json_sha256=evidence)
-    (ROOT/"decisions.json").write_text(json.dumps(report,indent=2))
+    VERIFIED_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    with VERIFIED_OUTPUT.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
 
 
 if __name__=="__main__":

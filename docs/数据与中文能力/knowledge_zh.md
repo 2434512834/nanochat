@@ -26,7 +26,7 @@ python -m nanochat.local_recipe "$DATA/mixture.json" "$DATA/epoch.json" --max-se
 python -m scripts.chat_sft --init-source base --init-model-tag "$BASE_TAG" --model-step "$BASE_STEP" \
   --model-tag "$SFT_TAG" --load-optimizer 0 --sft-sampling-recipe "$DATA/epoch.json" \
   --num-iterations=-1 --chatcore-every=-1 --max-seq-len 2048 --device-batch-size 1 \
-  --total-batch-size 2048 --isolate-conversations 1 --reset-conversation-positions 1 \
+  --total-batch-size 2048 --isolate-conversations 1 \
   --eval-tokens 2048 --sft-task-diagnostics
 ```
 

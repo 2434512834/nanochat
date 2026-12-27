@@ -43,7 +43,7 @@ def graph_blocker(model, args, device, distributed):
     if getattr(cfg, "index_refresh_threshold", None) is not None:
         return "dynamic IndexCache refresh uses variable-size selection; use --cuda-graph off"
     if cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget:
-        if getattr(args, "independent_documents", True) or not all(
+        if getattr(args, "independent_documents", False) or not all(
             getattr(block.attn, "full_sequence_backend", None) for block in model.transformer.h
         ):
             return "hybrid attention requires continuous input and a full-sequence backend"
@@ -70,13 +70,13 @@ class GraphedTrainStep:
         self.isolated_warmup = isolated_warmup
         self.inactive = set()
         self.outputs = []
+        self.offset_count = None
         if single_backward:
             self.trainable = tuple(p for p in model.parameters() if p.requires_grad)
         self.graph = None
         self.warmups = 0
         self.replays = 0
         self.fallbacks = 0
-        self.warmup_offset_count = 0
         self.routing = []
         self.stream = _capture_stream()
 
@@ -96,12 +96,12 @@ class GraphedTrainStep:
             self.inactive = {p for p in self.model.parameters() if p.requires_grad and p.grad is None}
         return total
 
-    def __call__(self, x, y, divisor, documents=None, reset=False):
+    def __call__(self, x, y, divisor, documents=None):
         if self.single_backward and any(p.grad is not None for p in self.trainable):
             raise RuntimeError("Single-backward replay requires zero_grad(set_to_none=True) before each call")
         options = dict(self.options)
         if documents is not None:
-            options.update(document_ids=documents, reset_document_positions=reset)
+            options["document_ids"] = documents
             if self.model.attention_backend == "fa2":
                 # nonzero has a dynamic result size. Form offsets before capture,
                 # extending the cumulative lengths with zero-length sequences.
@@ -109,10 +109,9 @@ class GraphedTrainStep:
                 starts[:, 1:] = documents[:, 1:] != documents[:, :-1]
                 from nanochat.attention.fa2_train import packed_offsets
                 offsets = packed_offsets(starts)
+                self.offset_count = offsets.numel()
                 options["_packed_offsets"] = offsets
         if self.warmups < 3:
-            if "_packed_offsets" in options:
-                self.warmup_offset_count = max(self.warmup_offset_count, offsets.numel())
             current = torch.cuda.current_stream()
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
@@ -137,14 +136,12 @@ class GraphedTrainStep:
         if self.graph is None:
             from nanochat.training_routes.experts import SparseExperts
             self.documents = documents.clone() if documents is not None else None
-            self.reset = reset
             if documents is not None:
                 options["document_ids"] = self.documents
             if "_packed_offsets" in options:
-                # Match the densest packing seen during warmup, even if the
-                # capture batch has fewer document boundaries.
-                observed = max(self.warmup_offset_count, offsets.numel())
-                capacity = min((observed // 64 + 1) * 64 + 1, documents.numel() + 1)
+                # At most one segment per position, plus the terminal offset.
+                # Static capacity is independent of the warmup document mix.
+                capacity = documents.numel() + 1
                 self.offsets = offsets.new_full((capacity,), documents.numel())
                 self.offsets[:len(offsets)].copy_(offsets)
                 options["_packed_offsets"] = self.offsets
@@ -184,7 +181,7 @@ class GraphedTrainStep:
                     else:
                         self.outputs.append((p, p.grad))
         if (x.shape != self.x.shape or y.shape != self.y.shape or divisor != self.divisor
-                or (documents is None) != (self.documents is None) or reset != self.reset
+                or (documents is None) != (self.documents is None)
                 or (documents is not None and documents.shape != self.documents.shape)
                 or ("_packed_offsets" in options and len(offsets) > len(self.offsets))):
             if getattr(self.model, "require_graph", False):

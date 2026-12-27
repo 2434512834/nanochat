@@ -41,7 +41,7 @@ def switches(case, backbone):
         raise ValueError("Unsupported optimization combination")
     graph = case in ("graph", "projection", "norm", "whole")
     if graph and backbone == "dsa":
-        raise ValueError("Independent DSA documents do not support graph capture")
+        raise ValueError("This DSA benchmark does not support graph capture")
     return {
         "cuda_graph": graph,
         "fused_ce": case == "ce",
@@ -85,8 +85,6 @@ def command(a, d, length, batch, case, steps, resume=None):
         "--head-dim=128",
         f"--attention={a.backbone}",
         f"--attention-backend={a.backend}",
-        "--independent-documents",
-        "--no-reset-document-positions",
         "--fim-rate=0.1",
         "--ffn-activation=swiglu",
         "--ffn-align=128",
@@ -131,7 +129,7 @@ def cv(values):
     return 100 * stats.pstdev(values) / stats.mean(values)
 
 
-def check_execution(report, case, backbone, backend, events, *, expected_dsa=None):
+def check_execution(report, case, backbone, backend, events, *, expected_dsa=None, warmup_only=False):
     for key, expected in switches(case, backbone).items():
         actual = report["graph" if key == "cuda_graph" else key]
         if actual != expected:
@@ -143,7 +141,7 @@ def check_execution(report, case, backbone, backend, events, *, expected_dsa=Non
             raise RuntimeError("DSA execution policy changed")
         if case == "dsa-full" and report.get("dsa_full_at_max_len") is not True:
             raise RuntimeError("DSA shape exceeds the full-sequence limits")
-    if report["graph"] and not events[-1]["graph_replays"]:
+    if report["graph"] and not events[-1]["graph_replays"] and not warmup_only:
         raise RuntimeError("No graph replay")
     if case in ("compile", "whole") and not any(e["compile_s"] for e in events):
         raise RuntimeError("No compilation observed")
@@ -314,7 +312,11 @@ def trial(
         write(output / "runtime.json", report)
         for path in root.rglob("attention_preflight/*.json"):
             write(output / path.name, json.loads(path.read_bytes()))
-        check_execution(report, case, a.backbone, a.backend, events, expected_dsa=dsa_backend(a, case))
+        warmup_only = bool(report["graph"] and pause and len(events) * (a.tokens // (length * batch)) < 4
+                           and not events[-1]["graph_replays"])
+        check_execution(report, case, a.backbone, a.backend, events,
+                        expected_dsa=dsa_backend(a, case), warmup_only=warmup_only)
+        row["warmup_only"] = warmup_only
         if a.backbone == "dsa":
             row["full_sequence_backend"] = report["full_sequence_backend"]
             row["dsa_full_at_max_len"] = report["dsa_full_at_max_len"]

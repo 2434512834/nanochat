@@ -10,21 +10,21 @@ from scripts.bench_precision_training import build
 
 
 def run(graph_mode):
+    torch.cuda.synchronize()
+    start=time.perf_counter()
     model, optimizer, _, _ = build("bf16")
     model = torch.compile(model, dynamic=False)
     torch.manual_seed(42026)
     tokens = torch.randint(8192, (2, 2049), device="cuda")
     def step():
-        optimizer.zero_grad(set_to_none=not graph_mode)
+        optimizer.zero_grad(set_to_none=False)
         loss = model(tokens[:, :-1], targets=tokens[:, 1:])
         loss.backward()
         optimizer.step()
         return loss
-    start=time.perf_counter()
     for _ in range(10 if graph_mode else 20):
         step()
     torch.cuda.synchronize()
-    setup_s=time.perf_counter()-start
     if graph_mode:
         graph=torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -38,6 +38,8 @@ def run(graph_mode):
     else:
         measured=step
     events=[torch.cuda.Event(enable_timing=True) for _ in range(31)]
+    torch.cuda.synchronize()
+    setup_s=time.perf_counter()-start
     wall_start=time.perf_counter()
     events[0].record()
     for event in events[1:]:

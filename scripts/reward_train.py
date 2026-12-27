@@ -13,7 +13,10 @@ import torch.nn.functional as F
 
 from nanochat.checkpoint_manager import build_model
 from nanochat.readout import pooled_features, process_runs
-from nanochat.training_routes.admission import SplitGuard, preference_prompt, prompt_key, questions, required_text
+from nanochat.training_routes.admission import (
+    REWARD_QUESTION_NORMALIZATION, SplitGuard, preference_prompt, prompt_key, questions, required_text,
+    reward_question_key,
+)
 from scripts.post_train import read_rows
 
 
@@ -227,6 +230,8 @@ def main():
                for text in questions(r["text" if a.kind == "quality" else "prompt"], key=lambda value: value)]
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
                   prompts=[prompt_key(text).hex() for text in prompts],
+                  reward_question_normalization=REWARD_QUESTION_NORMALIZATION,
+                  reward_prompts=[reward_question_key(text).hex() for text in prompts],
                   session_isolation=SESSION_VERSION, compact_prompts=[compact_hash(text) for text in prompts])
     _save_head(Path(a.output), result)
 

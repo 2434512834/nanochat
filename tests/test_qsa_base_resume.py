@@ -51,7 +51,6 @@ def test_qsa_base_four_updates_match_two_plus_two(tmp_path, monkeypatch):
         flag = "--" + name.replace("_", "-") + "="
         i = next(i for i, arg in enumerate(args) if arg.startswith(flag))
         args[i] = flag + str(value)
-    args.append("--reset-document-positions")
     switches = ["--" + name.replace("_", "-") + ("" if value is True else f"={value}")
                 for name, value in _OPTIONS.items()]
 

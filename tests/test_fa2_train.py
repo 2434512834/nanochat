@@ -40,7 +40,7 @@ def test_packed_full():
     model = make_model("full")
     ids = torch.randint(256, (2, 137), device="cuda")
     docs = (torch.arange(137, device="cuda")[None, :] >= torch.tensor([[43], [62]], device="cuda")).long()
-    logits = model(ids, document_ids=docs, reset_document_positions=True)
+    logits = model(ids, document_ids=docs)
     torch.testing.assert_close(logits[0, 43:], model(ids[:1, 43:])[0], atol=0.002, rtol=0.02)
     logits.sum().backward()
     assert model.transformer.h[0].attn.c_q.weight.grad.isfinite().all()

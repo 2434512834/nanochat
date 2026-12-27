@@ -38,7 +38,8 @@ def test_comparison_covers_all_choices_and_has_distinct_bound_configs():
         assert document["model_config_sha256"] not in digests, name
         digests.add(document["model_config_sha256"])
         choices.add(args.attention)
-        assert args.reset_document_positions and args.independent_documents
+        assert args.independent_documents is None
+        assert not hasattr(args, "reset_document_positions")
         tiny.add(bind_model_config(smoke_config(args))["model_config_sha256"])
         budgets.add((args.num_iterations, args.total_batch_size, args.model_seed, args.data_shuffle_seed))
     assert choices == set(ATTENTION_CHOICES)
@@ -241,7 +242,7 @@ def test_indexcache_recomputes_expanded_kv_with_exact_selector_gradients(monkeyp
 
     def train():
         model.zero_grad(set_to_none=True)
-        loss = model(ids, targets=ids, document_ids=docs, reset_document_positions=True)
+        loss = model(ids, targets=ids, document_ids=docs)
         loss.backward()
         return loss.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 

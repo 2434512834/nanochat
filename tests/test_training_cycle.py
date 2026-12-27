@@ -48,7 +48,7 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
                 dict(mode="base", steps=1, args=[f"--dataset-path={data}", "--device-type=cpu",
                     "--attention-backend=sdpa", "--depth=1", "--aspect-ratio=64", "--head-dim=64",
                     "--attention=mha", "--window-pattern=L", "--max-seq-len=64", "--ffn-align=64",
-                    "--embedding-precision=C", "--device-batch-size=1", "--independent-documents",
+                    "--embedding-precision=C", "--device-batch-size=1",
                     "--total-batch-size=64", "--packing-buffer-size=4", "--eval-every=-1", "--fim-rate=1",
                     "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1", "--mtp"])])
     if indexer:

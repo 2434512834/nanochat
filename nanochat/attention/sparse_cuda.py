@@ -101,11 +101,14 @@ def _mqa(Q, K, V, Id, Bias, Out, DY, DQ, DK, DV, DB,
     qi = (row * H + h[:, None]) * D + d[None, :]
     ki = ((row // T) * S + ids[:, None]) * D + d[None, :]
     q = tl.load(Q + qi, h[:, None] < H, 0.)
-    k = tl.load(K + ki)
-    v = tl.load(V + ki)
+    valid = ((j < COUNT) & (bias != -float("inf")))[:, None]
+    k = tl.load(K + ki, valid, 0.)
+    v = tl.load(V + ki, valid, 0.)
     logits = tl.dot(q, tl.trans(k)) * (D ** -0.5) + bias[None, :]
-    p = tl.exp(logits - tl.max(logits, 1)[:, None])
-    p = p / tl.sum(p, 1)[:, None]
+    max_logit = tl.max(logits, 1)[:, None]
+    empty = tl.sum(valid.to(tl.int32), 0) == 0
+    p = tl.exp(logits - tl.where(empty, 0., max_logit))
+    p = p / tl.where(empty, 1., tl.sum(p, 1)[:, None])
     if not BACK:
         y = tl.dot(p.to(tl.bfloat16), v)
         tl.store(Out + qi, y, h[:, None] < H)
@@ -119,7 +122,6 @@ def _mqa(Q, K, V, Id, Bias, Out, DY, DQ, DK, DV, DB,
         dk = tl.dot(tl.trans(scaled), q)
         dv = tl.dot(tl.trans(p.to(tl.bfloat16)), dy)
         tl.store(DQ + qi, dq, h[:, None] < H)
-        valid = (bias != -float("inf"))[:, None]
         tl.atomic_add(DK + ki, dk, valid, sem="relaxed")
         tl.atomic_add(DV + ki, dv, valid, sem="relaxed")
 

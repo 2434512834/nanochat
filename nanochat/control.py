@@ -35,7 +35,7 @@ def control_codes(dataset):
 def packed_control_levels(codes, exposures, document_ids):
     """Map logical packed examples to input positions. -1 means no injection."""
     if document_ids is None or document_ids.ndim != 2 or document_ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Conditional SFT requires isolated packed document IDs")
+        raise ValueError("Conditional SFT requires packed example IDs")
     values = [-1]  # padding document -1
     values.extend(codes[index] - 1 for _, index, _ in exposures)
     # Avoid reading IDs back from the GPU. Padding and locally empty ranks use

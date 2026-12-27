@@ -85,7 +85,7 @@ def trial(stage, mode):
         if mode=='cap8':
             os.environ['NANOCHAT_PREFETCH_BATCHES']='8'
         packer=ConversationPacker(texts,render,tok.get_bos_token_id(),T+1,B,buffer_size=64,repeat=True,seed=seed)
-        loader=training_batches(packer,'cuda',isolate=False,track_regions=False)
+        loader=training_batches(packer,'cuda',include_document_ids=False,track_regions=False)
     else:
         from nanochat.prefetch import prefetch, DEFAULT_BATCHES
         loader=prefetch(tok,B,T,split='train',data_dir=root,device='cuda',buffer_size=128,shuffle_seed=seed,

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from nanochat.attention.hybrids import SparseMQA
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.gpu_profiles.graph import graph_blocker
 
@@ -35,10 +36,10 @@ def test_indexcache_refresh_keeps_shared_gathers_bounded(monkeypatch, threshold)
     assert "dynamic IndexCache refresh" in graph_blocker(model, args, torch.device("cuda"), False)
 
 
-@pytest.mark.parametrize("length", [257, 521])
-def test_packed_qsa_indexes_only_complete_groups(monkeypatch, length):
+@pytest.mark.parametrize("length,backend", [(257, "compact"), (521, "compact"), (521, "legacy")])
+def test_packed_qsa_index_workspace(monkeypatch, length, backend):
     model = GPT(GPTConfig(n_layer=4, n_embd=64, n_head=8, n_kv_head=2, sequence_len=length,
-                          vocab_size=128, qsa_budget=128))
+                          vocab_size=128, qsa_budget=128, qsa_attention_backend=backend))
     model.init_weights()
     layer = model.transformer.h[3].attn
     positions = torch.arange(length)
@@ -49,9 +50,12 @@ def test_packed_qsa_indexes_only_complete_groups(monkeypatch, length):
     original = layer._compact_parts
 
     def check(iq, keys, first, starts, tail, *rest):
-        assert keys.size(1) == first.size(1) == length // 4
-        assert first[0, first[0] < length].tolist() == expected
-        assert (first[1] == length).all()
+        if backend == "compact":
+            assert keys.size(1) == first.size(1) == length // 4
+            assert first[0, first[0] < length].tolist() == expected
+            assert (first[1] == length).all()
+        else:
+            assert keys.size(1) == first.size(1) == length
         inspected.append(True)
         return original(iq, keys, first, starts, tail, *rest)
 
@@ -65,3 +69,106 @@ def test_packed_qsa_indexes_only_complete_groups(monkeypatch, length):
     assert inspected
     assert x.grad.isfinite().all()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in layer.parameters())
+
+
+@torch.no_grad()
+def test_sparse_mqa_gather_workspace_uses_one_physical_kv_head(monkeypatch):
+    cfg = GPTConfig(n_layer=4, n_embd=512, n_head=8, n_kv_head=8, sequence_len=129,
+                    vocab_size=128, attention_variant="gdp+sparse-mqa", sparse_budget=128)
+    model = GPT(cfg)
+    model.init_weights()
+    layer = model.transformer.h[3].attn
+    assert isinstance(layer, SparseMQA)
+    observed = []
+
+    def gather(q, k, v, ids, scores):
+        assert k.size(2) == v.size(2) == 1
+        observed.append(q.size(1))
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(layer, "_gather", gather)
+    layer(torch.randn(4, 129, 512), (model.cos[:, :129], model.sin[:, :129]), (-1, 0), None)
+    assert observed == [64, 64, 1]
+
+
+@pytest.mark.parametrize("length,packed,expected_slots", [
+    (488, False, 129), (511, False, 134), (512, False, 135), (512, True, 135),
+])
+def test_csa2_tiled_attention_keeps_full_budget(monkeypatch, length, packed, expected_slots):
+    if (not torch.cuda.is_available() or torch.version.hip is not None
+            or torch.cuda.get_device_capability()[0] < 8):
+        pytest.skip("requires CUDA SM80+")
+    model = GPT(GPTConfig(n_layer=3, n_embd=512, n_head=8, n_kv_head=8, sequence_len=length,
+                          vocab_size=128, compute_dtype="bfloat16",
+                          attention_variant="csa2", sparse_budget=128)).cuda()
+    model.init_weights()
+    model.configure_attention_backend("cuda", "sdpa")
+    calls = []
+    for block in model.transformer.h:
+        layer = block.attn
+        layer.full_sequence_backend = "torch"
+        with torch.no_grad():
+            layer.c_proj.weight.normal_(std=0.01)
+
+        def record(q, shared, ids, bias, *, run=layer._tiled_indexed):
+            calls.append(ids.size(-1))
+            return run(q, shared, ids, bias)
+
+        monkeypatch.setattr(layer, "_tiled_indexed", record)
+    ids = torch.randint(128, (1, length), device="cuda")
+    docs = torch.arange(length, device="cuda")[None] // 81 if packed else None
+
+    def run():
+        model.zero_grad(set_to_none=True)
+        out = model(ids, document_ids=docs).float()
+        out.square().mean().backward()
+        grads = [p.grad.detach().float().clone() for p in model.parameters()]
+        return [out.detach(), *grads]
+
+    optimized = run()
+    assert calls == [expected_slots] * 3
+    for block in model.transformer.h:
+        monkeypatch.setattr(block.attn, "_can_tile_indexed", lambda _: False)
+    reference = run()
+    # The tensor-core probability products round to BF16. Compare each
+    # tensor's norm against the gathered SDPA implementation.
+    for actual, expected in zip(optimized, reference, strict=True):
+        assert actual.isfinite().all()
+        assert (actual - expected).norm() <= 0.025 * expected.norm() + 1e-6
+
+
+@pytest.mark.parametrize("options", [
+    dict(qsa_budget=16),
+    dict(attention_variant="kda+gated-mla"),
+    dict(attention_variant="gdp"),
+])
+def test_packed_fla_builds_one_offset_tensor_per_forward(monkeypatch, options):
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("requires BF16 CUDA")
+    pytest.importorskip("fla")
+    import nanochat.gpt as gpt
+    from nanochat.attention.gdn import GatedDeltaNet
+
+    model = GPT(GPTConfig(n_layer=4, n_embd=64, n_head=2, n_kv_head=2, sequence_len=65,
+                          vocab_size=128, compute_dtype="bfloat16", **options)).cuda()
+    model.init_weights()
+    model.configure_attention_backend("cuda", "sdpa")
+    recurrences = [b.attn for b in model.transformer.h if isinstance(b.attn, GatedDeltaNet)]
+    assert len(recurrences) >= 3
+    for layer in recurrences:
+        layer.full_sequence_backend = "fla"
+    offsets = []
+    packed_offsets = gpt.packed_offsets
+
+    def record(starts):
+        result = packed_offsets(starts)
+        offsets.append(result)
+        return result
+
+    monkeypatch.setattr(gpt, "packed_offsets", record)
+    tokens = torch.randint(128, (2, 65), device="cuda")
+    positions = torch.arange(65, device="cuda")
+    docs = (positions[None] // torch.tensor([[18], [31]], device="cuda")) % 2
+    model(tokens, tokens, document_ids=docs).backward()
+    assert [o.tolist() for o in offsets] == [[0, 18, 36, 54, 65, 96, 127, 130]]
+    assert all(layer.last_gdn_backend == "fla" for layer in recurrences)

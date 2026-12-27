@@ -109,7 +109,7 @@ def test_adamw_resume_trajectory_and_sft_inheritance(tmp_path):
         "--device-type=cpu", "--attention-backend=sdpa", "--depth=1",
         "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
         "--window-pattern=L", "--max-seq-len=64", "--ffn-align=64",
-        "--embedding-precision=C", "--device-batch-size=1", "--independent-documents",
+        "--embedding-precision=C", "--device-batch-size=1",
         "--total-batch-size=64", "--num-iterations=2", "--packing-buffer-size=4",
         "--eval-every=1", "--eval-tokens=64", "--core-metric-every=-1",
         "--sample-every=-1", "--save-every=1", "--model-tag=trajectory",

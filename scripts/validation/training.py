@@ -192,7 +192,7 @@ def resume(ctx):
         f"--compute-dtype={DTYPES[ctx.dtype]}", "--attention-backend=sdpa", "--cuda-graph=off",
         "--depth=1", "--aspect-ratio=128", "--head-dim=64", "--attention=mha", "--window-pattern=L",
         "--max-seq-len=64", "--ffn-align=64", "--embedding-precision=C", "--device-batch-size=1",
-        "--independent-documents", "--total-batch-size=128", "--num-iterations=4",
+        "--total-batch-size=128", "--num-iterations=4",
         "--packing-buffer-size=4", "--eval-every=4", "--eval-tokens=128",
         "--core-metric-every=-1", "--sample-every=-1", "--save-every=1",
         "--model-tag=trajectory", f"--dataset-path={dataset}", "--track-packed-refs",

@@ -850,7 +850,7 @@ class GPT(ModelStats, nn.Module):
                      and not (isinstance(block.attn, CompressedSparseAttention) and block.attn.mode != 0))
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
-                document_ids=None, reset_document_positions=False, *, logits_mode='all',
+                document_ids=None, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None,
@@ -873,8 +873,6 @@ class GPT(ModelStats, nn.Module):
             from nanochat.engine import KVCache
             if not isinstance(kv_cache, KVCache):
                 raise TypeError("logits_mode='none' requires a KVCache")
-        if reset_document_positions and document_ids is None:
-            raise ValueError("reset_document_positions requires document_ids.")
         if self.config.router_bias_rate and router_balance:
             raise ValueError("Adaptive routing requires zero auxiliary balance loss")
         report_router = bool(router_balance or router_z_loss)
@@ -884,6 +882,10 @@ class GPT(ModelStats, nn.Module):
         if mtp_depth and (targets is None or loss_reduction != "sum" or mtp_bos is None
                           or not 0 < mtp_depth < T or sparse_lm_head_capacity is not None):
             raise ValueError("MTP requires dense summed targets, BOS and depth below sequence length")
+        if mtp_depth and mtp_weight == 0:
+            if self.mtp_layer is not None:
+                raise ValueError("A dedicated MTP decoder requires positive MTP weight")
+            mtp_depth = 0
         if kv_cache is not None and targets is not None:
             raise ValueError("Cached forward is inference-only; targets must be None")
         if document_ids is not None:
@@ -963,8 +965,6 @@ class GPT(ModelStats, nn.Module):
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
         if mrope_position_ids is not None:
-            if reset_document_positions:
-                raise ValueError("Explicit mRoPE positions conflict with reset_document_positions")
             cos_sin = self._mrope_tables(mrope_position_ids, idx, T0 + T)
         elif T0 + T > self.cos.size(1):
             if self.config.position is None and not self.config.qsa_dynamic_rope:
@@ -995,18 +995,6 @@ class GPT(ModelStats, nn.Module):
                 # FLA layers consume the same immutable packing for this
                 # forward, including a new sequence at every batch-row start.
                 fla_offsets = packed_offsets(starts)
-        if reset_document_positions:
-            # Each packed document starts its RoPE positions at zero. Together
-            # with the attention and Smear boundaries, this makes a document's
-            # representation independent of where Best Fit placed it in a row.
-            last_start = torch.cummax(
-                torch.where(starts, positions.unsqueeze(0), 0), dim=1,
-            ).values
-            local_positions = positions.unsqueeze(0) - last_start
-            cos_sin = (
-                self.cos[0, local_positions, 0, :].unsqueeze(2),
-                self.sin[0, local_positions, 0, :].unsqueeze(2),
-            )
 
         # Embed the tokens
         x = self.transformer.wte(idx)

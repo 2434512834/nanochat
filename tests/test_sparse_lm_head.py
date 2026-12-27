@@ -105,6 +105,7 @@ def test_legacy_projection_chunk_settings_keep_their_original_path(key):
             effective_projection_chunk(3, {key: previous}, key)
 
 
+@pytest.mark.usefixtures("fresh_compilation_cache")
 @pytest.mark.parametrize("verified,chunk", [(False, 0), (True, 0), (True, 1)])
 def test_sparse_projection_compiles_without_graph_break(model, verified, chunk):
     model.sparse_loss_chunk_size = chunk
@@ -118,10 +119,10 @@ def test_sparse_projection_compiles_without_graph_break(model, verified, chunk):
     if not verified:
         targets_examples.append(torch.tensor([[1, 2, 3, -1]]))  # dense fallback
     for targets in targets_examples:
-        expected = model(inputs, targets, document_ids=documents, reset_document_positions=True)
+        expected = model(inputs, targets, document_ids=documents)
         actual = compiled(inputs, targets, sparse_lm_head_capacity=2,
                           sparse_lm_head_targets_verified=verified,
-                          document_ids=documents, reset_document_positions=True)
+                          document_ids=documents)
         torch.testing.assert_close(actual, expected)
         actual.backward()
         assert model.lm_head.weight.grad is not None

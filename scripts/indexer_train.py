@@ -11,6 +11,7 @@ from nanochat.attention.indexer_loss import IndexTeacher
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.common import resolve_precision_policy
 from nanochat.model_config import bind_model_config
+from nanochat.training_routes.admission import parse_training_row, validate_declared_split
 from nanochat.training_routes.experts import SparseExperts, finish_routing
 from nanochat.training_routes.parallel import checkpoint_weights
 
@@ -42,6 +43,8 @@ def run(evaluate=False):
         p.add_argument("--continual-config",type=Path)
         p.add_argument("--lr", type=float, default=1e-4)
         p.add_argument("--convert-top-k", type=int)
+        p.add_argument("--conversion-seed", type=int,
+                       help="Seed for new indexer parameters during dense-to-DSA conversion")
         p.add_argument("--lm-weight", type=float, default=0.)
         p.add_argument("--initial-k", type=int)
         p.add_argument("--dense-warmup", action="store_true", help="Run dense attention while fitting only indexers")
@@ -75,6 +78,8 @@ def _execute(a, p, group, evaluate):
                        allow_precision_change=True)
     model, tok, meta = build_model(a.source_dir, a.source_step, device,
                                    "eval" if evaluate else "train", **options)
+    if not evaluate and a.conversion_seed is not None and a.convert_top_k is None:
+        p.error("--conversion-seed requires --convert-top-k")
     if not evaluate and a.convert_top_k is not None:
         from dataclasses import replace
         cfg = model.config
@@ -82,15 +87,17 @@ def _execute(a, p, group, evaluate):
             p.error("Conversion requires dense attention and a budget below context length")
         model.config = replace(cfg, dsa_top_k=a.convert_top_k, dsa_mla=cfg.use_mla, use_mla=False)
         bind_model_config(model.config)
-        for i, block in enumerate(model.transformer.h):
-            sparse = DeepSeekSparseAttention(model.config, i).to(a.device)
-            missing, extra = sparse.load_state_dict(block.attn.state_dict(), strict=False)
-            if extra or not missing or any(not k.startswith("index_") for k in missing):
-                raise ValueError("Incompatible dense attention weights")
-            if a.expert_parallel:
-                for param in sparse.parameters():
-                    torch.distributed.broadcast(param.detach(), src=0)
-            block.attn = sparse
+        a.conversion_seed = 42 if a.conversion_seed is None else a.conversion_seed
+        if not 0 <= a.conversion_seed < 2**63:
+            p.error("--conversion-seed must be a nonnegative signed 64-bit integer")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(a.conversion_seed)
+            for i, block in enumerate(model.transformer.h):
+                sparse = DeepSeekSparseAttention(model.config, i).to(a.device)
+                missing, extra = sparse.load_state_dict(block.attn.state_dict(), strict=False)
+                if extra or not missing or any(not k.startswith("index_") for k in missing):
+                    raise ValueError("Incompatible dense attention weights")
+                block.attn = sparse
         model.configure_attention_backend(torch.device(a.device))
     model.eval().requires_grad_(False)
     weight = getattr(a, "sparse_weight", 1.)
@@ -144,11 +151,15 @@ def _execute(a, p, group, evaluate):
     with a.data.open() as f:
         fair = not evaluate and a.fair_packing
         capacity = model.config.sequence_len
-        if fair:
-            count = sum(1 for line in filter(str.strip, f)
-                        for _ in document_windows(tok.encode(json.loads(line)["text"]), capacity, True))
-        else:
-            count = sum(1 for line in f if line.strip())
+
+        def encode_document(line):
+            row = parse_training_row(line)
+            if not evaluate:
+                validate_declared_split(row, False)
+            return tok.encode(row["text"])
+
+        count = sum(1 for line in filter(str.strip, f)
+                    for _ in document_windows(encode_document(line), capacity, fair))
         f.seek(0)
         if not evaluate and a.expected_steps is not None and count != a.expected_steps:
             p.error("Expected one training window per planned step")
@@ -159,13 +170,14 @@ def _execute(a, p, group, evaluate):
         def documents():
             index = 0
             for line in filter(str.strip, f):
-                ids = tok.encode(json.loads(line)["text"])
+                ids = encode_document(line)
                 for window in document_windows(ids, capacity, fair):
                     index += 1
                     yield (index, 0 if fair else len(ids) - len(window)), Matrix([window])
 
         started = time.monotonic()
         total_targets = 0
+        effective_updates = skipped_updates = 0
         if not evaluate:
             import os
             from nanochat.training_ops.runtime import operations, Controls
@@ -182,11 +194,12 @@ def _execute(a, p, group, evaluate):
                         raise SystemExit(130)
                 opt.zero_grad(set_to_none=True)
                 for layer in layers:
-                    layer.top_k = final + ((a.initial_k or final)-final)*(count-step)//max(count-1, 1)
+                    layer.top_k = final + ((a.initial_k or final)-final)*(count-effective_updates-1)//max(count-1, 1)
             with torch.no_grad():
                 model(tokens, logits_mode="hidden")
             metrics = observer.summary()
             if not evaluate:
+                effective_queries = metrics["effective_queries"]
                 for v in params:
                     v.grad.div_(metrics["queries"] + (weight-1.) * metrics["sparse_queries"])
                 if continual and not a.lm_weight:
@@ -196,6 +209,10 @@ def _execute(a, p, group, evaluate):
                     with torch.no_grad():
                         model(continual.transfer.stage(torch.tensor([replay_ids])), logits_mode="hidden")
                     report = observer.summary()
+                    if continual.ratio == 1:
+                        effective_queries = 0
+                    if continual.ratio:
+                        effective_queries += report["effective_queries"]
                     divisor = report["queries"] + (weight-1.) * report["sparse_queries"]
                     for v,grad in zip(params,primary):
                         v.grad.mul_(continual.ratio/divisor).add_(grad,alpha=1-continual.ratio)
@@ -218,6 +235,22 @@ def _execute(a, p, group, evaluate):
                         for layer in layers:
                             if not layer.reuse:
                                 layer.observer = observer
+                if not a.lm_weight:
+                    # All ranks decide together before any rank enters gradient collectives.
+                    if group.size > 1:
+                        total = torch.tensor(effective_queries, device=device, dtype=torch.int64)
+                        torch.distributed.all_reduce(total)
+                        effective_queries = total.item()
+                    if not effective_queries:
+                        skipped_updates += 1
+                        if controls.timed:
+                            controls.complete(time.monotonic() - step_start, tokens.shape[1] * group.size,
+                                              0, group.size, per_token)
+                        elif controls.config:
+                            controls.progress()
+                        print(json.dumps(dict(step=step, budget=layers[0].top_k, update_applied=False,
+                                              effective_updates=effective_updates, **metrics), allow_nan=False))
+                        continue
                 if a.expert_parallel:
                     # Preserve one document per update. Expert gradients have
                     # already crossed ranks during the reverse token exchange.
@@ -247,6 +280,8 @@ def _execute(a, p, group, evaluate):
                     opt.step()
                     if routers:
                         finish_routing(model)
+                effective_updates += 1
+                metrics.update(update_applied=True, effective_updates=effective_updates)
                 if controls.timed:
                     controls.complete(time.monotonic() - step_start, tokens.shape[1] * group.size,
                                       (tokens.shape[1] - 1) * group.size, group.size, per_token)
@@ -256,12 +291,18 @@ def _execute(a, p, group, evaluate):
             metrics.update(cropped_tokens=cropped, targets_per_second=total_targets / max(time.monotonic() - started, 1e-9))
             print(json.dumps(dict(step=step, budget=layers[0].top_k, **metrics), allow_nan=False))
     if not evaluate:
+        if not effective_updates or (a.expected_steps is not None and effective_updates != a.expected_steps):
+            controls.close()
+            raise ValueError(f"Indexer update budget not met: {effective_updates} effective updates "
+                             f"across {count} windows ({skipped_updates} skipped); no checkpoint published")
         fields = {k: meta[k] for k in ("precision_policy", "chat_protocol") if k in meta}
         from nanochat.training_routes.decay import base_optimizer_lineage
         fields.update(base_optimizer_lineage(meta))
         if a.compute_dtype is not None:
             fields["precision_policy"] = meta["effective_precision_policy"]
-        fields.update(bind_model_config(model.config), step=count, indexer_parent=meta["checkpoint_id"])
+        fields.update(bind_model_config(model.config), step=effective_updates, indexer_parent=meta["checkpoint_id"],
+                      indexer_effective_updates=effective_updates, indexer_skipped_updates=skipped_updates,
+                      indexer_windows=count)
         if continual:
             fields.update(continual.metadata())
         from eval.fixed_scoring import sha256_file
@@ -271,17 +312,33 @@ def _execute(a, p, group, evaluate):
         fields["indexer_selected_only"] = getattr(a, "selected_only", False)
         fields["indexer_lm_weight"] = a.lm_weight
         fields["indexer_fair_packing"] = fair
+        fields["indexer_conversion_seed"] = a.conversion_seed
         fields["indexer_sparse_weight"] = weight
         fields["indexer_train_sha256"] = sha256_file(a.data)
         if a.validation:
             observer.train = False
+            validation_windows = 0
+            validation_documents = 0
+            first_windows = []
             with torch.no_grad(), a.validation.open() as stream:
                 for line in filter(str.strip, stream):
-                    ids = tok.encode(json.loads(line)["text"])[:model.config.sequence_len]
-                    if len(ids) <= final:
-                        raise ValueError("Validation must exercise sparse selection beyond final budget")
-                    model(torch.tensor([ids], device=a.device), logits_mode="hidden")
+                    validation_documents += 1
+                    row = parse_training_row(line)
+                    validate_declared_split(row, True)
+                    for window, ids in enumerate(document_windows(tok.encode(row["text"]), capacity, fair)):
+                        start = len(observer.rows)
+                        model(torch.tensor([ids], device=a.device), logits_mode="hidden")
+                        validation_windows += 1
+                        if window == 0:
+                            first_windows.extend(observer.rows[start:])
             quality = observer.summary()
+            if validation_windows == validation_documents:
+                first_quality = quality.copy()
+            else:
+                observer.rows.extend(first_windows)
+                first_quality = observer.summary()
+            quality.update(windows=validation_windows, first_window=first_quality, top_k=final,
+                           fair_packing=fair, tail_windows=validation_windows - validation_documents)
             fields["indexer_validation_sha256"] = sha256_file(a.validation)
             fields["indexer_quality"] = quality
             print(json.dumps(quality, allow_nan=False))
@@ -291,7 +348,7 @@ def _execute(a, p, group, evaluate):
         fields.update(controls.metadata())
         try:
             if group.rank == 0:
-                save_checkpoint(a.output_dir, count, weights, None, fields, tokenizer=tok)
+                save_checkpoint(a.output_dir, effective_updates, weights, None, fields, tokenizer=tok)
         finally:
             controls.close()
 

@@ -285,9 +285,7 @@ def main():
     parser.add_argument('--allow-different-val-data', action='store_true',
                         help='allow validation on data other than the checkpoint-bound validation split')
     parser.add_argument('--independent-documents', action=argparse.BooleanOptionalAction, default=None,
-                        help='BPB document boundary policy (default: saved training policy)')
-    parser.add_argument('--reset-document-positions', action=argparse.BooleanOptionalAction, default=None,
-                        help='experimental BPB RoPE position policy (default: saved training policy)')
+                        help='Protect independent documents with continuous RoPE (default: saved boundary policy)')
     parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
     args = parser.parse_args()
     if args.checkpoint_dir is not None and (args.step is None or args.step < 0 or args.model_tag is not None):
@@ -337,17 +335,11 @@ def main():
     if args.bpb_loss_chunk_size and not isinstance(model, GPT):
         parser.error('--bpb-loss-chunk-size requires a native nanochat GPT checkpoint')
     sequence_len = meta["model_config"]["sequence_len"]
+    saved_data_policy = meta.get('user_config', {})
     if args.independent_documents is None:
         args.independent_documents = bool(meta.get("training_policy", {}).get(
-            "independent_documents", meta.get("user_config", {}).get("independent_documents", False)
+            "independent_documents", saved_data_policy.get("independent_documents", True)
         ))
-    if args.reset_document_positions is None:
-        args.reset_document_positions = bool(meta.get("training_policy", {}).get(
-            "reset_document_positions", meta.get("user_config", {}).get("reset_document_positions", False)
-        ))
-    if args.reset_document_positions and not args.independent_documents:
-        parser.error('--reset-document-positions requires --independent-documents')
-    saved_data_policy = meta.get('user_config', {})
     if args.bad_sample_policy is None:
         args.bad_sample_policy = saved_data_policy.get('bad_sample_policy') or 'error'
     for option in ('max_document_chars', 'max_document_tokens'):
@@ -440,8 +432,9 @@ def main():
         steps = args.split_tokens // tokens_per_step
         if steps <= 0:
             parser.error(f"--split-tokens must be at least {tokens_per_step} for the current batch and world size.")
-        print0(f"BPB document policy: {'independent' if args.independent_documents else 'legacy causal'}")
-        print0(f"BPB RoPE position policy: {'reset per document' if args.reset_document_positions else 'continuous'}")
+        print0("BPB RoPE position policy: continuous")
+        if meta.get("training_policy", {}).get("reset_document_positions"):
+            print0("Checkpoint trained with document position resets. BPB uses the current continuous policy.")
         print0(f"BPB packing buffer: {args.packing_buffer_size}")
         if args.bpb_loss_chunk_size:
             print0(f"BPB loss chunk size: {args.bpb_loss_chunk_size} token positions")
@@ -483,7 +476,6 @@ def main():
                 with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
                     breakdown = evaluate_grouped_bpb(
                         model, loader, steps, token_bytes,
-                        reset_document_positions=args.reset_document_positions,
                         language_map=language_map, length_edges=length_edges,
                     )
                 bpb = breakdown['overall']['bpb']
@@ -524,7 +516,7 @@ def main():
                                 'observed_batch_steps': breakdown['max_batches'],
                                 'sampling': 'single_pass',
                                 'independent_documents': args.independent_documents,
-                                'reset_document_positions': args.reset_document_positions,
+                                'reset_document_positions': False,
                                 'packing_buffer_size': args.packing_buffer_size,
                                 'max_document_chars': args.max_document_chars,
                                 'max_document_tokens': args.max_document_tokens,
@@ -548,7 +540,6 @@ def main():
             else:
                 with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
                     details = evaluate_bpb(model, loader, steps, token_bytes,
-                                           reset_document_positions=args.reset_document_positions,
                                            return_details=True)
                 bpb = details['bpb']
                 unique_documents = details['unique_documents']

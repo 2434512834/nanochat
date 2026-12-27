@@ -1,6 +1,8 @@
 """Read independently encoded JSON documents by physical line."""
 
+import codecs
 import json
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Iterator, TextIO
 
@@ -10,6 +12,12 @@ from . import (
     ReaderItem,
     has_undecoded_bytes,
 )
+
+_SURROGATES = re.compile(r'[\ud800-\udfff]')
+
+
+def jsonl_decode_errors(encoding: str) -> str:
+    return 'surrogatepass' if codecs.lookup(encoding).name.startswith(('utf-16', 'utf-32')) else 'surrogateescape'
 
 
 def _reject_nonfinite_number(value: str) -> None:
@@ -40,7 +48,7 @@ def _too_deep(value, depth=0):
 
 def read_jsonl(stream: TextIO) -> Iterator[ReaderItem]:
     for line_number, line in enumerate(stream, start=1):
-        if has_undecoded_bytes(line):
+        if has_undecoded_bytes(line) or _SURROGATES.search(line):
             yield ReaderItem(line_number, error='Invalid text encoding in JSONL line')
             continue
         try:

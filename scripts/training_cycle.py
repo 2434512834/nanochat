@@ -172,7 +172,8 @@ def sft_evaluation_complete(output, step):
     path = output / f"sft_eval_{step:06d}.json"
     if not path.is_file():
         return False
-    validate_sft_final_eval_report(json.loads(path.read_bytes()), step, meta["checkpoint_id"])
+    validate_sft_final_eval_report(parse_training_row(path.read_bytes()), step, meta["checkpoint_id"],
+                                   metadata=meta, require_qualified=True)
     return True
 
 
@@ -251,6 +252,9 @@ def train_direct(stage, output, previous):
         if not epoch_complete(step):
             raise ValueError("Local SFT needs a fully committed epoch and final evaluation before promotion")
         return step
+    if mode == "sft" and not sft_evaluation_complete(output, step):
+        raise ValueError("Fixed-step SFT needs final evaluation before promotion")
+    return step
 
 
 @contextmanager

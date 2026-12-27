@@ -102,11 +102,15 @@ def test_sinks_preserve_context_chunking_and_packed_boundaries(dtype, packed_tup
     assert cache.get_pos() == ids.size(1) and cache.n_heads == config.n_kv_head
 
     docs = (torch.arange(19) >= 5).long()[None]
-    packed = model(ids, document_ids=docs, reset_document_positions=True)
-    torch.testing.assert_close(packed[:, 5:], model(ids[:, 5:]), atol=1e-6, rtol=1e-4)
+    packed = model(ids, document_ids=docs)
+    # Run the second document alone at the same absolute RoPE positions.
+    with monkeypatch.context() as positions:
+        positions.setattr(model, "cos", model.cos[:, 5:])
+        positions.setattr(model, "sin", model.sin[:, 5:])
+        separate = model(ids[:, 5:])
+    torch.testing.assert_close(packed[:, 5:], separate, atol=1e-6, rtol=1e-4)
     changed = (ids + 21).where(torch.arange(19)[None] < 5, ids)
-    torch.testing.assert_close(packed[:, 5:], model(changed, document_ids=docs,
-                                                     reset_document_positions=True)[:, 5:], atol=0, rtol=0)
+    torch.testing.assert_close(packed[:, 5:], model(changed, document_ids=docs)[:, 5:], atol=0, rtol=0)
 
 
 def test_sinks_reject_non_sdpa_execution():
