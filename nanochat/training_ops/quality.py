@@ -19,7 +19,8 @@ from data.parquet.quality import NORMALIZATION_VERSION, normalized_hash, raw_has
 from data.session_identity import SESSION_VERSION, compact_hash, session_keys
 from data.text_fields import text_fields, valid_names
 from data.text_signals import has_visible_text
-from nanochat.training_routes.admission import document_ids, required_text, reward_question_key
+from data.document_identity import document_ids
+from nanochat.training_routes.admission import required_text, reward_question_key
 from .quality_index import QualityIndex
 from .quality_rules import (GROUPS, LONG_TYPES, ORIGINS, SESSION_KEYS, STRICT, STRUCTURAL, configuration,
                             content, invalid_value, python_stats, signals, split_name)

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import pyarrow.parquet as pq
 
+from data.document_identity import DOCUMENT_FIELDS, document_ids
 from data.parquet.quality import sha256_file
 from nanochat.dataset import (
     DATASET_SPLITS, _dataset_directories, fingerprint_parquet_files, get_parquet_paths,
@@ -69,7 +70,7 @@ class _DocumentRecord(NamedTuple):
 
 
 def _continual_documents(path):
-    from nanochat.training_routes.admission import distill_messages, document_ids, parse_training_row
+    from nanochat.training_routes.admission import distill_messages, parse_training_row
 
     with Path(path).open("rb") as stream:
         for line in stream:
@@ -113,8 +114,6 @@ def parquet_documents(path):
 
 
 def _parquet_document_records(path):
-    from nanochat.training_routes.admission import DOCUMENT_FIELDS, document_ids
-
     with pq.ParquetFile(path) as parquet:
         names = parquet.schema_arrow.names
         fields = [field for field in ("text", *DOCUMENT_FIELDS) if field in names]

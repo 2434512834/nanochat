@@ -30,7 +30,8 @@ SOURCE_SUFFIXES = {".py"}
 SOURCE_ROOT_FILES = ("pyproject.toml",)
 SOURCE_ADDITIONAL_FILES = (
     "experiments/arithmetic/profiles.json",
-    "data/cli.py", "data/dataset_reader.py", "data/verifiable_tasks.py", "runs/4060.sh", "runs/4060.yaml",
+    "data/cli.py", "data/dataset_reader.py", "data/document_identity.py", "data/verifiable_tasks.py",
+    "runs/4060.sh", "runs/4060.yaml",
     "data/reasoning_corpus.py", "runs/reasoning_smoke.yaml", "runs/reasoning_pilot.yaml",
 )
 ENVIRONMENT_KEYS = (

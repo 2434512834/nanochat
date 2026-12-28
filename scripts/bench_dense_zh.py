@@ -8,7 +8,6 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import asdict
 import gc
-import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -25,6 +24,7 @@ import pyarrow.parquet as pq
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from nanochat.corpus.fixed_batches import digest, pack
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.training_config import base_batch_lr_scale
@@ -37,33 +37,10 @@ OPS = {"math": "_scaled_dot_product_attention_math", "flash": "_scaled_dot_produ
 VALID_BATCHES = 4
 
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def write_json(path, obj):
     # No in-place replacement of previous trials, even on accidental re-use.
     with path.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(obj, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
-
-
-def pack(tokenizer, texts, batches, batch, seq):
-    ids = []
-    bos = tokenizer.get_bos_token_id()
-    size = batches * batch * (seq + 1)
-    for start in range(0, len(texts), 512):
-        for encoded in tokenizer.encode(texts[start:start + 512], prepend=bos, num_threads=1):
-            ids.extend(encoded)
-        if len(ids) >= size:
-            break
-    if len(ids) < size:
-        raise ValueError(f"Not enough unique input tokens: {len(ids)} < {size}")
-    data = torch.tensor(ids[:size], dtype=torch.long).view(batches, batch, seq + 1)
-    x, y = data[..., :-1], data[..., 1:].clone()
-    y.masked_fill_(y == bos, -1)
-    if not y.ne(-1).any(dim=(1, 2)).all():
-        raise ValueError("No supervised tokens in a batch")
-    return x.contiguous(), y
 
 
 def corpus(args):

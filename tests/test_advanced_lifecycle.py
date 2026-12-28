@@ -66,7 +66,11 @@ def test_split_resume_matches_contiguous_and_rejects_drift(tmp_path, monkeypatch
         assert torch.equal(v, right["model"][key])
     for i, m in left["optimizer"]["state"].items():
         for k, v in m.items():
-            assert torch.equal(v, right["optimizer"]["state"][i][k])
+            restored = right["optimizer"]["state"][i][k]
+            if isinstance(v, torch.Tensor):
+                assert torch.equal(v, restored)
+            else:
+                assert type(v) is type(restored) and v == restored
     monkeypatch.setenv("WORLD_SIZE", "2")
     with pytest.raises(ValueError, match="rank"):
         run(recipe, tmp_path, tmp_path / "ranks", device)

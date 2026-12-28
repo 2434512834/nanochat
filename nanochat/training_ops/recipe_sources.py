@@ -1,7 +1,8 @@
 """Explicit corpus/Agent adapters for finite local recipes. No tools or model calls at import."""
 from pathlib import Path
 
-from nanochat.training_routes.admission import document_ids, parse_training_row
+from data.document_identity import document_ids
+from nanochat.training_routes.admission import parse_training_row
 
 
 def source_paths(source):

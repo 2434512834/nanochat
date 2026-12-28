@@ -49,6 +49,17 @@ def _example_length(example):
     return max(len(x) for x, _ in example)
 
 
+def supervised_tokens_per_example(datasets):
+    """Measure CPT targets after overlap masking and data admission."""
+    means = {}
+    for name, examples in datasets.items():
+        targets = sum(len(labels) - labels.count(-100) for ((_, labels),) in examples)
+        if not targets:
+            raise ValueError(f"No supervised tokens in {name}")
+        means[name] = targets / len(examples)
+    return means
+
+
 def prepare_datasets(datasets, validation, args):
     by_length = args.sampler == "length"
     if args.data_guard == "off":

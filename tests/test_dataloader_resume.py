@@ -3,11 +3,13 @@ import os
 import random
 import time
 from collections import defaultdict
+from contextlib import closing
 from itertools import islice
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import torch
 
 from nanochat import dataloader
 
@@ -33,6 +35,49 @@ def training_shards(tmp_path):
 def read_batches(loader, count):
     # Retain each checkpoint after the generator advances, but copy the reused token buffers.
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
+
+
+def test_experiment_pack_preserves_fixed_input_and_target_order():
+    from nanochat.corpus.fixed_batches import pack
+
+    tokenizer = SyntheticTokenizer()
+    texts = ["1", "2", "5", "7"]
+    legacy = [token for doc in tokenizer.encode(texts, prepend=0, num_threads=1) for token in doc]
+    rows = torch.tensor(legacy[:12]).view(2, 1, 6)
+    x, y = pack(tokenizer, texts, 2, 1, 5)
+    assert torch.equal(x, rows[..., :-1])
+    assert torch.equal(y, rows[..., 1:].masked_fill(rows[..., 1:] == 0, -1))
+
+
+@pytest.mark.parametrize("length", [128 << 10, 256 << 10, 512 << 10, 1 << 20])
+def test_long_context_data_load_and_resume(tmp_path, length):
+    class RunLengthTokenizer(SyntheticTokenizer):
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend] + [7] * int(document) for document in documents]
+
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": [str(length + 3)]}), split / "long.parquet")
+
+    def loader(state=None):
+        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            RunLengthTokenizer(), 1, length, "val", device="cpu", data_dir=tmp_path,
+            buffer_size=1, tokenizer_batch_size=1, independent_documents=True,
+            resume_state_dict=state,
+        )
+
+    with closing(loader()) as batches:
+        x, y, _, boundaries = next(batches)
+        assert x.shape == y.shape == boundaries.shape == (1, length)
+        assert x[0, 0] == 0 and torch.all(y == 7) and torch.all(boundaries == 0)
+        x, y, state, boundaries = next(batches)
+        expected = x.clone(), y.clone(), boundaries.clone()
+        assert torch.all(y[0, :3] == 7) and torch.all(y[0, 3:] == -1)
+        assert next(batches, None) is None
+    with closing(loader(state)) as resumed:
+        x, y, _, boundaries = next(resumed)
+        assert all(torch.equal(actual, want) for actual, want in zip((x, y, boundaries), expected))
+        assert next(resumed, None) is None
 
 
 @pytest.mark.parametrize("separate", [False, True])

@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import torch
 
 from nanochat.tokenizer import RustBPETokenizer
-from scripts.bench_dense_zh import digest, pack
+from nanochat.corpus.fixed_batches import digest, pack
 from .evaluation import chinese, DEV_HASH
 
 

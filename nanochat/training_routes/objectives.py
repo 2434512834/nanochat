@@ -148,6 +148,12 @@ def make_objective(mode, model, reference, args, device):
                            topk_target=topk_target), None
         # GPT's native supervised loss uses -1 for ignored targets.
         labels = y.masked_fill(y == -100, -1)
+        if (mode == "cpt" and model.training and len(ids) == 1
+                and model.config.sequence_len > 1 and model.config.text_profile == "native"):
+            # Keep the previous-token embedding gate in the training graph.
+            # The extra causal position contributes no target or exposure.
+            x = torch.cat((x, x), dim=1)
+            labels = torch.cat((labels, torch.full_like(labels, -1)), dim=1)
         if mode == "distill" and getattr(args, "response_active_only", False):
             # pair_plan transfers this exact host label vector. Counting here
             # keeps CUDA nonzero and its synchronization out of the hot path.

@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 
+from data.document_identity import DOCUMENT_FIELDS, document_ids
 from data.session_identity import SESSION_FIELDS, compact_hash, session_keys
 
 
@@ -211,28 +212,6 @@ def _session_keys(row, messages):
     return keys
 
 
-DOCUMENT_FIELDS = ("document_id", "source_document_id", "source_document")
-
-
-def document_ids(row):
-    """Yield stable document IDs, including every source of a derived Agent example."""
-    for record in (row, row.get("agent_metadata")):
-        if record is None:
-            continue
-        if not isinstance(record, dict):
-            raise ValueError("Invalid agent_metadata")
-        for field in DOCUMENT_FIELDS:
-            value = record.get(field)
-            if value is None:
-                continue
-            # Agent examples with no source documents legitimately use [].
-            values = value if field == "source_document" and isinstance(value, list) else (value,)
-            for item in values:
-                if type(item) not in (str, int) or not str(item).strip():
-                    raise ValueError(f"Invalid {field}")
-                yield str(item).strip()
-
-
 def validate_declared_split(row, validation):
     """Legacy rows may omit split; an explicit label must match its data role."""
     if "split" not in row:
@@ -246,16 +225,20 @@ def validate_declared_split(row, validation):
 class SplitGuard:
     """Register all validation identities before admitting any training source."""
     def __init__(self, mode, *, held_out=None, include_documents=False, reward=False,
-                 session_isolation=False):
+                 session_isolation=False, documents_only=False):
         self.mode = mode
         self.held_out = set() if held_out is None else held_out
         self.include_documents = include_documents
         self.reward = reward
         self.session_isolation = session_isolation
+        self.documents_only = documents_only
 
     def check(self, row, validation):
         validate_declared_split(row, validation)
         keys = {("document", value) for value in document_ids(row)}
+        if self.documents_only:
+            self._register(keys, validation)
+            return
         messages = None
         agent = row.get("agent_metadata")
         if agent is not None:
@@ -318,10 +301,13 @@ class SplitGuard:
                 if type(value) not in (str, int) or not str(value).strip():
                     raise ValueError(f"Invalid {field}")
                 keys.add((namespace, str(value).strip()))
+        self._register(keys, validation)
+        if self.session_isolation:
+            return keys
+
+    def _register(self, keys, validation):
         if validation:
             self.held_out.update(keys)
         elif overlap := keys & self.held_out:
             kinds = ", ".join(sorted({kind for kind, _ in overlap}))
             raise ValueError(f"Validation leakage: shared prompt, group, parent sample, document or semantic cluster ({kinds})")
-        if self.session_isolation:
-            return keys

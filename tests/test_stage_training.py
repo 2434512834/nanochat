@@ -64,6 +64,31 @@ def test_stage_publishes_loadable_checkpoint(tmp_path, monkeypatch, entry, train
         assert training["before"]["validation"]["preference_accuracy"] == 0.5
 
 
+@pytest.mark.parametrize("entry, train, validation", [
+    ("cpt_train", {"text": "中国"}, {"text": "中文"}),
+    ("distill_train", chat_row("一", "二"), chat_row("三", "四")),
+])
+def test_default_stage_rejects_shared_source_document(tmp_path, monkeypatch, entry, train, validation):
+    tokenizer = make_tokenizer()
+    config = small_config(tokenizer)
+    config.sequence_len = 32
+    model = GPT(config)
+    model.init_weights()
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    argv = [entry, "--source-dir", str(source), "--source-step", "0", "--output-dir", str(output),
+            "--steps", "1", "--device", "cpu"]
+    for name, row in (("train", dict(train, source_document_id="book")),
+                      ("validation", dict(validation, document_id="book"))):
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        argv.extend((f"--{name}", str(path)))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match=r"Validation leakage: .*\(document\)"):
+        runpy.run_module(f"scripts.{entry}", run_name="__main__")
+
+
 def test_dpo_masks_assistant_history():
     tokenizer = make_tokenizer()
     prompt = chat_row("一", "二")["messages"] + [{"role": "user", "content": "三"}]
@@ -86,12 +111,37 @@ def test_curriculum_changes_weights_at_configured_step(tmp_path):
         sampling_schedule(path, {"train", "hard"}, 3)
 
 
-@pytest.mark.parametrize("storage,sampler,budget", [
-    ("memory", "uniform", False), ("disk", "uniform", False), ("disk", "fair", False),
-    ("memory", "uniform", True),
-    ("disk", "fair", True),
+def test_token_weighted_fair_sampling_balances_supervision_across_ranks():
+    from nanochat.training_routes.fairness import FairSampler
+    from nanochat.training_routes.sampling import supervised_tokens_per_example
+
+    datasets = {
+        "short": [(([1, 2], [-100, 2]),)] * 100,
+        "long": [(([1] * 5, [-100] + [2] * 4),)] * 100,
+    }
+    means = supervised_tokens_per_example(datasets)
+    assert means == {"short": 1, "long": 4}
+    weights = [1 / means[name] for name in datasets]
+    samplers = [FairSampler(42), FairSampler(42)]
+    total = dict.fromkeys(datasets, 0)
+    seen = {name: set() for name in datasets}
+    for _ in range(25):
+        sources = [sampler.choose(datasets, weights) for sampler in samplers]
+        assert sources[0] == sources[1]
+        for rank, (sampler, source) in enumerate(zip(samplers, sources)):
+            index = sampler.index(source, len(datasets[source]), rank, 2)
+            assert index not in seen[source]
+            seen[source].add(index)
+            total[source] += means[source]
+    assert total == {"short": 40, "long": 40}
+
+
+@pytest.mark.parametrize("storage,sampler,budget,token_weighted", [
+    ("memory", "uniform", False, False), ("disk", "uniform", False, False),
+    ("disk", "fair", False, False), ("memory", "uniform", True, False),
+    ("disk", "fair", True, False), ("disk", "fair", False, True),
 ])
-def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler, budget):
+def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, storage, sampler, budget, token_weighted):
     from scripts import stage_train
     from nanochat.checkpoint_manager import find_last_step
 
@@ -108,6 +158,10 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     argv = ["cpt", "--source-dir", str(source), "--source-step", "0",
             "--train", str(train), "--validation", str(val), "--steps", "3",
             "--accumulation-steps", "2", "--device", "cpu", "--example-storage", storage, "--sampler", sampler]
+    if token_weighted:
+        replay = tmp_path / "replay.jsonl"
+        replay.write_text('{"text":"q"}\n', encoding="utf-8")
+        argv.extend(["--token-weighted-sampling", "--replay", str(replay), "--replay-fraction", ".5"])
     uninterrupted = tmp_path / "uninterrupted"
     if budget:
         rejected = tmp_path / "rejected"
@@ -179,6 +233,11 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
 
     expected, _, reference = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
     actual, _, restored = build_model(resumed, 3, torch.device("cpu"), "eval")
+    if token_weighted:
+        assert restored["stage_training"]["settings"]["supervised_tokens_per_example"] == {
+            "train": (len(tokenizer.encode("abc")) + len(tokenizer.encode("defgh"))) / 2,
+            "replay": float(len(tokenizer.encode("q"))),
+        }
     if budget:
         counts = restored["stage_training"]["budget"]
         assert counts == reference["stage_training"]["budget"]

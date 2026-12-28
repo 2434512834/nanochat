@@ -22,6 +22,7 @@ from filelock import FileLock
 from nanochat.disk_preflight import check_free_space
 
 from data.dataset_reader import SUPPORTED_FORMATS, detect_format, iter_records
+from data.document_identity import canonical_document_id
 from data.session_identity import SESSION_FIELDS, SESSION_VERSION, compact_hash, session_hash
 from data.text_fields import text_fields
 from data.text_signals import has_visible_text
@@ -472,9 +473,12 @@ def _convert_file(job):
             document_id = None
             if document_field and record.text and not record.error:
                 value = record.raw.get(document_field) if isinstance(record.raw, Mapping) else None
-                if type(value) not in (str, int) or not has_visible_text(str(value)):
-                    raise ValueError(f"{job.path}:{record.position}: invalid document ID in {document_field!r}")
-                document_id = str(value).strip()
+                try:
+                    document_id = canonical_document_id(value, document_field)
+                    if not has_visible_text(document_id):
+                        raise ValueError(f"Invalid {document_field}")
+                except ValueError as error:
+                    raise ValueError(f"{job.path}:{record.position}: {error}") from error
             assigned_split = job.split or (
                 _choose_split(document_id or group_id or record.text, seed_key, job.boundaries)
                 if record.text else None

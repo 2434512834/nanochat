@@ -11,6 +11,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unicodedata
 
+from data.document_identity import document_ids
 from data.parquet.quality import normalized_hash, raw_hash, sample_identity
 from nanochat.training_ops.quality_index import QualityIndex
 from nanochat.training_ops.quality_rules import configuration
@@ -55,7 +56,6 @@ def _keys(row, identity, text, pairs, paragraphs, min_chars):
     yield "raw", raw_hash(text), True
     yield "normalized", raw_hash(_compact(text)), True
     namespaces = {"sample_id": "sample", "id": "sample", "parent_id": "sample", "source_sample_id": "sample",
-                  "document_id": "document", "source_document": "document", "source_document_id": "document",
                   "group_id": "group", "counterfactual_group": "group", "semantic_cluster": "semantic_cluster",
                   "environment_sha256": "environment", "scene_id": "environment",
                   "trajectory_sha256": "trajectory", "problem_id": "problem", "conversation_id": "conversation"}
@@ -64,11 +64,11 @@ def _keys(row, identity, text, pairs, paragraphs, min_chars):
         value = identity.get(field, row.get(field, meta.get(field)))
         if value is None:
             continue
-        values = value if field == "source_document" and isinstance(value, list) else [value]
-        for item in values:
-            if type(item) not in (int, str) or not str(item).strip():
-                raise ValueError(f"Invalid lineage field {field}")
-            yield namespace, raw_hash(str(item)), True
+        if type(value) not in (int, str) or not str(value).strip():
+            raise ValueError(f"Invalid lineage field {field}")
+        yield namespace, raw_hash(str(value)), True
+    for document_id in document_ids(row):
+        yield "document", raw_hash(document_id), True
     for prompt, answer in pairs:
         if not prompt.strip():
             continue

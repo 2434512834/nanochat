@@ -1,4 +1,5 @@
 """Parse optional stage policies for training and exact resume."""
+import argparse
 import math
 from pathlib import Path
 
@@ -7,7 +8,6 @@ from .fim import check_fim_rates, fim_options
 
 def preference_beta(text):
     """Preference losses use FP32. A subnormal scale may flush to zero on device."""
-    import argparse
     import torch
 
     beta = float(text)
@@ -87,6 +87,9 @@ def parse_routes(parser, mode):
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
     parser.add_argument("--sampler", choices=("uniform", "length", "hard", "fair"), default="uniform")
+    if mode == "cpt":
+        parser.add_argument("--token-weighted-sampling", action="store_true", default=argparse.SUPPRESS,
+                            help="Interpret fair source weights as expected shares of supervised tokens")
     parser.add_argument("--initial-fraction", type=float, default=0.25)
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")

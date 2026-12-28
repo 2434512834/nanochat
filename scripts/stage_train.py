@@ -34,7 +34,7 @@ from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_prima
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.stage_options import parse_routes, preference_beta, stage_settings
 from nanochat.training_routes.objectives import make_objective
-from nanochat.training_routes.sampling import prepare_datasets, draw, hard_window
+from nanochat.training_routes.sampling import prepare_datasets, draw, hard_window, supervised_tokens_per_example
 from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
 
@@ -385,6 +385,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     guard = (SplitGuard(mode, include_documents=True)
              if args.continual_config or args.data_guard != "off" or reward_path or student_fraction
              or conditioned or cross_tokenizer or mode == "rlvr" else None)
+    document_guard = SplitGuard(mode, documents_only=True) if mode == "distill" and guard is None else None
     from nanochat.training_routes.agent_audit import AgentAudit, rollout_limits
     from nanochat.training_routes.agent_examples import bind_task
     evidence = AgentAudit(args, mode, device) if getattr(args, "agent_audit", False) else None
@@ -462,6 +463,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         validate_declared_split(row, False)
         if guard:
             guard.check(row, False)
+        elif document_guard:
+            document_guard.check(row, False)
         register_agent(row, False)
         if mode == "cpt":
             return windows.encode(row, split, tokenizer, overlap, False)
@@ -502,6 +505,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 raise ValueError("Online validation requires prompts unseen by the reward model")
         if guard:
             guard.check(row, True)
+        elif document_guard:
+            document_guard.check(row, True)
         register_agent(row, True)
         if mode == "cpt":
             return windows.encode(row, split, tokenizer, overlap, True)
@@ -549,6 +554,19 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         raise ValueError("A validation file is identical to a training file")
 
     prepare_datasets(datasets, (val, replay_val), args)
+    token_means = {}
+    if getattr(args, "token_weighted_sampling", False):
+        if args.sampler != "fair" or fim:
+            parser.error("--token-weighted-sampling requires --sampler=fair with FIM disabled")
+        token_means = supervised_tokens_per_example(datasets)
+        schedule = {
+            step: (names, [weight / token_means[name] for name, weight in zip(names, weights)])
+            for step, (names, weights) in schedule.items()
+        }
+    fraction = args.replay_fraction if replay is not None else 0.
+    replay_weights = (1 - fraction, fraction)
+    if token_means and replay is not None:
+        replay_weights = ((1 - fraction) / token_means["train"], fraction / token_means["replay"])
     curriculum = None
     if hasattr(args, "agent_curriculum"):
         from nanochat.training_routes.agent_curriculum import AgentCurriculum
@@ -597,6 +615,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         return identity
 
     settings = stage_settings(args)
+    if token_means:
+        settings["supervised_tokens_per_example"] = token_means
     if quant_schedule:
         settings["quantization"] = quant_schedule.config
     if mode == "rlvr":
@@ -819,8 +839,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             else:
                 split = queue.choose(active_tasks, weights) if queue else rng.choices(active_tasks, weights=weights, k=1)[0]
         elif queue:
-            fraction = args.replay_fraction if replay is not None else 0.
-            split = queue.choose(("train", "replay"), (1 - fraction, fraction))
+            split = queue.choose(("train", "replay"), replay_weights)
         else:
             split = "replay" if replay is not None and rng.random() < args.replay_fraction else "train"
         dataset = datasets[split]
