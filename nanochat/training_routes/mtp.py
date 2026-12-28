@@ -1,4 +1,4 @@
-"""Recurrent auxiliary predictions using the final FFN and tied output projection."""
+"""Recurrent auxiliary predictions using a dedicated attention decoder."""
 import torch
 import torch.nn.functional as F
 from .chunked_loss import projected_loss
@@ -49,7 +49,7 @@ class PredictionLayer(torch.nn.Module):
 
 
 def resolve_depth(enabled, depth, *, explicit=False, resume=False):
-    """Legacy positive depths enable MTP. Never silently change a resumed objective."""
+    """Positive depths enable MTP. Never silently change a resumed objective."""
     if enabled is True and not explicit and not resume:
         return 1
     if depth < 0 or (enabled is not None and enabled != (depth > 0)):
@@ -119,30 +119,27 @@ def future_labels(labels, depth, bos, *, transitions=None):
 
 
 def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
+    if model.mtp_layer is None:
+        raise ValueError("MTP requires a dedicated attention decoder")
     # A, B, A are three distinct segments, just as in the packed trunk.
     # A valid prediction must not cross even one transition on its way to
     # the target, including when the final document reuses the starting ID.
     transitions = None if document_ids is None else document_ids[:, 1:] != document_ids[:, :-1]
     positions = None
-    if model.mtp_layer is not None:
-        if transitions is None:
-            starts = labels.eq(bos)
-        else:
-            starts = torch.cat((torch.ones_like(transitions[:, :1]), transitions), dim=1)
-        segments = starts.cumsum(1, dtype=torch.int32)
-        if getattr(model, "mtp_block_attention", False):
-            positions = torch.arange(labels.size(1) - 1, device=labels.device)
+    if transitions is None:
+        starts = labels.eq(bos)
+    else:
+        starts = torch.cat((torch.ones_like(transitions[:, :1]), transitions), dim=1)
+    segments = starts.cumsum(1, dtype=torch.int32)
+    if getattr(model, "mtp_block_attention", False):
+        positions = torch.arange(labels.size(1) - 1, device=labels.device)
     teacher_ids = labels[:, :-1].clamp_min(0)
     total = 0
     for index, targets in enumerate(future_labels(labels, depth, bos, transitions=transitions)):
         teacher = model.transformer.wte(teacher_ids[:, index:]).to(states.dtype)
-        if model.mtp_layer is not None:
-            n = teacher.size(1)
-            states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n],
-                                     query_positions=None if positions is None else positions[:n])
-        else:
-            hidden = F.rms_norm(states[:, :-1] + teacher, (states.size(-1),))
-            states = F.rms_norm(hidden + model.transformer.h[-1].mlp(hidden), (states.size(-1),))
+        n = teacher.size(1)
+        states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n],
+                                 query_positions=None if positions is None else positions[:n])
         size = model.loss_chunk_size or targets.numel()
         total = total + projected_loss(model._project_logits, states, targets, size, "sum",
                                        loss_fn=model._training_loss)

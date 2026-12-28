@@ -93,7 +93,7 @@ def batches(docs, n, seed):
     return result
 
 
-def run(options,seed,train,dev,mtp_depth=0):
+def run(options,seed,train,dev):
     torch.manual_seed(seed)
     model = GPT(GPTConfig(sequence_len=64,vocab_size=256,n_layer=4,n_embd=64,
                           n_head=4,n_kv_head=4,compute_dtype="float32",**options)).cuda()
@@ -105,11 +105,7 @@ def run(options,seed,train,dev,mtp_depth=0):
     start = time.perf_counter()
     for batch in train:
         opt.zero_grad(set_to_none=True)
-        if mtp_depth:
-            loss = model(batch[:,:-1],targets=batch[:,1:],loss_reduction="sum",
-                         mtp_depth=mtp_depth,mtp_bos=-2) / batch[:,:-1].numel()
-        else:
-            loss = model(batch[:,:-1],targets=batch[:,1:])
+        loss = model(batch[:,:-1],targets=batch[:,1:])
         loss.backward()
         opt.step()
     torch.cuda.synchronize()

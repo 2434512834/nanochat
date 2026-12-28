@@ -882,10 +882,10 @@ class GPT(ModelStats, nn.Module):
         if mtp_depth and (targets is None or loss_reduction != "sum" or mtp_bos is None
                           or not 0 < mtp_depth < T or sparse_lm_head_capacity is not None):
             raise ValueError("MTP requires dense summed targets, BOS and depth below sequence length")
+        if mtp_depth and self.mtp_layer is None:
+            raise ValueError("MTP requires a dedicated attention decoder")
         if mtp_depth and mtp_weight == 0:
-            if self.mtp_layer is not None:
-                raise ValueError("A dedicated MTP decoder requires positive MTP weight")
-            mtp_depth = 0
+            raise ValueError("A dedicated MTP decoder requires positive MTP weight")
         if kv_cache is not None and targets is not None:
             raise ValueError("Cached forward is inference-only; targets must be None")
         if document_ids is not None:

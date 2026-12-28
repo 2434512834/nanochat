@@ -241,7 +241,7 @@ def base_parser():
     parser.add_argument("--router-balance", type=float, default=0.0)
     parser.add_argument("--router-z-loss", type=float, default=0.0)
     parser.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None,
-                        help="Enable multi-token prediction (one extra horizon by default, off for new runs)")
+                        help="Enable dedicated attention multi-token prediction (requires --mtp-attention; one extra horizon by default)")
     parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
     parser.add_argument("--mtp-block-attention", action="store_true",

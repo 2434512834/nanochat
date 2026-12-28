@@ -17,7 +17,7 @@ def test_default_graph_accumulation(backend, aux):
 
     cfg = GPTConfig(sequence_len=128, vocab_size=512, n_layer=1, n_embd=128, n_head=2,
                     n_kv_head=2, compute_dtype="bfloat16", experts=4, expert_top_k=2,
-                    expert_hidden_dim=128, router_bias_rate=.01)
+                    expert_hidden_dim=128, router_bias_rate=.01, mtp_attention=aux)
     torch.manual_seed(913)
     m = GPT(cfg).cuda()
     m.init_weights()

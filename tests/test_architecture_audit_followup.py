@@ -117,32 +117,12 @@ def small_model(**overrides):
     return model
 
 
-def test_zero_weight_shared_mtp_matches_moe_step_and_rng():
-    from nanochat.training_routes.experts import finish_routing
-
-    torch.manual_seed(0)
-    baseline = small_model(experts=4, expert_top_k=1, router_bias_rate=0.1)
-    for expert in baseline.transformer.h[0].mlp.experts:
-        torch.nn.init.normal_(expert.c_proj.weight, std=0.1)
-    candidate = copy.deepcopy(baseline)
-    ids = torch.randint(64, (1, 8))
-    outputs = []
-    for model, options in ((baseline, {}), (candidate, {"mtp_depth": 2, "mtp_weight": 0, "mtp_bos": 0})):
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-        before_rng = torch.get_rng_state()
-        loss = model(ids, targets=ids, loss_reduction="sum", **options)
-        loss.backward()
-        counts = model.transformer.h[0].mlp.pending_counts.clone()
-        grads = {name: p.grad.clone() if p.grad is not None else None for name, p in model.named_parameters()}
-        optimizer.step()
-        finish_routing(model)
-        assert torch.equal(before_rng, torch.get_rng_state())
-        outputs.append((loss.detach(), counts, grads, optimizer.state_dict()))
-    assert outputs[0][1].sum().item() == outputs[1][1].sum().item() == 8
-    torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
-    torch.testing.assert_close(baseline.state_dict(), candidate.state_dict(), atol=0, rtol=0)
-    with torch.no_grad():
-        torch.testing.assert_close(baseline.eval()(ids), candidate.eval()(ids), atol=0, rtol=0)
+@pytest.mark.parametrize("weight", [0, 0.1])
+def test_mtp_without_dedicated_decoder_rejected(weight):
+    model = small_model()
+    ids = torch.arange(8)[None]
+    with pytest.raises(ValueError, match="MTP requires a dedicated attention decoder"):
+        model(ids, targets=ids, loss_reduction="sum", mtp_depth=2, mtp_weight=weight, mtp_bos=0)
 
 
 def test_zero_weight_dedicated_decoder_rejected_before_forward():
@@ -171,27 +151,6 @@ def test_advanced_a3_cache_invalidated_at_replacement_parameter_leaf():
     with pytest.raises(ValueError, match="another model"):
         model(ids[:, 5:], kv_cache=second)
     torch.testing.assert_close(model(ids, kv_cache=model.new_cache()), model(ids), atol=1e-6, rtol=1e-4)
-
-
-def test_zero_weight_moe_and_mrope_base_four_updates_replay(tmp_path, monkeypatch):
-    import test_base_four_step_resume as replay
-
-    prepare = replay._prepare
-
-    def configure(root, patches, hook):
-        full, part, args = prepare(root, patches, hook)
-        replacements = {"depth": 4, "aspect-ratio": 8, "head-dim": 8, "attention": "gdn+qsa"}
-        for name, value in replacements.items():
-            prefix = "--" + name + "="
-            i = next(i for i, arg in enumerate(args) if arg.startswith(prefix))
-            args[i] = prefix + str(value)
-        args.remove("--attention-dropout=.2")
-        args.extend(("--qsa-rope-type=mrope", "--qsa-budget=4", "--experts=4", "--expert-top-k=1",
-                     "--router-bias-rate=0.1", "--mtp-depth=2", "--mtp-weight=0"))
-        return full, part, args
-
-    monkeypatch.setattr(replay, "_prepare", configure)
-    replay._assert_base_four_updates(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("dimension", [2, 4, 6, 8])

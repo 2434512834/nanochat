@@ -992,6 +992,8 @@ except ValueError as error:
 args.mtp = bool(args.mtp_depth)
 if args.text_profile == "plain" and args.mtp:
     parser.error("plain text training does not support MTP")
+if args.mtp and model.mtp_layer is None:
+    parser.error("MTP requires --mtp-attention and a dedicated attention decoder")
 if model.mtp_layer is not None and not args.mtp:
     parser.error("A dedicated MTP decoder requires a positive MTP depth")
 if type(args.mtp_block_attention) is not bool or (args.mtp_block_attention and model.mtp_layer is None):

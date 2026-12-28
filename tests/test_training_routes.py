@@ -138,7 +138,7 @@ def test_mtp_boundaries():
     assert first.tolist() == [[2, 3, -1, -1, -1, -1, 7]]
     assert second.tolist() == [[3, -1, -1, -1, -1, -1]]
     model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=4,
-                          n_kv_head=2, n_embd=32, compute_dtype="float32"))
+                          n_kv_head=2, n_embd=32, compute_dtype="float32", mtp_attention=True))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")
     x = labels.clamp_min(0)
@@ -186,7 +186,7 @@ def test_base_joint_routes(tmp_path):
     ]
     options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
                "--router-balance=.01", "--router-z-loss=.001",
-               "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
+               "--rope-factor=2", "--mtp-attention", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
                "--lr-decay=cosine"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
