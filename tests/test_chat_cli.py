@@ -10,7 +10,7 @@ from test_engine import ByteTokenizer
 
 
 @pytest.mark.parametrize("prompt", ["clear", "quit", "exit"])
-def test_one_shot_treats_commands_as_text_and_uses_full_context(prompt, monkeypatch, capsys):
+def test_one_shot_treats_commands_as_text_and_reserves_assistant_end(prompt, monkeypatch, capsys):
     calls = []
     tokenizer = ByteTokenizer()
     prompt_ids = [tokenizer.get_bos_token_id(), 65, 66, 67, 68]
@@ -38,12 +38,12 @@ def test_one_shot_treats_commands_as_text_and_uses_full_context(prompt, monkeypa
     monkeypatch.setattr("builtins.input", lambda _: pytest.fail("one-shot mode read interactive input"))
 
     args = ["--device-type", "cpu", "--prompt", prompt]
-    assert chat_cli.main([*args, "-m", "19"]) == 0
+    assert chat_cli.main([*args, "-m", "18"]) == 0
     assert "Assistant: A" in capsys.readouterr().out
-    assert calls == [(prompt_ids, 19)]
-    assert chat_cli.main([*args, "-m", "20"]) == 2
+    assert calls == [(prompt_ids, 18)]
+    assert chat_cli.main([*args, "-m", "19"]) == 2
     assert "25 tokens, above context limit 24" in capsys.readouterr().out
-    assert calls == [(prompt_ids, 19)]
+    assert calls == [(prompt_ids, 18)]
 
 
 def test_empty_explicit_prompt_is_a_usage_error(monkeypatch, capsys):
@@ -52,6 +52,26 @@ def test_empty_explicit_prompt_is_a_usage_error(monkeypatch, capsys):
         chat_cli.main(["--prompt", ""])
     assert error.value.code == 2
     assert "--prompt must contain nonempty text" in capsys.readouterr().err
+
+
+def test_explicit_sdpa_kernel_pins_and_restores_dispatch(monkeypatch):
+    import torch
+
+    previous = torch.backends.cuda.flash_sdp_enabled()
+
+    def run(args, parser):
+        assert torch.backends.cuda.math_sdp_enabled()
+        assert not torch.backends.cuda.flash_sdp_enabled()
+        assert not torch.backends.cuda.mem_efficient_sdp_enabled()
+        assert not torch.backends.cuda.cudnn_sdp_enabled()
+        return 0
+
+    monkeypatch.setattr(chat_cli, "run_chat", run)
+    with pytest.raises(SystemExit) as error:
+        chat_cli.main(["--sdpa-kernel=math"])
+    assert error.value.code == 2
+    assert chat_cli.main(["--attention-backend=sdpa", "--sdpa-kernel=math"]) == 0
+    assert torch.backends.cuda.flash_sdp_enabled() == previous
 
 
 def test_cli_displays_complete_calculator_result_without_reencoding_history(tmp_path, monkeypatch, capsys):

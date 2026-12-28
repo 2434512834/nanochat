@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from eval.fixed_scoring import load_suite
 from eval.promotion import evaluate_dev, GateRejected
+from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpu_profiles import detect
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, DSA_BACKENDS, SM80_DEVICES
 from nanochat.training_config import accumulation_plan
@@ -23,6 +24,15 @@ from scripts.stage_pipeline import run_pipeline
 from scripts.training_cli import add_ffn_options, base_parser, sft_parser
 
 EXPERIMENTS = ("rtx", "3090")
+
+
+def launch_attention_backend(options, gpu):
+    requested = getattr(options, "attention_backend", None)
+    if requested is not None:
+        return requested
+    if gpu == "5090" or (options.family in SM80_DEVICES and options.backbone in (None, "dsa")):
+        return "sdpa"
+    return "fa2"
 
 
 def choose_device(family, requested, *, live):
@@ -171,7 +181,7 @@ def build_plan(options, gpu):
     if options.stage_promotion:
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
     profile = "auto" if options.shared_ampere_plan else gpu
-    common = [f"--gpu-model={profile}", "--cuda-graph=off", "--attention-backend=sdpa"]
+    common = [f"--gpu-model={profile}", "--cuda-graph=off", f"--attention-backend={launch_attention_backend(options, gpu)}"]
     if options.family in SM80_DEVICES and attention == "dsa":
         backend = _dsa_backend(spec["run_dir"], options.full_sequence_backend)
         if backend is not None:
@@ -388,6 +398,8 @@ def main(argv=None):
     add_ffn_options(parser)
     parser.add_argument("--shared-ampere-plan", action="store_true",
                         help="Use a common A100/A800 plan identity. Hardware resume checks still apply")
+    parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
+                        help="Attention backend (default: FA2 on supported dense CUDA runs)")
     parser.add_argument("--backbone", choices=("dsa", "gqa-4", "plain"),
                         help="A100/A800 architecture. plain uses GQA-4, SwiGLU and standard residuals")
     parser.add_argument("--base-microbatch", type=int, help="BASE sequences per device at fixed global tokens")
@@ -562,7 +574,7 @@ def main(argv=None):
             "NANOCHAT_ATTENTION_BACKEND")
     previous = {key: os.environ.get(key) for key in keys}
     try:
-        os.environ.update(dict.fromkeys(keys, "sdpa"))
+        os.environ.update(dict.fromkeys(keys, launch_attention_backend(options, gpu)))
         if admission:
             from nanochat.training_ops.experiments import finish_reports
             training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected, admission=report,

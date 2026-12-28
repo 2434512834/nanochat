@@ -227,10 +227,10 @@ try:
         validate_runtime_config(args, world_size)
     except ValueError as error:
         parser.error(str(error))
-    requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
-    if requested_backend not in ATTENTION_BACKENDS:
+    requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+    if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS:
         parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
-    if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+    if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
         parser.error(f"attention backend {requested_backend} requires CUDA")
     if offline_enabled():
         offline_base = Path(get_base_dir())

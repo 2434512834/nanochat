@@ -39,7 +39,7 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
     precision = resolve_precision_policy(device, inference_dtype or os.getenv("NANOCHAT_INFER_DTYPE", "auto"))
     model, tokenizer, meta = checkpoint_manager.load_model(
         source, device, phase="eval", model_tag=model_tag, step=step,
-        attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND", "auto"),
+        attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND"),
         precision_policy=precision,
         **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )

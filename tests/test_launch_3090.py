@@ -33,7 +33,7 @@ def test_plan_from_shell(tmp_path):
     assert len(mid) == 7 and all(stage["steps"] == 4 for stage in mid)
     for s in stages[1:] + mid:
         assert s.get("processes", 1) == 1
-        assert {"--gpu-model=3090", "--attention-backend=sdpa", "--cuda-graph=off",
+        assert {"--gpu-model=3090", "--attention-backend=fa2", "--cuda-graph=off",
                 "--compute-dtype=bfloat16"} <= set(s["args"])
 
 

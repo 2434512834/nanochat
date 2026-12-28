@@ -225,10 +225,10 @@ if device_type not in ("cuda", "cpu", "mps"):
 if args.fp8 and device_type != "cuda":
     parser.error("--fp8 requires a CUDA device; the flag cannot be ignored")
 explicit_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
-requested_backend = explicit_backend or "auto"
-if requested_backend not in ATTENTION_BACKENDS:
+requested_backend = explicit_backend
+if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
-if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 try:
     launch_world_size = validate_distributed_launch(os.environ, device_type, cpu_distributed=cpu_distributed)

@@ -135,7 +135,9 @@ def qwen_chat(args, generation, device):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
-                        help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or auto)")
+                        help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or FA2 on CUDA BF16/FP16)")
+    parser.add_argument("--sdpa-kernel", choices=("math", "flash", "efficient", "cudnn"),
+                        help="Pin the PyTorch SDPA kernel for this invocation")
     add_inference_weight_arguments(parser)
     qsa = parser.add_argument_group("QSA evaluation overrides", "Omitted options inherit the checkpoint.")
     qsa.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS)
@@ -190,6 +192,24 @@ def main(argv=None):
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
     args = parser.parse_args(argv)
+    if args.sdpa_kernel is None:
+        return run_chat(args, parser)
+    if args.attention_backend != "sdpa":
+        parser.error("--sdpa-kernel requires --attention-backend=sdpa")
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    kernel = {
+        "math": SDPBackend.MATH,
+        "flash": SDPBackend.FLASH_ATTENTION,
+        "efficient": SDPBackend.EFFICIENT_ATTENTION,
+        "cudnn": SDPBackend.CUDNN_ATTENTION,
+    }[args.sdpa_kernel]
+    with sdpa_kernel(kernel):
+        print(f"SDPA kernel: {args.sdpa_kernel}", file=sys.stderr)
+        return run_chat(args, parser)
+
+
+def run_chat(args, parser):
     two_pass = args.ins_execution_mode != "direct"
     if args.ins_sampler != "eager" and args.ins_execution_mode != "two-pass-gpu-resident":
         parser.error("--ins-sampler requires two-pass-gpu-resident")
@@ -310,8 +330,8 @@ def main(argv=None):
                 print(result["content"])
             if one_shot:
                 return 0 if result["status"] == "finished" else 3
-    # Interactive history needs a synthetic end marker for a length-limited reply.
-    generation_budget = request_budget(generation.max_new_tokens, multi_turn=not one_shot)
+    # Leave one slot for the assistant ending in both one-shot and interactive CLI requests.
+    generation_budget = request_budget(generation.max_new_tokens)
     generation_kwargs = generation.engine_kwargs()
     if args.repetition_penalty != 1:
         generation_kwargs["repetition_penalty"] = args.repetition_penalty
@@ -389,7 +409,7 @@ def main(argv=None):
                             condition_prompt(retry_text, "direct"),
                             history_tokens=conversation_tokens, system_text=args.system,
                         )
-                        engine.context_policy.check_request(len(tokens), request_budget(remaining, multi_turn=not one_shot),
+                        engine.context_policy.check_request(len(tokens), request_budget(remaining),
                                                             model=model)
                     except ValueError:
                         return None

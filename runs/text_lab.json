@@ -6,7 +6,7 @@
     "depth": 8,
     "aspect-ratio": 32,
     "head-dim": 64,
-    "attention-backend": "sdpa",
+    "attention-backend": "fa2",
     "max-seq-len": 128,
     "compute-dtype": "bfloat16",
     "embedding-precision": "C",

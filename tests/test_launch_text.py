@@ -150,7 +150,8 @@ def test_shell_plan(tmp_path, entry, gpu):
         if s["mode"] == "indexer":
             assert "args" not in s and s["device"] == "cuda"
             continue
-        for arg in ("--compute-dtype=bfloat16", "--attention-backend=sdpa",
+        backend = "fa2" if gpu in ("4060", "4090") else "sdpa"
+        for arg in ("--compute-dtype=bfloat16", f"--attention-backend={backend}",
                     "--cuda-graph=off", "--gpu-model=" + gpu):
             assert s["args"].count(arg) == 1
     base = spec["stages"][1]["args"]
@@ -226,7 +227,7 @@ def test_dispatch_and_propagate_rejection(monkeypatch):
 
     def reject(spec, run_native, evaluate, rejected):
         assert spec["parquet_view"]["inventory_digest"] == "a" * 64
-        assert os.environ["NANOCHAT_ATTENTION_BACKEND"] == "sdpa"
+        assert os.environ["NANOCHAT_ATTENTION_BACKEND"] == "fa2"
         assert run_native is launch_text.run_pipeline
         assert evaluate is launch_text.evaluate_dev
         calls.append("cycle")

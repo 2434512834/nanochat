@@ -15,7 +15,7 @@
     "sample-every": -1,
     "ngram-buckets": 0,
     "device-type": "cuda",
-    "attention-backend": "sdpa",
+    "attention-backend": "fa2",
     "packing-buffer-size": 32,
     "warmup-steps": 1,
     "save-every": -1

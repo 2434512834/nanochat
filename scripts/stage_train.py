@@ -353,7 +353,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                            else (args.teacher_dir, args.teacher_step))
         reference, reference_tokenizer, reference_meta = build_model(
             directory, step, device, "eval", **backend_selection,
-            attention_backend=args.attention_backend or "auto", precision_policy=precision,
+            attention_backend=args.attention_backend, precision_policy=precision,
         )
         same_tokenizer = tokenizer_sha256(reference_tokenizer) == tokenizer_sha256(tokenizer)
         if not same_tokenizer and not cross_tokenizer:

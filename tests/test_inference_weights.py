@@ -96,7 +96,7 @@ def test_inference_loader_uses_its_own_defaults_and_rejects_training_model(monke
     monkeypatch.setenv("NANOCHAT_ATTENTION_BACKEND", "invalid-legacy-backend")
 
     def load_model(*args, attention_backend, precision_policy, **kwargs):
-        assert attention_backend == "auto"
+        assert attention_backend is None
         assert precision_policy.dtype == torch.float32
         return torch.nn.Linear(2, 2), None, {}
 

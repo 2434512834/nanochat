@@ -198,10 +198,10 @@ try:
     validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
 except ValueError as error:
     parser.error(str(error))
-requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", "auto")
-if requested_backend not in ATTENTION_BACKENDS:
+requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
-if requested_backend not in ("auto", "sdpa") and device_type != "cuda":
+if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
 from nanochat.run_manager import prepare_training_run, record_lock_owner, validate_selected_checkpoint
@@ -288,6 +288,7 @@ model, tokenizer, meta = load_model(
     attention_backend=requested_backend,
     precision_policy=precision if explicit_precision or not resuming else None,
     allow_precision_change=not resuming,
+    preserve_sft_backend=resuming,
     **gpu_attention.stage_selector(gpu_profile, requested_backend, independent=args.isolate_conversations != 0),
 )
 if selected_run:
@@ -311,7 +312,7 @@ if args.isolate_conversations is None:
 if type(args.isolate_conversations) is not int or args.isolate_conversations not in (0, 1):
     parser.error("SFT checkpoint has an invalid conversation isolation policy")
 if args.isolate_conversations and model.attention_backend in ("fa3", "fa2-torch"):
-    if requested_backend != "auto":
+    if requested_backend not in (None, "auto"):
         parser.error("Packed conversation isolation requires SDPA or external FA2")
     model.configure_attention_backend(device, "sdpa")
     print0("[SFT] Using SDPA for packed conversation isolation.")
@@ -1084,11 +1085,22 @@ def packed_answer_mask(packed):
 
 train_packer = build_packer("train")
 if args.sft_dataset_path or local_mix:
-    from scripts.sft_admission import reject_rendered_overlap
+    from scripts.sft_admission import reject_rendered_overlap, verify_lccc_rendered_overlap
     overlap_error = None
     try:
-        reject_rendered_overlap(train_packer, build_packer("val"), ddp_rank, ddp_world_size,
-                                test=build_packer("test") if "test" in datasets else None)
+        validation_packer = build_packer("val")
+        test_packer = build_packer("test") if "test" in datasets else None
+        if args.sft_dataset_path and args.reject_cross_split_duplicates and not ddp and not local_mix:
+            started = time.monotonic()
+            reused = verify_lccc_rendered_overlap(
+                train_packer, validation_packer, test_packer, base_dir,
+                {"context": args.max_seq_len, "max_chars": args.max_sft_chars},
+            )
+            print0(f"SFT rendered split audit: {'reused' if reused else 'scanned'} "
+                   f"in {time.monotonic() - started:.2f}s")
+        else:
+            reject_rendered_overlap(train_packer, validation_packer, ddp_rank, ddp_world_size,
+                                    test=test_packer)
     except Exception as error:
         overlap_error = f"rank {ddp_rank}: {error}"
     overlap_errors = [overlap_error] if not ddp else [None] * ddp_world_size

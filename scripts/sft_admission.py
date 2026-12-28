@@ -39,6 +39,40 @@ def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None):
             raise ValueError(f"rendered SFT overlap: train[{index}] and {split}[{other}]")
 
 
+def verify_lccc_rendered_overlap(train, validation, test, root, binding):
+    """Reuse a completed audit of the same byte-verified data and renderer."""
+    from importlib.metadata import version
+    import sys
+
+    from nanochat.run_identity import _write_json_atomic, source_fingerprint
+
+    repo = Path(__file__).resolve().parents[1]
+    identity = {
+        **binding,
+        "version": 1,
+        "source": source_fingerprint(repo)["sha256"],
+        "data_helpers": {name: _sha256_file(repo / "data" / name)
+                         for name in ("session_identity.py", "text_signals.py")},
+        "python": list(sys.version_info[:3]),
+        "dependencies": {name: version(name) for name in ("pyarrow", "rustbpe", "tiktoken")},
+        "splits": [packer.data_binding for packer in (train, validation, test) if packer is not None],
+    }
+    payload = _json(identity)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    path = Path(root) / "sft_rendered_split_audits" / f"{digest}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock"):
+        try:
+            cached = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            cached = None
+        if cached == identity:
+            return True
+        reject_rendered_overlap(train, validation, test=test)
+        _write_json_atomic(path, identity)
+    return False
+
+
 ADMISSION_VERSION = 2
 ADMITTED_LR_POLICY = "admitted-examples-v1"
 STEP_LR_POLICY = "optimizer-steps-v1"

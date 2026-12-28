@@ -9,7 +9,7 @@ model:
   aspect_ratio: 128
   head_dim: 64
   attention: gqa-2
-  attention_backend: auto
+  attention_backend: fa2
   ffn_activation: swiglu
   # Optional ffn_align (128), and either ffn_expansion (e.g. "8/3")
   # or ffn_hidden_dim. Omit both for the activation's default.

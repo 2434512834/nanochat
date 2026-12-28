@@ -90,7 +90,7 @@ else
     uv=$(command -v uv || true)
     [[ -n $uv ]] || uv="$HOME/.local/bin/uv"
     [[ -x $uv ]] || fail 'Install uv or set NANOCHAT_4060_PYTHON to the prepared CUDA environment.'
-    "$uv" sync --frozen --extra gpu --inexact
+    "$uv" sync --frozen --extra gpu --extra fa2 --inexact
     python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
     convert_python=("$uv" run --no-project --with-requirements data/requirements.txt python)
 fi
@@ -134,7 +134,7 @@ try:
                       hidden=model.get("ffn_hidden_dim"), align=model.get("ffn_align", 128))
     ffn_args = [f"--{key.replace('_','-')}={model[key]}"
                 for key in ("ffn_expansion", "ffn_hidden_dim", "ffn_align") if model.get(key) is not None]
-    backend = model.get("attention_backend", "auto")
+    backend = model.get("attention_backend", "fa2")
     if backend not in ATTENTION_BACKENDS:
         raise ValueError(f"unknown attention backend: {backend!r}")
     isolate = model.get("independent_documents", True)
@@ -188,7 +188,7 @@ backend=$("$python" - "$depth" "$aspect_ratio" "$head_dim" "$context" "$attentio
 import sys
 import torch
 
-from nanochat.flash_attention import resolve_isolated_attention_backend
+from nanochat.flash_attention import preflight_attention_backend, resolve_attention_backend
 from nanochat.training_config import head_layout
 
 if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
@@ -196,9 +196,11 @@ if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
 depth, aspect, head, context = map(int, sys.argv[1:5])
 attention, requested = sys.argv[5:]
 _, query_heads, kv_heads = head_layout(depth, aspect, head, {"gqa-2": 2, "gqa-4": 4}.get(attention))
-backend, _ = resolve_isolated_attention_backend(
-    "cuda", torch.bfloat16, head, query_heads, kv_heads, [(-1, 0)],
-    requested=requested, sequence_len=context,
+device = torch.device("cuda")
+backend = resolve_attention_backend(device, torch.bfloat16, head, requested=requested)
+preflight_attention_backend(
+    backend, device, torch.bfloat16, head, query_heads, kv_heads, [(-1, 0)],
+    batch_size=1, sequence_len=context,
 )
 print(backend.name)
 PY
@@ -497,7 +499,7 @@ if [[ ${PUBLIC_EVAL:-0} == 1 ]]; then
 fi
 
 stage "Run inference from final SFT"
-"$python" -m scripts.chat_cli --device-type=cuda --model-tag="$model_tag" \
+"$python" -m scripts.chat_cli "${gpu_args[@]}" \
     --source=sft --step="$sft_step" --prompt="$inference_prompt"
 stage "4060 workflow complete. Logs and checkpoints: $NANOCHAT_BASE_DIR"
 

@@ -2,7 +2,7 @@
   "device": "cuda",
   "gpu_profile": "4060",
   "dtype": "bfloat16",
-  "attention_backend": "sdpa",
+  "attention_backend": "fa2",
   "model_config": {
     "n_layer": 2,
     "n_embd": 256,

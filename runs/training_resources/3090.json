@@ -2,7 +2,7 @@
   "device": "cuda",
   "gpu_profile": "3090",
   "dtype": "bfloat16",
-  "attention_backend": "sdpa",
+  "attention_backend": "fa2",
   "model_config": {
     "n_layer": 6,
     "n_embd": 768,

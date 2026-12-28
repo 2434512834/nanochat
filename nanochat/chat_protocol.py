@@ -315,7 +315,7 @@ def render_for_completion(tokenizer, conversation, *, max_tokens=None):
             raise ValueError(f"Completion prompt needs {len(ids)} tokens including the assistant marker; limit is {max_tokens}")
     return ids
 
-def request_budget(max_new_tokens, *, multi_turn):
+def request_budget(max_new_tokens, *, multi_turn=True):
     """Reserve space for a synthetic assistant end after a length stop."""
     return max_new_tokens + int(multi_turn)
 

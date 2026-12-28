@@ -318,7 +318,7 @@ def _plan(config, hardware, limits, fixed, model, backend, device, length, micro
 
 
 def resource_preflight(model_config, checkpoint_dir, *, micro_batch, sequence_len, global_batch_tokens,
-                       world_size=1, device="cuda", dtype="bfloat16", attention_backend="auto",
+                       world_size=1, device="cuda", dtype="bfloat16", attention_backend=None,
                        resource_limit=None, checkpoint=None, training_budget=None):
     blockers, warnings = [], []
     result = dict(blockers=blockers, warnings=warnings, memory={}, budget={}, storage={}, hardware={})
@@ -335,7 +335,7 @@ def resource_preflight(model_config, checkpoint_dir, *, micro_batch, sequence_le
             model, fixed = _model_inventory(model_config, dtype, world_size, limits["matrix_optimizer"])
         hardware = _inventory(device, world_size, model.compute_dtype, blockers)
         result["hardware"] = hardware
-        backend = _backend(model, attention_backend or "auto", device, hardware["gpus"], blockers)
+        backend = _backend(model, attention_backend, device, hardware["gpus"], blockers)
         hardware.update(requested_backend=attention_backend, selected_backend=backend,
                         kernel_execution="NOT VERIFIED", compute_dtype=dtype)
         result["storage"] = _storage(checkpoint_dir, fixed, world_size, policy, limits, blockers)

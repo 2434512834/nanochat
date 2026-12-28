@@ -449,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--total-batch-size", type=int,
                         help="global tokens per update (default: original device batch × accumulation × sequence length × world size)")
     parser.add_argument("--nproc-per-node", type=int, default=1)
-    parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="auto")
+    parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="fa2")
     parser.add_argument("--fp8", action="store_true")
     parser.add_argument("--fp8-recipe", choices=("tensorwise",), default="tensorwise")
     parser.add_argument("--embedding-lr", type=float, default=0.3)

@@ -127,7 +127,7 @@ def main(argv=None):
     p.add_argument("--step", type=int)
     p.add_argument("--baseline", type=Path)
     p.add_argument("--length", type=int)
-    p.add_argument("--attention-backend", default="sdpa")
+    p.add_argument("--attention-backend", help="Default: FA2 on supported dense CUDA checkpoints")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args(argv)
     cfg = parse_training_row(a.config.read_bytes())

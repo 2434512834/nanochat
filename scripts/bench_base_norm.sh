@@ -43,6 +43,6 @@ import os,runpy,oldopt,nanochat.optim
 if os.environ["MODE"]=="old":
  nanochat.optim.MuonAdamW._check_and_clip_reduced_gradients=oldopt.MuonAdamW._check_and_clip_reduced_gradients
 runpy.run_module("scripts.base_train",run_name="__main__")
-' --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=130 --timing-warmup-steps=30 --eval-every=130 --eval-tokens=1024 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$mode-$RANDOM" --dataset-path="$NANOCHAT_BASE_DIR/data" > "$log" 2>&1 || { grep -iE "error|exception" "$log" | tail -4; exit 1; }
+' --device-type=cuda --attention-backend="${NANOCHAT_TRAIN_ATTENTION_BACKEND:-fa2}" --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=130 --timing-warmup-steps=30 --eval-every=130 --eval-tokens=1024 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$mode-$RANDOM" --dataset-path="$NANOCHAT_BASE_DIR/data" > "$log" 2>&1 || { grep -iE "error|exception" "$log" | tail -4; exit 1; }
  echo $mode; grep -E "Run steady|Validation bpb|checkpoint_save" "$log" | tail -4
 done

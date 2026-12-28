@@ -677,12 +677,12 @@ def mock_flash_loaders(monkeypatch):
 @pytest.mark.parametrize("dtype, expected", [(torch.bfloat16, "fa3"), (torch.float16, "fa2")])
 def test_auto_selects_once_and_never_retries(mock_flash_loaders, dtype, expected):
     implementations, calls = mock_flash_loaders
-    selected = resolve_attention_backend("cuda:0", dtype, 128)
+    selected = resolve_attention_backend("cuda:0", dtype, 128, "auto")
     assert selected.implementation is implementations.pop(expected)
     assert calls == [expected]
     calls.clear()
     with pytest.raises(RuntimeError, match=f"{expected}.*找不到兼容"):
-        resolve_attention_backend("cuda:0", dtype, 128)
+        resolve_attention_backend("cuda:0", dtype, 128, expected)
     assert calls == [expected]
 
 

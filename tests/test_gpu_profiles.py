@@ -59,11 +59,13 @@ def test_hardware_policy(monkeypatch, name, key, sm, batch, backend, fp8):
     cfg = GPTConfig()
     def pick(independent=False, requested=None):
         return attention.choose(profile, requested, cfg, torch.bfloat16, independent, "full")
-    assert pick() == backend
+    assert pick() == ("sdpa" if key == "5090" else "fa2")
     assert pick(True) == ("sdpa" if key == "5090" else "fa2")
+    assert pick(requested="auto") == backend
     assert pick(requested="sdpa") == "sdpa"
     monkeypatch.setattr(attention, "find_spec", lambda _: None)
-    assert pick() == "sdpa"
+    assert pick() == ("sdpa" if key == "5090" else "fa2")
+    assert pick(requested="auto") == "sdpa"
 
 
 def test_selection_guards():

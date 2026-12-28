@@ -66,9 +66,12 @@ def test_auto_missing_extensions_falls_back_but_explicit_request_fails(mock_gpu,
     assert report["fallback_count"] == 2
     assert [row["candidate"] for row in report["fallbacks"]] == ["fa3", "fa2"]
     report = {}
-    with pytest.raises(RuntimeError, match="flash_attn"):
-        attention.resolve_attention_backend(mock_gpu, torch.bfloat16, 64, "fa2", report=report)
-    assert report["fallback_count"] == 0 and report["resolved_backend"] is None
+    monkeypatch.delenv(attention.BACKEND_ENV, raising=False)
+    for requested in ("fa2", None):
+        with pytest.raises(RuntimeError, match="flash_attn"):
+            attention.resolve_attention_backend(mock_gpu, torch.bfloat16, 64, requested, report=report)
+        assert report["resolution_requested"] == "fa2"
+        assert report["fallback_count"] == 0 and report["resolved_backend"] is None
 
 
 def test_explicit_fa3_does_not_silently_replace_packed_attention(mock_gpu, monkeypatch):

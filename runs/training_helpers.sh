@@ -21,7 +21,11 @@ nanochat_training_environment() {
             if ! command -v uv >/dev/null; then
                 export PATH="$HOME/.local/bin:$PATH"
             fi
-            uv sync --extra "$extra"
+            local extras=(--extra "$extra")
+            if [[ "$extra" == gpu ]]; then
+                extras+=(--extra fa2)
+            fi
+            uv sync "${extras[@]}"
         fi
         python="$PWD/${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
         if [[ ${UV_PROJECT_ENVIRONMENT:-} = /* ]]; then

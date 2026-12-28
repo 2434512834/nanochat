@@ -47,7 +47,7 @@ def add_attention_backend_argument(parser, *, training=False):
     parser.add_argument(
         "--attention-backend", choices=ATTENTION_BACKENDS,
         help=(f"Attention backend (default: ${env}, or FA2 for CUDA half-precision dense attention)"
-              if training else f"Attention backend (default: ${env}, or auto)"),
+              if training else f"Attention backend (default: ${env}, or FA2 for CUDA half precision)"),
     )
 
 
@@ -177,7 +177,10 @@ def _load_backend(backend, device, capability, report):
 def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None):
     """Resolve once before compiling or running the model on its target device."""
     if requested is None:
-        requested = os.environ.get(BACKEND_ENV, "auto")
+        requested = os.environ.get(BACKEND_ENV)
+    implicit = requested is None
+    if implicit:
+        requested = "fa2" if torch.device(device).type == "cuda" and dtype in (torch.float16, torch.bfloat16) else "sdpa"
     if requested not in ATTENTION_BACKENDS:
         choices = ", ".join(ATTENTION_BACKENDS)
         raise ValueError(f"Invalid attention backend {requested!r}. Choose one of {choices}.")
@@ -204,6 +207,11 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
         raise RuntimeError(
             f"Attention 后端 {requested} 检测设备 {device} 失败，{reason}。原始错误：{error}"
         ) from error
+
+    if implicit and capability[0] not in (8, 9):
+        if report is not None:
+            report["resolution_requested"] = "sdpa"
+        return resolved("sdpa")
 
     # Choose before execution. A failed forward/backward is never retried.
     automatic = requested == "auto"
@@ -614,7 +622,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             raise ValueError("Custom attention scaling requires an unpacked sequence")
         if not causal:
             raise ValueError("Document-isolated attention currently requires causal=True.")
-        requested = os.environ.get(BACKEND_ENV, "auto") if backend is None else backend.requested
+        requested = os.environ.get(BACKEND_ENV) if backend is None else backend.requested
         if requested not in (None, "auto", "sdpa"):
             raise ValueError(f"Attention backend {requested} cannot run this packed input. "
                              "Use SDPA, or the GPT FA2 variable-length route with document offsets.")

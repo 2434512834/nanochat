@@ -17,6 +17,8 @@ def choose(profile, requested, config, dtype, independent, mode):
         return requested
     if config.attention_variant or config.dsa_top_k or config.qsa_budget:
         return "sdpa"
+    if requested is None:
+        return "fa2" if profile.attention != "sdpa" and dtype in (torch.float16, torch.bfloat16) else "sdpa"
     if (profile.attention == "fa3" and not independent and mode == "full"
             and dtype == torch.bfloat16 and not config.use_mla
             and (config.n_embd // config.n_head) % 8 == 0 and find_spec("kernels")):

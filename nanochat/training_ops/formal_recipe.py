@@ -78,9 +78,8 @@ def configure_base(config, microbatch, backend, previous):
         return
     if microbatch is not None:
         config["base_microbatch"] = positive(microbatch, "base_microbatch")
-    profile = config["template"]["devices"][config["device"]]
     args = base_parser().parse_args(_base_stage(config)["args"])
-    if args.attention != "dsa" or profile["attention_backend"] != "sdpa":
+    if args.attention != "dsa":
         if backend is not None:
             raise ValueError("--full-sequence-backend requires DSA with SDPA")
         return
@@ -91,6 +90,7 @@ def configure_base(config, microbatch, backend, previous):
 
 
 def compile_window(window):
+    from scripts.training_cli import base_parser
     from scripts import mid_train, sft_cycle, training_cycle
     from nanochat.training_config import accumulation_plan
     config = window.config
@@ -117,7 +117,9 @@ def compile_window(window):
         raise ValueError("Global batch disagrees with micro batch, sequence length or accumulation")
     if micro != profile["micro_batch"]:
         accumulation_plan(batch, micro, context, 1)
-    common = {"compute-dtype": dtype, "attention-backend": profile["attention_backend"], "cuda-graph": "off"}
+    attention = base_parser().parse_args(base["args"]).attention
+    backend = "sdpa" if attention == "dsa" else profile["attention_backend"]
+    common = {"compute-dtype": dtype, "attention-backend": backend, "cuda-graph": "off"}
     for key, value in {**common, "device-type": device}.items():
         _replace(base, key, value)
     source = config["source"]

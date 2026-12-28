@@ -11,7 +11,7 @@ function trial {
  export BENCH_STATS="$r/$1.json" QUEUE_DEPTH=$2
  name=$1; n=1000
  echo "$name"
- python -m scripts.bench_cpu_queue --no-prefetch --device-type=cuda --attention-backend=sdpa --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1000 --eval-final-only --eval-tokens=32768 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="$src/converted/lccc" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
+ python -m scripts.bench_cpu_queue --no-prefetch --device-type=cuda --attention-backend="${NANOCHAT_TRAIN_ATTENTION_BACKEND:-fa2}" --depth=4 --aspect-ratio=64 --head-dim=64 --attention=mha --window-pattern=L --max-seq-len=256 --device-batch-size=4 --total-batch-size=1024 --num-iterations=$n --timing-warmup-steps=50 --eval-every=1000 --eval-final-only --eval-tokens=32768 --core-metric-every=-1 --sample-every=-1 --save-every=-1 --model-tag="$name" --dataset-path="$src/converted/lccc" >"$r/$name.log" 2>&1 || { grep -E "Error|Exception" "$r/$name.log" | cut -c1-200; exit 1; }
  grep -E 'Run steady|Validation bpb' "$r/$name.log" | tail -2
 }
 

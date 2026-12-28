@@ -2,7 +2,7 @@
   "device": "cuda",
   "gpu_profile": "a800",
   "dtype": "bfloat16",
-  "attention_backend": "sdpa",
+  "attention_backend": "fa2",
   "model_config": {
     "n_layer": 32,
     "n_embd": 2048,
