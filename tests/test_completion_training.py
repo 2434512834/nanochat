@@ -45,7 +45,7 @@ def test_preference_diagnostics():
     assert model.training
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("flat_ce", [False, True])
 def test_completion_mask_before_normalization(dtype, flat_ce):
     x = torch.randn(2, 5, 3, device=DEVICE, dtype=dtype).transpose(1, 2)
@@ -65,7 +65,7 @@ def test_completion_mask_before_normalization(dtype, flat_ce):
     assert not completion_logps(x, labels, flat_ce=flat_ce)[0].isfinite()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_completion_preserves_example_boundaries_and_gradients(dtype):
     # Both tensors are strided. The two sequences have different supervised spans.
     x = torch.linspace(-4, 4, 2 * 4 * 17, dtype=dtype, device=DEVICE).view(2, 4, 17)

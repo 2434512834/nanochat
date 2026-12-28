@@ -233,7 +233,7 @@ def build_base_command(reports: list[dict], candidate_index: int,
         "sample_every", "save_every", "save_every_seconds", "timing_warmup_steps",
     }
     admitted = [*recommendation["base_cli_args"], "--cuda-graph=off", "--compile-projection=off",
-                "--compile-rmsnorm=off", "--recompute=off", "--fused-ce=off"]
+                "--compile-rmsnorm=off", "--fused-ce=off"]
     parser = base_parser()
     expected = vars(parser.parse_args(admitted))
     actual = vars(parser.parse_args([*admitted, *extra_args]))

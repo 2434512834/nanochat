@@ -102,7 +102,7 @@ def test_cross_backend_4097_updates(tmp_path, monkeypatch):
         assert [r[2]["training_policy"]["full_sequence_backend"] for r in (a, b)] == ["torch", "dsa-block"]
         for key in ("valid_targets", "consumed", "rng", "lr_multiplier", "learning_rates"):
             _exact(a[3][key], b[3][key])
-        for key in ("dataloader", "training_schedule", "optimizer_group_initial_lrs", "amp_scaler"):
+        for key in ("dataloader", "training_schedule", "optimizer_group_initial_lrs"):
             _exact(a[2][key], b[2][key])
         _exact(a[2]["loop_state"]["torch_rng_states"], b[2]["loop_state"]["torch_rng_states"])
         compare("loss", *(r[3]["loss_nats_sum"]/r[3]["valid_targets"] for r in (a, b)))

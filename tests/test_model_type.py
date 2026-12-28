@@ -17,9 +17,9 @@ def resolve(options, checkpoint=None):
 
 
 @pytest.mark.parametrize("options,count", [
-    ([], 0), (["--model-type", "dense"], 0),
-    (["--model-type", "moe"], 8), (["--experts", "3"], 3),
-    (["--model-type", "moe", "--experts", "4", "--expert-top-k", "2", "--shared-expert"], 4),
+    ([], 0), (["--experts", "0"], 0),
+    (["--moe"], 8), (["--moe", "--experts", "3"], 3),
+    (["--moe", "--experts", "4", "--expert-top-k", "2", "--shared-expert"], 4),
 ])
 def test_ffn_choice(options, count):
     args = resolve(options)
@@ -32,9 +32,9 @@ def test_ffn_choice(options, count):
 
 
 @pytest.mark.parametrize("options", [
-    ["--model-type", "dense", "--experts", "4"],
-    ["--model-type", "moe", "--experts", "0"],
-    ["--model-type", "moe", "--expert-top-k", "8"],
+    ["--experts", "4"],
+    ["--moe", "--experts", "0"],
+    ["--moe", "--expert-top-k", "8"],
     ["--shared-expert"],
 ])
 def test_conflicting_options(options):
@@ -45,8 +45,6 @@ def test_conflicting_options(options):
 def test_resume_type():
     saved = GPTConfig(experts=3)
     assert resolve([], saved).model_type == "moe"
-    assert resolve(["--model-type", "moe"], saved).experts == 3
+    assert resolve(["--moe"], saved).experts == 3
     with pytest.raises(SystemExit):
-        resolve(["--model-type", "dense"], saved)
-    with pytest.raises(SystemExit):
-        resolve(["--model-type", "moe"], GPTConfig())
+        resolve(["--moe"], GPTConfig())

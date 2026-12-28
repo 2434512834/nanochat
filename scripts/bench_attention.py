@@ -155,7 +155,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--prefill-chunk-size", type=int, help="Tokens per prefill call (default: whole prompt)")
     parser.add_argument("--inference-batch-size", type=int, default=1, help="Requests per batch, training stays at 2")
-    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--inference-only", action="store_true", help="Skip full-sequence forward/backward")
     parser.add_argument("--out", type=Path, default=Path("attention_gpu.json"))
     args = parser.parse_args()

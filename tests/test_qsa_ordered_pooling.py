@@ -9,7 +9,7 @@ from nanochat.gpt import GPTConfig
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_qsa_packed_keys_match_cache_group_mean(monkeypatch, device, dtype):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA pooling")

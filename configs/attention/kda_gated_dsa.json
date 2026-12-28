@@ -1,0 +1,10 @@
+{
+  "recurrent": "kda",
+  "readout": "gated-dsa",
+  "options": {
+    "sparse_budget": 128,
+    "attention_layout": "standard",
+    "attention_last_readout": "readout",
+    "attention_readout_stride": 4
+  }
+}

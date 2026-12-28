@@ -79,7 +79,6 @@ def command(a, d, length, batch, case, steps, resume=None):
         f"--gpu-model={a.gpu}",
         "--compute-dtype=bfloat16",
         "--embedding-precision=C",
-        "--model-type=dense",
         f"--depth={d}",
         "--aspect-ratio=64",
         "--head-dim=128",

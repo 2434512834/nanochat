@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
+DTYPES = {"fp32": "float32", "bf16": "bfloat16"}
 
 
 def _require(condition, message):
@@ -114,19 +114,15 @@ def _compare(ctx, roots):
     from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, tokenizer_sha256
 
     rows = []
-    targets = overflows = 0
+    targets = 0
     for step in range(1, 5):
         key = f"step-{step}"
         event, other = [torch.load(root / f"observed-{step}.pt", map_location="cpu", weights_only=True)
                         for root in roots]
         _exact(event, other, f"{key}.update")
         batches = event["batches"]
-        retries = event["fp16_overflows"] - overflows
-        overflows = event["fp16_overflows"]
-        _require(event["step"] == step and retries >= 0 and len(batches) == 2 * (1 + retries),
-                 f"{key}: accumulation window or retry mismatch")
-        for i in range(retries):
-            _exact(batches[2*i:2*i+2], batches[-2:], f"{key}.retry_{i}")
+        _require(event["step"] == step and len(batches) == 2,
+                 f"{key}: accumulation window mismatch")
         valid = sum((y != -1).sum().item() for _, y, _ in batches[-2:])
         _require(valid == event["valid_targets"] > 0 and event["nominal_tokens"] == 128,
                  f"{key}: invalid supervision")
@@ -147,11 +143,11 @@ def _compare(ctx, roots):
             if step == 4:
                 _require(meta["optimization_run"]["final_evaluation_complete"] is True,
                          "Final evaluation missing")
-        for field in ("step", "training_schedule", "amp_scaler", "dataloader", "precision_policy",
+        for field in ("step", "training_schedule", "dataloader", "precision_policy",
                       "model_config", "training_policy", "optimizer_lr_policy",
                       "optimizer_group_initial_lrs", "validation_data_fingerprint", "tokenizer", "val_bpb"):
             _exact(left[2][field], right[2][field], f"{key}.{field}")
-        for field in ("smooth_train_loss", "total_overflows", "cumulative_data_metrics",
+        for field in ("smooth_train_loss", "cumulative_data_metrics",
                       "source_supervised_tokens", "domain_supervised_tokens", "rng_version", "torch_rng_states"):
             _exact(left[2]["loop_state"][field], right[2]["loop_state"][field], f"{key}.loop_state.{field}")
         meta = left[2]
@@ -166,11 +162,10 @@ def _compare(ctx, roots):
         _require(loop["rng_version"] == 2 and rng["rank"] == 0 and all(rng[k] for k in ("cpu", "python", "numpy"))
                  and (rng["cuda"] is not None) == (ctx.device == "cuda"), f"{key}: incomplete RNG state")
         _require(meta["step"] == step and loop["cumulative_data_metrics"]["supervised_tokens"] == targets
-                 and loop["total_overflows"] == overflows and meta["training_schedule"]["grad_accum_steps"] == 2
+                 and meta["training_schedule"]["grad_accum_steps"] == 2
                  and meta["training_schedule"]["strict_replay"] is True, f"{key}: invalid counters")
-        _require(meta["precision_policy"]["compute_dtype"] == DTYPES[ctx.dtype]
-                 and bool(meta["amp_scaler"]) == (ctx.dtype == "fp16"), f"{key}: invalid precision state")
-        rows.append(dict(step=step, loss=event["loss_per_target"], valid_targets=valid, retries=retries,
+        _require(meta["precision_policy"]["compute_dtype"] == DTYPES[ctx.dtype], f"{key}: invalid precision state")
+        rows.append(dict(step=step, loss=event["loss_per_target"], valid_targets=valid,
                          lr_multiplier=event["lr_multiplier"], learning_rates=event["learning_rates"],
                          gradient_norm=_norm(event["grads"], "gradient"),
                          update_norm=_norm(event["deltas"], "parameter update")))

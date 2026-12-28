@@ -1,7 +1,7 @@
 """Local-only, checkpoint-bound generation shared by the blind and context suites."""
 import re
 
-DTYPES = {"fp32": "float32", "bf16": "bfloat16", "fp16": "float16"}
+DTYPES = {"fp32": "float32", "bf16": "bfloat16"}
 
 
 def selection(checkpoint):

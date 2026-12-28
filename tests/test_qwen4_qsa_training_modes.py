@@ -9,7 +9,7 @@ from nanochat.model_config import GPTConfig
 def _qsa(reference_graph):
     config = GPTConfig(
         n_layer=4, n_embd=32, n_head=4, n_kv_head=2, sequence_len=16,
-        text_profile="qwen4", qsa_budget=4, qsa_tie_policy="upstream",
+        text_profile="qwen4", attention_layout="grouped-qsa", qsa_budget=4, qsa_tie_policy="upstream",
         qsa_reference_graph=reference_graph,
     )
     return QwenSparseAttention(config, 3).eval()

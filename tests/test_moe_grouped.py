@@ -30,7 +30,6 @@ def test_default_graph_accumulation(backend, aux):
     options = {}
     if aux:
         m.loss_chunk_size = 64
-        m.recompute_mode = "block"
         options.update(mtp_depth=1, mtp_bos=1, router_z_loss=.001)
     graph = GraphedTrainStep(m, options)
     for window in range(5):

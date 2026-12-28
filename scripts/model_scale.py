@@ -6,14 +6,16 @@ from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAI
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
-from nanochat.training_routes.architecture import DEFAULTS, profile_attention, resolve_expert_count
+from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_count
 
 
 def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
-    extensions["experts"] = resolve_expert_count(getattr(args, "model_type", None), getattr(args, "experts", None))
+    extensions["experts"] = resolve_expert_count(
+        getattr(args, "moe", False) or getattr(args, "model_type", None) == "moe",
+        getattr(args, "experts", None))
     extensions["mtp_attention"] = bool(getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0))
     if aspect_ratio is not None and attention == "mha":
         # Preserve the historical reference on every previously valid run.
@@ -23,7 +25,9 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         if extensions["residual_span"] > depth:
             extensions.update(residual_span=0, gated_residual=False)
         for name in (*QSA_DEFAULTS, "depth_init", "attention_output_gate", "attention_block_size", "tpa_rank",
-                     "qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "qwen_gated_streams", "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
+                     "qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "attention_layout",
+                     "attention_last_readout", "attention_readout_stride", "qwen_gated_streams",
+                     "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
                      "qsa_index_dim", "qsa_rope_dim", "qsa_rope_type", "qsa_reference_graph",
                      "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
@@ -69,7 +73,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
 def preview_model(args, vocab_size, dtype):
     from copy import copy
     args = copy(args)
-    attention = args.attention or profile_attention(getattr(args, "text_profile", "native"), DEFAULT_TRAIN_ATTENTION)
+    attention = args.attention or DEFAULT_TRAIN_ATTENTION
     args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(getattr(args, "text_profile", "native"), "relu2")
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align

@@ -1,10 +1,8 @@
 """Sparse attention with a learned top-k index shared across query heads."""
-from functools import partial
 
 import torch
 import torch.nn.functional as F
 
-from nanochat.training_routes.recompute import recompute
 
 from .dense import CausalSelfAttention, Linear
 from .mla import MultiHeadLatentAttention
@@ -24,7 +22,6 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         else:
             super().__init__(config, layer_idx)
         self.latent_projection = config.latent_dsa
-        self.recompute_in_eval = False
         self.score_gap = config.dsa_score_gap
         self.dsa_backward = config.dsa_backward
         self.top_k = config.dsa_top_k or config.sparse_budget
@@ -231,11 +228,6 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         full_attention = full and (shared is None or self.refresh_threshold is None)
         attend = self._attend
         gather = self._gather
-        if (self.training or self.recompute_in_eval) and torch.is_grad_enabled() and kv_cache is None:
-            attend = partial(recompute, self._attend)
-            # Keep the shared selection and its straight-through gradient,
-            # without retaining expanded [B, T, K, H, D] KV in every layer.
-            gather = partial(recompute, self._gather)
         for start in range(0, t, chunk):
             stop = min(start + chunk, t)
             end = offset + stop

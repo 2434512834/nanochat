@@ -131,6 +131,9 @@ def _has_exact_resume_state(metadata, phase):
     if (metadata.get("checkpoint_format_version") != CHECKPOINT_FORMAT_VERSION or not isinstance(ranks, list)
             or not ranks or ranks != list(range(len(ranks)))):
         return False
+    compute_dtype = str((metadata.get("precision_policy") or {}).get("compute_dtype", "")).removeprefix("torch.")
+    if compute_dtype not in ("float32", "bfloat16"):
+        return False
     requires_cuda = str((metadata.get("precision_policy") or {}).get("device", "cpu")).startswith("cuda")
     if phase == "base":
         states = (metadata.get("dataloader") or {}).get("states")
@@ -148,15 +151,13 @@ def _has_exact_resume_state(metadata, phase):
         return True
     state = metadata.get("sft_resume") or {}
     rows = state.get("rank_states")
-    compute_dtype = str((metadata.get("precision_policy") or {}).get("compute_dtype", ""))
-    is_fp16 = compute_dtype.lower().removeprefix("torch.") == "float16"
     if (state.get("format_version") != SFT_RESUME_VERSION or state.get("rng_lineage_verified") is not True
             or type(state.get("step")) is not int or state["step"] != metadata.get("step")
             or not isinstance(state.get("data_fingerprint"), str)
             or not state["data_fingerprint"]
             or not isinstance(state.get("config"), dict)
             or not isinstance(state.get("optimizer_groups"), (dict, list))
-            or (is_fp16 and not isinstance(state.get("scaler_state"), dict))
+            or state.get("scaler_state") is not None
             or not isinstance(rows, list) or len(rows) != len(ranks)):
         return False
     try:

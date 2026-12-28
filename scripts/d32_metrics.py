@@ -20,7 +20,7 @@ def extract(root, telemetry):
             if event["event"] not in ("timing", "update", "checkpoint"):
                 continue
             keys = ("event", "step", "at_utc", "valid_targets", "nominal_tokens", "loss_nats_sum",
-                    "lr_multiplier", "learning_rates", "fp16_overflows", "gradient_stats",
+                    "lr_multiplier", "learning_rates", "gradient_stats",
                     "compiled", "profiled", "step_seconds", "phases_s")
             row = {k: event[k] for k in keys if k in event}
             end = datetime.fromisoformat(row["at_utc"]).timestamp()

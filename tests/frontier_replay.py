@@ -91,7 +91,7 @@ def verify(root, steps, device, strict, backend, length):
                 probe = record["training_policy"]["attention_preflight"]
                 assert probe.pop("file") and probe.pop("timestamp")
                 assert (record["loop_state"]["torch_rng_states"][0]["cuda"] is not None) == (device == "cuda")
-            for key in ("step", "training_schedule", "amp_scaler", "dataloader", "precision_policy",
+            for key in ("step", "training_schedule", "dataloader", "precision_policy",
                         "model_config", "training_policy", "optimizer_lr_policy", "optimizer_group_initial_lrs",
                         "validation_data_fingerprint", "tokenizer", "val_bpb"):
                 eq(left[2][key], right[2][key])

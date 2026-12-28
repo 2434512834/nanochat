@@ -36,7 +36,7 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
                   attention=model.attention_backend, dtype=str(model.compute_dtype),
                   attention_backend_evidence="configured_path",
                   microbatch=args.device_batch_size, fp8=args.fp8,
-                  recompute=args.recompute, loss_chunk_size=model.loss_chunk_size)
+                  loss_chunk_size=model.loss_chunk_size)
     report["moe_fallbacks"] = moe_fallbacks
     report["local_4060_kernels"] = local_attention
     report["fused_ce"] = loss.configure(model, args, device, required=requested_ce == "on")

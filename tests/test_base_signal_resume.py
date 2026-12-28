@@ -144,8 +144,7 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
 
 def _assert_trajectory_state(actual, expected):
     _assert_same_state(actual["dataloader"]["states"], expected["dataloader"]["states"])
-    _assert_same_state(actual["amp_scaler"], expected["amp_scaler"])
-    for key in ("min_val_bpb", "smooth_train_loss", "total_overflows",
+    for key in ("min_val_bpb", "smooth_train_loss",
                 "cumulative_data_metrics", "source_supervised_tokens",
                 "domain_supervised_tokens", "torch_rng_states"):
         _assert_same_state(actual["loop_state"][key], expected["loop_state"][key])

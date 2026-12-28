@@ -20,19 +20,6 @@ def _number(value, name):
     return value
 
 
-def _scaler(state, fp16):
-    if not fp16:
-        if state is not None:
-            raise ValueError("unexpected GradScaler state for non-FP16 training")
-        return
-    if (not isinstance(state, dict) or _number(state.get("scale"), "GradScaler scale") <= 0
-            or _number(state.get("growth_factor"), "GradScaler growth") <= 1
-            or not 0 < _number(state.get("backoff_factor"), "GradScaler backoff") < 1
-            or _count(state.get("_growth_tracker"), "GradScaler tracker")
-            >= _count(state.get("growth_interval"), "GradScaler interval", 1)):
-        raise ValueError("missing or invalid FP16 GradScaler state")
-
-
 def validate_base_lr_schedule(config, schedule):
     """Both copies must describe the same trajectory before restoring options."""
     for key in ("warmup_steps", "warmdown_ratio", "final_lr_frac"):
@@ -46,7 +33,7 @@ def validate_base_lr_schedule(config, schedule):
             raise ValueError(f"inconsistent BASE training schedule: {key}")
 
 
-def _base(meta, step, world, fp16):
+def _base(meta, step, world):
     from nanochat.dataloader import validate_buffer_references, validate_read_epoch_progress
 
     schedule = meta["training_schedule"]
@@ -71,7 +58,8 @@ def _base(meta, step, world, fp16):
     if ((minimum is None) != (meta["val_bpb"] is None)
             or minimum is not None and _number(minimum, "minimum BPB") > _number(meta["val_bpb"], "BPB")):
         raise ValueError("invalid BASE validation history")
-    _scaler(meta.get("amp_scaler"), fp16)
+    if meta.get("amp_scaler") is not None:
+        raise ValueError("Unsupported GradScaler state")
     for rank, row in enumerate(meta["dataloader"]["states"]):
         layout = row["config"]
         cursor = row["cursor"]
@@ -95,7 +83,7 @@ def _base(meta, step, world, fp16):
             _count(row[key], key)
 
 
-def _sft(state, world, fp16):
+def _sft(state, world):
     from scripts.sft_admission import ADMITTED_DATA_POLICY, validate_data_budget_policy
     from nanochat.training_routes.lr_schedule import get_lr_multiplier
 
@@ -114,7 +102,8 @@ def _sft(state, world, fp16):
             or not isinstance(state["optimizer_groups"], list) or not state["optimizer_groups"]
             or type(state["epoch_exhausted"]) is not bool):
         raise ValueError("incomplete SFT RNG, optimizer or schedule")
-    _scaler(state.get("scaler_state"), fp16)
+    if state.get("scaler_state") is not None:
+        raise ValueError("Unsupported GradScaler state")
     for key in ("committed_examples", "committed_targets", "processed_input_tokens", "skipped_empty_windows"):
         _count(state[key], key)
     for key in ("smooth_train_loss", "total_training_time"):
@@ -172,14 +161,14 @@ def validate_resume_state(meta, step, world):
     precision = meta["precision_policy"]
     device = precision["device"].split(":")[0]
     dtype = precision["compute_dtype"].removeprefix("torch.")
-    if device not in ("cpu", "cuda", "mps") or dtype not in ("float16", "float32", "bfloat16"):
+    if device not in ("cpu", "cuda", "mps") or dtype not in ("float32", "bfloat16"):
         raise ValueError("invalid training precision policy")
     if "monitor_state" in meta or "monitor_state" in meta.get("training_state_locations", {}):
         from nanochat.training_ops.health import validate_monitor_state
         monitor = meta["monitor_state"]
         validate_monitor_state(monitor, step, config=monitor["config"], protocol=monitor["protocol"])
     if key == "dataloader":
-        _base(meta, step, world, dtype == "float16")
+        _base(meta, step, world)
         return
     if any(_count(row["rank"], "rank") != rank for rank, row in enumerate(rows)):
         raise ValueError("misaligned rank state")
@@ -210,7 +199,7 @@ def validate_resume_state(meta, step, world):
     if key == "sft_resume":
         if not meta.get("sft_parent_id"):
             raise ValueError("missing SFT parent checkpoint")
-        _sft(state, world, dtype == "float16")
+        _sft(state, world)
     else:
         _rl(meta, state, step, world)
 

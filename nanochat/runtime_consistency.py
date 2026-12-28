@@ -19,6 +19,8 @@ class RuntimeSignatureError(RuntimeError):
 def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
     if not isinstance(signature, dict):
         return None, "signature must be a dict"
+    signature = {key: value for key, value in signature.items()
+                 if key not in ("fa2_mode", "fa2_chunk_size")}
     missing = set(_FIELDS) - set(signature)
     fields = _FIELDS
     if "qsa_model_sha256" in signature:
@@ -30,7 +32,7 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
         if type(signature["conditional_embedding"]) is not bool:
             return None, "conditional_embedding must be a bool"
         fields += ("conditional_embedding",)
-    execution = ("fa2_mode", "fa2_chunk_size", "full_sequence_backend")
+    execution = ("full_sequence_backend",)
     if "fa2_deterministic" in signature:
         if type(signature["fa2_deterministic"]) is not bool:
             return None, "fa2_deterministic must be a bool"

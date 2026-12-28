@@ -12,7 +12,7 @@ def test_defaults():
     cfg = GPTConfig()
     assert training_backend(cfg, "cuda", torch.bfloat16, None) == "fa2"
     assert training_backend(cfg, "cpu", torch.float32, None) == "sdpa"
-    assert training_backend(cfg, "cuda", torch.float16, "sdpa") == "sdpa"
+    assert training_backend(cfg, "cuda", torch.float32, "sdpa") == "sdpa"
     for mode in ("chunked", "merged-graph"):
         assert base_parser().parse_args(["--fa2-mode", mode]).fa2_mode == mode
         with pytest.raises(ValueError, match="continuous"):

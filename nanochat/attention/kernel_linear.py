@@ -4,7 +4,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from nanochat.training_routes.recompute import recompute
 
 from .dense import Linear
 from .recurrent import affine_scan, chunk_visibility, document_keep
@@ -51,11 +50,10 @@ class GatedSlotAttention(nn.Module):
         else:
             state = x.new_zeros(batch, self.heads, self.slots, 2 * self.head_dim, dtype=torch.float32)
         chunks = []
-        use_recompute = self.training and torch.is_grad_enabled() and kv_cache is None
         for start in range(0, length, self.chunk_size):
             span = slice(start, start + self.chunk_size)
             args = (q[:, span], kv[:, span], log_decay[:, span], state, None if keep is None else keep[:, span])
-            output, state = recompute(_slot_chunk, *args) if use_recompute else _slot_chunk(*args)
+            output, state = _slot_chunk(*args)
             chunks.append(output)
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state,)
@@ -133,12 +131,11 @@ class PerformerAttention(nn.Module):
             state = x.new_zeros(batch, self.heads, self.features, self.head_dim + 1, dtype=torch.float32)
             peak = x.new_full((batch, self.heads, self.features), -torch.inf, dtype=torch.float32)
         chunks = []
-        use_recompute = self.training and torch.is_grad_enabled() and kv_cache is None
         for start in range(0, length, self.chunk_size):
             span = slice(start, start + self.chunk_size)
             args = (log_q[:, :, span], log_k[:, :, span], v[:, :, span], state, peak,
                     None if keep is None else keep[:, span])
-            output, state, peak = recompute(_performer_chunk, *args) if use_recompute else _performer_chunk(*args)
+            output, state, peak = _performer_chunk(*args)
             chunks.append(output)
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state, peak)

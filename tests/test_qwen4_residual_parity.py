@@ -45,7 +45,7 @@ def test_qwen4_hyper_connection_forward_and_gradient():
 def test_qwen4_text_trunk_starts_from_raw_embedding_and_skips_native_extras():
     torch.manual_seed(23)
     config = GPTConfig(n_layer=4, n_head=4, n_kv_head=2, n_embd=32, vocab_size=64,
-                       sequence_len=16, compute_dtype="float32", text_profile="qwen4",
+                       sequence_len=16, compute_dtype="float32", text_profile="qwen4", attention_layout="grouped-qsa",
                        qwen_gated_streams=True, qsa_budget=8, ffn_activation="swiglu")
     with torch.device("meta"):
         model = GPT(config)
@@ -86,7 +86,7 @@ def test_qwen4_loss_and_gradient_use_raw_logits(device):
         pytest.skip("requires CUDA")
     torch.manual_seed(29)
     config = GPTConfig(n_layer=4, n_head=4, n_kv_head=2, n_embd=32, vocab_size=64,
-                       sequence_len=16, compute_dtype="float32", text_profile="qwen4",
+                       sequence_len=16, compute_dtype="float32", text_profile="qwen4", attention_layout="grouped-qsa",
                        qwen_gated_streams=True, qsa_budget=8, qsa_reference_graph=True,
                        ffn_activation="swiglu")
     with torch.device("meta"):

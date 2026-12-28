@@ -306,7 +306,7 @@ def test_interrupted_resume_replays_identical_rank_windows():
     assert first + take_windows(restored, 3) == uninterrupted
 
 
-def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
+def test_resume_requires_matching_data_config_and_optimizer_policy():
     packer = make_packer([conversation(0)])
     config = {"world_size": 1, "max_seq_len": 7}
     optimizer_groups = [{"kind": "muon", "initial_lr": 0.01, "weight_decay": 0.0}]
@@ -314,7 +314,7 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
         "format_version": 3, "step": 4, "data_fingerprint": "sha256",
         "rng_lineage_verified": True,
         "config": config, "optimizer_groups": optimizer_groups,
-        "scaler_state": {"scale": 128.0},
+        "scaler_state": None,
         "rank_states": [{
             "rank": 0, "rng": capture_training_rng("cpu"),
             "packer": packer.state_dict(),
@@ -324,18 +324,18 @@ def test_resume_requires_matching_data_config_scaler_and_optimizer_policy():
             "source_target_counts": {},
         }],
     }
-    assert validate_resume_metadata(state, 4, "sha256", config, 1, True, optimizer_groups, device="cpu")
+    assert validate_resume_metadata(state, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     segmented = {**state, "config": {**config, "isolate_conversations": 1, "reset_conversation_positions": 1}}
     with pytest.raises(ValueError, match="Segmented SFT checkpoints"):
-        validate_resume_metadata(segmented, 4, "sha256", config, 1, True, optimizer_groups)
+        validate_resume_metadata(segmented, 4, "sha256", config, 1, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):
-        validate_resume_metadata(state, 4, "sha256", {"world_size": 2}, 1, True, optimizer_groups)
+        validate_resume_metadata(state, 4, "sha256", {"world_size": 2}, 1, optimizer_groups)
     with pytest.raises(ValueError, match="configuration"):
-        validate_resume_metadata(state, 4, "sha256", {**config, "max_seq_len": 6}, 1, True, optimizer_groups)
+        validate_resume_metadata(state, 4, "sha256", {**config, "max_seq_len": 6}, 1, optimizer_groups)
     with pytest.raises(ValueError, match="optimizer"):
-        validate_resume_metadata(state, 4, "sha256", config, 1, True, [])
+        validate_resume_metadata(state, 4, "sha256", config, 1, [])
     with pytest.raises(ValueError, match="GradScaler"):
-        validate_resume_metadata({**state, "scaler_state": None}, 4, "sha256", config, 1, True, optimizer_groups)
+        validate_resume_metadata({**state, "scaler_state": {"scale": 128.0}}, 4, "sha256", config, 1, optimizer_groups)
 
 
 def test_sft_rng_json_roundtrip_replays_random_training_updates():
@@ -409,32 +409,28 @@ def test_sft_v3_resume_validates_every_rank_rng_and_preserves_v2_compatibility()
         "scaler_state": None, "rank_states": [rank_state],
         "rng_lineage_verified": True,
     }
-    assert validate_resume_metadata(state, 4, "sha256", config, 1, False,
-                                    optimizer_groups, device="cpu")
+    assert validate_resume_metadata(state, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     legacy = copy.deepcopy(state)
     legacy["format_version"] = 2
     del legacy["rng_lineage_verified"]
     del legacy["rank_states"][0]["rng"]
     with pytest.raises(ValueError, match="supported resumable"):
-        validate_resume_metadata(legacy, 4, "sha256", config, 1, False, optimizer_groups, device="cpu")
+        validate_resume_metadata(legacy, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     with pytest.raises(ValueError, match="verified RNG lineage"):
         validate_resume_metadata(dict(state, rng_lineage_verified=False), 4, "sha256", config, 1,
-                                 False, optimizer_groups, device="cpu")
+                                 optimizer_groups, device="cpu")
     malformed = copy.deepcopy(state)
     malformed["rank_states"][0]["rng"]["torch_cpu"] = [1]
     with pytest.raises(ValueError, match="rank 0 RNG"):
-        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
-                                 optimizer_groups, device="cpu")
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     malformed = copy.deepcopy(state)
     malformed["rank_states"][0]["rank"] = 1
     with pytest.raises(ValueError, match="invalid rank state"):
-        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
-                                 optimizer_groups, device="cpu")
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     malformed = copy.deepcopy(state)
     del malformed["rank_states"][0]["rng"]
     with pytest.raises(ValueError, match="rank 0 RNG"):
-        validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
-                                 optimizer_groups, device="cpu")
+        validate_resume_metadata(malformed, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     for rng_change in (
         {"torch_cuda": [1, 2]},
         {"python": [3, "bad", None]},
@@ -443,20 +439,17 @@ def test_sft_v3_resume_validates_every_rank_rng_and_preserves_v2_compatibility()
         malformed = copy.deepcopy(state)
         malformed["rank_states"][0]["rng"].update(rng_change)
         with pytest.raises(ValueError, match="rank 0 RNG"):
-            validate_resume_metadata(malformed, 4, "sha256", config, 1, False,
-                                     optimizer_groups, device="cpu")
+            validate_resume_metadata(malformed, 4, "sha256", config, 1, optimizer_groups, device="cpu")
     two_rank = copy.deepcopy(state)
     two_rank["config"] = {**config, "world_size": 2}
     second_rank = copy.deepcopy(rank_state)
     second_rank["rank"] = 1
     second_rank["packer"] = make_packer([conversation(0)], rank=1, world_size=2).state_dict()
     two_rank["rank_states"].append(second_rank)
-    assert validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, False,
-                                    optimizer_groups, device="cpu")
+    assert validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, optimizer_groups, device="cpu")
     two_rank["rank_states"][1]["rng"]["torch_cpu"] = [1]
     with pytest.raises(ValueError, match="rank 1 RNG"):
-        validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, False,
-                                 optimizer_groups, device="cpu")
+        validate_resume_metadata(two_rank, 4, "sha256", two_rank["config"], 2, optimizer_groups, device="cpu")
 
 
 def test_resume_inherits_effective_context_and_batch_values():

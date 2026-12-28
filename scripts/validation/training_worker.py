@@ -66,7 +66,7 @@ def main():
             raise RuntimeError("An update must correspond to exactly one observed optimizer step")
         info = {key: fields[key] for key in (
             "loss_nats_sum", "loss_per_target", "valid_targets", "lr_multiplier",
-            "learning_rates", "fp16_overflows", "nominal_tokens",
+            "learning_rates", "nominal_tokens",
         )}
         # Draw in every generator so omissions from the resume snapshot are observable.
         draws = [random.random(), float(np.random.random()), torch.rand(()).item()]

@@ -18,17 +18,17 @@ from test_base_signal_resume import _make_tokenizer, _write_shard
 
 
 @pytest.mark.parametrize("flags", [
-    ["--model-type=dense", "--experts=4"],
-    ["--model-type=moe", "--experts=0"],
+    ["--experts=4"],
+    ["--moe", "--experts=0"],
 ])
 def test_preview_rejects_conflicting_expert_count(flags):
     args = training_cli.base_parser().parse_args(flags)
-    with pytest.raises(ValueError, match="model-type"):
+    with pytest.raises(ValueError, match="--moe|experts"):
         preview_model(args, 128, "float32")
 
 
 @pytest.mark.parametrize("flags, count", [
-    ([], 0), (["--experts=0"], 0), (["--model-type=moe"], 8), (["--experts=4"], 4),
+    ([], 0), (["--experts=0"], 0), (["--moe"], 8), (["--moe", "--experts=4"], 4),
 ])
 def test_preview_and_direct_scale_reference_agree(flags, count):
     args = training_cli.base_parser().parse_args([
@@ -56,8 +56,7 @@ def test_deep_latent_does_not_break_d12_reference(latent, expected):
         preview_model(args, 128, "float32")
 
 
-@pytest.mark.parametrize("mode", ["mlp", "block"])
-def test_backward_recompute_does_not_count_routes_twice(mode):
+def test_backward_diagnostics_do_not_count_routes_twice():
     model = GPT(GPTConfig(sequence_len=8, n_embd=32, n_head=4, n_kv_head=4, n_layer=2,
                           vocab_size=64, experts=4, expert_top_k=2, compute_dtype="float32"))
     model.init_weights()
@@ -65,9 +64,6 @@ def test_backward_recompute_does_not_count_routes_twice(mode):
     tok = SimpleNamespace(encode=lambda _: [1, 2, 3, 4, 5])
     rows = [{"text": "abcde"}]
     expected = diagnose(model, tok, rows, gradients=True)
-    model.recompute_mode = mode
-    for block in model.transformer.h:
-        block.recompute_mlp = mode == "mlp"
     actual = diagnose(model, tok, rows, gradients=True)
     for item in actual["all"].values():
         assert item["tokens"] == 4 and sum(item["counts"]) == 8

@@ -44,4 +44,3 @@ if pairs_path.is_file():
     print("Muon", [(row["shape"], *[row[key]["rms_relative"] for key in
                                    ("update_error", "momentum_error", "second_moment_error")])
                    for row in pairs["muon_bf16_vs_fp32"]])
-    print("FP16", pairs["fp16_generic_scaler"])

@@ -146,7 +146,7 @@ class _Snapshot:
         if name == "update":
             metrics.update(_select(event, "loss_per_target", "window_ce", "objective", "weighted_loss",
                                    "assistant_ce", "valid_targets", "nominal_tokens", "step_seconds",
-                                   "lr_multiplier", "fp16_overflows", "allocated", "reserved", "cuda_ms",
+                                   "lr_multiplier", "allocated", "reserved", "cuda_ms",
                                    "fetch_ns", "skipped_empty_windows", "gpu_utilization", "gpu_utilization_pct"))
             for i, rate in enumerate(event.get("learning_rates", [])):
                 metrics[f"learning_rate.{i}"] = rate

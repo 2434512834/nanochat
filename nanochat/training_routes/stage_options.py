@@ -3,7 +3,7 @@ import math
 from pathlib import Path
 
 from .fim import check_fim_rates, fim_options
-from .recompute import memory_options
+from .loss_chunk import loss_chunk_options
 
 
 def preference_beta(text):
@@ -84,7 +84,7 @@ def parse_routes(parser, mode):
     parser.add_argument("--retention-every", type=int, default=0)
     parser.add_argument("--max-retention-drop", type=float, default=.05)
     parser.add_argument("--max-loss-drift", type=float, default=.1)
-    memory_options(parser)
+    loss_chunk_options(parser)
     parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
     parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
     parser.add_argument("--parallel", choices=("single", "data"), default="single")
@@ -222,7 +222,7 @@ def stage_settings(args):
     if settings.get("example_storage") == "memory":
         settings.pop("example_storage")
     for key, default in {"online_max_tokens": 256, "online_attempts": 4,
-                         "attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
+                         "attention_backend": None, "loss_chunk_size": 0, "preference": "dpo",
                          "compute_dtype": "float32", "skip_prompt_logits": False,
                          "flat_completion_ce": False, "reference_cache_size": 0, "rlvr_active_only": False,
                          "batch_preference_pairs": False,

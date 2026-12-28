@@ -1,6 +1,6 @@
 import torch
 from torch.nn import functional as F
-from .recompute import recompute
+from .loss_chunk import recompute
 
 
 def chunked_row_mean(evaluate, size, states, labels, *fixed):

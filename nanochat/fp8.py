@@ -252,8 +252,8 @@ class Float8Linear(nn.Linear):
     """
 
     def forward(self, input):
-        if input.dtype not in (torch.bfloat16, torch.float16):
-            raise TypeError(f"Float8Linear requires bfloat16 or float16 activations, got {input.dtype}")
+        if input.dtype != torch.bfloat16:
+            raise TypeError(f"Float8Linear requires bfloat16 activations, got {input.dtype}")
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
@@ -287,15 +287,15 @@ class Float8Linear(nn.Linear):
 
 
 def compare_float8_linear(layer, activations):
-    """Compare one real activation batch with BF16/FP16 Linear and FP8 GEMMs.
+    """Compare one real activation batch with BF16 Linear and FP8 GEMMs.
 
     Relative error uses a 1e-3 denominator floor. Quantiles use at most 4096
     evenly spaced values so diagnostics remain bounded for large layers.
     """
     if not isinstance(layer, Float8Linear):
         raise TypeError("layer must be a converted Float8Linear")
-    if activations.dtype not in (torch.bfloat16, torch.float16):
-        raise TypeError("activations must be bfloat16 or float16")
+    if activations.dtype != torch.bfloat16:
+        raise TypeError("activations must be bfloat16")
     if activations.ndim != 2 or activations.shape[1] != layer.in_features:
         raise ValueError("activations must have shape (rows, layer.in_features)")
 
@@ -335,6 +335,10 @@ def compare_float8_linear(layer, activations):
         "forward": metrics(fp8_output, reference_output),
         "grad_input": metrics(fp8_grad_x, reference_grad_x),
         "grad_weight": metrics(fp8_grad_weight, reference_grad_weight),
+        "e4m3_activation_scale": tensorwise_scale_diagnostics(x, torch.float8_e4m3fn),
+        "e4m3_weight_scale": tensorwise_scale_diagnostics(weight, torch.float8_e4m3fn),
+        "e5m2_output_gradient_scale": tensorwise_scale_diagnostics(
+            2 * fp8_output.detach().float() / fp8_output.numel(), torch.float8_e5m2),
         "sampled_activation_saturation_ratio": saturation_ratio(x),
         "sampled_weight_saturation_ratio": saturation_ratio(weight),
         "sampled_rows": x.shape[0],
@@ -356,8 +360,8 @@ def preflight_float8_training(module, device, compute_dtype):
     diagnostics = {}
     if device.type != "cuda":
         raise RuntimeError(f"FP8 training requires CUDA, got {device}")
-    if compute_dtype not in (torch.bfloat16, torch.float16):
-        raise RuntimeError(f"FP8 training requires bfloat16 or float16 compute, got {compute_dtype}")
+    if compute_dtype != torch.bfloat16:
+        raise RuntimeError(f"FP8 training requires bfloat16 compute, got {compute_dtype}")
     capability = torch.cuda.get_device_capability(device)
     if capability < (8, 9):
         raise RuntimeError(f"FP8 scaled matmul requires SM 8.9 or newer, got SM {capability[0]}.{capability[1]}")

@@ -118,7 +118,7 @@ def test_4060_yaml_reader(tmp_path):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dtype,limit", [(torch.float32, 3e-6), (torch.bfloat16, .02), (torch.float16, .003)])
+@pytest.mark.parametrize("dtype,limit", [(torch.float32, 3e-6), (torch.bfloat16, .02)])
 def test_swiglu_against_cpu_double(device, dtype, limit):
     torch.manual_seed(312)
     layer = MLP(GPTConfig(n_embd=64, ffn_activation="swiglu", ffn_hidden_dim=192)).to(device)

@@ -64,7 +64,6 @@ class Schedule:
             or args.parallel != "single"
             or args.ffn_sharding
             or args.cuda_graph != "off"
-            or args.recompute != "off"
             or args.continual_config
             or model.config.mx_qat
             or args.attention_backend != "sdpa"

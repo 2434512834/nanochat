@@ -23,8 +23,8 @@ def _model_and_cache(**route):
     (dict(attention_variant="kda+dsa"), (3,)),
     (dict(attention_variant="kda+gated-mla"), (3,)),
     (dict(attention_variant="gdp+sparse-mqa"), (3,)),
-    (dict(qsa_budget=8, text_profile="qwen4", n_layer=8, compute_dtype="bfloat16"), (3, 7)),
-    (dict(n_kv_head=2, compute_dtype="float16"), (0, 1, 2, 3)),
+    (dict(qsa_budget=8, text_profile="qwen4", attention_layout="grouped-qsa", n_layer=8, compute_dtype="bfloat16"), (3, 7)),
+    (dict(n_kv_head=2, compute_dtype="bfloat16"), (0, 1, 2, 3)),
     (dict(use_mla=True), (0, 1, 2, 3)),
 ])
 def test_token_kv_matches_engine_allocation(route, layers):
@@ -38,7 +38,8 @@ def test_token_kv_matches_engine_allocation(route, layers):
 
 @pytest.mark.parametrize(("route", "indexed"), [
     (dict(dsa_top_k=3, dsa_index_pattern="FFSSS"), {0, 1}),
-    (dict(attention_variant="kda+dsa", text_profile="kimi-pro", sparse_budget=3), {3, 4}),
+    (dict(attention_variant="kda+dsa", text_profile="kimi-pro", attention_last_readout="readout",
+          sparse_budget=3), {3, 4}),
 ])
 @torch.inference_mode()
 def test_latent_dsa_counts_only_stored_indices(route, indexed):

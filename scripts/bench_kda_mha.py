@@ -32,8 +32,7 @@ from scripts.bench_full_sequence import assert_finite_close, compare_gradients, 
 
 SDPA = dict(math=SDPBackend.MATH, flash=SDPBackend.FLASH_ATTENTION,
             efficient=SDPBackend.EFFICIENT_ATTENTION, cudnn=SDPBackend.CUDNN_ATTENTION)
-DENSE = ("math", "auto", "flash", "efficient", "cudnn", "fa2-torch", "fa2", "fa3",
-         "chunked", "merged-graph")
+DENSE = ("math", "auto", "flash", "efficient", "cudnn", "fa2-torch", "fa2", "fa3")
 RECURRENT = ("scan", "chunk", "torch", "fla")
 
 
@@ -56,7 +55,7 @@ def build(args, length, reference=False):
     baseline = args.reference_backend or ("math" if variant in (None, "kda+mha") else "scan")
     backend = baseline if reference else args.backend
     model.configure_attention_backend("cuda", backend if backend in ("fa2", "fa3", "fa2-torch")
-                                      else "fa2" if backend in ("chunked", "merged-graph") else "sdpa")
+                                      else "sdpa")
     layers = model.transformer.h
     counts = {cls.__name__: sum(type(block.attn) is cls for block in layers)
               for cls in (CausalSelfAttention, KimiDeltaAttention, GatedDeltaNet)}
@@ -70,8 +69,6 @@ def build(args, length, reference=False):
         if not reference and args.unfused_swiglu:
             block.mlp.fused_swiglu = False
         if type(attn) is CausalSelfAttention:
-            if backend in ("chunked", "merged-graph"):
-                attn.fa2_mode, attn.fa2_chunk_size = backend, args.chunk_size
             if args.fuse_qkv and not reference:
                 attn._project_qkv = MethodType(projected_qkv, attn)
         if isinstance(attn, GatedDeltaNet):
@@ -79,17 +76,14 @@ def build(args, length, reference=False):
             attn.full_sequence_backend = recurrent if recurrent in ("fla", "torch") else None
             if recurrent == "scan":
                 attn.parallel_stride = None
-            attn.checkpoint_scan = not args.save_activations or reference
             attn.fast_full = not args.unfused_gate or reference
             if not reference and attn.channel_decay:
                 attn.kda_chunk_size = args.kda_chunk_size
-                attn.kda_recompute = True if args.kda_recompute else None
                 attn.kda_pack_qkv = args.kda_pack_qkv
     options = SimpleNamespace(device_batch_size=args.batch,
                               fused_ce="on" if not reference and args.fused_ce else "off")
     loss.configure(model, options, torch.device("cuda"))
     if not reference:
-        model.recompute_mode = args.recompute
         if args.projection:
             projection.install(model)
         if args.norm:
@@ -446,12 +440,11 @@ def main():
     parser.add_argument("--numerics-length", type=int,
                         help="Reference context length, capped at 128 by default")
     for key, default in dict(length=512, batch=1, accum=1, seed=217, ffn=1408, warmup=20,
-                             steps=30, chunk_size=256, loss_chunk_size=0).items():
+                             steps=30, loss_chunk_size=0).items():
         parser.add_argument("--" + key.replace("_", "-"), type=int, default=default)
-    parser.add_argument("--recompute", choices=("off", "alternate", "block"), default="off")
     parser.add_argument("--kda-chunk-size", type=int, choices=(32, 64), default=64)
     for flag in ("profile", "numerics", "graph", "documents", "fused-ce", "projection", "norm",
-                 "compile-model", "unfused-gate", "save-activations", "kda-recompute", "kda-pack-qkv",
+                 "compile-model", "unfused-gate", "save-activations", "kda-pack-qkv",
                  "unfused-swiglu", "eager-optimizer", "fuse-qkv"):
         parser.add_argument("--" + flag, action="store_true")
     args = parser.parse_args()
@@ -468,12 +461,12 @@ def main():
         parser.error("Backend and architecture do not match")
     if args.reference_backend and not args.numerics:
         parser.error("--reference-backend is available only with --numerics")
-    if (args.kda_pack_qkv or args.kda_recompute or args.kda_chunk_size != 64) and not (
+    if (args.kda_pack_qkv or args.kda_chunk_size != 64) and not (
             (args.arch == "kda" and args.backend == "fla") or args.arch == "kda+mha"):
-        parser.error("KDA chunk, layout and recompute options require FLA KDA layers")
+        parser.error("KDA chunk and layout options require FLA KDA layers")
     if args.fuse_qkv and args.arch not in ("mha", "kda+mha"):
         parser.error("The QKV projection ablation requires MHA layers")
-    if (min(args.batch, args.accum, args.length, args.steps, args.ffn, args.chunk_size) < 1
+    if (min(args.batch, args.accum, args.length, args.steps, args.ffn) < 1
             or args.warmup < 0 or args.loss_chunk_size < 0):
         parser.error("Invalid shape or step count")
     if args.out.exists() or (args.profile and args.out.with_suffix(".trace.json").exists()):

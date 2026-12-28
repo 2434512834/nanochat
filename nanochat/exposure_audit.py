@@ -1,7 +1,7 @@
 """Optional, resumable audit of documents in successful optimizer updates.
 
 Create one database per training rank. ``record_step`` is called only after a
-successful optimizer update. The call can include all FP16 attempts, so failed
+successful optimizer update. The call can include all attempts, so failed
 attempts contribute read/packed/backprop counts but no successful exposure.
 The checkpoint step is the number of updates already committed. On resume,
 only that prefix is visible. Matching replays reveal the existing rows one
@@ -195,7 +195,7 @@ class ExposureAudit:
         numbered ``0..S-1``. The nested sequence preserves both microbatch and
         packing order. A global update with no local documents is recorded as
         an empty committed step for that rank. ``attempts`` may provide read
-        and packed refs for each FP16 attempt, including failed attempts; they
+        and packed refs for each attempt, including failed attempts; they
         become durable only when this successful update is recorded.
         """
         _nonnegative_int(step, "step")

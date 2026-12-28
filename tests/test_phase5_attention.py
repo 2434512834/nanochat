@@ -54,7 +54,8 @@ def test_dsa_dense_warmup_latent_cache_matches_full_logits(heads, device):
 
 @torch.inference_mode()
 def test_kimi_expanded_dsa_cache_needs_only_recurrent_state(device):
-    model = _model(device, 4, attention_variant="kda+dsa", text_profile="kimi-pro", sparse_budget=4)
+    model = _model(device, 4, attention_variant="kda+dsa", text_profile="kimi-pro",
+                   attention_last_readout="readout", sparse_budget=4)
     tokens = torch.randint(64, (2, 13), device=device)
     expected = model(tokens)
     cache = _cache(model, latent=False)

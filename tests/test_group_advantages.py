@@ -19,7 +19,7 @@ from test_checkpoint_manager import make_tokenizer, small_config
 
 @pytest.mark.parametrize("method", ["center", "rloo", "grpo"])
 @pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    "dtype", [torch.bfloat16, torch.float32, torch.float64]
 )
 def test_equal_nonzero_rewards_have_exact_zero_signal(method, dtype):
     for size, reward in [(7, 0.1), (8, 0.15), (9, -0.15), (8, torch.finfo(dtype).max)]:

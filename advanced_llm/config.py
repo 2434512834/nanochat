@@ -67,7 +67,6 @@ class Training:
     scheduler: str = "cosine"
     decay: float = 0.1
     clip: float = 1.0
-    recompute: str = "none"
     loss_chunk: int = 1024
     save_every: int = 4
     world_size: int = 1
@@ -200,7 +199,6 @@ def validate(recipe):
         raise ValueError("Padded SFT needs mask-aware routing before enabling MoE")
     if (
         t.precision not in {"float32", "bfloat16"}
-        or t.recompute not in {"none", "block", "alternate"}
         or (t.scheduler, t.world_size) != ("cosine", 1)
     ):
         raise ValueError("Unsupported training backend, precision or world size")

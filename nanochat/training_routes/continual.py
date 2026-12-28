@@ -332,7 +332,7 @@ class Continual:
         pair = rng.choice(self.train[name])
         return name,pair
 
-    def mix(self, *, scaler=None, divisor=1):
+    def mix(self, *, divisor=1):
         name, pair = self.sample()
         candidate, self.candidate = self.candidate, None
         prepare = self._compact_rows if self.replay_chunk_size else self._dense_rows
@@ -358,9 +358,9 @@ class Continual:
                 p.grad.mul_(1-self.ratio)
         self.last = dict(domain=name,ratio=self.ratio,loss=value)
         loss = loss*(self.ratio/divisor)
-        (scaler.scale(loss) if scaler is not None else loss).backward()
+        loss.backward()
 
-    def step(self, optimizer, scaler=None, extra=None):
+    def step(self, optimizer, extra=None):
         from nanochat.checkpoint_manager import optimizer_restore_guard
         from .experts import SparseExperts, finish_routing
         layers = [m for m in self.model.modules() if isinstance(m,SparseExperts)]
@@ -377,10 +377,7 @@ class Continual:
         for attempt in range(self.retries+1):
             for group,lr in zip(optimizer.param_groups,rates):
                 group["lr"] = lr*self.decay**attempt
-            if scaler is not None and not attempt:
-                scaler.step(optimizer)
-            else:
-                optimizer.step()
+            optimizer.step()
             if layers:
                 finish_routing(self.model)
             metrics = self.evaluate()

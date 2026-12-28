@@ -53,7 +53,7 @@ def test_qwen_profile_keeps_raw_logits_and_gradient(device):
         pytest.skip("requires CUDA")
     m = GPT(GPTConfig(n_head=4, n_kv_head=4, n_embd=32, sequence_len=32, vocab_size=32,
                       compute_dtype="float32", n_layer=4, qsa_budget=8, qsa_index_dim=8,
-                      qsa_rope_dim=4, ffn_activation="swiglu", text_profile="qwen4")).to(device)
+                      qsa_rope_dim=4, ffn_activation="swiglu", text_profile="qwen4", attention_layout="grouped-qsa")).to(device)
     m.init_weights()
     m.configure_attention_backend(torch.device(device), "sdpa")
     args = base_parser().parse_args(["--text-profile=qwen4", "--cuda-graph=off",

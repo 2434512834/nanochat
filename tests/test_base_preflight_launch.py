@@ -140,7 +140,7 @@ def test_stale_or_mixed_recommendation_is_rejected(report, change):
     ["--no-independent-documents"], ["--train-profile-dir=/tmp/trace"],
     ["--max-grad-norm=100"],
     ["--ffn-hidden-dim", "256"], ["--ffn-activation=swiglu"], ["--ffn-h", "256"],
-    ["--model-type=moe"], ["--experts=4"],
+    ["--moe"], ["--experts=4"],
     ["--loss-chunk-size=128"], ["--fa2-mode=merged-graph"], ["--cuda-graph=on"],
 ])
 def test_extra_args_cannot_override_probed_configuration(report, extra):

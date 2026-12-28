@@ -129,7 +129,6 @@ def test_invalid_configuration(section, key, value):
         ("ddp", {"parallel": {"fsdp": True}}),
         ("ddp", {"model": {"compute_dtype": "float16"}}),
         ("ddp", {"model": {"experts": 8}}),
-        ("fsdp2", {"parallel": {"recompute": "block"}}),
         ("fsdp2", {"model": {"ffn_hidden_dim": 510}}),
         ("ep", {"model": {"experts": 6}}),
         ("example", {"model": {"n_layer": 1}}),

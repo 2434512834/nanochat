@@ -83,21 +83,15 @@ def test_muon_rejects_implicit_fp32_freeze_before_update_or_restore(field):
     assert not opt.state and not p.count_nonzero() and opt.last_step_stats is None
 
 
-def _adamw_worker(rank, path, fp16):
+def _adamw_worker(rank, path):
     # Both replicated and sharded AdamW paths must use logical gradient order.
     params, refs = [], []
     for size in (4, 32):
-        dtype = torch.float16 if fp16 else torch.float32
-        p = torch.nn.Parameter(torch.zeros(size, size, dtype=dtype))
+        p = torch.nn.Parameter(torch.zeros(size, size, dtype=torch.float32))
         ref = torch.nn.Parameter(torch.zeros_like(p))
-        if fp16:
-            # A representable average with an out-of-range intermediate sum.
-            p.grad = torch.full_like(p, 40000.)
-            ref.grad = p.grad.clone()
-        else:
-            values = torch.arange(size * size).view(size, size) / 8 - size
-            p.grad = values.t().contiguous().t() if rank == 0 else values + 1
-            ref.grad = values + .5
+        values = torch.arange(size * size).view(size, size) / 8 - size
+        p.grad = values.t().contiguous().t() if rank == 0 else values + 1
+        ref.grad = values + .5
         params.append(p)
         refs.append(ref)
     reference = _adam(*refs)
@@ -118,6 +112,5 @@ def _adamw_worker(rank, path, fp16):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("fp16", [False, True], ids=["different-strides", "finite-fp16-average"])
-def test_native_adamw_gloo_matches_logical_mean(tmp_path, fp16):
-    mp.spawn(_adamw_worker, args=(str(tmp_path / "store"), fp16), nprocs=2)
+def test_native_adamw_gloo_matches_logical_mean(tmp_path):
+    mp.spawn(_adamw_worker, args=(str(tmp_path / "store"),), nprocs=2)

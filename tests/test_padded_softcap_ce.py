@@ -11,12 +11,12 @@ def _bits(tensor):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("dtype,v,p,reduction,strided", [
     (torch.float32, 1, 64, "mean", False),
-    (torch.float16, 127, 128, "none", True),
+    (torch.bfloat16, 127, 128, "none", True),
     (torch.float32, 256, 256, "sum", False),
     (torch.bfloat16, 13000, 13056, "sum", False),
     (torch.float32, 16384, 16448, "none", False),
     (torch.bfloat16, 16385, 16448, "mean", True),
-    (torch.float16, 32769, 32832, "sum", False),
+    (torch.bfloat16, 32769, 32832, "sum", False),
 ])
 def test_padded_softcap_matches_slice_and_eager(dtype, v, p, reduction, strided):
     pytest.importorskip("triton")

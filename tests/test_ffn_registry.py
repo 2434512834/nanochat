@@ -39,7 +39,7 @@ def test_invalid_ffn_rejected_by_all_entrypoints():
 
 
 @pytest.mark.parametrize("activation", ["relu2", "swiglu", "situ", "geglu"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_ffn_layout_math_and_all_gradients(activation, dtype):
     torch.manual_seed(42)
     layer = MLP(GPTConfig(n_embd=32, ffn_hidden_dim=64, ffn_activation=activation))

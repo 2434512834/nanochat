@@ -13,8 +13,8 @@ from nanochat.optim import MuonAdamW, NonFiniteGradientError
 from nanochat.training_routes.decay import experimental_lr_multiplier
 
 
-DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
-TOL = {"fp32": 1e-6, "fp16": 1e-3, "bf16": 1e-2}
+DTYPES = {"fp32": "float32", "bf16": "bfloat16"}
+TOL = {"fp32": 1e-6, "bf16": 1e-2}
 
 
 def require(condition, message):
@@ -384,7 +384,7 @@ def numerics(ctx):
     _supervised_cross_entropy(tail, y[1:2], "mean").backward()
     target = math.exp(-20) / (1 + math.exp(-20))
     tail_grad = tail.grad[0, 1].item()
-    require(tail_grad == 0 if dtype == torch.float16 else math.isclose(tail_grad, target, rel_tol=tol),
+    require(math.isclose(tail_grad, target, rel_tol=tol),
             f"unexpected underflow behavior {tail_grad}")
     accumulation = _accumulation(ctx)
     adam = _optimizer(ctx.device)

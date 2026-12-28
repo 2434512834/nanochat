@@ -25,7 +25,6 @@
       "args": [
         "--dataset-path=data/base",
         "--max-seq-len=2048",
-        "--model-type=dense",
         "--fim-rate=0.1",
         "--core-metric-every=-1",
         "--warmdown-ratio=0.65"

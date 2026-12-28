@@ -14,11 +14,10 @@ import torch
 
 from nanochat.attention.dsa import DeepSeekSparseAttention
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from scripts.bench_dense_zh import gpu_samples
 
-MODES = ("native", "compact", "indexed", "mlp", "block", "attention", "chunked", "swiglu",
-         "selective")
+MODES = ("native", "compact", "indexed", "chunked", "swiglu")
 
 
 def configuration(a):
@@ -42,26 +41,9 @@ def configuration(a):
                      dsa_score_gap=None if hybrid else 4.)
 
 
-def _checkpoint_layer(layer, selective):
-    from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
-    forward = layer.forward
-    options = {}
-    if selective:
-        def contexts():
-            return create_selective_checkpoint_contexts([torch.ops.aten.mm.default, torch.ops.aten.bmm.default])
-        options["context_fn"] = contexts
-
-    def apply(*args, **kwargs):
-        if layer.training and torch.is_grad_enabled():
-            return checkpoint(forward, *args, use_reentrant=False, **options, **kwargs)
-        return forward(*args, **kwargs)
-    layer.forward = apply
-
-
 def configure(model, mode, a):
     from nanochat.attention.indexed_train import indexed_training
-    configure_memory(model, SimpleNamespace(loss_chunk_size=512 if mode == "chunked" else 0,
-                                            recompute=mode if mode in ("mlp", "block") else "off"))
+    configure_loss_chunk(model, SimpleNamespace(loss_chunk_size=512 if mode == "chunked" else 0))
     count = 0
     for layer in model.transformer.h:
         attn = layer.attn
@@ -82,8 +64,6 @@ def configure(model, mode, a):
                     or torch.are_deterministic_algorithms_enabled()):
                 raise ValueError("compact needs the full BF16 Triton selector")
             attn.compact_selector = True
-        if mode in ("attention", "selective"):
-            _checkpoint_layer(attn, mode == "selective")
     if not count:
         raise ValueError("No DSA layers")
 

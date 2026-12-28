@@ -165,7 +165,7 @@ def forward_model(model, input_ids, score_from=0, predict=True):
     outputs = model(input_ids)[:, score_from:]
     input_ids = input_ids[:, score_from:]
     batch_size, seq_len = input_ids.size()
-    if outputs.dtype in (torch.float16, torch.bfloat16):
+    if outputs.dtype == torch.bfloat16:
         outputs = outputs.float()
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
@@ -198,7 +198,7 @@ def _project_scored_spans(model, input_ids, starts, ends, predict):
     del selected
     if logits.ndim != 2 or logits.size(0) != targets.numel():
         raise ValueError("CORE scored projection requires one vocabulary row per target")
-    if logits.dtype in (torch.float16, torch.bfloat16):
+    if logits.dtype == torch.bfloat16:
         logits = logits.float()
     losses = torch.nn.functional.cross_entropy(logits, targets, reduction="none")
     predictions = logits.argmax(dim=-1) if predict else None

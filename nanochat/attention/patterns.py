@@ -4,7 +4,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from nanochat.training_routes.recompute import recompute
 from .reference import ReferenceAttention, masked_attention as _dot_product
 
 
@@ -202,12 +201,11 @@ class ReformerAttention(ReferenceAttention):
             return self._read_block(q, keys, values, buckets, positions, visible, 0, query_length, offset)
         # Rebuild each collision mask on backward to avoid retaining all
         # query/key tiles. Candidate rules and cache behavior remain intact.
-        read = recompute if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad) else None
         parts = []
         for start in range(0, query_length, rows):
             stop = min(start + rows, query_length)
             args = (q[:, start:stop], keys, values, buckets, positions, visible, start, stop, offset)
-            parts.append(self._read_block(*args) if read is None else read(self._read_block, *args))
+            parts.append(self._read_block(*args))
         return torch.cat(parts, dim=1)
 
 

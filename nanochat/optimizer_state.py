@@ -19,7 +19,7 @@ def validate_master(slot):
     master = slot.get("master_weight")
     dtype = slot.get("master_dtype")
     if (type(slot.get("master_version")) is not int or slot["master_version"] != 1
-            or dtype not in (torch.float16, torch.bfloat16)
+            or dtype != torch.bfloat16
             or not isinstance(master, torch.Tensor) or master.dtype != torch.float32
             or master.layout != torch.strided
             or any(not isinstance(slot.get(k), torch.Tensor) or slot[k].shape != master.shape

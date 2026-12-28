@@ -37,7 +37,6 @@
       "args": [
         "--dataset-path=data/base",
         "--max-seq-len=2048",
-        "--model-type=dense",
         "--fim-rate=0.1",
         "--core-metric-every=-1",
         "--depth=32",

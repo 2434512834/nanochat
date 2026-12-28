@@ -44,7 +44,7 @@ def test_qwen4_local_full_chunked_and_token_decode_hidden_and_logits():
     arguments = dict(
         n_layer=4, n_embd=32, n_head=4, n_kv_head=2,
         sequence_len=32, vocab_size=64, compute_dtype="float32",
-        text_profile="qwen4", qsa_budget=8, qsa_index_dim=8, qsa_rope_dim=4,
+        text_profile="qwen4", attention_layout="grouped-qsa", qsa_budget=8, qsa_index_dim=8, qsa_rope_dim=4,
         ffn_activation="swiglu", qwen_gated_streams=True,
         experts=4, expert_top_k=2, shared_expert=True, ngram_buckets=37,
         qsa_reference_graph=True,

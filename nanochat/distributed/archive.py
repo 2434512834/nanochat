@@ -76,8 +76,8 @@ def _inventory(root, step):
     cursors = meta["dataloader"].get("states")
     if not isinstance(cursors, list) or len(cursors) != len(ranks):
         raise ValueError("a full resume boundary requires every data cursor")
-    if meta["precision_policy"].get("compute_dtype") == "float16" and not meta.get("amp_scaler"):
-        raise ValueError("FP16 resume requires GradScaler state")
+    if meta.get("amp_scaler") is not None:
+        raise ValueError("unexpected GradScaler state")
     records = {item["path"]: {"size": item["size"], "sha256": item["sha256"]}
                for item in meta["checkpoint_manifest"]["files"]}
     for path in (f"meta_{step:06d}.json", f"tokenizers/{meta['tokenizer']['sha256']}.json"):

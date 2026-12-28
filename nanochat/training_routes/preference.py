@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 from nanochat.stage_objectives import checked_preference_margin, chunked_completion_logps, dpo_loss, paired_logps
-from .recompute import recompute
+from .loss_chunk import recompute
 
 
 def _supervised_spans(targets):

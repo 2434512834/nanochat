@@ -62,7 +62,7 @@ def _model_inventory(config, dtype, world_size):
     # Use real layer layouts, padding and optimizer buckets without allocating the model.
     with torch.device("meta"):
         model = GPT(config)
-        if model.compute_dtype != torch.float16 and config.embedding_precision != "C":
+        if config.embedding_precision != "C":
             model.transformer.wte.to(dtype=model.compute_dtype)
             if model.ngram is not None:
                 model.ngram.to(dtype=model.compute_dtype)
@@ -144,9 +144,9 @@ def _inventory(device, world_size, dtype, blockers):
             name = torch.cuda.get_device_name(index)
             gpu = dict(index=index, name=name, capability=list(capability),
                        free_bytes=free, total_bytes=total, bf16=capability >= (8, 0),
-                       fp16=capability >= (5, 3), nominal=nominal_peaks(name, dtype))
+                       nominal=nominal_peaks(name, dtype))
             hardware["gpus"].append(gpu)
-            if (dtype == torch.bfloat16 and not gpu["bf16"]) or (dtype == torch.float16 and not gpu["fp16"]):
+            if dtype == torch.bfloat16 and not gpu["bf16"]:
                 blockers.append(f"{name} does not support requested {dtype}")
     elif device.type != "cpu":
         blockers.append(f"unsupported training device: {device}")

@@ -63,7 +63,7 @@ def log0(message):
 
 def model_config_from_checkpoint(meta_data):
     """Require the exact architecture and digest emitted by the writer."""
-    return parse_model_config(meta_data, require_digest=True)
+    return parse_model_config(meta_data, require_digest=True, allow_legacy_float16=True)
 
 
 def _validate_chat_state(metadata):
@@ -268,7 +268,7 @@ def _bind_training_state(metadata):
     fields = {"optimizer_state": [_optimizer_filename(step, rank) for rank in ranks]}
     if "sft_resume" in metadata:
         fields.update(scheduler_state="sft_resume.config", rng_state="sft_resume.rank_states[].rng",
-                      data_cursor="sft_resume.rank_states[].packer", scaler_state="sft_resume.scaler_state")
+                      data_cursor="sft_resume.rank_states[].packer")
     elif "rl_resume" in metadata:
         fields.update(scheduler_state="rl_resume.config", rng_state="rl_resume.rank_states[].rng",
                       data_cursor="rl_resume.rank_states[].local_example_cursor")
@@ -277,7 +277,7 @@ def _bind_training_state(metadata):
                       data_cursor="stage_resume.completed", sampling_state="optimizer_state[].stage_rng.sampler")
     elif "loop_state" in metadata and "dataloader" in metadata:
         fields.update(scheduler_state="training_schedule", rng_state="loop_state.torch_rng_states",
-                      data_cursor="dataloader.states", scaler_state="amp_scaler")
+                      data_cursor="dataloader.states")
     for key in ("sampling_state", "monitor_state", "budget_state"):
         if key in metadata:
             fields[key] = key
@@ -823,12 +823,16 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         validate_qsa_options(model_config)
         meta_data = {**meta_data, "effective_qsa": {k: getattr(model_config, k) for k in QSA_DEFAULTS}}
     saved_dtype = model_config.compute_dtype
+    if phase == "train" and saved_dtype == "float16":
+        raise CheckpointCompatibilityError("Legacy FP16 checkpoints are read-only; start a new FP32 or BF16 training run")
     saved_policy = meta_data.get("precision_policy")
     if precision_policy is None:
         if phase == "train" and isinstance(saved_policy, dict):
             precision_policy = resolve_precision_policy(
                 device, saved_policy.get("compute_dtype", saved_dtype),
                 strict_fp32=bool(saved_policy.get("strict_fp32", False)),
+                fp32_matmul_mode=saved_policy.get(
+                    "fp32_matmul_mode", "tf32" if saved_policy.get("tf32_enabled") else "strict"),
             )
         elif phase == "train" and saved_dtype is not None:
             precision_policy = resolve_precision_policy(device, saved_dtype)
@@ -840,13 +844,20 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         raise _checkpoint_error(checkpoint_dir, step, "compute dtype conflicts with training resume")
     if (phase == "train" and isinstance(saved_policy, dict) and not allow_precision_change
             and (saved_policy.get("strict_fp32") != precision_policy.strict_fp32
-                 or saved_policy.get("tf32_enabled") != precision_policy.tf32_enabled)):
+                 or saved_policy.get("tf32_enabled") != precision_policy.tf32_enabled
+                 or saved_policy.get("fp32_matmul_mode", precision_policy.fp32_matmul_mode)
+                 != precision_policy.fp32_matmul_mode)):
         raise _checkpoint_error(checkpoint_dir, step, "FP32/TF32 policy conflicts with training resume")
     model_config.compute_dtype = precision_policy.dtype_name
+    if saved_dtype == "float16":
+        model_data = {
+            k: v.to(precision_policy.dtype) if v.dtype == torch.float16 else v
+            for k, v in model_data.items()
+        }
     if precision_policy.dtype == torch.float32:
         # CPU and strict-FP32 execution require full precision for stored BF16 weights.
         model_data = {
-            k: v.float() if v.dtype in {torch.bfloat16, torch.float16} else v
+            k: v.float() if v.dtype == torch.bfloat16 else v
             for k, v in model_data.items()
         }
     log0(f"Building model with config: {meta_data['model_config']}")
@@ -1106,7 +1117,7 @@ def quarantine_rejected_checkpoint(checkpoint_dir, step, *,
 def export_checkpoint_model_config(checkpoint_dir, step):
     """Build a standalone JSON document from one verified checkpoint selection."""
     metadata = _verify_candidate_checkpoint(Path(checkpoint_dir).resolve(), step, purpose="model")
-    return bind_model_config(model_config_from_checkpoint(metadata)) | {
+    return bind_model_config(model_config_from_checkpoint(metadata), allow_legacy_float16=True) | {
         "source_step": step,
         "source_checkpoint_id": metadata.get("checkpoint_id"),
         "source_model_config_verified": "model_config_sha256" in metadata,

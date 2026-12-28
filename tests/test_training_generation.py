@@ -23,7 +23,7 @@ def test_base_preview_uses_remaining_capacity_without_changing_training():
 
 
 def test_sft_generation_and_precision_are_independent(monkeypatch):
-    monkeypatch.setenv("NANOCHAT_INFER_DTYPE", "float16")
+    monkeypatch.setenv("NANOCHAT_INFER_DTYPE", "bfloat16")
     monkeypatch.setenv("NANOCHAT_TRAIN_DTYPE", "float32")
     args = sft_parser().parse_args(["--chatcore-max-new-tokens=37", "--chatcore-top-k=7",
                                     "--chatcore-temperature=0.25", "--chatcore-seed=3"])

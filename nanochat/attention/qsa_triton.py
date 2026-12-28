@@ -162,10 +162,10 @@ def triton_attention(q, k, v, ids, bias, *, block=False):
     if (not q.is_cuda or torch.version.hip is not None or torch.cuda.get_device_capability(q.device)[0] < 8
             or any(x.device != q.device for x in (k, v, ids, bias))):
         raise ValueError("Triton QSA requires NVIDIA SM80+ CUDA tensors on one device")
-    if (q.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+    if (q.dtype not in (torch.float32, torch.bfloat16)
             or k.dtype != q.dtype or v.dtype != q.dtype or bias.dtype not in (q.dtype, torch.float32)
             or ids.dtype not in (torch.int32, torch.int64)):
-        raise ValueError("Triton QSA requires matching FP32/BF16/FP16 QKV, float bias and integer IDs")
+        raise ValueError("Triton QSA requires matching FP32/BF16 QKV, float bias and integer IDs")
     if (q.ndim != 4 or k.ndim != 4 or ids.ndim != 3 or v.shape != k.shape
             or ids.shape != bias.shape or ids.shape[:2] != q.shape[:2]
             or k.size(0) != q.size(0) or k.size(3) != q.size(3)

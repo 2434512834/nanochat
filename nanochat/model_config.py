@@ -16,7 +16,7 @@ from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 
 
-MODEL_CONFIG_SCHEMA_VERSION = 1
+MODEL_CONFIG_SCHEMA_VERSION = 2
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
 _DSA_VARIANTS = ("gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa", "kda+mla+dsa")
@@ -50,7 +50,11 @@ class GPTConfig:
     expert_top_k: int = 1
     mtp_attention: bool = False
     text_profile: str = "native"
+    attention_layout: str = "standard"
+    attention_last_readout: str = "periodic"
+    attention_readout_stride: int = 4
     shared_expert: bool = False
+    shared_expert_hidden_dim: int | None = None
     rope_mode: str = "native"
     rope_factor: float = 1.0
     use_mla: bool = False
@@ -115,7 +119,7 @@ class GPTConfig:
     @property
     def attention_head_dim(self):
         width = self.n_embd // self.n_head
-        return 2 * width if self.text_profile == "qwen4" else width
+        return 2 * width if self.attention_layout == "grouped-qsa" else width
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
@@ -126,7 +130,7 @@ def ffn_width(config):
     return 4 * config.n_embd if config.ffn_hidden_dim is None else config.ffn_hidden_dim
 
 
-def validate_model_config(config):
+def validate_model_config(config, *, allow_legacy_float16=False):
     """Validate dimensions and policies before allocating any model tensors."""
     for key in _DIMENSIONS:
         value = getattr(config, key)
@@ -192,15 +196,16 @@ def validate_model_config(config):
     get_ffn_activation(config.ffn_activation)
     if config.embedding_precision not in ("A", "C"):
         raise ValueError("embedding_precision must be A or C")
-    if config.compute_dtype not in (None, "float32", "bfloat16", "float16"):
+    if config.compute_dtype not in (None, "float32", "bfloat16") and not (
+            allow_legacy_float16 and config.compute_dtype == "float16"):
         raise ValueError(f"Unknown compute dtype {config.compute_dtype!r}")
     if config.backout_mode not in ("legacy", "midpoint"):
         raise ValueError("backout_mode must be 'legacy' or 'midpoint'")
     validate_extensions(config)
 
 
-def model_config_document(config):
-    validate_model_config(config)
+def model_config_document(config, *, allow_legacy_float16=False, schema_version=MODEL_CONFIG_SCHEMA_VERSION):
+    validate_model_config(config, allow_legacy_float16=allow_legacy_float16)
     values = asdict(config)
     if config.attention_variant is None:
         del values["attention_variant"]
@@ -217,30 +222,34 @@ def model_config_document(config):
     if not config.conditional_embedding:
         del values["conditional_embedding"]
     for key, default in DEFAULTS.items():
-        if values[key] == default:
+        if (values[key] == default and key not in
+                ("attention_layout", "attention_last_readout", "attention_readout_stride")
+                and not (key == "shared_expert" and schema_version >= 2)):
             del values[key]
     if config.text_profile == "qwen4":
         values["qwen_gated_streams"] = config.qwen_gated_streams
     return {
-        "model_config_schema_version": MODEL_CONFIG_SCHEMA_VERSION,
+        "model_config_schema_version": schema_version,
         "architecture": "nanochat_moe_gpt" if config.experts else MODEL_ARCHITECTURE,
         "model_config": values | {"window_pattern": config.window_pattern.upper()},
     }
 
 
-def bind_model_config(config):
+def bind_model_config(config, *, allow_legacy_float16=False, schema_version=MODEL_CONFIG_SCHEMA_VERSION):
     """Return the canonical payload and its digest, excluding the digest itself."""
-    document = model_config_document(config)
+    document = model_config_document(config, allow_legacy_float16=allow_legacy_float16, schema_version=schema_version)
     content = json.dumps(document, sort_keys=True, ensure_ascii=False, allow_nan=False,
                          separators=(",", ":")).encode("utf-8")
     return document | {"model_config_sha256": hashlib.sha256(content).hexdigest()}
 
 
-def parse_model_config(document, *, require_digest=False):
+def parse_model_config(document, *, require_digest=False, allow_legacy_float16=False):
     """Read a current model configuration. Checkpoint readers always require its digest."""
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
+    if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= values.keys():
+        raise ValueError("model_config requires explicit attention layout and schedule")
     unknown = values.keys() - _CONFIG_FIELDS
     if unknown:
         raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")
@@ -250,8 +259,10 @@ def parse_model_config(document, *, require_digest=False):
         if not required <= binding:
             raise ValueError("incomplete model config binding")
         version = document["model_config_schema_version"]
-        if type(version) is not int or version != MODEL_CONFIG_SCHEMA_VERSION:
+        if type(version) is not int or version not in (1, MODEL_CONFIG_SCHEMA_VERSION):
             raise ValueError(f"unsupported model config schema version {version!r}")
+        if version >= 2 and type(values.get("shared_expert")) is not bool:
+            raise ValueError("schema 2 requires explicit shared_expert")
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
     missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
@@ -268,12 +279,13 @@ def parse_model_config(document, *, require_digest=False):
     if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
         raise ValueError("Stored FFN widths must be concrete or null")
     config = GPTConfig(**values)
-    validate_model_config(config)
+    validate_model_config(config, allow_legacy_float16=allow_legacy_float16)
     config.window_pattern = config.window_pattern.upper()
     if "model_config_sha256" in document:
         expected = document["model_config_sha256"]
         if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
-                or expected != bind_model_config(config)["model_config_sha256"]):
+            or expected != bind_model_config(config, allow_legacy_float16=allow_legacy_float16,
+                                             schema_version=document.get("model_config_schema_version", MODEL_CONFIG_SCHEMA_VERSION))["model_config_sha256"]):
             raise ValueError("model config SHA-256 mismatch")
     return config
 

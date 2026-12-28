@@ -3,7 +3,7 @@
     "depth": 8, "aspect-ratio": 64, "head-dim": 64,
     "num-iterations": 100, "total-batch-size": 32768, "device-batch-size": 2,
     "max-seq-len": 2048, "eval-every": 100, "attention": "gqa-2",
-    "attention-backend": "sdpa", "model-type": "dense", "ngram-buckets": 0
+    "attention-backend": "sdpa", "moe": false, "ngram-buckets": 0
   },
   "variants": {
     "local": {"window-pattern": "SSSL"},

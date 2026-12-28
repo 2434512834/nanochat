@@ -394,7 +394,7 @@ def supervision_labels(source_info):
 
 
 def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
-                             fp16, optimizer_groups, device=None):
+                             optimizer_groups, device=None):
     """Reject a resume that would replay a different stream or optimizer policy."""
     if (not isinstance(state, dict) or type(state.get("format_version")) is not int
             or state["format_version"] != SFT_RESUME_VERSION):
@@ -410,8 +410,8 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
         raise ValueError("SFT training configuration or distributed layout differs")
     if state.get("optimizer_groups") != optimizer_groups:
         raise ValueError("SFT optimizer group policy differs from the checkpoint")
-    if fp16 and not state.get("scaler_state"):
-        raise ValueError("SFT FP16 checkpoint is missing GradScaler state")
+    if state.get("scaler_state") is not None:
+        raise ValueError("Unsupported GradScaler state")
     rank_states = state.get("rank_states")
     if not isinstance(rank_states, list) or len(rank_states) != world_size:
         raise ValueError("SFT checkpoint has incomplete per-rank loader states")

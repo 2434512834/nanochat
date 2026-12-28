@@ -24,7 +24,7 @@ def measure(loss, states, weight):
 
 def main():
     torch.manual_seed(42)
-    for dtype in (torch.bfloat16, torch.float16):
+    for dtype in (torch.bfloat16,):
         states = torch.randn(512, 256, device="cuda", dtype=dtype, requires_grad=True)
         weight = torch.randn(8192, 256, device="cuda", requires_grad=True)
         labels = torch.arange(512, device="cuda")

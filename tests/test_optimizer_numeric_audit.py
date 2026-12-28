@@ -117,8 +117,7 @@ def _model_run(dtype, storage):
 
 def _compare_models():
     baseline = _model_run("float32", "C")
-    for dtype, storage in [("float32", "C"), ("bfloat16", "A"), ("bfloat16", "C"),
-                           ("float16", "C")]:
+    for dtype, storage in [("float32", "C"), ("bfloat16", "A"), ("bfloat16", "C")]:
         steps = _model_run(dtype, storage)
         for i, ((loss, logits, grads, delta, state, params), ref) in enumerate(zip(steps, baseline)):
             print(dtype, storage, i + 1, *(f"{v:.6g}" for v in (
@@ -200,11 +199,11 @@ def test_invalid_fp32_adam_coefficients_rejected_before_mutation(bad):
     assert not opt.state and p.item() == 1 and opt.last_step_stats is None
 
 
-def test_half_second_moment_overflow_and_explicit_fp32_state():
+def test_removed_fp16_optimizer_parameters_are_rejected():
     p = torch.nn.Parameter(torch.ones(1, dtype=torch.float16))
     p.grad = torch.full_like(p, 2000)
     opt = _adam(p)
-    with pytest.raises(ValueError, match="FP16 optimizer moments"):
+    with pytest.raises(ValueError, match="FP16 optimizer parameters are unsupported"):
         opt.step()
     assert not opt.state and p.item() == 1
     opt = _adam(p, state_dtype="float32")

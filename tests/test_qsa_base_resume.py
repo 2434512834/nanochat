@@ -96,7 +96,7 @@ def test_qsa_base_four_updates_match_two_plus_two(tmp_path, monkeypatch):
         assert observed["index"] == {"3": "tiled"}
         assert observed["gdn"] == dict.fromkeys(("0", "1", "2"), "scan")
         assert right[2]["checkpoint_file_integrity"] == "sha256_model_and_optimizer"
-        assert right[1]["state"] and right[2]["loop_state"]["total_overflows"] == 0
+        assert right[1]["state"]
         weights = [right[0][f"transformer.h.3.attn.{name}.weight"]
                    for name in ("index_q", "index_k", "c_proj")]
         assert all(w.isfinite().all() for w in weights)

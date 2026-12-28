@@ -435,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ffn-ratio", type=Fraction, default=Fraction(4, 1))
     parser.add_argument("--ffn-align", type=int, default=128)
     parser.add_argument("--embedding-precision", choices=("A", "C"), default="A")
-    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"), default=None)
+    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"), default=None)
     parser.add_argument("--strict-fp32", action="store_true")
     parser.add_argument("--max-grad-norm", type=float,
                         help="global norm clipping threshold after gradient reduction")

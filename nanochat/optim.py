@@ -200,7 +200,7 @@ def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_ro
         momentum = momentum_t.to(stacked_grads.dtype)
         g = stacked_grads.lerp_(momentum_buffer, _lerp_weight(stacked_grads, momentum))
 
-    # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
+    # Cast to BF16 for speed when available.
     X = g.bfloat16() if use_bf16 else g
 
     # MuonEq row equilibration: rescale each row to the mean row norm so the spectrum entering orthogonalization is better conditioned
@@ -616,8 +616,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 if p in seen:
                     local_error = local_error or "Duplicate optimizer parameter"
                 seen.add(p)
-                if p.dtype == torch.float16 and (kind == "muon" or group.get("state_dtype") != "float32"):
-                    local_error = local_error or "FP16 optimizer moments are unsafe. Use FP32 master weights or FP32 AdamW state."
+                if p.dtype == torch.float16:
+                    local_error = local_error or "FP16 optimizer parameters are unsupported"
                 grad = p.grad
                 if grad is None:
                     local_error = local_error or "Optimizer parameter is missing its gradient"
@@ -871,7 +871,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         raise ValueError(f"AdamW checkpoint has invalid {key} shape")
                     if saved_policy == "float32" and value.dtype != torch.float32:
                         raise ValueError(f"FP32 AdamW checkpoint requires FP32 {key}")
-                low_precision = param.dtype in (torch.bfloat16, torch.float16)
+                low_precision = param.dtype == torch.bfloat16
                 master = validate_master(saved_param_state)
                 if master is not None:
                     if saved_param_state["master_dtype"] != param.dtype or not torch.isfinite(master).all():
@@ -943,12 +943,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
                 continue
             # Collectives operate in storage order, which may differ across ranks.
-            # Gloo sums before dividing, so even a finite FP16 mean can overflow.
             op = dist.ReduceOp.SUM if gloo else dist.ReduceOp.AVG
-            if gloo and grad.dtype == torch.float16:
-                grad = grad.to(torch.float32, memory_format=torch.contiguous_format)
-            else:
-                grad = grad.contiguous()
+            grad = grad.contiguous()
             if p.numel() < 1024:
                 # Small params: all_reduce (no scatter/gather needed)
                 future = self._waitable(dist.all_reduce(grad, op=op, async_op=True))
@@ -1013,7 +1009,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 state['exp_avg_sq'] = torch.zeros_like(p_slice, dtype=state_dtype)
             # Keep the fractional update across steps. For sharded AdamW the
             # master belongs only to this rank's slice, like its moments.
-            if p_slice.dtype in (torch.float16, torch.bfloat16) and 'master_weight' not in state:
+            if p_slice.dtype == torch.bfloat16 and 'master_weight' not in state:
                 state['master_weight'] = p_slice.detach().float()
                 state['master_version'] = 1
                 state['master_dtype'] = p_slice.dtype

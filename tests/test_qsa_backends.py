@@ -150,6 +150,7 @@ def test_full_qsa_model(monkeypatch, backend, dtype, reference_graph):
         pytest.skip("Requires SM80+")
     device = "cuda" if cuda else "cpu"
     options = dict(compute_dtype=dtype, text_profile="qwen4" if reference_graph else "native",
+                   attention_layout="grouped-qsa" if reference_graph else "standard",
                    qsa_reference_graph=reference_graph, n_kv_head=2, n_embd=64, qsa_budget=12)
     ref = _model(device, **options, qsa_attention_backend="reference")
     fast = _model(device, **options, qsa_attention_backend=backend, qsa_paged_cache=True,

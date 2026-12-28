@@ -21,8 +21,8 @@ def capability_reasons(model, args, profile, device, distributed):
         if layer.k > 2 or layer.shared is not None or weight.size(1) > 8192:
             fusion = fusion or f"layer {i} needs top-k <= 2, no shared expert and width <= 8192"
     if grouped is None:
-        if device.type != "cuda" or not torch.version.cuda or model.compute_dtype not in (torch.float16, torch.bfloat16):
-            grouped = "grouped projections require CUDA FP16/BF16"
+        if device.type != "cuda" or not torch.version.cuda or model.compute_dtype != torch.bfloat16:
+            grouped = "grouped projections require CUDA BF16"
         elif find_spec("triton") is None:
             grouped = "Triton is unavailable"
         elif not getattr(args, "fp8", False):

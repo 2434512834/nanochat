@@ -39,7 +39,7 @@ if __name__ == "__main__" and "--multi-task" in sys.argv[1:]:
 import wandb
 import torch
 import torch.distributed as dist
-from nanochat.common import (compute_init, compute_cleanup, print0, get_base_dir, DummyWandb,
+from nanochat.common import (print0, get_base_dir, DummyWandb,
                              autodetect_device_type, resolve_precision_policy, apply_precision_policy)
 from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, save_checkpoint, load_model, load_optimizer_checkpoint,
                                          optimizer_restore_guard, publish_checkpoint_labels, tokenizer_sha256)
@@ -53,6 +53,7 @@ from nanochat.runtime_consistency import validate_runtime_signature
 from scripts.training_cli import cli_supplied
 from nanochat.flash_attention import ATTENTION_BACKENDS, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
+from nanochat.training.dispatcher import create_engine
 from scripts.chat_sft_core import split_task_holdout
 from nanochat.training_routes.experts import finish_routing
 from scripts.chat_rl_config import validate_optimizer_lrs, validate_sampling_config, validate_runtime_config
@@ -83,7 +84,9 @@ cli.add_gpu_model(parser)
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
-parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"),
+parser.add_argument("--training-mode", choices=("auto", "single", "multi"), default="auto",
+                    help="select direct single-device or torchrun multi-device runtime")
+parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"),
                     default=os.getenv("NANOCHAT_TRAIN_DTYPE"))
 parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for FP32 execution")
 # Model loading
@@ -175,6 +178,13 @@ rl_root = Path(get_base_dir()) / "chatrl_checkpoints"
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 if device_type not in ("cuda", "cpu", "mps"):
     parser.error("--device-type must be cuda, cpu, or mps")
+try:
+    training_engine = create_engine(
+        args.training_mode, environ=os.environ, device_type=device_type,
+        cuda_device_count=torch.cuda.device_count() if device_type == "cuda" else None,
+        distributed_initialized=dist.is_initialized())
+except ValueError as error:
+    parser.error(str(error))
 selected_run = None
 training_lock = None
 # Keep ownership through validation, updates and final publication, even on in-process retries.
@@ -184,7 +194,7 @@ try:
             validate_distributed_launch(os.environ, device_type)
         except ValueError as error:
             parser.error(str(error))
-        ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+        ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = training_engine.initialize()
         selected_run, selection_error, training_lock = prepare_training_run(
             rl_root, "rl", rank=ddp_rank, distributed=ddp, resume=True, run_id=args.run_id,
             step=None if args.resume_from_step < 0 else args.resume_from_step, model_tag=args.model_tag,
@@ -255,7 +265,7 @@ try:
         if missing:
             parser.error("Offline resources are missing:\n" + "\n".join(missing))
     if not args.resume:
-        ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+        ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = training_engine.initialize()
     gpu_profile = detect.select(args, device, parser)
     guard = stage_budget(args, ddp_world_size)
     try:
@@ -263,12 +273,10 @@ try:
         apply_precision_policy(precision)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
-    if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
-        parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+    if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype != torch.bfloat16:
+        parser.error(f"attention backend {requested_backend} requires BF16 compute dtype")
     if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
         parser.error("attention backend fa3 requires BF16 compute dtype")
-    if precision.dtype == torch.float16:
-        parser.error("RL training does not support FP16 without a synchronized GradScaler")
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 
     # Init model and tokenizer
@@ -366,8 +374,6 @@ try:
             device, effective_policy["compute_dtype"],
             strict_fp32=effective_policy["strict_fp32"],
         )
-    if precision.dtype == torch.float16:
-        parser.error("RL training does not support FP16 without a synchronized GradScaler")
     if resuming:
         saved_samples = saved_config.get("eval_samples", args.device_batch_size)
         if args.eval_samples is not None and args.eval_samples != saved_samples:
@@ -1107,7 +1113,7 @@ try:
             # Includes retrying just the final evaluation from an immutable boundary.
             publish_checkpoint_labels(checkpoint_dir, attempt_step, final=True, require_optimizer=True)
     finally:
-        compute_cleanup()
+        training_engine.cleanup()
 finally:
     if training_lock is not None:
         training_lock.close()

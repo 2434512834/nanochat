@@ -8,7 +8,7 @@
     "depth": 8,
     "aspect-ratio": 64,
     "head-dim": 64,
-    "model-type": "dense",
+    "moe": false,
     "ffn-activation": "relu2",
     "device-type": "cuda",
     "compute-dtype": "bfloat16",

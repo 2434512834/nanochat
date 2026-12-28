@@ -135,7 +135,7 @@ def qwen_chat(args, generation, device):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
-                        help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or FA2 on CUDA BF16/FP16)")
+                        help="Attention backend (default: $NANOCHAT_INFER_ATTENTION_BACKEND, or FA2 on CUDA BF16)")
     parser.add_argument("--sdpa-kernel", choices=("math", "flash", "efficient", "cudnn"),
                         help="Pin the PyTorch SDPA kernel for this invocation")
     add_inference_weight_arguments(parser)

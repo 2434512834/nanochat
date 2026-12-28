@@ -142,7 +142,6 @@ def make_model(arch, backend, *, length, width, depth, dtype, stress):
         if arch == "kda":
             block.attn.full_sequence_backend = "fla" if backend == "fla" else None
             block.attn.parallel_stride = None
-            block.attn.checkpoint_scan = False
         if stress:
             torch.nn.init.normal_(block.attn.c_proj.weight, std=.02)
     return model

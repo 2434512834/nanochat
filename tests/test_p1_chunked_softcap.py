@@ -39,7 +39,7 @@ def test_chunked_projection_matches_full_adamw_parameter_and_moment_updates(devi
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
 @pytest.mark.parametrize("all_ignored", [False, True])
 def test_chunked_softcap_matches_reference(dtype, reduction, all_ignored):

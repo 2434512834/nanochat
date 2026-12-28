@@ -64,7 +64,7 @@ def test_tf32_gqa_preserves_value_width(tf32_inference):
     torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
 
 
-def test_dense_recompute_preserves_fp32_update_and_rng():
+def test_dense_ffn_preserves_fp32_update_and_rng():
     before = torch.get_rng_state()
     state = bench.initial_state("ffn")
     assert torch.equal(before, torch.get_rng_state())
@@ -72,7 +72,6 @@ def test_dense_recompute_preserves_fp32_update_and_rng():
     captures = []
     for candidate in (False, True):
         model, optimizer = bench.build("ffn", candidate, state, torch.device("cpu"), dtype="float32")
-        assert model.transformer.h[0].recompute_mlp == candidate
         captures.append(bench.audit(model, optimizer, batch))
     torch.testing.assert_close(*captures, rtol=0, atol=0)
     metrics = bench.compare(*captures)

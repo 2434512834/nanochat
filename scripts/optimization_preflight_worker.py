@@ -79,7 +79,7 @@ def _watch_parameters(optimizer) -> list[tuple[torch.Tensor, torch.Tensor]]:
     return watched
 
 
-def _one_update(model, optimizer, scaler, generator, spec, device):
+def _one_update(model, optimizer, generator, spec, device):
     batch_size = spec["batch_size"]
     sequence_len = spec["model_config"]["sequence_len"]
     vocab_size = spec["model_config"]["vocab_size"]
@@ -107,9 +107,7 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
         loss_sum = model(x, y, loss_reduction="sum", **options)
         loss_checks.append(torch.isfinite(loss_sum).all())
         loss = loss_sum / nominal_targets
-        (scaler.scale(loss) if scaler is not None else loss).backward()
-    if scaler is not None:
-        scaler.unscale_(optimizer)
+        loss.backward()
     params = [param for group in optimizer.param_groups for param in group["params"]]
     grads = [param.grad for param in params if param.grad is not None]
     if not _all_ranks_finite(
@@ -120,11 +118,7 @@ def _one_update(model, optimizer, scaler, generator, spec, device):
     watched = _watch_parameters(optimizer)
     if not watched:
         raise ArithmeticError("no parameters available to verify the optimizer update")
-    if scaler is not None:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
+    optimizer.step()
     checks = [torch.isfinite(param).all() for param in params]
     changed = [torch.ne(current, previous).any() for current, previous in watched]
     if not _all_ranks_finite([*checks, torch.stack(changed).any()], device):
@@ -190,7 +184,6 @@ def probe(spec: dict) -> dict:
         stage = "optimizer_init"
         optimizer = model.setup_optimizer(**spec["optimizer"])
         optimizer.set_gradient_policy(spec.get("max_grad_norm"))
-        scaler = torch.amp.GradScaler("cuda") if precision.dtype == torch.float16 else None
         stage = "compile"
         train_model = compile_gpt(model, dynamic=False) if spec["compile_model"] else model
         generator = torch.Generator(device=device).manual_seed(spec["model_seed"] + 1_000_003 + rank)
@@ -202,7 +195,7 @@ def probe(spec: dict) -> dict:
         stage = "warmup_update"
         warmup_start = time.perf_counter()
         for update in range(spec["warmup_updates"]):
-            _one_update(train_model, optimizer, scaler, generator, spec, device)
+            _one_update(train_model, optimizer, generator, spec, device)
             memory = _memory(device)
             minimum_free = min(minimum_free, memory["free_mib"])
             if update == 0:
@@ -214,7 +207,7 @@ def probe(spec: dict) -> dict:
         stage = "steady_update"
         steady_start = time.perf_counter()
         for _ in range(spec["steady_updates"]):
-            _one_update(train_model, optimizer, scaler, generator, spec, device)
+            _one_update(train_model, optimizer, generator, spec, device)
             minimum_free = min(minimum_free, _memory(device)["free_mib"])
         steady_seconds = time.perf_counter() - steady_start
         steady_memory = _memory(device)

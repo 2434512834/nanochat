@@ -17,7 +17,7 @@ from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.fim import fim_options
-from nanochat.training_routes.recompute import memory_options
+from nanochat.training_routes.loss_chunk import loss_chunk_options
 from nanochat.training_routes.decay import lr_number
 
 def validate_base_lr(args, steps, rates):
@@ -48,17 +48,22 @@ def _add_common_options(parser):
     from nanochat.gpu_profiles.cli import add_gpu_model
     add_gpu_model(parser)
     parser.add_argument("--continual-config", help="Shared domain replay and regression policy JSON")
+    parser.add_argument("--attention-config", type=Path,
+                        help="JSON attention composition for a fresh run")
     add_attention_backend_argument(parser, training=True)
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
     parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
-    parser.add_argument("--max-fp16-retries", type=int, default=3, help="maximum whole-window retries after FP16 overflow")
+    parser.add_argument("--training-mode", choices=("auto", "single", "multi"), default="auto",
+                        help="select direct single-device or torchrun multi-device runtime")
     parser.add_argument("--max-grad-norm", type=float, default=None,
                         help="optional global norm clipping threshold after gradient reduction (default: monitor only)")
-    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"),
+    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"),
                         default=os.getenv("NANOCHAT_TRAIN_DTYPE"),
                         help="Training precision (default: NANOCHAT_TRAIN_DTYPE or auto)")
-    parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 when using float32")
-    memory_options(parser)
+    parser.add_argument("--strict-fp32", action="store_true", help="legacy alias for strict FP32 matmul mode")
+    parser.add_argument("--fp32-matmul-mode", choices=("strict", "tf32"),
+                        help="FP32 matrix compute: strict (default for FP32) or TF32 on supported CUDA")
+    loss_chunk_options(parser)
 
 
 def add_ffn_options(parser):
@@ -79,10 +84,6 @@ def base_parser():
     add_optimizations(parser)
     parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
                         help="Require deterministic backward on full FA2")
-    parser.add_argument("--fa2-mode", choices=("full", "chunked", "merged-graph"), default="full",
-                        help="Default full FA2, or "
-                             "choose chunked or merged-graph (chunked forward, merged backward, CUDA Graphs).")
-    parser.add_argument("--fa2-chunk-size", type=int, default=256, help="Queries per FA2 segment (default 256)")
     parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla",
                                                            "experimental-indexed", "experimental-compact"),
                         help="Select standard or whole-sequence execution. Fresh continuous BF16 "

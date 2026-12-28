@@ -358,7 +358,7 @@ def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, residua
     config = GPTConfig(
         sequence_len=64, vocab_size=128, n_layer=3, n_head=4, n_kv_head=2,
         n_embd=256, window_pattern="L", residual_mode=residual_mode,
-        compute_dtype="bfloat16" if backend == "fa3" or residual_mode == "learned" else "float16",
+        compute_dtype="bfloat16",
     )
     model = GPT(config).cuda().eval()
     model.init_weights()

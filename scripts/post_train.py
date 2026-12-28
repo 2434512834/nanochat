@@ -194,7 +194,7 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         raise FloatingPointError("Nonfinite validation baseline")
     # Keep small AdamW updates in FP32 without changing rotary buffers or activation dtype.
     for param in model.parameters():
-        if param.dtype in (torch.bfloat16, torch.float16):
+        if param.dtype == torch.bfloat16:
             param.data = param.detach().float()
     from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
     if graph_enabled(a, device):

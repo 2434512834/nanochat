@@ -4,7 +4,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from nanochat.training_routes.recompute import recompute
 
 from .dense import Linear, apply_rotary_emb
 from .kernel_linear import GatedSlotAttention, PerformerAttention
@@ -98,12 +97,11 @@ class DecayedLinearAttention(nn.Module):
         else:
             state = x.new_zeros(batch, self.heads, self.key_dim, self.head_dim, dtype=torch.float32)
         chunks = []
-        use_recompute = self.training and torch.is_grad_enabled() and kv_cache is None
         for start in range(0, length, self.chunk_size):
             span = slice(start, start + self.chunk_size)
             args = (q[:, :, span], k[:, :, span], v[:, :, span], log_decay[:, :, span],
                     state, None if keep is None else keep[:, span], precomputed)
-            output, state = recompute(_decay_chunk, *args) if use_recompute else _decay_chunk(*args)
+            output, state = _decay_chunk(*args)
             chunks.append(output)
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state,)

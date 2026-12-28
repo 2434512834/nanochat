@@ -54,7 +54,7 @@ def test_ablation_rejects_changed_controls_or_multiple_factors():
         compare_paired_runs([baseline, changed_budget],
                             changed_factor="attention_backend", metric="accuracy")
     changed_precision = copy.deepcopy(candidate)
-    changed_precision["effective_config"]["compute_dtype"] = "float16"
+    changed_precision["effective_config"]["compute_dtype"] = "float32"
     with pytest.raises(ValueError, match="expected only"):
         compare_paired_runs([baseline, changed_precision],
                             changed_factor="attention_backend", metric="accuracy")

@@ -173,7 +173,7 @@ def _sft_scores(model, x, y, kwargs, positions, chunk_size, need_predictions, st
     """Return aligned losses, optional token hits and the number of correct stops."""
     if not chunk_size:
         logits = model(x, **kwargs)
-        if logits.dtype in (torch.float16, torch.bfloat16):
+        if logits.dtype == torch.bfloat16:
             logits = logits.float()
         losses = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
                                  ignore_index=-1, reduction="none").reshape_as(y)
@@ -191,7 +191,7 @@ def _sft_scores(model, x, y, kwargs, positions, chunk_size, need_predictions, st
     for rows in positions.split(chunk_size):
         targets = labels.index_select(0, rows)
         logits = model._project_logits(states.index_select(0, rows))
-        if logits.dtype in (torch.float16, torch.bfloat16):
+        if logits.dtype == torch.bfloat16:
             logits = logits.float()
         chunk = F.cross_entropy(logits, targets, reduction="none")
         if losses is None:

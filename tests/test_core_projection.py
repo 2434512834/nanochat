@@ -30,7 +30,7 @@ class _NextByte:
 
     def _project_logits(self, states):
         self.projected = states
-        return states.eq(torch.arange(self.config.vocab_size)).half()
+        return states.eq(torch.arange(self.config.vocab_size)).bfloat16()
 
 
 def _meta(task):

@@ -28,7 +28,6 @@ def run(out):
         unfused_swiglu=False,
         fuse_qkv=False,
         fused_ce=False,
-        recompute="off",
         projection=False,
         norm=False,
         compile_model=False,

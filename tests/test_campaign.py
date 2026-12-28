@@ -48,9 +48,10 @@ def fake_latest(directory, *, purpose, return_details):
     ("torch.bfloat16", None, True),
     ("float16", None, False),
     ("torch.float16", None, False),
-    ("float16", {}, True),
+    ("float16", {}, False),
+    ("bfloat16", {}, False),
 ])
-def test_sft_resume_scaler_required_only_for_fp16(dtype, scaler_state, expected):
+def test_sft_resume_rejects_removed_precision_and_scaler(dtype, scaler_state, expected):
     rng = capture_training_rng("cpu")
     rng["torch_cuda"] = [0] * 16
     metadata = {

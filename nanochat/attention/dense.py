@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from nanochat.flash_attention import flash_attn
 from nanochat.training_routes.rotary import yarn_gain
 
-from .fa2_train import packed_fa2, segmented_fa2
+from .fa2_train import packed_fa2
 
 
 # PyTorch 2.9's mm meta kernel lacks out_dtype. A single custom op also
@@ -71,8 +71,6 @@ def apply_rotary_emb(x, cos, sin):
 
 
 class AttentionBase(nn.Module):
-    fa2_mode = "full"
-    fa2_chunk_size = 256
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, _observe_qk=None, _store_only=False):
@@ -81,7 +79,7 @@ class AttentionBase(nn.Module):
         scale_kwargs = {}
         if (type(self) is CausalSelfAttention and self.training and kv_cache is None
                 and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
-                and self.fa2_mode == "full" and document_mask is None and _observe_qk is None
+                and document_mask is None and _observe_qk is None
                 and (window_size[0] < 0 or window_size[0] >= T - 1)
                 and attention_backend is not None and attention_backend.name in ("fa2", "sdpa")):
             # Both Flash kernels use exp2. With scale * log2(e) == 1 the
@@ -99,10 +97,6 @@ class AttentionBase(nn.Module):
         if kv_cache is None and attention_backend is not None and attention_backend.name == "fa2" and document_mask is not None:
             y = packed_fa2(q, k, v, document_mask, window_size, dropout_p,
                            deterministic=getattr(self, "fa2_deterministic", False))
-        elif kv_cache is None and self.training and self.fa2_mode != "full":
-            if document_mask is not None or attention_backend.name != "fa2":
-                raise ValueError("Segmented FA2 needs continuous FA2 input")
-            y = segmented_fa2(q, k, v, self.fa2_mode, self.fa2_chunk_size, dropout_p)
         elif kv_cache is None:
             # Training: causal attention with optional sliding window
             if self.training and getattr(self, "fa2_deterministic", False):

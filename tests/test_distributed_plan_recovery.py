@@ -209,35 +209,12 @@ def test_reject_resume_drift(boundary, damage):
         inspect_resume(plan, path, write_meta(path, meta))
 
 
-def test_fp16_budget_and_mixed_topology(boundary):
+def test_reject_removed_precision(boundary):
     _, path, meta = boundary
     config = json.loads(CONFIG.read_bytes())
     config["model"]["compute_dtype"] = "float16"
-    plan = build_plan(config)
-    meta.update(plan["model"])
-    meta["precision_policy"]["compute_dtype"] = "float16"
-    with pytest.raises(ValueError, match="GradScaler"):
-        inspect_resume(plan, path, write_meta(path, meta))
-    meta["amp_scaler"] = {
-        "scale": 128.0,
-        "growth_interval": 20,
-        "_growth_tracker": 2,
-        "growth_factor": 2.0,
-        "backoff_factor": 0.5,
-    }
-    meta["optimization_run"] = {"budget": {"total_gpu_seconds": 100, "used_gpu_seconds": 42}}
-    ledger = path.parent / "budget_ledger.json"
-    sha = write_meta(path, meta)
-    with pytest.raises(ValueError, match="ledger"):
-        inspect_resume(plan, path, sha)
-    ledger.write_text('{"total_gpu_seconds":100,"used_gpu_seconds":41}')
-    with pytest.raises(ValueError, match="ledger"):
-        inspect_resume(plan, path, sha)
-    ledger.write_text('{"total_gpu_seconds":100,"used_gpu_seconds":42}')
-    assert inspect_resume(plan, path, sha)["dcp_windows"] == 8
-    mixed = build_plan(json.loads((CONFIG.parent / "example.json").read_bytes()))
-    with pytest.raises(ValueError, match="native distributed"):
-        inspect_resume(mixed, path, sha)
+    with pytest.raises(ValueError):
+        build_plan(config)
 
 
 def test_partition_windows_cover_each_byte():

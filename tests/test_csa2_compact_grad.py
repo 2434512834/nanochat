@@ -38,7 +38,7 @@ def _dense_bias(selections, starts, budget):
     return ids, torch.cat((sparse.gather(-1, selected), tail), -1)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("length,packed,learned", [
     (128, True, False), (129, False, False), (137, True, True), (513, True, False),
 ])

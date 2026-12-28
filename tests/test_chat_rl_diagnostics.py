@@ -47,8 +47,6 @@ def test_calibration_and_fault_separation():
     assert calibrate([{**cases[0], "expected": 0}])["counts"]["false_positive"] == 1
     with pytest.raises(FloatingPointError):
         score_group(SimpleNamespace(reward=lambda *a: float("nan")), {}, ByteTokenizer(), [[1]], 0, [{}])
-    with pytest.raises(ValueError, match="GradScaler"):
-        validate_runtime_config(SimpleNamespace(compute_dtype="float16"), 1)
     assert not review([], max_kl=1)["passed"]
 
 

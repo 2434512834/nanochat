@@ -6,7 +6,6 @@ from torch.nn import functional as F
 
 from nanochat.attention.dense import CausalSelfAttention
 from nanochat.attention.reference import append_kv
-from nanochat.training_routes.recompute import recompute
 
 
 def sink_sdpa(q, k, v, visible, sinks):
@@ -57,8 +56,6 @@ class SinkAttention(CausalSelfAttention):
         left = window_size[0]
         positions = torch.arange(offset + length, device=x.device)
         answers = []
-        use_recompute = (length > self.query_block and self.training and torch.is_grad_enabled()
-                         and kv_cache is None)
         for start in range(0, length, self.query_block):
             stop = min(start + self.query_block, length)
             first = max(0, offset + start - left) if left >= 0 else 0
@@ -73,7 +70,7 @@ class SinkAttention(CausalSelfAttention):
             elif document_mask is not None:
                 visible = visible & document_mask[:, 0, start:stop, first:end]
             args = (q[:, start:stop], k[:, first:end], v[:, first:end], visible, self.sinks)
-            answers.append(recompute(sink_sdpa, *args) if use_recompute else sink_sdpa(*args))
+            answers.append(sink_sdpa(*args))
         return self.project_output(x, torch.cat(answers, dim=1).reshape_as(x).to(x.dtype))
 
 

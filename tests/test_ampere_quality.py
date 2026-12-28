@@ -12,7 +12,7 @@ from eval import context_curriculum as ctx
 from eval.promotion import improves
 from experiments.text_skills.writing import review
 from nanochat.training_routes.objectives import make_objective
-from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from nanochat.training_routes.stage_options import stage_settings
 from scripts import launch_text, reasoning_search
 from test_checkpoint_manager import make_tokenizer
@@ -80,8 +80,8 @@ def test_response_ce_gradients_and_state(device, targets, chunk):
     grads = {n: p.grad for n, p in net.named_parameters() if p.grad is not None}
     net.zero_grad(set_to_none=True)
     args.response_active_only = True
-    args.recompute, args.loss_chunk_size = "off", chunk
-    configure_memory(net, args)
+    args.loss_chunk_size = chunk
+    configure_loss_chunk(net, args)
     assert stage_settings(args)["response_active_only"]
     with patch.object(net.lm_head, "forward", wraps=net.lm_head.forward) as project:
         actual, _ = loss(sample, [tuple(torch.tensor([v], device=device) for v in sample[0])])

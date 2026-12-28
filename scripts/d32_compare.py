@@ -49,7 +49,7 @@ def fingerprint(root, step):
                 if e["step"] in updates:
                     raise ValueError("Duplicate update")
                 updates[e["step"]] = {k: e[k] for k in ("loss_nats_sum", "valid_targets", "lr_multiplier",
-                                                        "learning_rates", "fp16_overflows", "nominal_tokens")}
+                                                        "learning_rates", "nominal_tokens")}
     if sorted(updates) != list(range(1, step+1)):
         raise ValueError("Incomplete update record")
     result["updates"] = updates

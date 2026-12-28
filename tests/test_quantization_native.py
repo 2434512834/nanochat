@@ -298,7 +298,7 @@ def test_bad_config(tmp_path, raw):
 
 @pytest.mark.parametrize(
     "option",
-    ["cuda_graph", "parallel", "attention_backend", "recompute", "ffn_sharding"],
+    ["cuda_graph", "parallel", "attention_backend", "ffn_sharding"],
 )
 def test_qat_protected(tmp_path, option):
     from types import SimpleNamespace
@@ -312,7 +312,6 @@ def test_qat_protected(tmp_path, option):
         parallel="single",
         attention_backend="sdpa",
         cuda_graph="off",
-        recompute="off",
         ffn_sharding=False,
         continual_config=None,
     )
@@ -353,7 +352,6 @@ def test_observer_restore(tmp_path):
         parallel="single",
         attention_backend="sdpa",
         cuda_graph="off",
-        recompute="off",
         ffn_sharding=False,
         continual_config=None,
     )

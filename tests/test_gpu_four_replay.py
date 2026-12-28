@@ -122,7 +122,7 @@ def _run_four(tmp_path, monkeypatch, attention, *, trace):
         a, b = [json.loads((folder/f"base_checkpoints/trajectory/meta_{step:06}.json").read_bytes())
                 for folder in (full, part)]
         assert a["loop_state"]["torch_rng_states"][0]["cuda"] is not None
-        for name in ("dataloader", "training_schedule", "val_bpb", "model_config", "amp_scaler"):
+        for name in ("dataloader", "training_schedule", "val_bpb", "model_config"):
             trajectory._exact(a[name], b[name])
         for name in ("smooth_train_loss", "torch_rng_states", "cumulative_data_metrics"):
             trajectory._exact(a["loop_state"][name], b["loop_state"][name])

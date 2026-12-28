@@ -84,9 +84,6 @@ def _worker_train(directory: Path, start: int, finish: int, device: str, output:
     optimizer = model.setup_optimizer(embedding_lr=0.001, unembedding_lr=0.001,
                                       matrix_lr=0.001, scalar_lr=0.001)
     optimizer.load_state_dict(load_optimizer_checkpoint(directory, start, device))
-    scaler = torch.amp.GradScaler("cuda") if meta["precision_policy"]["compute_dtype"] == "float16" else None
-    if scaler is not None and meta.get("matrix_scaler"):
-        scaler.load_state_dict(meta["matrix_scaler"])
     _restore_rng(meta, device)
     records = []
     for step in range(start + 1, finish + 1):
@@ -96,18 +93,10 @@ def _worker_train(directory: Path, start: int, finish: int, device: str, output:
         optimizer.zero_grad(set_to_none=True)
         loss = model(ids, targets)
         assert torch.isfinite(loss), f"nonfinite {device} loss at step {step}"
-        if scaler is None:
-            loss.backward()
-            assert all(parameter.grad is None or torch.isfinite(parameter.grad).all()
-                       for parameter in model.parameters())
-            optimizer.step()
-        else:
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            assert all(parameter.grad is None or torch.isfinite(parameter.grad).all()
-                       for parameter in model.parameters())
-            scaler.step(optimizer)
-            scaler.update()
+        loss.backward()
+        assert all(parameter.grad is None or torch.isfinite(parameter.grad).all()
+                   for parameter in model.parameters())
+        optimizer.step()
         assert all(torch.isfinite(parameter).all() for parameter in model.parameters())
         model.eval()
         prompt = tokenizer.render_for_completion({
@@ -127,7 +116,6 @@ def _worker_train(directory: Path, start: int, finish: int, device: str, output:
             "matrix_rng": {"cpu": torch.get_rng_state().tolist(),
                            "cuda": torch.cuda.get_rng_state(device).tolist()
                            if device.startswith("cuda") else None},
-            "matrix_scaler": scaler.state_dict() if scaler is not None else None,
         }
         save_checkpoint(directory, step, model.state_dict(), optimizer.state_dict(), metadata,
                         tokenizer=tokenizer)

@@ -37,7 +37,7 @@ def test_sdpa_window_outputs_and_gradients(query_len, key_len, causal, window):
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("added,left", [(0, 0), (0, 3), (1, 3), (4, 0), (4, 3), (4, 12)])
 @torch.inference_mode()
@@ -83,7 +83,7 @@ def test_window_cache_cuda_graph_replay_on_side_stream():
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         rng = torch.Generator(device="cuda").manual_seed(71)
-        q, k, v = torch.randn(3, 2, 8, 4, 32, generator=rng, device="cuda", dtype=torch.float16)
+        q, k, v = torch.randn(3, 2, 8, 4, 32, generator=rng, device="cuda", dtype=torch.bfloat16)
         kc, vc = torch.full((2, 2, 64, 4, 32), torch.nan, device="cuda", dtype=q.dtype)
         lengths = torch.full((2,), 48, device="cuda", dtype=torch.int32)
         kc[:, 40:48].normal_(generator=rng)

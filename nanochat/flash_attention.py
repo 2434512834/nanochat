@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 from torch.nn.attention.bias import causal_lower_right
-from torch.utils.checkpoint import checkpoint
 
 
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
@@ -105,7 +104,7 @@ def _check_backend(backend, capability, dtype, head_dim):
         raise RuntimeError(f"head dimension {head_dim} must be between 1 and 256")
     if backend == "fa3" and head_dim % 8:
         raise RuntimeError(f"FA3 requires a head dimension divisible by 8, got {head_dim}")
-    supported_dtypes = (torch.bfloat16,) if backend == "fa3" else (torch.bfloat16, torch.float16)
+    supported_dtypes = (torch.bfloat16,)
     if dtype not in supported_dtypes:
         expected = ", ".join(str(value) for value in supported_dtypes)
         raise RuntimeError(f"unsupported dtype {dtype} (expected {expected})")
@@ -180,7 +179,7 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
         requested = os.environ.get(BACKEND_ENV)
     implicit = requested is None
     if implicit:
-        requested = "fa2" if torch.device(device).type == "cuda" and dtype in (torch.float16, torch.bfloat16) else "sdpa"
+        requested = "fa2" if torch.device(device).type == "cuda" and dtype == torch.bfloat16 else "sdpa"
     if requested not in ATTENTION_BACKENDS:
         choices = ", ".join(ATTENTION_BACKENDS)
         raise ValueError(f"Invalid attention backend {requested!r}. Choose one of {choices}.")
@@ -372,34 +371,17 @@ def _document_attention_mask(positions, same_document, left):
     return (visible & same_document).unsqueeze(1)
 
 
-DOCUMENT_QUERY_BLOCK = 512
 
 
 def packed_document_attention_masks(positions, starts, window_sizes):
     """Protect packed source boundaries without splitting any visible document prefix."""
     # Count transitions so reused document IDs cannot connect distant segments.
     segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
-    if positions.numel() > DOCUMENT_QUERY_BLOCK:
-        return {window: (positions, segments, window[0]) for window in dict.fromkeys(window_sizes)}
     same_document = segments[:, :, None] == segments[:, None, :]
     return {
         window: _document_attention_mask(positions, same_document, window[0])
         for window in dict.fromkeys(window_sizes)
     }
-
-
-def _document_block(q, k, v, positions, segments, start, end, left, dropout_p=0.0):
-    first = max(0, start - left) if left >= 0 else 0
-    rows = positions[start:end, None]
-    cols = positions[None, first:end]
-    visible = cols <= rows
-    if left >= 0:
-        visible = visible & (cols >= rows - left)
-    same = segments[:, start:end, None] == segments[:, None, first:end]
-    return F.scaled_dot_product_attention(
-        q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
-        attn_mask=(same & visible).unsqueeze(1), enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-    )
 
 
 def _cpu_bf16(q, k, v):
@@ -409,7 +391,7 @@ def _cpu_bf16(q, k, v):
     return q.device.type == "cpu" and q.dtype == k.dtype == v.dtype == torch.bfloat16
 
 
-def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
+def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     sequence_length = q.size(1)
     if k.size(1) != sequence_length or v.size(1) != sequence_length:
@@ -419,23 +401,9 @@ def _segmented_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     if promote:
         q, k, v = q.float(), k.float(), v.float()
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    if isinstance(mask, tuple):
-        positions, segments, left = mask
-        blocks = []
-        for start in range(0, sequence_length, DOCUMENT_QUERY_BLOCK):
-            end = min(start + DOCUMENT_QUERY_BLOCK, sequence_length)
-            args = (q, k, v, positions, segments, start, end, left, dropout_p)
-            # Rebuild each mask during backward instead of saving all blocks.
-            if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
-                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=dropout_p > 0)
-            else:
-                block = _document_block(*args)
-            blocks.append(block)
-        output = torch.cat(blocks, dim=2)
-    else:
-        output = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-        )
+    output = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
+    )
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
 
@@ -482,32 +450,12 @@ def _gqa_inference_block(q, k, v, window_size, tf32):
     return _sdpa_attention(q.double(), k.double(), v.double(), True, window_size, True).to(q.dtype)
 
 
-def _causal_gqa_inference(q, k, v, window_size, *, score_budget=8 * 1024 * 1024):
+def _causal_gqa_inference(q, k, v, window_size):
     """Accumulate in at least FP32 for both full-prefix and cached masks."""
     # PyTorch can dispatch BF16 GQA to different kernels for the two forms.
-    # Bound temporary score matrices if FP32 GQA dispatches to the math kernel.
-    batch, heads, queries, _ = q.shape
-    keys = k.size(2)
     tf32 = q.is_cuda and torch.backends.cuda.matmul.allow_tf32
-    if tf32:
-        score_budget //= 2  # retain the score-byte ceiling if FP64 math is needed
-    chunk = max(1, score_budget // max(1, batch * heads * keys))
-    left, _ = window_size
-    parts = []
     with torch.autocast(device_type="cuda", enabled=False):
-        # The cache reader already trimmed the prefix. Most decode and short
-        # prefill requests fit in one block and need no additional slicing.
-        if queries <= chunk and (left < 0 or keys - queries <= left):
-            return _gqa_inference_block(q, k, v, window_size, tf32)
-        for start in range(0, queries, chunk):
-            stop = min(queries, start + chunk)
-            # Lower-right alignment: the block's last query sees through end-1.
-            end = keys - queries + stop
-            begin = max(0, keys - queries + start - left) if left >= 0 else 0
-            parts.append(_gqa_inference_block(
-                q[:, :, start:stop], k[:, :, begin:end], v[:, :, begin:end], window_size, tf32,
-            ))
-    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+        return _gqa_inference_block(q, k, v, window_size, tf32)
 
 
 def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
@@ -639,7 +587,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
             _document_mask = packed_document_attention_masks(positions, starts, (window_size,))[window_size]
-        return _segmented_sdpa_attention(q, k, v, _document_mask, dropout_p)
+        return _document_sdpa_attention(q, k, v, _document_mask, dropout_p)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if deterministic and (backend.name != "fa2" or backend.implementation is None):

@@ -57,7 +57,6 @@
     "scheduler": "cosine",
     "decay": 0.1,
     "clip": 1.0,
-    "recompute": "none",
     "loss_chunk": 1024,
     "save_every": 4,
     "world_size": 1,

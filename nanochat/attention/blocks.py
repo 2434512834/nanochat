@@ -9,7 +9,6 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 
 from .dense import Linear
 from .reference import ReferenceAttention
@@ -26,8 +25,7 @@ def _query_blocks(q, visible, attend):
     for start in range(0, q.size(1), block):
         end = start + block
         args = (q[:, start:end], visible[:, start:end], start)
-        output = (checkpoint(attend, *args, use_reentrant=False, preserve_rng_state=False)
-                  if torch.is_grad_enabled() and q.requires_grad else attend(*args))
+        output = attend(*args)
         outputs.append(output.to(q.dtype))
     return torch.cat(outputs, dim=1)
 

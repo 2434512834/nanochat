@@ -145,8 +145,7 @@ def test_compact_cache_and_prefix_copy(name, options, states):
 
 
 @pytest.mark.parametrize("name", ["gemma-kv", "yoco"])
-@pytest.mark.parametrize("mode", ["alternate", "block"])
-def test_shared_kv_recomputation_keeps_gradients_and_runs_again(name, mode):
+def test_shared_kv_direct_forward_keeps_gradients(name):
     torch.manual_seed(901)
     model = GPT(replace(_config(name, short_window=3), n_layer=8))
     model.init_weights()
@@ -157,7 +156,6 @@ def test_shared_kv_recomputation_keeps_gradients_and_runs_again(name, mode):
     expected.backward()
     grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad(set_to_none=True)
-    model.recompute_mode = mode
     calls = []
     for i, block in enumerate(model.transformer.h):
         block.attn.c_q.register_forward_pre_hook(lambda _, args, idx=i: calls.append(idx))
@@ -167,7 +165,7 @@ def test_shared_kv_recomputation_keeps_gradients_and_runs_again(name, mode):
     for n, p in model.named_parameters():
         if n in grads:
             torch.testing.assert_close(p.grad, grads[n], rtol=0, atol=0)
-    assert [calls.count(i) for i in range(8)] == [2 if mode == "block" or i % 2 == 0 else 1 for i in range(8)]
+    assert [calls.count(i) for i in range(8)] == [1 for i in range(8)]
 
 
 @pytest.mark.parametrize("name,backend", [("gla", "torch"), ("nsa", "torch"), ("mamba+swa", "torch+sdpa")])
@@ -228,7 +226,7 @@ def test_delta_product_has_multiple_updates_without_intertoken_decay():
 
 
 @pytest.mark.parametrize("latent", [False, True])
-def test_indexcache_recomputes_expanded_kv_with_exact_selector_gradients(monkeypatch, latent):
+def test_indexcache_direct_gradients(monkeypatch, latent):
     from nanochat.attention import dsa
 
     torch.manual_seed(39)
@@ -246,9 +244,7 @@ def test_indexcache_recomputes_expanded_kv_with_exact_selector_gradients(monkeyp
         loss.backward()
         return loss.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
-    with monkeypatch.context() as patch:
-        patch.setattr(dsa, "recompute", lambda fn, *args: fn(*args))
-        expected = train()
+    expected = train()
     calls = []
     gather = dsa.DeepSeekSparseAttention._gather
 

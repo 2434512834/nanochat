@@ -92,7 +92,7 @@ def test_sparse_chunking_limits_head_rows_and_replays_gradients(model, reduction
 
 @pytest.mark.parametrize("key", ["sparse_loss_chunk_size", "rlvr_loss_chunk_size"])
 def test_legacy_projection_chunk_settings_keep_their_original_path(key):
-    from nanochat.training_routes.recompute import effective_projection_chunk
+    from nanochat.training_routes.loss_chunk import effective_projection_chunk
 
     assert effective_projection_chunk(3, None, key) == 3
     with pytest.raises(ValueError, match=f"Resume contract differs for {key}"):

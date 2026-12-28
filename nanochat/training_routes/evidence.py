@@ -26,8 +26,8 @@ def evidence_loss(model, ids, targets, links, *, weight):
     Read the actual post-RoPE, normalized Q/K in this forward only. No persistent
     hooks or additional projections. Links are training metadata, never tokens.
     """
-    if not model.training or not torch.is_grad_enabled() or model.recompute_mode != "off":
-        raise ValueError("eager training with gradients and recomputation off required")
+    if not model.training or not torch.is_grad_enabled():
+        raise ValueError("eager training with gradients required")
     c = model.config
     if (c.text_profile != "native" or c.experts or c.attention_dropout or c.vision_image_size
             or c.mx_qat or c.attention_variant or c.dsa_top_k or c.use_mla

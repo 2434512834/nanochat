@@ -48,7 +48,7 @@ def test_weight_only_roundtrip(bits, tmp_path):
 def test_concurrent_prefix_ab():
     torch.manual_seed(42)
     model = GPT(GPTConfig(sequence_len=512, vocab_size=256, n_layer=3, n_head=4,
-                          n_kv_head=2, n_embd=256, window_pattern="L", compute_dtype="float16")).cuda().eval()
+                          n_kv_head=2, n_embd=256, window_pattern="L", compute_dtype="bfloat16")).cuda().eval()
     model.init_weights()
     model.configure_attention_backend("cuda", "sdpa")
     engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=8 << 20)

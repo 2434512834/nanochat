@@ -5,7 +5,7 @@ from .fa2_train import packed_offsets
 
 
 def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gate=None, save_product=False,
-              kda_chunk_size=64, kda_recompute=None, kda_pack_qkv=False):
+              kda_chunk_size=64, kda_pack_qkv=False):
     from fla.modules.causal_conv1d import causal_conv1d
     from fla.ops.gated_delta_product import chunk_gated_delta_product
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -43,12 +43,11 @@ def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gat
     elif updates > 1:
         y, _ = chunk_gated_delta_product(q, k, v, gate.squeeze(-1), beta, updates, **kwargs)
     elif gate.size(-1) > 1:
-        disable_recompute = output_gate is not None if kda_recompute is None else not kda_recompute
         y, _ = chunk_kda(q, k, v, gate, beta, chunk_size=kda_chunk_size,
-                         disable_recompute=disable_recompute, **kwargs)
+                         disable_recompute=True, **kwargs)
     else:
         y, _ = chunk_gated_delta_rule(q, k, v, gate.squeeze(-1), beta,
-                                     disable_recompute=output_gate is not None, **kwargs)
+                                     disable_recompute=True, **kwargs)
     y = y.reshape(b, t, heads, dim)
     if output_gate is not None:
         from fla.modules.norm.fused_norm_gate import rms_norm_gated

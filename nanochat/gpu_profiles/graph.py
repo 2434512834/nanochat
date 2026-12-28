@@ -60,11 +60,10 @@ def graph_blocker(model, args, device, distributed):
 class GraphedTrainStep:
     """Capture forward/backward only. Keep optimizer, metrics and data loading eager."""
 
-    def __init__(self, model, options, scaler=None, *, single_backward=False,
+    def __init__(self, model, options, *, single_backward=False,
                  preserve_none=False, isolated_warmup=False):
         self.model = model
         self.options = options
-        self.scaler = scaler
         self.single_backward = single_backward
         self.preserve_none = preserve_none
         self.isolated_warmup = isolated_warmup
@@ -83,8 +82,6 @@ class GraphedTrainStep:
     def _step(self, x, y, divisor, options):
         total = self.model(x, y, loss_reduction="sum", **options)
         loss = total / divisor
-        if self.scaler is not None:
-            loss = self.scaler.scale(loss)
         loss.backward()
         return total.detach()
 

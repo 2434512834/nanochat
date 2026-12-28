@@ -32,7 +32,7 @@ def test_incremental_draft_features_match_full_prefix(monkeypatch):
 def test_verified_cache_continuation(route, cached, limit, monkeypatch):
     torch.manual_seed(59)
     tok = make_tokenizer()
-    options = {"dense": {}, "gdn_qsa": dict(qsa_budget=8,text_profile="qwen4",ngram_buckets=37),
+    options = {"dense": {}, "gdn_qsa": dict(qsa_budget=8,text_profile="qwen4", attention_layout="grouped-qsa",ngram_buckets=37),
                "kda_dsa": dict(attention_variant="kda+dsa",sparse_budget=4)}[route]
     config = GPTConfig(n_layer=4,n_head=4,n_kv_head=4,n_embd=32,sequence_len=32,
                        vocab_size=tok.get_vocab_size(),compute_dtype="float32",mtp_attention=True,**options)

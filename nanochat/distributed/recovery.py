@@ -72,23 +72,6 @@ def _matches(value, expected):
     return type(value) is type(expected) and value == expected
 
 
-def _check_scaler(scaler):
-    if (
-        not isinstance(scaler, dict)
-        or any(
-            type(scaler.get(k)) not in (int, float) or not math.isfinite(scaler[k])
-            for k in ("scale", "growth_factor", "backoff_factor")
-        )
-        or scaler["scale"] <= 0
-        or scaler["growth_factor"] <= 1
-        or not 0 < scaler["backoff_factor"] < 1
-        or type(scaler.get("growth_interval")) is not int
-        or type(scaler.get("_growth_tracker")) is not int
-        or not 0 <= scaler["_growth_tracker"] < scaler["growth_interval"]
-    ):
-        raise ValueError("missing or invalid FP16 GradScaler")
-
-
 def check_resume_contract(plan, meta):
     """Compare a BASE v2 training boundary with the proposed fixed layout."""
     contract = plan["checkpoint"]
@@ -122,10 +105,7 @@ def check_resume_contract(plan, meta):
         or meta["training_policy"]["target_weighting"] != "global_valid_token"
     ):
         raise ValueError("incompatible BASE schedule, precision or target weighting")
-    scaler = meta.get("amp_scaler")
-    if contract["scaler_required"]:
-        _check_scaler(scaler)
-    elif scaler is not None:
+    if meta.get("amp_scaler") is not None:
         raise ValueError("unexpected GradScaler")
     if (
         meta["user_config"].get("continual_config")

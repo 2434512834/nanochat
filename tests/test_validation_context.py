@@ -63,5 +63,5 @@ def test_wrong_answers_preserve_separate_inference_result(tmp_path):
 
 
 def test_synthetic_sweep_cannot_claim_model_comprehension():
-    ctx = SimpleNamespace(dtype="fp16", device="cuda")
+    ctx = SimpleNamespace(dtype="bf16", device="cuda")
     assert context.native(ctx)["status"] == "BLOCKED"

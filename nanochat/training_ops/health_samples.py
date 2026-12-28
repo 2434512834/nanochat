@@ -50,7 +50,7 @@ def _visible(mask, length, left, device):
 
 
 class HealthSample:
-    """One attempt. Replacing this object discards data from a failed FP16 retry."""
+    """One training attempt and its health samples."""
 
     def __init__(self, model, config):
         self.model = model
@@ -253,7 +253,7 @@ class HealthSample:
         supported = isinstance(module, (CausalSelfAttention, MultiHeadLatentAttention))
         if (not supported or isinstance(module, QwenSparseAttention) or (sparse and module.reuse)
                 or any(type(child) is not Linear for child in module.children())
-                or args[3] is not None or getattr(module, "fa2_mode", "full") != "full"):
+                or args[3] is not None):
             self.details[key + ".entropy"] = "NOT VERIFIED (unsupported projection or mask)"
             return
         # One independent prefix query. Never expand the full sequence into NxN

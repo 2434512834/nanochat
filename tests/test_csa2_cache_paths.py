@@ -65,7 +65,7 @@ def test_only_full_layer_writes_token_kv(monkeypatch):
 
 
 @pytest.mark.parametrize("learned", [False, True])
-@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @torch.no_grad()
 def test_compact_cached_selection_matches_full_ranking(learned, dtype):
     model = _model(learned, dtype).eval().requires_grad_(False)

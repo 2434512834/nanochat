@@ -61,7 +61,7 @@ def test_inference_blocks_preserve_ordered_matmul(layer, batch, length, device):
     torch.testing.assert_close(stored[1:], expected[1:], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA unavailable"))])
 def test_product_decay_broadcast_with_packed_documents(device, dtype):

@@ -26,8 +26,7 @@
       "prefetch_groups": 0,
       "max_tool_calls": 8,
       "max_retries": 1,
-      "precision": "bfloat16",
-      "gradient_checkpointing": "alternate"
+      "precision": "bfloat16"
     },
     "cpu": {
       "device": "cpu",
@@ -42,8 +41,7 @@
       "prefetch_groups": 0,
       "max_tool_calls": 8,
       "max_retries": 1,
-      "precision": "float32",
-      "gradient_checkpointing": "off"
+      "precision": "float32"
     },
     "4060ti": {
       "delta_samples": 4096,
@@ -59,8 +57,7 @@
       "prefetch_groups": 0,
       "max_tool_calls": 8,
       "max_retries": 1,
-      "precision": "bfloat16",
-      "gradient_checkpointing": "block"
+      "precision": "bfloat16"
     },
     "a800": {
       "delta_samples": 4096,
@@ -76,8 +73,7 @@
       "prefetch_groups": 0,
       "max_tool_calls": 8,
       "max_retries": 1,
-      "precision": "bfloat16",
-      "gradient_checkpointing": "off"
+      "precision": "bfloat16"
     }
   },
   "training": {

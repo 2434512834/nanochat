@@ -3,27 +3,12 @@ import argparse
 import gc
 import json
 from pathlib import Path
-from types import MethodType
 
 import torch
 
 from nanochat.attention import RECURRENT, VENDORS
 from nanochat.attention.gdn import GatedDeltaNet
-from nanochat.flash_attention import flash_attn
 from scripts.bench_attention import build_case, measure
-
-
-def query_chunks(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
-                 document_mask=None, *, _validated_pos=None):
-    assert kv_cache is None and document_mask is None and window_size[0] >= x.size(1) - 1
-    q, k, v = self.project(x, cos_sin)
-    outputs = []
-    for start in range(0, x.size(1), self.query_stride):
-        end = start + self.query_stride
-        outputs.append(flash_attn.flash_attn_func(
-            q[:, start:end], k[:, :end], v[:, :end], causal=True,
-            window_size=window_size, backend=attention_backend))
-    return self.c_proj(torch.cat(outputs, 1).reshape_as(x))
 
 
 def cases(name, length):
@@ -32,8 +17,6 @@ def cases(name, length):
         yield from ("outer64", "whole", "whole_no_recompute")
         if name == "gdn+qsa" and length == 512:
             yield from ("serial64", "serial_whole")
-    elif name.startswith("gqa"):
-        yield from ("query64", "query256")
 
 
 def compare(name, length, repeats):
@@ -47,10 +30,6 @@ def compare(name, length, repeats):
                 if mode.startswith("serial"):
                     attn.parallel_stride = None
                     attn.serial_stride = 64 if mode == "serial64" else length
-                attn.checkpoint_scan = mode != "whole_no_recompute"
-            if mode.startswith("query"):
-                attn.query_stride = int(mode[5:])
-                attn.forward = MethodType(query_chunks, attn)
         stats = measure(train, repeats)
         loss = train().item()
         grad = model.transformer.h[0].attn.c_proj.weight.grad.detach().float().flatten()

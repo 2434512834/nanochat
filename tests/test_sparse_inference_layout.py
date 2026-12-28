@@ -44,7 +44,9 @@ def test_latent_chunk_uses_only_visible_cache_and_lower_right_mask(offset, left,
 @pytest.mark.parametrize("reference_graph", [False, True])
 def test_compact_qsa_preserves_group_ids_tail_and_score_gradients(packed, reference_graph):
     cfg = GPTConfig(n_head=4, n_kv_head=4, n_embd=32, n_layer=4, qsa_budget=8,
-                    text_profile="qwen4" if reference_graph else "native", qsa_reference_graph=reference_graph)
+                    text_profile="qwen4" if reference_graph else "native",
+                    attention_layout="grouped-qsa" if reference_graph else "standard",
+                    qsa_reference_graph=reference_graph)
     layer = QwenSparseAttention(cfg, 3)
     first = torch.tensor([[0, 4, 8], [1, 5, 9]])[:2 if packed else 1]
     scores = torch.tensor([[[1., 1., -torch.inf], [torch.inf, 2., 3.]],

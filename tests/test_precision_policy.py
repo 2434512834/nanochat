@@ -8,6 +8,7 @@ import torch
 from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.fp8 import Float8Linear, preflight_float8_training
 from nanochat.gpt import GPT, GPTConfig
+from scripts.training_cli import base_parser, sft_parser
 
 
 def tiny_model(dtype="float32"):
@@ -29,6 +30,18 @@ def test_cpu_auto_policy_ignores_cuda_availability(monkeypatch):
     assert policy.tf32_enabled is False
 
 
+def test_removed_float16_precision_is_rejected(monkeypatch):
+    with pytest.raises(ValueError, match="Unknown compute dtype"):
+        resolve_precision_policy("cpu", requested="float16")
+    monkeypatch.setenv("NANOCHAT_DTYPE", "float16")
+    with pytest.raises(ValueError, match="Unknown compute dtype"):
+        resolve_precision_policy("cpu")
+    monkeypatch.delenv("NANOCHAT_DTYPE")
+    for parser in (base_parser(), sft_parser()):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--compute-dtype=float16"])
+
+
 def test_strict_fp32_disables_tf32(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 9))
@@ -44,12 +57,28 @@ def test_strict_fp32_disables_tf32(monkeypatch):
     assert torch.backends.cudnn.allow_tf32 is False
 
 
+def test_fp32_and_tf32_are_distinct_cuda_modes(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 9))
+    strict = resolve_precision_policy("cuda:0", "float32")
+    accelerated = resolve_precision_policy("cuda:0", "float32", fp32_matmul_mode="tf32")
+    assert strict.dtype == accelerated.dtype == torch.float32
+    assert strict.fp32_matmul_mode == "strict" and not strict.tf32_enabled
+    assert accelerated.fp32_matmul_mode == "tf32" and accelerated.tf32_enabled
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_precision_policy("cuda:0", "float32", strict_fp32=True, fp32_matmul_mode="tf32")
+    assert base_parser().parse_args(["--compute-dtype=float32", "--fp32-matmul-mode=tf32"]).fp32_matmul_mode == "tf32"
+    assert sft_parser().parse_args(["--compute-dtype=float32", "--fp32-matmul-mode=tf32"]).fp32_matmul_mode == "tf32"
+
+
 def test_unsupported_cuda_bf16_is_rejected(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 5))
     assert resolve_precision_policy("cuda:0", requested="auto").dtype_name == "float32"
     with pytest.raises(RuntimeError, match="does not support bfloat16"):
         resolve_precision_policy("cuda:0", requested="bfloat16")
+    with pytest.raises(RuntimeError, match="TF32 matmul mode requires CUDA SM 8.0"):
+        resolve_precision_policy("cuda:0", requested="float32", fp32_matmul_mode="tf32")
 
 
 def test_explicit_model_dtype_controls_cache_and_muon_policy():
@@ -93,7 +122,7 @@ def test_fp8_preflight_reports_cpu_rejection_and_input_policy():
     layer = Float8Linear.from_float(torch.nn.Linear(16, 16, bias=False))
     with pytest.raises(RuntimeError, match="requires CUDA"):
         preflight_float8_training(layer, "cpu", torch.bfloat16)
-    with pytest.raises(TypeError, match="requires bfloat16 or float16"):
+    with pytest.raises(TypeError, match="requires bfloat16"):
         layer(torch.randn(16, 16))
 
 

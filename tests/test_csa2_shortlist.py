@@ -57,7 +57,6 @@ def test_cached_sort_dispatch_preserves_selector_boundaries(sort_widths, length,
 
 @pytest.mark.parametrize("dtype,length,dim,channels", [
     (torch.bfloat16, 129, 16, [13, 10, 15]),
-    (torch.float16, 130, 64, [33, 8, 43]),
 ])
 @torch.inference_mode()
 def test_near_ties_use_original_score_matrix(sort_widths, dtype, length, dim, channels):

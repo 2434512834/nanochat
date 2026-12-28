@@ -68,7 +68,7 @@ def _inputs(config):
     ):
         raise ValueError("static inventory requires native/plain MHA/GQA and standard dense or routed FFNs")
     p.check_experts(m.experts)
-    if (p.fsdp or p.reducer == "ddp") and (m.experts or m.compute_dtype == "float16"):
+    if (p.fsdp or p.reducer == "ddp") and m.experts:
         raise ValueError("FSDP2 and DDP require dense BF16/FP32")
     if any(
         width % p.tensor_parallel
@@ -247,7 +247,6 @@ def build_plan(config):
         "optimizer_ranks": list(range(p.world_size)),
         "model_config_sha256": model["model_config_sha256"],
         "parallel": dict(format="base-parallel-v1", strict_replay=t.strict_replay, **asdict(p)),
-        "scaler_required": m.compute_dtype == "float16",
         "requires_rank_rng_and_cursor": True,
         "native_layout": p.world_size == p.data_parallel and p.data_parallel > 1,
     }

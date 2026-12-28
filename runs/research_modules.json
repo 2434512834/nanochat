@@ -54,8 +54,8 @@
       "yarn": {"rope-mode": "yarn", "rope-factor": 2.0}
     },
     "experts": {
-      "baseline": {"model-type": "dense"},
-      "top2": {"model-type": "moe", "experts": 4, "expert-top-k": 2, "expert-hidden-dim": 576, "router-balance": 0.01}
+      "baseline": {"moe": false},
+      "top2": {"moe": true, "experts": 4, "expert-top-k": 2, "expert-hidden-dim": 576, "router-balance": 0.01}
     }
   }
 }

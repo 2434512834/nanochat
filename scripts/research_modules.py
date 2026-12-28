@@ -20,7 +20,7 @@ FIELDS = {
     "attention_gate": {"attention-output-gate"},
     "residual": {"residual-mode", "residual-streams", "residual-span", "gated-residual"},
     "position": {"position", "rope-mode", "rope-factor"},
-    "experts": {"model-type", "experts", "expert-top-k", "first-dense-layers", "expert-hidden-dim",
+    "experts": {"moe", "experts", "expert-top-k", "first-dense-layers", "expert-hidden-dim",
                 "expert-latent-dim", "shared-expert", "router-bias-rate", "router-balance", "router-z-loss"},
     "optimizer": {"gdn-qkv-split", "muon-ns-steps"},
 }
@@ -54,7 +54,7 @@ def components(spec):
                 raise ValueError(f"Invalid {module} option {label!r}")
             if not fields.keys() <= FIELDS[module]:
                 raise ValueError(f"{module}.{label} cannot change {sorted(fields.keys() - FIELDS[module])}")
-            if fields.get("model-type") == "moe" and fields.get("experts") == 0:
+            if fields.get("moe") and fields.get("experts") == 0:
                 raise ValueError("MoE needs a positive expert count or the implicit default")
             fields = fields.copy()
             if "position" in fields:
@@ -82,7 +82,7 @@ def describe(args, vocab_size):
             raise ValueError(f"Unused {option} with attention {args.attention}")
     if args.ffn_hidden_dim is not None and args.ffn_expansion is not None:
         raise ValueError("Choose one FFN width policy")
-    if args.model_type == "dense" and args.experts:
+    if not args.moe and args.experts:
         raise ValueError("Dense FFN cannot have routed experts")
     if args.router_bias_rate and args.router_balance:
         raise ValueError("Choose either bias-based or loss-based balancing")

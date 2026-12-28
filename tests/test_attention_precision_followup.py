@@ -11,8 +11,7 @@ from test_engine import ByteTokenizer
 from test_phase5_attention import _cache, _model
 
 
-@pytest.mark.parametrize("device,dtype", [("cpu", torch.bfloat16), ("cuda", torch.bfloat16),
-                                         ("cuda", torch.float16)])
+@pytest.mark.parametrize("device,dtype", [("cpu", torch.bfloat16), ("cuda", torch.bfloat16)])
 def test_reformer_hash_matches_independent_dot_products_under_autocast(device, dtype):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")

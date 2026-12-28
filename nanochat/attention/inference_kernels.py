@@ -46,16 +46,14 @@ def _packed_ids(ids, visible, stride):
     return (ids + offsets).masked_fill(~visible, -1).flatten(0, 1).to(torch.int32)
 
 
-def _require_cuda(q, name, *, bf16=False):
-    allowed = (torch.bfloat16,) if bf16 else (torch.bfloat16, torch.float16)
-    if torch.is_grad_enabled() or not q.is_cuda or q.dtype not in allowed:
-        precision = "BF16" if bf16 else "BF16/FP16"
-        raise ValueError(f"{name} requires CUDA {precision} inference without gradients")
+def _require_cuda(q, name):
+    if torch.is_grad_enabled() or not q.is_cuda or q.dtype != torch.bfloat16:
+        raise ValueError(f"{name} requires CUDA BF16 inference without gradients")
 
 
 @torch.compiler.disable
 def flashinfer_indexed_qsa(q, k, v, ids, bias):
-    _require_cuda(q, "FlashInfer indexed QSA", bf16=True)
+    _require_cuda(q, "FlashInfer indexed QSA")
     if (torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3))
             or q.shape[2:] != (12, 256) or k.shape[2:] != (1, 256)):
         raise ValueError("FlashInfer indexed QSA requires SM100/SM103 and 12 Q / 1 KV heads of width 256")
@@ -82,7 +80,7 @@ def flashinfer_indexed_qsa(q, k, v, ids, bias):
 
 @torch.compiler.disable
 def sparse_attention(name, q, k, v, ids, bias, scale, *, latent=False):
-    _require_cuda(q, name, bf16=name in ("flashmla", "triton-mqa"))
+    _require_cuda(q, name)
     if name == "flashinfer":
         width = v.size(-1)
         padded = F.pad(v, (0, q.size(-1) - width)) if width < q.size(-1) else v

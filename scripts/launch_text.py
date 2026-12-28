@@ -155,7 +155,7 @@ def build_plan(options, gpu):
         stages[0]["args"].append("--max-chars=2000000")
         depth = 6 if options.family == "3090" else 2
         base.update(steps=options.base_steps or 20, args=[
-            "--dataset-path=data/base", "--model-type=dense", f"--depth={depth}", "--aspect-ratio=128",
+            "--dataset-path=data/base", f"--depth={depth}", "--aspect-ratio=128",
             "--head-dim=64", "--attention=gqa-2", "--ffn-activation=relu2", "--max-seq-len=2048",
             "--window-pattern=L", "--device-batch-size=1", "--total-batch-size=2048",
             "--compute-dtype=bfloat16",

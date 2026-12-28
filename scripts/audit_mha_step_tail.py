@@ -69,7 +69,7 @@ def main():
     length = 4096
     trial = SimpleNamespace(**vars(args), arch="mha", backend="fa2", reference_backend=None,
                             ffn=1408, loss_chunk_size=0, unfused_swiglu=False, fuse_qkv=False,
-                            fused_ce=False, recompute="off", projection=False, norm=False,
+                            fused_ce=False, projection=False, norm=False,
                             compile_model=False)
     model, config, _, _ = build(trial, length)
     if model.attention_backend != "fa2":

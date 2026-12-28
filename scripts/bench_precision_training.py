@@ -14,13 +14,14 @@ from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.gpu_profiles.fp8 import enable as enable_fp8
 
-CASES = ("fp32_strict", "fp32_tf32", "bf16", "fp16", "fp8_tensorwise")
+CASES = ("fp32_strict", "fp32_tf32", "bf16", "fp8_tensorwise")
 
 
 def build(case, attention_policy="best"):
     dtype = {"fp32_strict": "float32", "fp32_tf32": "float32", "bf16": "bfloat16",
-             "fp16": "float16", "fp8_tensorwise": "bfloat16"}[case]
-    policy = resolve_precision_policy("cuda", dtype, strict_fp32=case == "fp32_strict")
+             "fp8_tensorwise": "bfloat16"}[case]
+    policy = resolve_precision_policy("cuda", dtype, strict_fp32=case == "fp32_strict",
+                                      fp32_matmul_mode="tf32" if case == "fp32_tf32" else None)
     apply_precision_policy(policy)
     torch.manual_seed(2026)
     cfg = GPTConfig(sequence_len=2048, vocab_size=8192, n_layer=4, n_embd=512,
@@ -32,11 +33,10 @@ def build(case, attention_policy="best"):
     if case == "fp8_tensorwise":
         enable_fp8(model, "cuda", "tensorwise", lambda _: None)
     optimizer = mixed_optimizer(model, lr=3e-4)
-    scaler = torch.amp.GradScaler("cuda") if case == "fp16" else None
-    return model.train(), optimizer, scaler, policy
+    return model.train(), optimizer, policy
 
 
-def update(model, optimizer, scaler, tokens, events=None, *, graph=False):
+def update(model, optimizer, tokens, events=None, *, graph=False):
     def mark(index):
         if events is not None:
             events[index].record()
@@ -44,28 +44,20 @@ def update(model, optimizer, scaler, tokens, events=None, *, graph=False):
     mark(0)
     loss = model(tokens[:, :-1], targets=tokens[:, 1:])
     mark(1)
-    if scaler:
-        scaler.scale(loss).backward()
-    else:
-        loss.backward()
+    loss.backward()
     mark(2)
     # Single GPU: there is no distributed gradient collective.
-    if scaler:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
+    optimizer.step()
     mark(3)
     return loss.detach()
 
 
 def eager(case, tokens, warmup, steps, *, attention_policy="best"):
     gc.collect(); torch.cuda.empty_cache()
-    model, optimizer, scaler, policy = build(case, attention_policy)
+    model, optimizer, policy = build(case, attention_policy)
     def measured(events=None):
-        scale = scaler.get_scale() if scaler else None
-        loss = update(model, optimizer, scaler, tokens, events, graph=True)
-        return loss, scaler is None or scaler.get_scale() >= scale
+        loss = update(model, optimizer, tokens, events, graph=True)
+        return loss, True
 
     warmup_successes = 0
     for _ in range(warmup):
@@ -92,7 +84,7 @@ def eager(case, tokens, warmup, steps, *, attention_policy="best"):
     row = dict(case=case, mode="eager", stage=stage, gpu_step_ms=statistics.median(gpu),
                wall_step_ms=wall_ms, tokens_s=4096000*successes/(steps*wall_ms),
                attempted_updates=steps, successful_updates=successes, warmup_successes=warmup_successes,
-               measurement_mode="scale_checked_latency" if scaler else "window_throughput",
+               measurement_mode="window_throughput",
                backend=model.attention_backend,
                peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
                peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20,
@@ -100,23 +92,20 @@ def eager(case, tokens, warmup, steps, *, attention_policy="best"):
                loss_finite=all(math.isfinite(x) for x in losses),
                gradients_finite=all(p.grad is None or torch.isfinite(p.grad).all().item() for p in model.parameters()),
                parameters_finite=all(torch.isfinite(p).all().item() for p in model.parameters()),
-               scaler_scale=scaler.get_scale() if scaler else None,
                policy=policy.as_dict(), samples_gpu_ms=gpu)
-    del model, optimizer, scaler
+    del model, optimizer
     return row
 
 
 def graphed(case, tokens, warmup, steps, *, attention_policy="best"):
     gc.collect(); torch.cuda.empty_cache()
-    if case == "fp16":
-        return dict(case=case, mode="graph", status="BLOCKED", reason="Dynamic GradScaler step/update is not captured by this isolated benchmark")
-    model, optimizer, scaler, policy = build(case, attention_policy)
+    model, optimizer, policy = build(case, attention_policy)
     for _ in range(warmup):
-        update(model, optimizer, scaler, tokens, graph=True)
+        update(model, optimizer, tokens, graph=True)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        loss = update(model, optimizer, scaler, tokens, graph=True)
+        loss = update(model, optimizer, tokens, graph=True)
     for _ in range(warmup):
         graph.replay()
     torch.cuda.synchronize()

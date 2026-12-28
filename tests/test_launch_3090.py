@@ -26,7 +26,7 @@ def test_plan_from_shell(tmp_path):
     assert [s["mode"] for s in stages] == [
         "tokenizer", "base", "sft", "cold_start", "distill", "joint", "agent", "dpo"]
     assert stages[1]["steps"] == 32 and stages[2]["steps"] == 10
-    assert "--depth=6" in stages[1]["args"] and "--model-type=dense" in stages[1]["args"]
+    assert "--depth=6" in stages[1]["args"] and "--moe" not in stages[1]["args"]
     assert stages[4]["qwen4_teacher"]["manifest"]["train"]["count"] > 0
     assert all(gate["min_accuracy"] > 0 for gate in plan["evaluations"])
     mid = compile_plan(plan["mid_training"], tmp_path)["stages"]

@@ -10,7 +10,7 @@
     "eval-every": 100,
     "attention": "gqa-2",
     "attention-backend": "sdpa",
-    "model-type": "moe",
+    "moe": true,
     "ngram-buckets": 0,
     "experts": 64,
     "expert-top-k": 4,

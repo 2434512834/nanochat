@@ -37,7 +37,7 @@ from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.sampling import prepare_datasets, draw, hard_window
 from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
-from nanochat.training_routes.recompute import configure_memory, effective_projection_chunk
+from nanochat.training_routes.loss_chunk import configure_loss_chunk, effective_projection_chunk
 
 
 def load_examples(path, encode, *, storage=None):
@@ -343,7 +343,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     if hasattr(args, "quant_config"):
         from nanochat.quantization.qat import Schedule
         quant_schedule = Schedule(model, args, mode, group.size)
-    configure_memory(model, args)
+    configure_loss_chunk(model, args)
     if mode in ("distill", "cpt") and args.kd_loss == "topk" and not 1 <= args.teacher_top_k <= model.config.vocab_size:
         parser.error("teacher-top-k outside vocabulary")
     reward_path = getattr(args, "online_reward", None)
@@ -674,8 +674,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     cross_rank = getattr(args, "cross_rank_experts", False)
     if cross_rank:
         if (group.size < 2 or not model.config.experts or model.config.experts % group.size
-                or args.recompute != "off" or args.sampler == "hard"):
-            raise ValueError("Cross-rank CPT requires evenly distributed experts, no recomputation or hard sampling")
+                or args.sampler == "hard"):
+            raise ValueError("Cross-rank CPT requires evenly distributed experts, or hard sampling")
         for block in model.transformer.h:
             if hasattr(block.mlp, "experts"):
                 block.mlp.cross_rank = True

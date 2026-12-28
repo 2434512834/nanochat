@@ -19,7 +19,7 @@ def add_inference_weight_arguments(parser):
                         help="Trusted candidate report bound to this checkpoint, backend and tokenizer")
     parser.add_argument("--inference-context-len", type=int,
                         help="Lower the checkpoint's runtime limit for this process only")
-    parser.add_argument("--inference-dtype", choices=("auto", "float32", "bfloat16", "float16"),
+    parser.add_argument("--inference-dtype", choices=("auto", "float32", "bfloat16"),
                         default=os.getenv("NANOCHAT_INFER_DTYPE"))
     parser.add_argument(
         "--no-resident-weights", dest="resident_weights", action="store_false",
@@ -77,7 +77,7 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
     converted = []
     dtype = model.compute_dtype
     enabled = (resident_weights and model.cos.is_cuda
-               and dtype in (torch.bfloat16, torch.float16))
+               and dtype == torch.bfloat16)
     if enabled:
         if model.cos.dtype != dtype or model.sin.dtype != dtype:
             raise RuntimeError("Rotary dtype does not match inference compute dtype")

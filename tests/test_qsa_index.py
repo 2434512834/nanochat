@@ -96,7 +96,7 @@ def test_compact_tokens_include_only_visible_groups_and_tail(backend, packed):
 
 def test_reference_graph_has_no_index_proxy():
     layer = _layer(qsa_streaming_topk=True, qsa_index_tile=1, qsa_selected_backward=True,
-                   text_profile="qwen4", qsa_reference_graph=True, qsa_index_dim=16)
+                   text_profile="qwen4", attention_layout="grouped-qsa", qsa_reference_graph=True, qsa_index_dim=16)
     args = _inputs("cpu", torch.float32, 3)
     values, ids = select_groups(layer, *args)
     assert not values.requires_grad

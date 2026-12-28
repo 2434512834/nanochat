@@ -2,7 +2,7 @@
   "seeds": [42, 137, 2026],
   "base": {
     "dataset-path": "data/base",
-    "model-type": "dense",
+    "moe": false,
     "text-profile": "native",
     "depth": 6,
     "aspect-ratio": 128,

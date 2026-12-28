@@ -194,7 +194,6 @@ def test_invalid_serialized_moments_cannot_publish(tmp_path, damage):
 
 
 @pytest.mark.parametrize("dtype,limit,bad", [
-    (torch.float16, 65504., 65536.),
     (torch.bfloat16, torch.finfo(torch.bfloat16).max, torch.finfo(torch.float32).max),
 ])
 def test_master_dtype_sets_moment_range_at_publication(tmp_path, dtype, limit, bad):

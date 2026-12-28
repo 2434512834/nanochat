@@ -112,8 +112,8 @@ MIN_LAYERS = {
 }
 
 
-def hybrid_readout_layer(layer_idx):
-    return layer_idx % 4 == 3
+def hybrid_readout_layer(layer_idx, stride=4):
+    return layer_idx % stride == stride - 1
 
 
 def attention_window_lengths(config):
@@ -132,7 +132,7 @@ def attention_window_sizes(config):
     if config.attention_variant == "swa-gqa":
         return [short] * config.n_layer
     if config.attention_variant in LOCAL:
-        return [short if hybrid_readout_layer(i) else long for i in range(config.n_layer)]
+        return [short if hybrid_readout_layer(i, config.attention_readout_stride) else long for i in range(config.n_layer)]
     if config.attention_variant == "yoco":
         return [short if i < config.n_layer // 2 else long for i in range(config.n_layer)]
     if config.attention_variant == "gemma-kv":

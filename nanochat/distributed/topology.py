@@ -31,7 +31,6 @@ class ParallelLayout:
     nodes: int = 1
     expert_parallel: int = 1
     reducer: str = "native"
-    recompute: str = "off"
     bucket_cap_mb: int = 25
     activation_mib: int = 0
     reserve_mib: int = 4096
@@ -47,7 +46,7 @@ class ParallelLayout:
             if name in ("fsdp", "distributed_checkpoint"):
                 if type(value) is not bool:
                     raise ValueError(f"{name} requires a boolean")
-            elif name not in ("reducer", "recompute") and (
+            elif name != "reducer" and (
                     type(value) is not int or value < (0 if name == "activation_mib" else 1)):
                 raise ValueError(f"invalid integer {name}={value!r}")
         if self.world_size % self.nodes:
@@ -56,12 +55,10 @@ class ParallelLayout:
             raise ValueError("sequence_parallel must be 1 or share the tensor_parallel group")
         if self.reducer not in ("native", "ddp"):
             raise ValueError("reducer must be native or ddp")
-        if self.recompute not in ("off", "block", "alternate", "mlp"):
-            raise ValueError("unsupported activation recomputation mode")
         if self.data_parallel == 1 and (self.fsdp or self.reducer == "ddp"):
             raise ValueError("FSDP2 and DDP need multiple data replicas")
-        if self.fsdp and (self.reducer != "native" or self.expert_parallel != 1 or self.recompute != "off"):
-            raise ValueError("block FSDP2 requires native optimizer, no expert parallelism and recompute=off")
+        if self.fsdp and (self.reducer != "native" or self.expert_parallel != 1):
+            raise ValueError("block FSDP2 requires native optimizer, no expert parallelism")
         if self.expert_parallel not in (1, self.data_parallel):
             raise ValueError("expert_parallel must be 1 or span the entire data group")
         if self.reducer == "ddp" and self.expert_parallel != 1:
@@ -123,7 +120,7 @@ class ParallelConfig(ParallelLayout):
         if not args.model_tag or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.model_tag):
             raise ValueError("parallel BASE requires an explicit, single-component --model-tag")
         for name, value in (("expert_parallel", self.expert_parallel > 1),
-                            ("recompute", self.recompute), ("cuda_graph", "off")):
+                            ("cuda_graph", "off")):
             if supplied(name) and getattr(args, name) != value:
                 raise ValueError(f"--{name.replace('_', '-')} conflicts with parallel config")
             setattr(args, name, value)
@@ -147,7 +144,7 @@ class ParallelConfig(ParallelLayout):
             raise ValueError("use a fresh --model-tag or explicitly resume an existing checkpoint")
 
     def check_model(self, args, model, dtype):
-        if args.cuda_graph != "off" or args.recompute != self.recompute:
+        if args.cuda_graph != "off":
             raise ValueError("effective runtime switches differ from parallel config")
         if args.expert_parallel != (self.expert_parallel > 1):
             raise ValueError("effective expert placement differs from parallel config")

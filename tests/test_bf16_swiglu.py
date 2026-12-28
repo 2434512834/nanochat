@@ -63,10 +63,10 @@ def test_swiglu_bf16_forward_and_backward(device, case):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_swiglu_eager_guards(device):
     layer = _layer(device)
-    for case in ("empty", "strided", "eval", "disabled", "float32", "float16"):
+    for case in ("empty", "strided", "eval", "disabled", "float32"):
         layer.train(case != "eval")
         layer.fused_swiglu = case != "disabled"
-        dtype = {"float32": torch.float32, "float16": torch.float16}.get(case, torch.bfloat16)
+        dtype = {"float32": torch.float32}.get(case, torch.bfloat16)
         shape = (2, 0 if case == "empty" else 7, 3)
         gate, value, dy = (torch.randn(shape, device=device, dtype=dtype) for _ in range(3))
         if case == "strided":

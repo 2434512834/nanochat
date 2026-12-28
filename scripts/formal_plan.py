@@ -31,7 +31,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
             data = data.replace("data/mid/", "data/mid_specialist/")
         recipe["mid_training"] = parse_training_row(data)
     base = recipe["stages"][1]
-    flags = [a for a in base["args"] if not a.startswith(("--depth=", "--model-type="))]
+    flags = [a for a in base["args"] if not a.startswith("--depth=") and a != "--moe"]
     flags.append(f"--depth={depth}")
     for key, value in (("residual_mode", residual_mode), ("residual_streams", residual_streams),
                        ("residual_span", residual_span)):
@@ -52,7 +52,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
         base["processes"] = ep
         flags.extend(["--expert-parallel", "--cuda-graph=off", "--compile-rmsnorm=off",
                       "--compile-projection=off", "--grouped-gemm=off", "--moe-fusion=off",
-                      "--tune-gemm=off", "--model-type=moe","--experts=64","--expert-top-k=4","--shared-expert",
+                      "--tune-gemm=off", "--moe","--experts=64","--expert-top-k=4","--shared-expert",
                       "--first-dense-layers=2",f"--expert-hidden-dim={depth*32}",
                       f"--expert-latent-dim={depth*32}","--router-bias-rate=0.001","--router-z-loss=0.001"])
         mid = recipe["mid_training"]
@@ -69,8 +69,6 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
             if stage["mode"] in {"cold_start", "joint", "agent"}:
                 stage["processes"] = ep
                 stage["args"].extend(parallel_args)
-    else:
-        flags.append("--model-type=dense")
     base["args"] = flags
     base["steps"] = steps if steps is not None else {16:20480,24:61440,32:131072,40:256000}[depth]
     recipe["run_dir"] = f"outputs/formal-d{depth}-{attention}-ep{ep}"

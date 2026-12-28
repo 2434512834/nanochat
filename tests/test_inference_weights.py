@@ -29,7 +29,7 @@ def _count_weight_copies(model, inputs, monkeypatch):
 
 
 @pytest.mark.parametrize("device_name,dtype", [
-    ("cpu", "float32"), ("cuda", "float32"), ("cuda", "bfloat16"), ("cuda", "float16"),
+    ("cpu", "float32"), ("cuda", "float32"), ("cuda", "bfloat16"),
 ])
 def test_inference_weights_are_private_to_generation(tmp_path, monkeypatch, device_name, dtype):
     if device_name == "cuda" and not torch.cuda.is_available():

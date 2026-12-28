@@ -40,7 +40,7 @@ from eval.fixed_scoring import (
 from nanochat.flash_attention import add_attention_backend_argument
 
 
-VARIANTS = ("float32", "bfloat16", "float16", "fp8_tensorwise")
+VARIANTS = ("float32", "bfloat16", "fp8_tensorwise")
 
 
 def compare_logits(reference: torch.Tensor, candidate: torch.Tensor, *,

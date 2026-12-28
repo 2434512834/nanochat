@@ -23,7 +23,7 @@ def _run_clip(rank, path):
 
         # The owner gradients are distinct; the replicated router is already reduced.
         for dtype, size in [(torch.float32, 1e20), (torch.bfloat16, 1e20),
-                            (torch.float16, 1e3), (torch.float32, 1e-30)]:
+                            (torch.float32, 1e-30)]:
             model.to(dtype)
             ref = torch.tensor([[3 * size, 0], [4 * size, 0], [0, 12 * size]], dtype=dtype)
             private.grad = ref[rank:rank + 1].clone()

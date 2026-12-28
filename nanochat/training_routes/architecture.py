@@ -1,3 +1,4 @@
+import argparse
 import math
 
 from nanochat.attention.config import QSA_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
@@ -6,17 +7,13 @@ from .rotary import parse_position, validate_rotary
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
 DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tpa_rank=2,
                 attention_output_gate=False,
-                qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
+                qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", attention_layout="standard", attention_last_readout="periodic", attention_readout_stride=4, dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None, qsa_rope_type="rope",
                 attention_dropout=0.0, mx_qat=False, vision_image_size=0, vision_patch_size=16, position=None,
-                first_dense_layers=0, expert_hidden_dim=None, expert_latent_dim=None,
+                first_dense_layers=0, expert_hidden_dim=None, shared_expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
                 ngram_buckets=0, gated_residual=False, residual_span=0, experts=0, expert_top_k=1, shared_expert=False, rope_mode="native", rope_factor=1.0)
-
-
-def profile_attention(profile, fallback):
-    return {"qwen4": "gdn+qsa", "kimi-pro": "kda+dsa"}.get(profile, fallback)
 
 
 def residual_options(parser):
@@ -40,10 +37,15 @@ def architecture_options(parser):
                         help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
     parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"), default="native",
                         help="plain uses dense pre-norm blocks without native embedding or residual mixing")
+    parser.add_argument("--attention-layout", choices=("standard", "grouped-qsa"), default="standard")
+    parser.add_argument("--attention-last-readout", choices=("periodic", "recurrent", "readout"), default="periodic")
+    parser.add_argument("--attention-readout-stride", type=int, default=4,
+                        help="Place a readout layer after each N recurrent/readout layers")
     parser.add_argument("--attention-dropout", type=float, default=0.0,
                         help="Training dropout probability on attention weights (default: 0, disabled)")
     parser.add_argument("--first-dense-layers", type=int, default=0)
     parser.add_argument("--expert-hidden-dim", type=int)
+    parser.add_argument("--shared-expert-hidden-dim", type=int)
     parser.add_argument("--expert-latent-dim", type=int)
     parser.add_argument("--router-bias-rate", type=float, default=0.,
                         help="Per-update selection bias step (0 disables auxiliary-free balancing)")
@@ -80,24 +82,28 @@ def architecture_options(parser):
     parser.add_argument("--qsa-multiscale", action="store_true", help="Blend 4- and 16-token QSA scores")
     parser.add_argument("--ngram-eos-id", type=int, help="EOS boundary token for Qwen layer n-grams")
     parser.add_argument("--ngram-buckets", type=int, default=0, help="Hashed bigram table size (0 disables)")
-    parser.add_argument("--model-type", choices=("dense", "moe"),
-                        help="FFN type (default: dense, or inherit on resume). moe defaults to 8 experts.")
+    parser.add_argument("--moe", action="store_true",
+                        help="Enable MoE FFNs (default: dense; 8 experts unless specified).")
     # Keep omission distinct from explicit zero until previews and BASE resolve the model type.
     parser.add_argument("--experts", type=int)
-    parser.add_argument("--expert-top-k", type=int, default=1)
-    parser.add_argument("--shared-expert", action="store_true")
+    parser.add_argument("--expert-top-k", type=int)
+    parser.add_argument("--shared-expert", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--position", type=parse_position,
                         help="RoPE geometry and cache settings as a JSON object (native MHA/GQA)")
     parser.add_argument("--rope-mode", choices=("native", "linear", "ntk", "yarn"), default="native")
     parser.add_argument("--rope-factor", type=float, default=1.0)
 
 
-def resolve_expert_count(model_type, experts):
-    """Apply the implicit MoE default only when no count was supplied."""
+def resolve_expert_count(moe, experts):
+    """Use dense FFNs unless MoE was explicitly enabled."""
+    if not moe:
+        if experts not in (None, 0):
+            raise ValueError("--experts requires --moe")
+        return 0
     if experts is None:
-        return 8 if model_type == "moe" else 0
-    if model_type is not None and model_type != ("moe" if experts else "dense"):
-        raise ValueError("--model-type dense requires zero experts, moe requires at least two")
+        return 8
+    if experts < 2:
+        raise ValueError("--moe requires at least two experts")
     return experts
 
 
@@ -109,14 +115,29 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
             parser.error("--experts conflicts with the checkpoint architecture")
     else:
         count = args.experts
+    requested_moe = args.moe or args.model_type == "moe" or checkpoint is not None and bool(count)
+    if args.model_type == "dense" and (args.moe or count):
+        parser.error("--model-type dense conflicts with MoE options")
     try:
-        count = resolve_expert_count(args.model_type, count)
+        count = resolve_expert_count(requested_moe, count)
     except ValueError as error:
-        parser.error("--model-type conflicts with the checkpoint architecture" if checkpoint is not None
+        parser.error("--moe conflicts with the checkpoint architecture" if checkpoint is not None
                      else str(error))
+    if checkpoint is not None and args.moe and not count:
+        parser.error("--moe conflicts with the checkpoint architecture")
     args.model_type, args.experts = ("moe" if count else "dense"), count
+    if checkpoint is not None:
+        if args.shared_expert is not None and args.shared_expert != checkpoint.shared_expert:
+            parser.error("--shared-expert conflicts with the checkpoint architecture")
+        if args.shared_expert_hidden_dim is not None and args.shared_expert_hidden_dim != checkpoint.shared_expert_hidden_dim:
+            parser.error("--shared-expert-hidden-dim conflicts with the checkpoint architecture")
+        if args.expert_top_k is not None and args.expert_top_k != checkpoint.expert_top_k:
+            parser.error("--expert-top-k conflicts with the checkpoint architecture")
+    args.shared_expert = checkpoint.shared_expert if checkpoint is not None else (count > 0 if args.shared_expert is None else args.shared_expert)
+    args.shared_expert_hidden_dim = checkpoint.shared_expert_hidden_dim if checkpoint is not None else args.shared_expert_hidden_dim
+    args.expert_top_k = checkpoint.expert_top_k if checkpoint is not None else (2 if count and args.expert_top_k is None else args.expert_top_k or 1)
     if not count and (args.shared_expert or args.expert_top_k != 1):
-        parser.error("Expert options require --model-type moe or --experts")
+        parser.error("Expert options require --moe")
     if count and not 1 <= args.expert_top_k < count:
         parser.error("Require 1 <= expert_top_k < experts")
 
@@ -140,11 +161,24 @@ def validate_extensions(c):
             or (not size and patch != DEFAULTS["vision_patch_size"])):
         raise ValueError("Vision needs a square image divisible by patch size, with room for image and text tokens")
     validate_qsa_options(c)
-    if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.text_profile != "qwen4"):
-        raise ValueError("upstream QSA tie ordering requires the qwen4 profile")
+    if c.attention_layout not in ("standard", "grouped-qsa"):
+        raise ValueError("Invalid attention_layout")
+    if c.attention_last_readout not in ("periodic", "recurrent", "readout"):
+        raise ValueError("Invalid attention_last_readout")
+    if type(c.attention_readout_stride) is not int or c.attention_readout_stride < 1:
+        raise ValueError("attention_readout_stride must be a positive integer")
+    if c.attention_readout_stride != 4 and not (c.qsa_budget is not None or c.attention_variant in
+            ("kda+dsa", "kda+gated-mla", "kda+mla", "kda+mha", "gdn+swa", "gdn+gated-full")):
+        raise ValueError("attention_readout_stride requires a recurrent/readout composition")
+    if c.attention_layout == "grouped-qsa" and c.qsa_budget is None:
+        raise ValueError("grouped-qsa layout requires GDN+QSA")
+    if c.attention_last_readout != "periodic" and c.attention_variant not in ("kda+dsa", "kda+gated-mla"):
+        raise ValueError("attention_last_readout requires KDA with gated readout")
+    if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.qsa_budget is None):
+        raise ValueError("upstream QSA tie ordering requires GDN+QSA")
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
-            (c.text_profile != "qwen4" or c.qsa_budget is None)):
-        raise ValueError("qsa_reference_graph requires Qwen4 GDN+QSA")
+            (c.attention_layout != "grouped-qsa" or c.qsa_budget is None)):
+        raise ValueError("qsa_reference_graph requires grouped-qsa GDN+QSA")
     if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro"):
         raise ValueError("Invalid text_profile")
     if c.text_profile == "plain" and (
@@ -153,15 +187,11 @@ def validate_extensions(c):
             or c.residual_mode != "standard" or c.residual_span or c.gated_residual
             or c.ffn_activation not in ("swiglu", "relu2") or c.backout_mode != "midpoint"):
         raise ValueError("plain requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")
-    if c.text_profile == "qwen4" and c.qsa_budget is None:
-        raise ValueError("qwen4 requires GDN+QSA")
     if type(c.qwen_gated_streams) is not bool:
         raise ValueError("qwen_gated_streams must be boolean")
     if c.qwen_gated_streams and (c.text_profile != "qwen4" or c.residual_mode != "standard" or c.residual_span):
         raise ValueError("qwen_gated_streams requires qwen4 with standard residual_mode and no residual_span")
-    if c.text_profile == "kimi-pro" and c.attention_variant != "kda+dsa":
-        raise ValueError("kimi-pro requires KDA+DSA")
-    dsa_hybrid = c.text_profile == "kimi-pro" or c.attention_variant in ("gated-dsa+indexcache", "kda+mla+dsa")
+    dsa_hybrid = c.attention_variant in ("kda+dsa", "gated-dsa+indexcache", "kda+mla+dsa")
     dsa_budget = c.sparse_budget if dsa_hybrid else c.dsa_top_k
     for name in ("dsa_index_heads", "dsa_index_dim", "qsa_index_dim", "qsa_rope_dim", "qsa_kv_heads"):
         value = getattr(c, name)
@@ -216,6 +246,8 @@ def validate_extensions(c):
         raise ValueError("first_dense_layers must leave at least one routed layer")
     if c.expert_hidden_dim is not None and (type(c.expert_hidden_dim) is not int or c.expert_hidden_dim < 1):
         raise ValueError("expert_hidden_dim must be positive")
+    if c.shared_expert_hidden_dim is not None and (type(c.shared_expert_hidden_dim) is not int or c.shared_expert_hidden_dim < 1 or not c.shared_expert):
+        raise ValueError("shared_expert_hidden_dim requires a shared expert and a positive width")
     if c.expert_latent_dim is not None and (type(c.expert_latent_dim) is not int or
                                             not 0 < c.expert_latent_dim < c.n_embd):
         raise ValueError("expert_latent_dim must be positive and smaller than model width")
@@ -233,7 +265,7 @@ def validate_extensions(c):
     if c.experts == 0:
         if c.first_dense_layers or c.expert_hidden_dim or c.expert_latent_dim or c.router_bias_rate:
             raise ValueError("Expert extensions require MoE")
-        if c.shared_expert or c.expert_top_k != 1:
+        if c.shared_expert or c.shared_expert_hidden_dim or c.expert_top_k != 1:
             raise ValueError("Expert options require --experts")
     elif not 1 <= c.expert_top_k < c.experts:
         raise ValueError("Require 1 <= expert_top_k < experts")

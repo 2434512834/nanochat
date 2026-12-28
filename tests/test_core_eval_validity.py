@@ -12,7 +12,7 @@ _META = {"task_type": "multiple_choice", "num_fewshot": 0,
          "continuation_delimiter": " "}
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("start", [0, 1, 6])
 def test_core_suffix_matches_full_reference(dtype, start):
     generator = torch.Generator().manual_seed(32)

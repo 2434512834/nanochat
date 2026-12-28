@@ -33,7 +33,7 @@ def assert_same_state(a, b):
 
 
 @pytest.mark.parametrize("kv", [2, 4])
-@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @torch.inference_mode()
@@ -112,7 +112,7 @@ def test_store_only_validates_before_writing():
 def test_store_only_side_stream_graph():
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        q = torch.randn(2, 8, 4, 16, device="cuda", dtype=torch.float16)
+        q = torch.randn(2, 8, 4, 16, device="cuda", dtype=torch.bfloat16)
         k, v = torch.randn(2, 2, 8, 2, 16, device="cuda", dtype=q.dtype)
         kc, vc = torch.full((2, 2, 64, 2, 16), torch.nan, device="cuda", dtype=q.dtype)
         pos = torch.full((2,), 48, device="cuda", dtype=torch.int32)

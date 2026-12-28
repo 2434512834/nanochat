@@ -2,7 +2,6 @@
 import torch
 import torch.nn.functional as F
 
-from nanochat.training_routes.recompute import recompute
 
 from .config import compact_qsa, optimized_selector
 from .dense import CausalSelfAttention, Linear, apply_rotary_emb
@@ -29,14 +28,14 @@ class QwenSparseAttention(CausalSelfAttention):
         self.multiscale = config.qsa_multiscale
         self.model_depth = config.n_layer
         self.adaptive = config.qsa_adaptive
-        self.index_dim = config.qsa_index_dim or (self.head_dim // 2 if config.text_profile == "qwen4" else self.head_dim)
-        self.rotary_dim = config.qsa_rope_dim or (max(2, 2 * (self.head_dim // 8)) if config.text_profile == "qwen4" else self.head_dim)
+        self.index_dim = config.qsa_index_dim or (self.head_dim // 2 if config.attention_layout == "grouped-qsa" else self.head_dim)
+        self.rotary_dim = config.qsa_rope_dim or (max(2, 2 * (self.head_dim // 8)) if config.attention_layout == "grouped-qsa" else self.head_dim)
         self.index_heads = min(4, self.n_head)
         self.index_q = Linear(self.n_embd, self.index_heads * self.index_dim, bias=False)
         self.index_k = Linear(self.n_embd, self.index_dim, bias=False)
         self.gate = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
         self.upstream_ties = config.qsa_tie_policy == "upstream"
-        self.reference_selection = config.text_profile == "qwen4"
+        self.reference_selection = config.attention_layout == "grouped-qsa"
         # Public HF Qwen4 forward uses discrete TopK without an LM-loss score
         # surrogate. The training route keeps its historical proxy by default.
         self.reference_graph = config.qsa_reference_graph
@@ -163,10 +162,7 @@ class QwenSparseAttention(CausalSelfAttention):
         for start in range(0, t, chunk_size):
             sl = slice(start, start + chunk_size)
             args = (iq[:, sl], keys, first, starts[:, sl], tail[:, sl], pos[sl], length, offsets)
-            if self.training and torch.is_grad_enabled() and replay:
-                parts.append(recompute(self._select_compact, *args))
-            else:
-                parts.append(self._select_compact(*args))
+            parts.append(self._select_compact(*args))
         return parts
 
     def _select_compact(self, query, keys, first, starts, tail, positions, length, offsets=None):
@@ -350,9 +346,9 @@ class QwenSparseAttention(CausalSelfAttention):
         if self.qsa_backend == "flashinfer":
             from .flashinfer_qsa import sparse_forward
             if (self.training or torch.is_grad_enabled() or not q.is_cuda
-                    or q.dtype not in (torch.bfloat16, torch.float16)
+                    or q.dtype != torch.bfloat16
                     or torch.are_deterministic_algorithms_enabled()):
-                raise ValueError("FlashInfer QSA requires CUDA BF16/FP16 eval without gradients or strict replay")
+                raise ValueError("FlashInfer QSA requires CUDA BF16 eval without gradients or strict replay")
             return sparse_forward(q, k, v, ids, bias)
         if not q.is_cuda:
             raise ValueError("Triton QSA requires CUDA")
@@ -415,10 +411,7 @@ class QwenSparseAttention(CausalSelfAttention):
                 parts = self._merge_tiles(parts)
                 chunk *= 4
             for query, (ids, bias) in zip(q.split(chunk, 1), parts):
-                if kv_cache is None and self.training and torch.is_grad_enabled():
-                    output.append(recompute(self._attend_selected, query, k, v, ids, bias, tile))
-                else:
-                    output.append(self._attend_selected(query, k, v, ids, bias))
+                output.append(self._attend_selected(query, k, v, ids, bias, tile))
             self.last_qsa_backend = "compact"
             return self.c_proj(torch.cat(output, 1).reshape(b, t, -1) * self.gate(x).sigmoid())
         mask = (self._mask(iq, ik, cos, sin, document_mask) if kv_cache is None

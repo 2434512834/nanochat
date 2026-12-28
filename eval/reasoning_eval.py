@@ -277,7 +277,7 @@ def main(argv=None):
     parser.add_argument("--max-steps", type=int,
                         help="Reject outputs with more than this many nonblank derivation lines after generation")
     parser.add_argument("--device-type", choices=("cuda", "cpu", "mps"))
-    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float16", "float32"))
+    parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"))
     args = parser.parse_args(argv)
     if args.step < 0:
         parser.error("--step must be nonnegative")

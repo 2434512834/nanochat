@@ -18,7 +18,10 @@ def attention_class(config, layer_idx):
     from .csa2 import CompressedSparseAttention
 
     variant = config.attention_variant
-    readout = hybrid_readout_layer(layer_idx)
+    readout = hybrid_readout_layer(layer_idx, config.attention_readout_stride)
+    if layer_idx == config.n_layer - 1 and variant in ("kda+dsa", "kda+gated-mla"):
+        if config.attention_last_readout != "periodic":
+            readout = config.attention_last_readout == "readout"
     if variant in BLOCKS:
         from .blocks import CLASSES
         return CLASSES[variant]
@@ -69,7 +72,7 @@ def attention_class(config, layer_idx):
     if variant == "gdp+sparse-mqa":
         return SparseMQA if readout else GatedDeltaProduct
     if variant in ("kda+dsa", "kda+gated-mla"):
-        if not readout and not (config.text_profile == "kimi-pro" and layer_idx == config.n_layer - 1):
+        if not readout:
             return KimiDeltaAttention
         return GatedDSA if variant == "kda+dsa" else GatedMLA
     if variant is not None:

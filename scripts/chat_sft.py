@@ -36,9 +36,9 @@ import torch
 import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.gpt_compile import compile_gpt
-from nanochat.common import (compute_init, compute_cleanup, print0, DummyWandb, get_base_dir,
+from nanochat.common import (print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
-                             resolve_precision_policy, apply_precision_policy, unscale_and_check_overflow)
+                             resolve_precision_policy, apply_precision_policy)
 from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
     SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
@@ -60,10 +60,11 @@ from nanochat.update_diagnostics import capture_update_probe, summarize_update_p
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
-from nanochat.training_routes.recompute import configure_memory, effective_projection_chunk
+from nanochat.training_routes.loss_chunk import configure_loss_chunk, effective_projection_chunk
 from scripts.training_cli import cli_supplied, sft_parser
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
+from nanochat.training.dispatcher import create_engine
 from nanochat.engine import Engine
 from nanochat.training_generation import training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
@@ -136,8 +137,8 @@ if not args.resume and args.init_source == "sft" and (not args.init_model_tag or
                                   or args.init_model_tag == args.model_tag or args.load_optimizer):
     parser.error("Fresh SFT from SFT requires distinct parent and output tags and --load-optimizer=0")
 input_tag = args.init_model_tag or args.model_tag
-if args.num_iterations == 0 or args.num_iterations < -1 or args.max_fp16_retries < 0:
-    parser.error("--num-iterations must be -1 or positive, and --max-fp16-retries must be nonnegative")
+if args.num_iterations == 0 or args.num_iterations < -1:
+    parser.error("--num-iterations must be -1 or positive")
 if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
     parser.error("--max-grad-norm must be positive and finite")
 if args.max_empty_windows_per_update < 1:
@@ -199,12 +200,19 @@ try:
     validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
 except ValueError as error:
     parser.error(str(error))
+try:
+    training_engine = create_engine(
+        args.training_mode, environ=os.environ, device_type=device_type,
+        cuda_device_count=torch.cuda.device_count() if device_type == "cuda" else None,
+        distributed_initialized=dist.is_initialized(), cpu_distributed=args.expert_parallel)
+except ValueError as error:
+    parser.error(str(error))
 requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
 if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS:
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, cpu_distributed=args.expert_parallel)
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = training_engine.initialize()
 from nanochat.run_manager import prepare_training_run, record_lock_owner, validate_selected_checkpoint
 sft_root = Path(get_base_dir()) / "chatsft_checkpoints"
 selected_run = None
@@ -221,12 +229,13 @@ if args.resume:
 from nanochat.gpu_profiles import detect, attention as gpu_attention
 gpu_profile = detect.select(args, device, parser)
 try:
-    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
+    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
+                                         fp32_matmul_mode=args.fp32_matmul_mode)
     apply_precision_policy(precision)
 except (ValueError, RuntimeError) as error:
     parser.error(str(error))
-if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype not in (torch.bfloat16, torch.float16):
-    parser.error(f"attention backend {requested_backend} requires BF16 or FP16 compute dtype")
+if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype != torch.bfloat16:
+    parser.error(f"attention backend {requested_backend} requires BF16 compute dtype")
 if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
     parser.error("attention backend fa3 requires BF16 compute dtype")
 master_process = ddp_rank == 0
@@ -282,7 +291,7 @@ mark_startup_phase("process_and_resources")
 
 # Load the model and tokenizer
 resuming = args.resume_step is not None
-explicit_precision = args.compute_dtype is not None or args.strict_fp32
+explicit_precision = args.compute_dtype is not None or args.strict_fp32 or args.fp32_matmul_mode is not None
 model, tokenizer, meta = load_model(
     "sft" if resuming else args.init_source, device, phase="train", model_tag=input_tag,
     step=args.resume_step if resuming else args.model_step,
@@ -334,9 +343,11 @@ if resuming and not explicit_precision:
     precision = resolve_precision_policy(
         device, effective_policy["compute_dtype"],
         strict_fp32=effective_policy["strict_fp32"],
+        fp32_matmul_mode=effective_policy.get("fp32_matmul_mode"),
     )
     args.compute_dtype = precision.dtype_name
     args.strict_fp32 = precision.strict_fp32
+    args.fp32_matmul_mode = precision.fp32_matmul_mode
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 lr_source = meta if resuming else meta.get("base_optimizer", meta)
 pretrain_user_config = lr_source.get("user_config", {})
@@ -418,7 +429,7 @@ if resuming:
     if cli_supplied("sft_eval_chunk_size") and args.sft_eval_chunk_size != saved_chunk:
         parser.error("--sft-eval-chunk-size conflicts with the SFT checkpoint")
     args.sft_eval_chunk_size = saved_chunk
-    for key in ("recompute", "loss_chunk_size"):
+    for key in ("loss_chunk_size",):
         saved = meta["user_config"][key]
         if cli_supplied(key) and getattr(args, key) != saved:
             parser.error(f"{key} conflicts with the SFT checkpoint")
@@ -562,7 +573,7 @@ if args.expert_parallel:
 orig_model = model
 if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
-configure_memory(model, args)
+configure_loss_chunk(model, args)
 sparse_chunk = effective_projection_chunk(
     args.loss_chunk_size if args.sparse_lm_head_capacity else 0,
     saved_sft_config if resuming else None, "sparse_loss_chunk_size",
@@ -655,11 +666,6 @@ from nanochat.training_routes.mtp import freeze_auxiliary_decoder
 freeze_auxiliary_decoder(orig_model, optimizer)
 optimizer.set_gradient_policy(args.max_grad_norm)
 watch_updates(optimizer)
-
-# GradScaler for fp16 training (bf16/fp32 don't need it)
-scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
-if scaler is not None:
-    print0("GradScaler enabled for fp16 training")
 
 # SFT data mixture and DataLoader
 validation_partition = None
@@ -973,7 +979,7 @@ optimizer_group_policy = resume_meta.get("optimizer_groups") if resuming else ef
 if resuming:
     rank_states = validate_resume_metadata(
         resume_meta, meta["step"], data_fingerprint, resume_config,
-        ddp_world_size, scaler is not None, optimizer_group_policy, device=device,
+        ddp_world_size, optimizer_group_policy, device=device,
     )
     expected = {"chat": chat_binding, "data_fingerprint": data_fingerprint, "split": "train"}
     if any(not isinstance(item["packer"], dict) or item["packer"].get("data_binding") != expected
@@ -1206,9 +1212,12 @@ if resuming:
             raise ValueError("SFT resume optimizer is missing its initial learning rates")
         if effective_optimizer_groups() != optimizer_group_policy:
             raise ValueError("SFT optimizer group policy differs from the checkpoint")
-        if scaler is not None:
-            scaler.load_state_dict(resume_meta["scaler_state"])
     print0(f"Restored SFT optimizer from committed step {args.resume_step}")
+from nanochat.training_ops.precision_report import training_precision_report, validate_precision_report
+precision_report = training_precision_report(precision, orig_model, optimizer)
+if resuming:
+    validate_precision_report(meta.get("precision_report"), precision_report)
+print0("SFT precision report: " + json.dumps(precision_report, sort_keys=True))
 # Check the common schedule and restored peak LRs once across ranks. Per-step
 # checks below then need no new collective or device-to-host synchronization.
 lr_setup_error = None
@@ -1801,7 +1810,6 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "admission_plan": admission_plan,
                 "rank_states": rank_states,
                 "rng_lineage_verified": True,
-                "scaler_state": scaler.state_dict() if scaler is not None else None,
                 "committed_examples": committed_examples,
                 "committed_targets": committed_targets,
                 "processed_input_tokens": processed_input_tokens,
@@ -1819,6 +1827,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "model_config": asdict(model.config),
             "chat_protocol": chat_protocol_record(),
             "precision_policy": precision.as_dict(),
+            "precision_report": training_precision_report(precision, orig_model, optimizer),
             "hardware_peaks": gpu_peaks,
             "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
             "source_checkpoint_id": meta.get("checkpoint_id"),
@@ -2291,102 +2300,82 @@ while True:
                                  dtype=torch.float32, device=device)
                     if track_regions else None)
 
-    for attempt in range(args.max_fp16_retries + 1):
-        if health:
-            health.begin(step + 1)
-        model.zero_grad(set_to_none=True)
-        # Logging totals can exceed FP32 even when every microbatch is finite.
-        # Accumulate before both the local sum and the cross-rank reduction.
-        stats_dtype = torch.float64 if device_type != "mps" else torch.float32
-        local_loss_sum = torch.zeros((), dtype=stats_dtype, device=device)
-        if track_regions:
-            local_region_ce = local_loss_sum.new_zeros(len(REGION_NAMES))
-            local_text_ce_and_bytes = local_loss_sum.new_zeros(2)
-        compute_error = None
-        for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
-            try:
-                with profile_region("nanochat.train.forward"), (health.forward() if health else nullcontext()):
-                    control = {}
-                    if args.conditional_embedding:
-                        control["control_level"] = packed_control_levels(control_by_split["train"], exposures, docs)
-                    loss_sum = model(
-                        x, y, loss_reduction="none" if track_regions else "sum",
-                        document_ids=docs if args.isolate_conversations else None,
-                        sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
-                        sparse_lm_head_targets_verified=use_sparse,
-                        **control,
-                    )
-                if track_regions:
-                    per_token = loss_sum.view_as(y)
-                    detached = per_token.detach().to(stats_dtype)
-                    local_loss_sum += detached.sum()
-                    local_region_ce += sum_region_losses(detached, regions)
-                    byte_lengths = torch.where(y.ne(-1), token_bytes[y.clamp_min(0)], 0)
-                    local_text_ce_and_bytes[0] += torch.where(byte_lengths.gt(0), detached, 0).sum()
-                    local_text_ce_and_bytes[1] += byte_lengths.sum()
-                    # Keep a connected zero objective on locally masked ranks.
-                    loss = (per_token * coefficients[regions]).sum()
-                else:
-                    local_loss_sum += loss_sum.detach()
-                    loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
-                with profile_region("nanochat.train.backward"):
-                    if scaler is None:
-                        loss.backward()
-                    else:
-                        scaler.scale(loss).backward()
-                backward_counts.update(index for _, index, _ in exposures)
-            except Exception as error:
-                compute_error = f"{type(error).__name__}: {error}"
-                break
-        if compute_error is None and not torch.isfinite(local_loss_sum).item():
-            compute_error = "nonfinite SFT cross-entropy"
-        compute_errors = [compute_error] if not ddp else [None] * ddp_world_size
-        if ddp:
-            dist.all_gather_object(compute_errors, compute_error)
-        if any(compute_errors):
-            raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
-                f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
-            ))
-        if continual:
-            continual.mix(scaler=scaler)
-        if scaler is not None:
-            overflow = unscale_and_check_overflow(scaler, optimizer, distributed=ddp)
-            if overflow:
-                if orig_model.config.experts:
-                    from nanochat.training_routes.experts import finish_routing
-                    finish_routing(orig_model, discard=True)
-                scaler.update()  # all ranks lower the same scale
-                if attempt == args.max_fp16_retries:
-                    model.zero_grad(set_to_none=True)
-                    raise RuntimeError("FP16 overflow persisted after whole-window SFT retries")
-                continue
-        if health:
-            health.before_step()
-        update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
-        with profile_region("nanochat.train.optimizer_and_communication"):
-            if continual:
-                continual.step(optimizer, scaler)
-            elif scaler is not None:
-                scaler.step(optimizer)
+    if health:
+        health.begin(step + 1)
+    model.zero_grad(set_to_none=True)
+    # Logging totals can exceed FP32 even when every microbatch is finite.
+    # Accumulate before both the local sum and the cross-rank reduction.
+    stats_dtype = torch.float64 if device_type != "mps" else torch.float32
+    local_loss_sum = torch.zeros((), dtype=stats_dtype, device=device)
+    if track_regions:
+        local_region_ce = local_loss_sum.new_zeros(len(REGION_NAMES))
+        local_text_ce_and_bytes = local_loss_sum.new_zeros(2)
+    compute_error = None
+    for (x, y, exposures, docs, regions), use_sparse in zip(window, sparse_batches):
+        try:
+            with profile_region("nanochat.train.forward"), (health.forward() if health else nullcontext()):
+                control = {}
+                if args.conditional_embedding:
+                    control["control_level"] = packed_control_levels(control_by_split["train"], exposures, docs)
+                loss_sum = model(
+                    x, y, loss_reduction="none" if track_regions else "sum",
+                    document_ids=docs if args.isolate_conversations else None,
+                    sparse_lm_head_capacity=sparse_capacity if use_sparse else None,
+                    sparse_lm_head_targets_verified=use_sparse,
+                    **control,
+                )
+            if track_regions:
+                per_token = loss_sum.view_as(y)
+                detached = per_token.detach().to(stats_dtype)
+                local_loss_sum += detached.sum()
+                local_region_ce += sum_region_losses(detached, regions)
+                byte_lengths = torch.where(y.ne(-1), token_bytes[y.clamp_min(0)], 0)
+                local_text_ce_and_bytes[0] += torch.where(byte_lengths.gt(0), detached, 0).sum()
+                local_text_ce_and_bytes[1] += byte_lengths.sum()
+                # Keep a connected zero objective on locally masked ranks.
+                loss = (per_token * coefficients[regions]).sum()
             else:
-                optimizer.step()
-            if scaler is not None:
-                scaler.update()
-        if orig_model.config.experts and not continual:
-            from nanochat.training_routes.experts import finish_routing
-            routing = finish_routing(orig_model, report=step % 100 == 0)
-            if routing:
-                print0(f"Router usage at step {step}: {routing}")
-        update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
-        if update_probe_stats is not None:
-            bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
-            if ddp:
-                dist.all_reduce(bad_update, op=dist.ReduceOp.MAX)
-            if bad_update.item():
-                raise RuntimeError("Sampled SFT parameter became nonfinite after update; restart from the previous checkpoint")
-        if first_update_memory is None:
-            first_update_memory = training_memory_components(orig_model, optimizer, device)
-        break
+                local_loss_sum += loss_sum.detach()
+                loss = loss_sum * effective_token_scale(ddp_world_size, global_targets)
+            with profile_region("nanochat.train.backward"):
+                loss.backward()
+            backward_counts.update(index for _, index, _ in exposures)
+        except Exception as error:
+            compute_error = f"{type(error).__name__}: {error}"
+            break
+    if compute_error is None and not torch.isfinite(local_loss_sum).item():
+        compute_error = "nonfinite SFT cross-entropy"
+    compute_errors = [compute_error] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(compute_errors, compute_error)
+    if any(compute_errors):
+        raise RuntimeError("SFT accumulation failed before update: " + "; ".join(
+            f"rank {rank}: {error}" for rank, error in enumerate(compute_errors) if error
+        ))
+    if continual:
+        continual.mix()
+    if health:
+        health.before_step()
+    update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
+    with profile_region("nanochat.train.optimizer_and_communication"):
+        if continual:
+            continual.step(optimizer)
+        else:
+            optimizer.step()
+    if orig_model.config.experts and not continual:
+        from nanochat.training_routes.experts import finish_routing
+        routing = finish_routing(orig_model, report=step % 100 == 0)
+        if routing:
+            print0(f"Router usage at step {step}: {routing}")
+    update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
+    if update_probe_stats is not None:
+        bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)
+        if ddp:
+            dist.all_reduce(bad_update, op=dist.ReduceOp.MAX)
+        if bad_update.item():
+            raise RuntimeError("Sampled SFT parameter became nonfinite after update; restart from the previous checkpoint")
+    if first_update_memory is None:
+        first_update_memory = training_memory_components(orig_model, optimizer, device)
 
     # Only the successful update advances coverage, schedule and loss logging.
     loss_total = local_loss_sum.clone()
@@ -2641,7 +2630,7 @@ if admission_store is not None:
     admission_store.close()
 stop_signals.restore()
 wandb_run.finish() # wandb run finish
-compute_cleanup()
+training_engine.cleanup()
 if training_lock is not None:
     training_lock.close()
 if ops_config and stop_status:

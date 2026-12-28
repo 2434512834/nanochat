@@ -85,3 +85,23 @@ def test_static_cache_requires_all_configured_positions_at_init():
     with pytest.raises(ValueError, match="static caches"):
         GPT(replace(cfg, position=RoPEConfig(dynamic_cache=False, initial_max_position=8,
                                              max_position_embeddings=12)))
+
+
+def test_dynamic_growth_only_computes_new_positions(monkeypatch):
+    cfg = replace(small_config(make_tokenizer()), sequence_len=8,
+                  position=RoPEConfig(initial_max_position=2, max_position_embeddings=16))
+    model = GPT(cfg)
+    original = model._precompute_rotary_embeddings
+    calls = []
+
+    def record(length, head_dim, *args, **kwargs):
+        calls.append((kwargs.get("start", 0), length))
+        return original(length, head_dim, *args, **kwargs)
+
+    monkeypatch.setattr(model, "_precompute_rotary_embeddings", record)
+    prefix = model.cos.clone(), model.sin.clone()
+    model.grow_rotary_cache(3)
+    model.grow_rotary_cache(9)
+    assert calls == [(2, 4), (4, 9)]
+    for table, previous in zip((model.cos, model.sin), prefix, strict=True):
+        assert torch.equal(table[:, :2], previous)

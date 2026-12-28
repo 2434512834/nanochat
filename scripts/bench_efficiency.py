@@ -22,13 +22,13 @@ from torch.nn.functional import cosine_similarity
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.mx_quant import pack_inference_weights
-from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from scripts.bench_dense_zh import difference, digest, flat, gpu_samples
 from scripts.bench_moe_speed import _configure_mode
 
 CASES = {
     "attention": ("sdpa-math", "fa2-torch"),
-    "ffn": ("standard", "recompute-mlp"),
+    "ffn": ("standard", "plain"),
     "moe": ("local", "grouped"),
     "mx": ("fake-mx", "packed-mx"),
 }
@@ -78,8 +78,8 @@ def build(case, candidate, state, device, *, dtype="bfloat16"):
     if model.configure_attention_backend(device, backend) != backend:
         raise RuntimeError("Unexpected attention backend")
     _configure_mode(model, "grouped" if case == "moe" and candidate else "local", BATCH, device)
-    configure_memory(
-        model, SimpleNamespace(loss_chunk_size=0, recompute="mlp" if case == "ffn" and candidate else "off")
+    configure_loss_chunk(
+        model, SimpleNamespace(loss_chunk_size=0)
     )
     if case == "mx":
         model.eval()

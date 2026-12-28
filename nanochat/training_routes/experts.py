@@ -33,7 +33,9 @@ class SparseExperts(nn.Module):
                          (4 * dim if config.expert_latent_dim else config.ffn_hidden_dim))
         self.experts = nn.ModuleList(make_ffn(routed) for _ in range(config.experts))
         shared_config = config
-        if config.text_profile != "native":
+        if config.shared_expert_hidden_dim is not None:
+            shared_config = replace(config, ffn_hidden_dim=config.shared_expert_hidden_dim)
+        elif config.text_profile != "native":
             shared_width = config.expert_hidden_dim or config.ffn_hidden_dim or 4 * config.n_embd
             count = 2 if config.text_profile == "kimi-pro" else 1
             shared_config = replace(config, ffn_hidden_dim=count * shared_width)
@@ -73,7 +75,7 @@ class SparseExperts(nn.Module):
 
     def _can_group(self, tokens):
         if not (self.grouped and self.training and tokens.is_cuda and torch.version.cuda
-                and tokens.dtype in (torch.float16, torch.bfloat16)
+                and tokens.dtype == torch.bfloat16
                 and 0 < tokens.numel() < 2**31
                 and len(tokens) * self.experts[0].c_fc.out_features < 2**31
                 and torch.cuda.get_device_capability(tokens.device)[0] >= 8):
@@ -115,7 +117,7 @@ class SparseExperts(nn.Module):
         elif self._can_group(sorted_tokens):
             from .grouped_linear import grouped_dispatch
             fused = (self.fused and self.k <= 2 and sorted_tokens.size(1) <= 8192
-                     and result is None and weights.is_contiguous())
+                     and weights.is_contiguous())
             if getattr(self, "require_fusion", False) and not fused:
                 raise RuntimeError("--moe-fusion=on cannot use unfused expert combination")
             output = grouped_dispatch(self.experts, sorted_tokens, counts, fused, self.gemm_tile)
@@ -126,7 +128,8 @@ class SparseExperts(nn.Module):
                                     skip_empty=getattr(self, "skip_empty_inference", False))
         if fused:
             from .moe_fusion import Combine
-            result = self.up(Combine.apply(output, order, weights)).to(flat.dtype)
+            routed = self.up(Combine.apply(output, order, weights)).to(flat.dtype)
+            result = routed if result is None else result + routed.to(result.dtype)
         else:
             if result is None:
                 result = torch.zeros_like(flat)
@@ -154,25 +157,7 @@ class SparseExperts(nn.Module):
         return result.view_as(x)
 
 
-class _FP16ExpertWeight(torch.autograd.Function):
-    """Keep FP16 gate rounding, but return the routing dot product in FP32."""
-
-    @staticmethod
-    def forward(ctx, values, weights):
-        ctx.save_for_backward(values, weights)
-        return values * weights.half()
-
-    @staticmethod
-    def backward(ctx, grad):
-        values, weights = ctx.saved_tensors
-        # Either a single product or the sum can exceed FP16 before softmax backward.
-        dweights = (grad.float() * values.float()).sum(-1, keepdim=True)
-        return grad * weights.half(), dweights
-
-
 def weight_expert_output(values, weights):
-    if values.dtype == torch.float16 and weights.requires_grad:
-        return _FP16ExpertWeight.apply(values, weights)
     return values * weights.to(values.dtype)
 
 

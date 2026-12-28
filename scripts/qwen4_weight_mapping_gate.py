@@ -35,7 +35,7 @@ def model_from_official_config(raw: dict) -> GPT:
         expert_top_k=text["num_experts_per_tok"],
         shared_expert=True,
         qwen_gated_streams=True,
-        text_profile="qwen4",
+        text_profile="qwen4", attention_layout="grouped-qsa",
         qsa_budget=text["indexer_budget"],
         qsa_index_dim=text["indexer_head_dim"],
         qsa_rope_dim=int(text["head_dim"] * text["partial_rotary_factor"]),

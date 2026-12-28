@@ -258,7 +258,7 @@ def analysis(rows, spec, ablation):
         result["forecast_unavailable"] = "Depth holdout did not pass"
     elif "forecast_flops" in spec:
         from scripts.training_plan import scaling
-        if spec["base"].get("experts") or spec["base"].get("model-type") == "moe":
+        if spec["base"].get("moe"):
             raise ValueError("Dense 6ND extrapolation does not model expert routing")
         points = [dict(split="dev", protocol="validation_bpb", loss=row["bpb"],
                        params=row["active_matmul_params"], tokens=row["tokens"]) for row in rows.values()]
@@ -318,7 +318,7 @@ def main(ablation=False, *, argv=None, gpu_family=None):
         config["base"].update({"device-type": "cuda", "gpu-model": gpu})
 
     if "forecast_flops" in config and ("target_flops" not in config
-            or config["base"].get("experts") or config["base"].get("model-type") == "moe"
+            or config["base"].get("moe")
             or type(config["forecast_flops"]) is not int or config["forecast_flops"] <= 0):
         parser.error("Positive forecast_flops requires a dense FLOPs grid")
     if "holdout_depth" in config and (ablation or config["holdout_depth"] not in config.get("depths", [])

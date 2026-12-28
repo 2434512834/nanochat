@@ -97,7 +97,7 @@ def _qsa_reference(layer, x, cos, sin):
 
 def test_qwen4_gdn_matches_public_recurrence_and_gradient():
     torch.manual_seed(13)
-    cfg = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4")
+    cfg = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4", attention_layout="grouped-qsa")
     layer = GatedDeltaNet(cfg, 0).eval()
     layer.taps.data.uniform_(-0.3, 0.3)
     x = torch.randn(2, 7, 32, requires_grad=True)
@@ -116,7 +116,7 @@ def test_qwen4_gdn_matches_public_recurrence_and_gradient():
 def test_qwen4_qsa_matches_public_compression_selection_and_gradient(length):
     torch.manual_seed(17)
     cfg = GPTConfig(n_embd=32, n_head=4, n_kv_head=2, n_layer=4,
-                    text_profile="qwen4", qsa_budget=8, qsa_tie_policy="upstream",
+                    text_profile="qwen4", attention_layout="grouped-qsa", qsa_budget=8, qsa_tie_policy="upstream",
                     qsa_reference_graph=True)
     layer = QwenSparseAttention(cfg, 3).eval()
     x = torch.randn(1, length, 32, requires_grad=True)

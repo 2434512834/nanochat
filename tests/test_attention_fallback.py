@@ -144,8 +144,6 @@ def compare_flash_with_sdpa(request):
         require_cuda_backend(request.param, torch.bfloat16, 128)
 
     def compare(run, head_dim, dtype=torch.bfloat16):
-        if request.param == "fa3" and dtype == torch.float16:
-            pytest.skip("nanochat selects FA3 only for BF16")
         flash_backend = require_cuda_backend(request.param, dtype, head_dim)
         sdpa = resolve_attention_backend("cuda", dtype, head_dim, requested="sdpa")
         return run(flash_backend), run(sdpa)
@@ -283,11 +281,11 @@ class TestFlashAttentionVsSDPA:
 
     @pytest.mark.parametrize(
         "kv_heads, head_dim, dtype",
-        [(4, 128, torch.bfloat16), (2, 128, torch.bfloat16), (2, 130, torch.float16)],
-        ids=["mha-bf16", "gqa-bf16", "gqa-fp16-padded-head"],
+        [(4, 128, torch.bfloat16), (2, 128, torch.bfloat16)],
+        ids=["mha-bf16", "gqa-bf16"],
     )
     def test_backward_gradients_match(self, compare_flash_with_sdpa, kv_heads, head_dim, dtype):
-        """Verify Q, K and V gradients for both model head layouts and FA2 dtypes."""
+        """Verify Q, K and V gradients for both model head layouts."""
         B, T, H, D = 2, 64, 4, head_dim
         window_size = (16, 0) if kv_heads < H else (T, 0)
 
@@ -674,7 +672,7 @@ def mock_flash_loaders(monkeypatch):
     return implementations, calls
 
 
-@pytest.mark.parametrize("dtype, expected", [(torch.bfloat16, "fa3"), (torch.float16, "fa2")])
+@pytest.mark.parametrize("dtype, expected", [(torch.bfloat16, "fa3")])
 def test_auto_selects_once_and_never_retries(mock_flash_loaders, dtype, expected):
     implementations, calls = mock_flash_loaders
     selected = resolve_attention_backend("cuda:0", dtype, 128, "auto")
@@ -728,7 +726,7 @@ def test_cli_overrides_environment(monkeypatch, mock_flash_loaders):
 def test_environment_backend(monkeypatch, mock_flash_loaders):
     _, calls = mock_flash_loaders
     monkeypatch.setenv(BACKEND_ENV, "fa2")
-    assert resolve_attention_backend("cuda:0", torch.float16, 128).name == "fa2"
+    assert resolve_attention_backend("cuda:0", torch.bfloat16, 128).name == "fa2"
     assert calls == ["fa2"]
 
 
@@ -749,7 +747,7 @@ def test_unsupported_dtype_rejects_explicit_fa2(mock_flash_loaders):
 
 
 @pytest.mark.parametrize("dtype,head_dim,reason", [
-    (torch.float16, 128, "unsupported dtype"),
+    (torch.float32, 128, "unsupported dtype"),
     (torch.bfloat16, 130, "divisible by 8"),
 ])
 def test_fa3_rejects_unsupported_inputs_before_loading(mock_flash_loaders, dtype, head_dim, reason):

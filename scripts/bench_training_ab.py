@@ -25,7 +25,6 @@ def build(args, variant):
         model.init_weights()
     model.configure_attention_backend("cuda", "sdpa")
     model.loss_chunk_size = args.chunk if variant == "chunk" else 0
-    model.recompute_mode = "block" if variant == "recompute" else "off"
     opt = model.setup_optimizer()
     for group in opt.param_groups:
         group["lr"] *= .02
@@ -181,8 +180,8 @@ def report(args, rows, checks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for label, default in (("a", "recompute"), ("b", "plain")):
-        parser.add_argument("--"+label, choices=["plain", "chunk", "recompute"], default=default)
+    for label, default in (("a", "chunk"), ("b", "plain")):
+        parser.add_argument("--"+label, choices=["plain", "chunk"], default=default)
     parser.add_argument("--out", type=Path, default=Path("outputs/training_ab"))
     parser.add_argument("--host", action="store_true", help="Include copies from pinned CPU memory")
     for key, default in dict(rounds=3, steps=20, warmup=5, batch=2, seq=512, layers=4,

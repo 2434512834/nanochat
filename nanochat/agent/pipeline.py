@@ -143,8 +143,7 @@ def compile_plan(options):
                 "--cuda-graph=off", "--attention-backend=sdpa", f"--device={device}",
                 f"--compute-dtype={resource['precision']}", f"--max-seq-len={limit}",
                 f"--accumulation-steps={accumulation}", f"--seed={seed}", f"--lr={settings['lr']}",
-                f"--example-storage={config['storage']}", f"--save-every={min(config['save_every'], steps)}",
-                f"--recompute={resource['gradient_checkpointing']}"]
+                f"--example-storage={config['storage']}", f"--save-every={min(config['save_every'], steps)}"]
         if mode == "rlvr":
             args.extend(["--require-agent-steps", "--verifier=mixed"])
             for key in ("reply_budget", "episode_budget", "group_size", "rollout_workers",

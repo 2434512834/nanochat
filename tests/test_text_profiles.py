@@ -34,7 +34,10 @@ def test_text_profile(profile, gated_streams, device, monkeypatch):
                                                   ngram_buckets=37, mtp_attention=True, ffn_activation="swiglu"))
     cfg = GPTConfig(n_head=4, n_kv_head=4, n_embd=32, sequence_len=32, vocab_size=32,
                     compute_dtype="float32", experts=4, expert_top_k=2, shared_expert=True,
-                    text_profile=profile, qwen_gated_streams=gated_streams, **({"n_layer": 4} | options))
+                    text_profile=profile, qwen_gated_streams=gated_streams,
+                    attention_layout="grouped-qsa" if profile == "qwen4" else "standard",
+                    attention_last_readout="readout" if profile == "kimi-pro" else "periodic",
+                    **({"n_layer": 4} | options))
     binding = bind_model_config(cfg)
     if profile == "qwen4":
         assert binding["model_config"]["qwen_gated_streams"] is gated_streams
@@ -77,7 +80,8 @@ def test_text_profile(profile, gated_streams, device, monkeypatch):
 
 
 def test_kimi_layer_layout():
-    cfg = GPTConfig(text_profile="kimi-pro", attention_variant="kda+dsa", n_layer=93)
+    cfg = GPTConfig(text_profile="kimi-pro", attention_variant="kda+dsa",
+                    attention_last_readout="readout", n_layer=93)
     sparse = [i + 1 for i in range(93) if attention_class(cfg,i).__name__ == "GatedDSA"]
     assert sparse == list(range(4, 93, 4)) + [93]
 
@@ -103,7 +107,7 @@ def test_situ_gate_and_shared_expert_width():
 
 def test_qwen_projection_geometry_and_ties():
     cfg = GPTConfig(n_embd=32, n_head=4, n_kv_head=2, n_layer=4,
-                    qsa_budget=4, text_profile="qwen4", qsa_tie_policy="upstream")
+                    qsa_budget=4, text_profile="qwen4", attention_layout="grouped-qsa", qsa_tie_policy="upstream")
     model = GPT(cfg)
     delta = model.transformer.h[0].attn
     sparse = model.transformer.h[-1].attn
@@ -122,7 +126,7 @@ def test_qwen_projection_geometry_and_ties():
 def test_qwen_qsa_reference_graph_topk_gradient(length):
     """Both dense-mask and compact TopK paths follow the reference graph."""
     cfg = GPTConfig(n_embd=32, n_head=4, n_kv_head=2, n_layer=4,
-                    sequence_len=32, qsa_budget=4, text_profile="qwen4", qsa_reference_graph=True)
+                    sequence_len=32, qsa_budget=4, text_profile="qwen4", attention_layout="grouped-qsa", qsa_reference_graph=True)
     assert parse_model_config(bind_model_config(cfg), require_digest=True) == cfg
     sparse = attention_class(cfg, 3)(cfg, 3)
     x = torch.randn(2, length, 32, requires_grad=True)

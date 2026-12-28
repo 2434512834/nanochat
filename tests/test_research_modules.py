@@ -49,8 +49,8 @@ def test_replace_drops_inapplicable_arguments():
     spec["modules"]["attention"] = {"baseline": {"attention": "dsa", "dsa-top-k": 32},
                                      "plain": {"attention": "mha"}}
     spec["modules"]["experts"] = {
-        "baseline": {"experts": 4, "expert-top-k": 2, "shared-expert": True},
-        "dense": {"model-type": "dense"},
+        "baseline": {"moe": True, "experts": 4, "expert-top-k": 2, "shared-expert": True},
+        "dense": {"moe": False},
     }
     variants = components(spec)
     assert "dsa-top-k" not in variants["attention__plain"]

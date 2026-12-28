@@ -15,7 +15,6 @@ id	risk	related_tests
 4.3.14	过程数据审计遗漏 Unverifiable 步骤。	-
 4.3.15	CoT 评测缺少逐步评分机制。	-
 4.3.16	CoT 生成预算不足导致推理轨迹截断。	-
-4.3.17	BASE FP16 精确续训缺少 GradScaler 状态。	-
 4.3.18	训练 RNG 状态完整保存与恢复缺失。	-
 4.3.19	分布式 AdamW 梯度缺失导致 Collective 死锁。	-
 4.3.20	AdamW Weight Decay 参数分组策略缺失。	-

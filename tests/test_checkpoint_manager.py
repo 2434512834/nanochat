@@ -871,9 +871,10 @@ def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_p
     path = tmp_path / "meta_000002.json"
     saved = json.loads(path.read_text())
     if damage == "scaler":
-        saved["precision_policy"]["compute_dtype"] = "float16"
         if stage == "sft":
-            saved["sft_resume"]["config"]["compute_dtype"] = "torch.float16"
+            saved["sft_resume"]["scaler_state"] = {"scale": 128.0}
+        else:
+            saved["amp_scaler"] = {"scale": 128.0}
     elif damage == "old_lr_policy":
         if stage == "base":
             saved["training_schedule"].pop("lr_policy")

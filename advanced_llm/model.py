@@ -56,7 +56,6 @@ class AdvancedGPT(GPT):
         super().__init__(cfg)
         self.rotary_seq_len = m.context
         self.loss_chunk_size = t.loss_chunk
-        self.recompute_mode = t.recompute
         self.fused_softcap_ce = False
         self.state_layers = tuple(i for i, kind in enumerate(m.layers) if kind in ("gdn", "qsa"))
         for i, (kind, block) in enumerate(zip(m.layers, self.transformer.h, strict=True)):

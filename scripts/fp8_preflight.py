@@ -95,8 +95,8 @@ def probe(args, report):
     if sm < (8, 9) or not hasattr(torch, "_scaled_mm"):
         raise RuntimeError("FP8 requires SM89+ and torch._scaled_mm")
     policy = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
-    if policy.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError("Expected BF16 or FP16 compute")
+    if policy.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 compute")
     vocab = args.probe_vocab_size
     if vocab is None:
         from nanochat.tokenizer import get_tokenizer

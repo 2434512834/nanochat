@@ -7,7 +7,7 @@ from nanochat.gpt import GPT, GPTConfig
 class RoutingInit(unittest.TestCase):
     def test_fresh_and_loaded_bias(self):
         cfg = GPTConfig(n_layer=4, n_head=4, n_kv_head=2, n_embd=32, vocab_size=64,
-                        sequence_len=16, compute_dtype="float32", text_profile="qwen4",
+                        sequence_len=16, compute_dtype="float32", text_profile="qwen4", attention_layout="grouped-qsa",
                         qsa_budget=8, ffn_activation="swiglu", experts=4,
                         expert_top_k=2, router_bias_rate=.01, first_dense_layers=1)
         with torch.device("meta"):

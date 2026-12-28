@@ -1,0 +1,10 @@
+{
+  "recurrent": "gdn",
+  "readout": "qsa",
+  "options": {
+    "qsa_budget": 128,
+    "attention_layout": "grouped-qsa",
+    "attention_last_readout": "periodic",
+    "attention_readout_stride": 4
+  }
+}

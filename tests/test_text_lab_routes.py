@@ -48,7 +48,7 @@ def test_gated_gqa_update_and_cache(device):
 def test_qwen4_router_bias_reinitialized_after_empty():
     cfg = GPTConfig(n_layer=4, n_head=4, n_kv_head=4, n_embd=32, sequence_len=32,
                     vocab_size=32, compute_dtype="float32", experts=4, expert_top_k=2,
-                    text_profile="qwen4", qsa_budget=8, qsa_index_dim=8, qsa_rope_dim=4,
+                    text_profile="qwen4", attention_layout="grouped-qsa", qsa_budget=8, qsa_index_dim=8, qsa_rope_dim=4,
                     ffn_activation="swiglu", router_bias_rate=.01)
     with torch.device("meta"):
         m = GPT(cfg)

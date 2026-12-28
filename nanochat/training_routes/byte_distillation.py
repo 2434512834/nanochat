@@ -5,7 +5,7 @@ from torch.nn import functional as F
 
 from .admission import distill_messages, required_text
 from .agent_examples import StageExample
-from .recompute import recompute
+from .loss_chunk import recompute
 from .teachers import selected_states
 
 

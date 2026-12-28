@@ -9,7 +9,7 @@ from nanochat.model_config import GPTConfig
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("layer", [GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("batch,heads,dim", [(1, 8, 64), (2, 4, 32), (3, 2, 14)])
 @pytest.mark.parametrize("extreme", [False, True], ids=["normal", "extreme"])
 def test_single_token_scan_exact(layer, dtype, batch, heads, dim, extreme, device):

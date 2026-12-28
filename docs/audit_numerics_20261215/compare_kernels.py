@@ -51,27 +51,7 @@ for width, height in ((config.n_embd, config.n_embd), (config.n_embd, config.ffn
                  "second_moment_error": error_stats(bf16[1]["second_momentum_buffer"],
                                                     fp32[1]["second_momentum_buffer"])})
 
-weights = torch.nn.Parameter(torch.ones(4, device=device))
-optimizer = torch.optim.AdamW([weights], lr=0.01)
-scaler = torch.amp.GradScaler("cuda", init_scale=1024)
-with torch.autocast(device_type="cuda", dtype=torch.float16):
-    loss = weights.pow(2).sum()
-scaler.scale(loss * float("inf")).backward()
-scaler.unscale_(optimizer)
-scaler.step(optimizer)
-scaler.update()
-unchanged = torch.equal(weights.detach(), torch.ones_like(weights)) and not optimizer.state
-optimizer.zero_grad(set_to_none=True)
-with torch.autocast(device_type="cuda", dtype=torch.float16):
-    loss = weights.pow(2).sum()
-scaler.scale(loss).backward()
-scaler.unscale_(optimizer)
-scaler.step(optimizer)
-scaler.update()
-
 (root / "kernel-pairs.json").write_text(json.dumps({
     "eager_compile_limits": {"rms_relative": relative_limit, "cosine_minimum": cosine_minimum},
     "fp8_eager_vs_compile": cases, "muon_bf16_vs_fp32": muon,
-    "fp16_generic_scaler": {"overflow_left_weights_and_state_unchanged": unchanged,
-                            "finite_gradient_updated": bool((weights < 1).all()), "ending_scale": scaler.get_scale()},
 }, indent=2, allow_nan=False)+"\n", encoding="utf-8")

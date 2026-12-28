@@ -173,7 +173,7 @@ def test_qsa_stable_ties_preserve_legal_prefixes():
     from nanochat.engine import KVCache
 
     torch.manual_seed(1)
-    model = small_model(n_layer=4, n_head=1, n_kv_head=1, qsa_budget=4, text_profile="qwen4").eval()
+    model = small_model(n_layer=4, n_head=1, n_kv_head=1, qsa_budget=4, text_profile="qwen4", attention_layout="grouped-qsa").eval()
     ids = torch.arange(32)[None]
     for block in model.transformer.h:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=0.04)
@@ -305,7 +305,7 @@ def test_all_routed_fixed_width_rejects_ineffective_ffn_ablation():
     from scripts.training_cli import base_parser
 
     def layouts(prefix):
-        flags = ["--depth=2", "--aspect-ratio=16", "--head-dim=8", "--model-type=moe",
+        flags = ["--depth=2", "--aspect-ratio=16", "--head-dim=8", "--moe",
                  "--experts=4", "--expert-hidden-dim=128", f"--first-dense-layers={prefix}"]
         return {str(width): describe(base_parser().parse_args([*flags, f"--ffn-hidden-dim={width}"]), 128)
                 for width in (128, 256)}

@@ -30,9 +30,7 @@ def _build(scale, variant, options, parser):
     else:
         flags.append("--attention=gqa-4")
     if variant == "moe":
-        flags.extend(["--model-type=moe", "--experts=8", "--expert-top-k=2"])
-    else:
-        flags.append("--model-type=dense")
+        flags.extend(["--moe", "--experts=8", "--expert-top-k=2"])
     model = preview_model(parser.parse_args(flags), options.vocab_size, "bfloat16")
     if not all(p.is_meta for p in model.parameters()):
         raise RuntimeError("Expected a meta-only architecture")

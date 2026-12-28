@@ -7,16 +7,15 @@ import torch
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.advantages import group_advantages
 from nanochat.training_routes.chunked_loss import projected_loss
-from nanochat.training_routes.recompute import configure_memory
+from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from nanochat.training_routes.sampling import prepare_datasets, draw
 from nanochat.training_routes.decay import decay_fraction
 from nanochat.training_routes.distillation import kd_loss
 from nanochat.training_routes.preference import preference_loss
 
 
-@pytest.mark.parametrize("route", ["block", "alternate", "mlp"])
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
-def test_gradients(route, reduction):
+def test_gradients(reduction):
     torch.manual_seed(123)
     model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=3, n_head=4,
                           n_kv_head=2, n_embd=32, window_pattern="L", compute_dtype="float32"))
@@ -33,7 +32,7 @@ def test_gradients(route, reduction):
         return loss.detach(), [p.grad for p in model.parameters()]
 
     expected = run()
-    configure_memory(model, SimpleNamespace(recompute=route, loss_chunk_size=5))
+    configure_loss_chunk(model, SimpleNamespace(loss_chunk_size=5))
     torch.testing.assert_close(run(), expected, atol=2e-5, rtol=1e-4)
     y.fill_(-1)
     assert run()[0].sum() == 0
@@ -170,7 +169,7 @@ def test_base_joint_routes(tmp_path):
     ]
     options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
                "--router-balance=.01", "--router-z-loss=.001",
-               "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
+               "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4",
                "--warmdown-ratio=0.65"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
@@ -202,7 +201,7 @@ def test_stage_algorithm_checkpoint(tmp_path, monkeypatch, route):
     mode = "dpo" if route in ("ipo", "simpo") else "distill"
     argv = [mode, "--source-dir", str(source), "--source-step", "0", "--output-dir", str(out),
             "--device", "cpu", "--steps", "2", "--sampler", "hard",
-            "--recompute", "mlp", "--data-guard", "reject"]
+            "--data-guard", "reject"]
     if mode == "dpo":
         argv += ["--preference", route]
     else:

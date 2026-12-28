@@ -57,7 +57,6 @@ def measure(a, folder):
         model = preview_model(args, token.get_vocab_size(), dtype)
         selected_backend = reference_backend(dtype, a.backend)
         if dtype == "float32":
-            args.fa2_mode = "full"
             args.fa2_deterministic = False
         configure_training_layers(model, args)
         if args.attention == "dsa":

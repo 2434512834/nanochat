@@ -10,7 +10,7 @@ from nanochat.gpt import GPT, GPTConfig, _supervised_cross_entropy
 from nanochat.training_routes.chunked_loss import projected_loss
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
 def test_raw_loss_uses_float_reduction(dtype, reduction):
     scores = torch.zeros((16384, 128), dtype=dtype, requires_grad=True)
@@ -25,10 +25,10 @@ def test_raw_loss_uses_float_reduction(dtype, reduction):
     torch.testing.assert_close(scores.grad, gold.grad.to(dtype), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_qwen4_projection_stays_raw_but_loss_paths_are_float(dtype):
     config = GPTConfig(n_layer=4, n_head=4, n_kv_head=2, n_embd=32, vocab_size=67,
-                       sequence_len=16, compute_dtype="float32", text_profile="qwen4",
+                       sequence_len=16, compute_dtype="float32", text_profile="qwen4", attention_layout="grouped-qsa",
                        qsa_budget=8, ffn_activation="swiglu")
     with torch.device("meta"):
         model = GPT(config)
@@ -54,7 +54,7 @@ def test_qwen4_projection_stays_raw_but_loss_paths_are_float(dtype):
             assert bool(grad.abs().sum()) == (not ignore)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_half_evaluation_scores_raw_logits_in_float(dtype):
     class Uniform:
         def get_device(self):

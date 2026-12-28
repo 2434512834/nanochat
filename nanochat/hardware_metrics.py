@@ -14,7 +14,7 @@ def nominal_peaks(device_name: str, compute_dtype) -> dict:
     are specification-style ceilings, not measurements or hardware counters.
     """
     dtype = str(compute_dtype)
-    if dtype not in {"torch.bfloat16", "torch.float16", "torch.float32"}:
+    if dtype not in {"torch.bfloat16", "torch.float32"}:
         raise ValueError(f"unsupported compute dtype: {dtype}")
     bandwidth = get_peak_bandwidth(device_name)
     bandwidth = bandwidth if math.isfinite(bandwidth) and bandwidth > 0 else None

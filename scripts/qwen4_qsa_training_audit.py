@@ -26,7 +26,7 @@ FP32_RTOL = 1e-4
 def local_mode_probe() -> dict:
     torch.manual_seed(20261220)
     base = dict(n_layer=4, n_embd=32, n_head=4, n_kv_head=2, sequence_len=16,
-                text_profile="qwen4", qsa_budget=4, qsa_tie_policy="upstream")
+                text_profile="qwen4", attention_layout="grouped-qsa", qsa_budget=4, qsa_tie_policy="upstream")
     train = QwenSparseAttention(GPTConfig(**base, qsa_reference_graph=False), 3).eval()
     reference = QwenSparseAttention(GPTConfig(**base, qsa_reference_graph=True), 3).eval()
     reference.load_state_dict(train.state_dict(), strict=True)

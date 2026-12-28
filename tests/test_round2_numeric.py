@@ -10,8 +10,7 @@ from test_base_four_step_resume import _exact
 from test_optimizer_state_regressions import _adam
 
 
-@pytest.mark.parametrize("dtype,policy", [(torch.bfloat16, "param"), (torch.bfloat16, "float32"),
-                                           (torch.float16, "float32")])
+@pytest.mark.parametrize("dtype,policy", [(torch.bfloat16, "param"), (torch.bfloat16, "float32")])
 def test_small_adam_updates_and_restart(dtype, policy):
     def make(value):
         p = torch.nn.Parameter(value.clone())
@@ -60,22 +59,3 @@ def test_near_ties_preserve_advantage_signs(method, values, device):
     actual = group_advantages(rewards, method)
     assert torch.equal(actual.sign(), ref.sign())
     torch.testing.assert_close(actual, ref.float(), rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA compiled embedding backward")
-def test_compiled_repeated_token_gradient_bytes():
-    from nanochat.gpt import GPT, GPTConfig
-
-    model = GPT(GPTConfig(n_layer=1, n_embd=64, n_head=1, n_kv_head=1, vocab_size=320,
-                          compute_dtype="float16", sequence_len=8)).cuda()
-    model.init_weights()
-    emb = model.transformer.wte
-    compiled = torch.compile(lambda idx: emb(idx).half(), fullgraph=True, dynamic=False)
-    gen = torch.Generator(device="cuda").manual_seed(82)
-    grad = (torch.randn(1, 8, 64, generator=gen, device="cuda")
-            * torch.logspace(-4, 4, steps=8, device="cuda")[None, :, None]).half()
-    for tokens in ([17]*8, [256, 101, 56, 256, 101, 49, 49, 256], list(range(8))):
-        idx = torch.tensor([tokens], device="cuda")
-        expected = torch.autograd.grad(emb(idx).half(), emb.weight, grad)[0]
-        for _ in range(200):
-            _exact(torch.autograd.grad(compiled(idx), emb.weight, grad)[0], expected)

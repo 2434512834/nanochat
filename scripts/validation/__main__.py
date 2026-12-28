@@ -27,7 +27,7 @@ def options(argv=None):
     p.add_argument("--level", action="append", help="Comma-separated level numbers, e.g. 0,1,2")
     p.add_argument("--module", action="append", help="Comma-separated modules: " + ", ".join(modules))
     p.add_argument("--profile", choices=config["hardware"], default="cpu")
-    p.add_argument("--dtype", choices=("fp32", "bf16", "fp16"))
+    p.add_argument("--dtype", choices=("fp32", "bf16"))
     p.add_argument("--seeds", "--seed", default="42")
     p.add_argument("--timeout", type=int, default=900, help="Seconds per selected module and seed")
     p.add_argument("--estimate-seconds", type=int, help="Expected duration from a comparable run")

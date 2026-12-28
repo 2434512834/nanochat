@@ -6,7 +6,6 @@
   ],
   "base": {
     "dataset-path": "data/base",
-    "model-type": "dense",
     "text-profile": "native",
     "depth": 12,
     "aspect-ratio": 64,

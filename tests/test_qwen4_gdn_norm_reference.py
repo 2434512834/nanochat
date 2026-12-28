@@ -17,7 +17,7 @@ class FixedGate(torch.nn.Module):
 
 
 def test_reference_gdn_norm_uses_official_bf16_cast_order_only_when_enabled():
-    config = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4",
+    config = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4", attention_layout="grouped-qsa",
                        qsa_reference_graph=True)
     layer = GatedDeltaNet(config, 0).to(torch.bfloat16)
     layer.c_proj = torch.nn.Identity()
@@ -41,7 +41,7 @@ def test_reference_gdn_norm_uses_official_bf16_cast_order_only_when_enabled():
 
 def test_reference_gate_preserves_batch_token_and_head_order_and_gradients():
     torch.manual_seed(73)
-    config = GPTConfig(n_embd=24, n_head=3, n_layer=4, text_profile="qwen4",
+    config = GPTConfig(n_embd=24, n_head=3, n_layer=4, text_profile="qwen4", attention_layout="grouped-qsa",
                        qsa_reference_graph=True)
     layer = GatedDeltaNet(config, 0)
     x = torch.randn(2, 5, 24, requires_grad=True)
@@ -60,5 +60,5 @@ def test_reference_gate_preserves_batch_token_and_head_order_and_gradients():
 
 
 def test_default_training_mode_keeps_original_gdn_path():
-    config = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4")
+    config = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4", attention_layout="grouped-qsa")
     assert not GatedDeltaNet(config, 0).reference_gated_norm

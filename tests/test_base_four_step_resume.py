@@ -397,11 +397,11 @@ GraphedTrainStep.__call__ = trace_graph
             # These identify the launch attempt, not the training configuration.
             report = record["training_policy"]["attention_preflight"]
             assert report.pop("file") and report.pop("timestamp")
-        for key in ("step", "training_schedule", "amp_scaler", "dataloader", "precision_policy",
+        for key in ("step", "training_schedule", "dataloader", "precision_policy",
                     "model_config", "training_policy", "optimizer_lr_policy",
                     "optimizer_group_initial_lrs", "validation_data_fingerprint", "tokenizer"):
             _exact(left[2][key], right[2][key])
-        for key in ("smooth_train_loss", "total_overflows", "cumulative_data_metrics",
+        for key in ("smooth_train_loss", "cumulative_data_metrics",
                     "source_supervised_tokens", "domain_supervised_tokens", "torch_rng_states"):
             _exact(left[2]["loop_state"][key], right[2]["loop_state"][key])
         _exact(checkpoints.tokenizer_sha256(left[3]), checkpoints.tokenizer_sha256(right[3]))

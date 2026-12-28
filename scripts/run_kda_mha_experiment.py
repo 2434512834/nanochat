@@ -19,12 +19,12 @@ OPTIONS = {"plain": (), "ce": ("--fused-ce",), "projection": ("--projection",),
            "norm": ("--norm",), "graph": ("--graph",), "compile": ("--compile-model",),
            "graph-ce": ("--graph", "--fused-ce"),
            "all": ("--graph", "--fused-ce", "--norm", "--projection"),
-           "recompute": ("--recompute", "block"), "unfused-gate": ("--unfused-gate",),
+           "unfused-gate": ("--unfused-gate",),
            "save-activations": ("--save-activations",), "kda-chunk32": ("--kda-chunk-size", "32"),
-           "kda-recompute": ("--kda-recompute",), "kda-pack-qkv": ("--kda-pack-qkv",),
+           "kda-pack-qkv": ("--kda-pack-qkv",),
            "unfused-swiglu": ("--unfused-swiglu",), "eager-optimizer": ("--eager-optimizer",),
            "fuse-qkv": ("--fuse-qkv",),
-           "long-memory": ("--fused-ce", "--loss-chunk-size", "2048", "--recompute", "block")}
+           "long-memory": ("--fused-ce", "--loss-chunk-size", "2048")}
 
 
 def configurations(args):
@@ -49,7 +49,7 @@ def configurations(args):
             backend = "fa2" if arch == "mha" else "fla"
             for option in OPTIONS:
                 if arch == "mha" and option in ("unfused-gate", "save-activations",
-                                                "kda-chunk32", "kda-recompute", "kda-pack-qkv"):
+                                                "kda-chunk32", "kda-pack-qkv"):
                     continue
                 if arch == "kda" and option == "fuse-qkv":
                     continue
@@ -59,7 +59,7 @@ def configurations(args):
     elif args.mode == "verify":
         for arch, backend, options in (
             ("mha", "fa2", ("plain", "graph", "ce")),
-            ("kda", "fla", ("plain", "kda-chunk32", "kda-recompute", "kda-pack-qkv", "graph", "ce")),
+            ("kda", "fla", ("plain", "kda-chunk32", "kda-pack-qkv", "graph", "ce")),
         ):
             for option in options:
                 yield arch, backend, 512, 1, option, 1408, "gate", 0

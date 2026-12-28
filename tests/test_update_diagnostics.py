@@ -41,7 +41,7 @@ def test_gate_probe_preserves_training_mode_and_reports_each_stream():
     from nanochat.residual import StreamGate
 
     model = GPT(GPTConfig(n_layer=4, n_head=4, n_kv_head=4, n_embd=32, sequence_len=8,
-                          vocab_size=64, qsa_budget=4, text_profile="qwen4",
+                          vocab_size=64, qsa_budget=4, text_profile="qwen4", attention_layout="grouped-qsa",
                           qwen_gated_streams=True, compute_dtype="float32"))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")

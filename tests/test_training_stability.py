@@ -12,14 +12,13 @@ def make_optimizer(*params):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_mixed_precision_training(dtype):
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("BF16 unavailable")
     weight = torch.nn.Parameter(torch.eye(8, device="cuda"))
     inputs = torch.eye(8, device="cuda")
     optimizer = make_optimizer(weight)
-    scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
     losses = []
     for _ in range(3):
         optimizer.zero_grad(set_to_none=True)
@@ -28,11 +27,9 @@ def test_mixed_precision_training(dtype):
             assert output.dtype == dtype
             loss = output.float().square().mean()
         losses.append(loss.item())
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
+        loss.backward()
         assert torch.isfinite(weight.grad).all()
-        scaler.step(optimizer)
-        scaler.update()
+        optimizer.step()
         assert torch.isfinite(weight).all()
     assert losses[0] > losses[1] > losses[2]
 
@@ -61,7 +58,7 @@ def test_nan_in_later_gradient_blocks_entire_update():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.usefixtures("fresh_compilation_cache")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_compiled_gpt_training(dtype):
     from nanochat.common import compute_dtype_name
     from nanochat.gpt import GPT, GPTConfig
@@ -79,7 +76,6 @@ def test_compiled_gpt_training(dtype):
     optimizer = model.setup_optimizer(embedding_lr=0.001, matrix_lr=0.001,
                                       unembedding_lr=0.0003, scalar_lr=0.001)
     optimizer.set_gradient_policy(0.01)
-    scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16, init_scale=1024)
     compiled = torch.compile(model, dynamic=False)
     if compiled is model:
         pytest.skip("Requires torch.compile enabled")
@@ -89,10 +85,8 @@ def test_compiled_gpt_training(dtype):
         optimizer.zero_grad(set_to_none=True)
         loss = compiled(tokens[:, :-1], tokens[:, 1:])
         losses.append(loss.item())
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        scaler.step(optimizer)
-        scaler.update()
+        loss.backward()
+        optimizer.step()
         stats = optimizer.last_step_stats
         assert stats["clipped"]
         assert stats["global_grad_norm"] * stats["clip_coefficient"] == pytest.approx(0.01)
@@ -100,41 +94,9 @@ def test_compiled_gpt_training(dtype):
     before = [p.detach().clone() for p in model.parameters()]
     optimizer.zero_grad(set_to_none=True)
     loss = compiled(tokens[:, :-1], tokens[:, 1:])
-    scaler.scale(loss * float("nan")).backward()
-    scaler.unscale_(optimizer)
+    (loss * float("nan")).backward()
     with pytest.raises(NonFiniteGradientError):
         optimizer.step()
     for param, saved in zip(model.parameters(), before):
         assert torch.isfinite(param).all()
         assert torch.equal(param, saved)
-
-
-def _check_distributed_scaler(rank, store):
-    import torch.distributed as dist
-    from nanochat.common import unscale_and_check_overflow
-    from nanochat.training_routes.metric_reduction import max_across_ranks
-
-    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2)
-    try:
-        values = [rank + 1e-10, 1 - rank]
-        assert max_across_ranks(values, distributed=True, device="cpu") == [1 + 1e-10, 1]
-        weight = torch.nn.Parameter(torch.ones(1))
-        optimizer = make_optimizer(weight)
-        scaler = torch.amp.GradScaler("cpu", init_scale=8)
-        for overflow in (True, False):
-            optimizer.zero_grad(set_to_none=True)
-            multiplier = float("inf") if overflow and rank == 1 else 2.
-            scaler.scale(weight.sum() * multiplier).backward()
-            assert unscale_and_check_overflow(scaler, optimizer, distributed=True) is overflow
-            if overflow:
-                scaler.update()
-                assert scaler.get_scale() == 4 and not optimizer.state
-            else:
-                assert weight.grad.item() == 2.
-    finally:
-        dist.destroy_process_group()
-
-
-def test_remote_overflow_lowers_scale_on_all_ranks_before_retry(tmp_path):
-    torch.multiprocessing.spawn(_check_distributed_scaler,
-                                args=((tmp_path / "store").as_uri(),), nprocs=2)

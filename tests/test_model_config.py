@@ -40,6 +40,40 @@ def test_legacy_config_rejection_is_nonmutating():
     assert json.dumps(metadata) == before
 
 
+def test_legacy_float16_checkpoint_config_is_read_only():
+    config = _config(make_tokenizer(), compute_dtype="float16")
+    with pytest.raises(ValueError, match="Unknown compute dtype"):
+        bind_model_config(config)
+    binding = bind_model_config(config, allow_legacy_float16=True)
+    with pytest.raises(ValueError, match="Unknown compute dtype"):
+        parse_model_config(binding, require_digest=True)
+    loaded = checkpoint_manager.model_config_from_checkpoint(binding)
+    assert loaded.compute_dtype == "float16"
+    assert bind_model_config(loaded, allow_legacy_float16=True) == binding
+
+
+def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
+    from nanochat import qwen_runtime
+
+    tokenizer = make_tokenizer()
+    source = GPT(_config(tokenizer))
+    source.init_weights()
+    weights = {key: value.half() if value.is_floating_point() else value.clone()
+               for key, value in source.state_dict().items()}
+    metadata = bind_model_config(_config(tokenizer, compute_dtype="float16"), allow_legacy_float16=True)
+    metadata["precision_policy"] = {"compute_dtype": "float16", "strict_fp32": False,
+                                    "tf32_enabled": False, "device": "cpu"}
+    monkeypatch.setattr(qwen_runtime, "resolve_qwen", lambda *args: None)
+    monkeypatch.setattr(checkpoint_manager, "load_checkpoint_with_tokenizer",
+                        lambda *args, **kwargs: (weights, None, metadata.copy(), tokenizer))
+    loaded, _, record = checkpoint_manager.build_model(tmp_path, 1, "cpu", "eval", attention_backend="sdpa")
+    assert loaded.compute_dtype == torch.float32
+    assert record["precision_conversion"] == {
+        "checkpoint_compute_dtype": "float16", "effective_compute_dtype": "float32"}
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="read-only"):
+        checkpoint_manager.build_model(tmp_path, 1, "cpu", "train", attention_backend="sdpa")
+
+
 @pytest.mark.parametrize(("field", "value", "error"), [
     ("n_layer", True, "n_layer must be a positive integer"),
     ("n_embd", 31, "even rotary head dimension"),

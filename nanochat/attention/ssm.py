@@ -6,7 +6,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from nanochat.training_routes.recompute import recompute
 
 from .dense import Linear
 from .recurrent import affine_scan, causal_depthwise, document_keep
@@ -92,12 +91,11 @@ class MambaSelectiveSSM(nn.Module):
         # exp(88) the resulting state decay already rounds to zero.
         rates = -a_log.clamp(max=88.).exp()
         chunks = []
-        use_recompute = self.training and torch.is_grad_enabled() and kv_cache is None
         for start in range(0, length, self.scan_width):
             span = slice(start, start + self.scan_width)
             args = (u[:, span], step_logits[:, span], step[:, span], write[:, span], read[:, span], a_log, rates,
                     state, None if keep is None else keep[:, span])
-            output, state = recompute(_selective_chunk, *args) if use_recompute else _selective_chunk(*args)
+            output, state = _selective_chunk(*args)
             chunks.append(output)
         if kv_cache is not None:
             kv_cache.pending_hybrid[self.layer_idx] = (state, history)

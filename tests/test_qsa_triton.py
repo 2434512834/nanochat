@@ -33,7 +33,7 @@ def _reference(q, k, v, ids, bias, block):
     (torch.bfloat16, 8, 4, 128, True),
     (torch.bfloat16, 8, 2, 64, False),
     (torch.bfloat16, 12, 1, 256, True),
-    (torch.float16, 8, 2, 64, True),
+    (torch.bfloat16, 8, 2, 64, True),
 ])
 def test_indexed_and_block_gradients_against_fp32(dtype, h, hk, d, block):
     from nanochat.attention.qsa_triton import triton_attention

@@ -3,6 +3,6 @@
   "variants": {
     "mtp": {"mtp-depth": 1},
     "residual": {"residual-span": 2},
-    "moe": {"model-type": "moe", "experts": 4, "expert-top-k": 2}
+    "moe": {"moe": true, "experts": 4, "expert-top-k": 2}
   }
 }

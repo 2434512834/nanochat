@@ -47,45 +47,12 @@ from nanochat.model_config import (
 )
 
 
-from nanochat.training_routes.recompute import recompute
 from nanochat.training_routes.chunked_loss import projected_loss, supervised_mean
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import rotary_limits, scale_frequencies
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
 from nanochat.mx_quant import MXLinear
 from nanochat.vision import VisionEncoder
-
-
-@torch.library.custom_op("nanochat::token_embedding_backward", mutates_args=())
-def _token_embedding_backward(grad: torch.Tensor, ids: torch.Tensor, rows: int) -> torch.Tensor:
-    # Keep Inductor from decomposing the native reduction into unordered
-    # scatter-adds. Repeated IDs can otherwise change moments across restarts.
-    return torch.ops.aten.embedding_dense_backward.default(grad, ids, rows, -1, False)
-
-
-@_token_embedding_backward.register_fake
-def _token_embedding_shape(grad, ids, rows):
-    return grad.new_empty((rows, grad.shape[-1]))
-
-
-class _TokenLookup(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, weight, ids):
-        ctx.save_for_backward(ids)
-        ctx.rows = weight.size(0)
-        return F.embedding(ids, weight)
-
-    @staticmethod
-    def backward(ctx, grad):
-        (ids,) = ctx.saved_tensors
-        return _token_embedding_backward(grad, ids, ctx.rows), None
-
-
-class _FP16TokenEmbedding(nn.Embedding):
-    def forward(self, input):
-        if torch.compiler.is_compiling() and input.is_cuda and torch.is_grad_enabled():
-            return _TokenLookup.apply(self.weight, input)
-        return super().forward(input)
 
 
 # Inductor may fuse the gather into the final RMSNorm, rounding the
@@ -123,8 +90,8 @@ def _supervised_cross_entropy(logits, targets, reduction, *, softcapped=False):
     targets = targets.reshape(-1)
     logits = logits.reshape(-1, logits.size(-1))
     # Raw Qwen4 logits retain the activation dtype for generation. Even
-    # finite per-token losses can overflow an FP16 sum before division.
-    if logits.dtype in (torch.float16, torch.bfloat16):
+    # finite per-token losses can overflow a reduced-precision sum before division.
+    if logits.dtype == torch.bfloat16:
         logits = logits.float()
         # Raw projections can overflow on an ignored row. ignore_index alone
         # does not stop log_softmax backward from multiplying NaN by zero.
@@ -172,8 +139,6 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    recompute_mlp = False
-
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = attention_class(config, layer_idx)(config, layer_idx)
@@ -211,10 +176,7 @@ class Block(nn.Module):
             read = normalize(read)
         routed = report_router and isinstance(self.mlp, SparseExperts)
         extra = (True,) if routed else ()
-        if self.recompute_mlp and self.training and torch.is_grad_enabled() and kv_cache is None:
-            result = recompute(self.mlp, read, *extra)
-        else:
-            result = self.mlp(read, *extra)
+        result = self.mlp(read, *extra)
         if self.mlp_stream is not None:
             if routed:
                 output, balance, z_loss = result
@@ -264,7 +226,6 @@ class _WeightRevision:
 
 class GPT(ModelStats, nn.Module):
     block_type = Block
-    recompute_mode = "off"
     loss_chunk_size = 0
     # Recorded separately because old SFT runs chunked only the dense fallback.
     sparse_loss_chunk_size = 0
@@ -300,7 +261,7 @@ class GPT(ModelStats, nn.Module):
         if self._has_vocab_padding:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
         self.transformer = nn.ModuleDict({
-            "wte": (_FP16TokenEmbedding if self.compute_dtype == torch.float16 else nn.Embedding)(
+            "wte": nn.Embedding(
                 padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([self.block_type(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
@@ -525,8 +486,7 @@ class GPT(ModelStats, nn.Module):
             self._init_native_mixing()
         self.init_rotary_embeddings()
 
-        # Keep FP16 GradScaler master weights in full precision.
-        if self.compute_dtype != torch.float16 and self.config.embedding_precision != "C":
+        if self.config.embedding_precision != "C":
             self.transformer.wte.to(dtype=self.compute_dtype)
             if self.ngram is not None:
                 self.ngram.to(dtype=self.compute_dtype)
@@ -586,10 +546,9 @@ class GPT(ModelStats, nn.Module):
         # when the first request for a longer prefix came from inference.
         size = min(self.rotary_capacity, max(required, 2 * self.cos.size(1)))
         with torch.inference_mode(False), torch.no_grad():
-            start = self.cos.size(1) if self.config.qsa_dynamic_rope else 0
+            start = self.cos.size(1)
             cos, sin = self._precompute_rotary_embeddings(size, self.config.attention_head_dim, start=start)
-            if start:
-                cos, sin = torch.cat((self.cos, cos), 1), torch.cat((self.sin, sin), 1)
+            cos, sin = torch.cat((self.cos, cos), 1), torch.cat((self.sin, sin), 1)
         self.cos, self.sin = cos, sin
         self.rotary_seq_len = size
 
@@ -988,7 +947,7 @@ class GPT(ModelStats, nn.Module):
             if kv_cache is not None and bool(T0) != (previous is not None):
                 raise ValueError("Missing or stale bigram cache state")
             x = x + self.ngram(idx, starts if document_ids is not None else None, previous)
-        x = x.to(self.compute_dtype) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
+        x = x.to(self.compute_dtype) # ensure activations use the configured compute dtype
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
         if media_embeddings is not None:
@@ -1071,25 +1030,10 @@ class GPT(ModelStats, nn.Module):
                 block.attn(norm(x), cos_sin, window_size, kv_cache, attention_backend,
                            _validated_pos=T0, _store_only=True, **kwargs)
                 break
-            if ((shared is None or self.config.attention_variant in SHARED_KV)
-                    and self.training and torch.is_grad_enabled() and kv_cache is None
-                    and (self.recompute_mode == "block" or (self.recompute_mode == "alternate" and i % 2 == 0))):
-                # Keep the tensors read by each checkpoint immutable when its
-                # KV producer runs again during backward.
-                kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
-                if shared is not None:
-                    source = block.attn.source
-                    layer_kv = {} if block.attn.owns_kv else {source: shared[source]}
-                    kwargs["shared"] = layer_kv
-                x = recompute(block, x, cos_sin, window_size, None, attention_backend,
-                              document_masks.get(window_size), report_router, **kwargs)
-                if shared is not None and block.attn.owns_kv:
-                    shared[source] = layer_kv[source]
-            else:
-                kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
-                x = block(x, cos_sin, window_size, kv_cache, attention_backend,
-                          document_masks.get(window_size), report_router,
-                          _validated_pos=T0 if kv_cache is not None else None, shared=shared, **kwargs)
+            kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
+            x = block(x, cos_sin, window_size, kv_cache, attention_backend,
+                      document_masks.get(window_size), report_router,
+                      _validated_pos=T0 if kv_cache is not None else None, shared=shared, **kwargs)
             if report_router:
                 x, balance, z_loss = x
                 if router_balance:
