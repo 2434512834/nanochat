@@ -16,7 +16,8 @@ from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint_with_to
 from nanochat.gpt import GPT, GPTConfig
 from tokenizer_test_helpers import make_tokenizer
 from nanochat.training_config import base_batch_lr_scale
-from scripts.chat_sft_core import ConversationPacker, lr_multiplier
+from scripts.chat_sft_core import ConversationPacker
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from scripts.sft_admission import combine_admission_plans, prepare_examples
 from nanochat.reasoning.protocol import REGION_IDS
 
@@ -87,8 +88,8 @@ def test_finite_admission_budget_is_independent_of_rejection_order(tmp_path, lay
         packer.prepared_examples = store
         committed = 0
         multipliers = []
-        for batch in packer:
-            multipliers.append(lr_multiplier(committed / store.plan["accepted_examples"], 0., .5, 0.))
+        for step, batch in enumerate(packer):
+            multipliers.append(get_lr_multiplier(step, 4, 0, .5, 0.))
             committed += len(batch.item_ids)
         assert multipliers == [1., 1., 1., .5]
         assert committed == 4
@@ -264,12 +265,13 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
         _assert_identical(weights, peer_weights)
         _assert_identical(optimizer, peer_optimizer)
         assert metadata["sft_resume"]["admission_plan"] == peer_meta["sft_resume"]["admission_plan"]
-        assert metadata["sft_resume"]["config"]["lr_progress_policy"] == "admitted-examples-v1"
+        assert metadata["sft_resume"]["config"]["data_budget_policy"] == "admitted-examples-v2"
+        assert metadata["sft_resume"]["lr_total_steps"] == 4
         assert metadata["sft_resume"]["admission_plan"]["accepted_examples"] == 4
         multipliers.append(optimizer["param_groups"][0]["lr"] / optimizer["param_groups"][0]["initial_lr"])
     assert multipliers == [1., 1., 1., .5]
 
-    # A pre-policy SFT checkpoint must keep its original raw-example horizon.
+    # A checkpoint without the current data budget must be rejected.
     # Reconstruct one from the same committed step without rewriting its
     # model/optimizer bytes; only the newer planning annotations are absent.
     legacy_root = tmp_path / "legacy"
@@ -282,7 +284,7 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
     shutil.copytree(reference_root / checkpoint / "tokenizers", legacy_checkpoint / "tokenizers")
     legacy_metadata_path = legacy_checkpoint / "meta_000001.json"
     legacy_metadata = json.loads(legacy_metadata_path.read_text())
-    legacy_metadata["sft_resume"]["config"].pop("lr_progress_policy")
+    legacy_metadata["sft_resume"]["config"].pop("data_budget_policy")
     legacy_metadata["sft_resume"].pop("admission_plan")
     for state in legacy_metadata["sft_resume"]["rank_states"]:
         state["packer"].pop("admission_fingerprint")

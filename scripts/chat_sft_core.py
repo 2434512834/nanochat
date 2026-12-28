@@ -216,18 +216,6 @@ def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata=None
             raise ValueError("SFT final evaluation belongs to different validation data")
 
 
-def lr_multiplier(progress, warmup_ratio, warmdown_ratio, final_lr_frac):
-    """Linear schedule with ratios validated at SFT setup."""
-    progress = min(max(progress, 0.0), 1.0)
-    if progress < warmup_ratio:
-        # Keep the historical nonzero first update without exceeding peak LR.
-        return min(progress + 1e-8, warmup_ratio) / warmup_ratio
-    if progress <= 1.0 - warmdown_ratio or warmdown_ratio == 0:
-        return 1.0
-    decay = (progress - (1.0 - warmdown_ratio)) / warmdown_ratio
-    return 1.0 + decay * (final_lr_frac - 1.0)
-
-
 def peak_learning_rates(param_groups):
     """Read the fixed peak rates once, after optimizer restoration."""
     rates = tuple(group["initial_lr"] for group in param_groups)

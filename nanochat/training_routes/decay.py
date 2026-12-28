@@ -106,7 +106,7 @@ def safe_matrix_decay(groups, scaled, reference, max_multiplier, *, resume=False
 safe_muon_decay = safe_matrix_decay
 
 
-def base_lr_multiplier(step, steps, warmup_steps, warmdown_ratio, final_lr_frac, decay):
+def experimental_lr_multiplier(step, steps, warmup_steps, warmdown_ratio, final_lr_frac, decay):
     warmdown_steps = round(warmdown_ratio * steps)
     if warmdown_ratio > 0:
         # Keep a peak update when there is room for both peak and decay.

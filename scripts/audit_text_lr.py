@@ -6,9 +6,10 @@ from copy import copy
 import sys
 
 from nanochat.training_config import base_batch_lr_scale, BASE_DEFAULT_DATA_RATIO
-from nanochat.training_routes.decay import base_lr_multiplier, is_matrix_group, safe_matrix_decay
+from nanochat.training_routes.decay import is_matrix_group, safe_matrix_decay
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from scripts.model_scale import preview_model, build_model_meta, estimate
-from scripts.training_cli import base_parser, phase_multiplier, sft_parser
+from scripts.training_cli import base_parser, sft_parser
 
 
 def audit(plan):
@@ -36,8 +37,7 @@ def audit(plan):
     grouped = [id(p) for g in opt.param_groups for p in g["params"]]
     assert set(grouped) == set(names) and len(grouped) == len(names)
     steps = base["steps"]
-    curve = [phase_multiplier(args.lr_phases, i, steps) if args.lr_phases else
-             base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio, args.final_lr_frac, args.lr_decay)
+    curve = [get_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio, args.final_lr_frac)
              for i in range(steps)]
     effective = safe_matrix_decay(opt.param_groups, wd, args.weight_decay * scale, max(curve))
     report.update(scale=scale, scaling_params=count(model), d12=count(ref), groups=[], tensors=len(names),
@@ -49,7 +49,7 @@ def audit(plan):
         shape_scale = math.sqrt(max(1., p.shape[0] / p.shape[1])) if g["kind"] == "muon" else 1.
         report["groups"].append(dict(name=names[id(p)], shape=list(p.shape), count=len(g["params"]),
                                      peak=lr, first=lr*curve[0], last=lr*curve[-1],
-                                     sft_peak=lr*chat.init_lr_frac, shape_multiplier=shape_scale,
+                                     sft_peak=lr, shape_multiplier=shape_scale,
                                      decay=effective if is_matrix_group(g) else g["weight_decay"]))
     return report
 

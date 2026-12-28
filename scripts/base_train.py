@@ -100,7 +100,7 @@ from nanochat.training_routes.architecture import profile_attention, DEFAULTS, r
 from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.fim import check_fim_rates
 from nanochat.training_routes.decay import (
-    base_lr_multiplier, base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
+    base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
 )
 from nanochat.training_routes.update_watch import watch_updates
 from scripts.training_cli import cli_supplied, base_parser
@@ -375,7 +375,7 @@ if resuming:
     frozen_options = (
         "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
         "router_balance", "router_z_loss", "fim_rate",
-        "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
+        "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
         "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
@@ -421,7 +421,10 @@ if resuming:
     if args.fp8_recipe != "tensorwise":
         parser.error("the resumed FP8 recipe must be tensorwise; rowwise is not implemented")
     saved_schedule = meta_data.get("training_schedule")
-    if (not isinstance(saved_schedule, dict) or saved_schedule.get("lr_update_endpoint") is not True
+    if any(name in saved_user_options for name in ("lr_phases", "lr_decay")):
+        parser.error("BASE checkpoint uses a removed learning-rate schedule")
+    if (not isinstance(saved_schedule, dict) or saved_schedule.get("lr_policy") != "nanochat-linear-v1"
+            or saved_schedule.get("lr_update_endpoint") is not True
             or saved_schedule.get("weight_decay_scaled") is None):
         parser.error("BASE resume requires the current learning rate and weight decay schedule")
     from nanochat.checkpoint_resume import validate_base_lr_schedule
@@ -1216,8 +1219,7 @@ print0("Resolved BASE: " + json.dumps(dict(
 matrix_decay_key = "effective_muon_decay"
 if resuming and matrix_decay_key not in saved_schedule:
     parser.error("Checkpoint is missing the matrix decay policy")
-peak_multiplier = (max(value for _, value in args.lr_phases) if args.lr_phases
-                   else max(1., args.final_lr_frac))
+peak_multiplier = max(1., args.final_lr_frac)
 try:
     from scripts.training_cli import validate_base_lr
     validate_base_lr(args, num_iterations, [group["initial_lr"] for group in optimizer.param_groups
@@ -1401,14 +1403,7 @@ print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num
 print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
-def get_lr_multiplier(it):
-    if args.lr_phases:
-        from scripts.training_cli import phase_multiplier
-        return phase_multiplier(args.lr_phases, it, num_iterations)
-    return base_lr_multiplier(
-        it, num_iterations, args.warmup_steps, args.warmdown_ratio,
-        args.final_lr_frac, args.lr_decay,
-    )
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
@@ -1558,7 +1553,7 @@ if master_process:
             effective_config={
                 "fixture": ops_config.get("experiment", {}).get("fixture", False),
                 **({"parallel": parallel_config.contract()} if parallel_config is not None else {}),
-                "model_seed": args.model_seed, "lr_phases": args.lr_phases,
+                "model_seed": args.model_seed,
                 "model_config": model_config_kwargs, "model_parameters": num_params,
                 "experiment_name": ops_config.get("experiment", {}).get("id") or args.run,
                 "device_type": device_type, "world_size": ddp_world_size,
@@ -1930,6 +1925,7 @@ while True:
                     "warmup_steps": args.warmup_steps,
                     "warmdown_ratio": args.warmdown_ratio,
                     "final_lr_frac": args.final_lr_frac,
+                    "lr_policy": "nanochat-linear-v1",
                     "lr_update_endpoint": True,
                     "weight_decay_scaled": weight_decay_scaled,
                     "muon_momentum_schedule": muon_schedule,
@@ -2110,9 +2106,8 @@ while True:
     # across ranks, so nominal_global / actual_global yields equal weight for
     # every valid target even when document boundaries make counts unequal.
     nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
-    lrm = get_lr_multiplier(step)
-    if health:
-        lrm *= health.lr_factor
+    lrm = get_lr_multiplier(step, num_iterations, args.warmup_steps,
+                            args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step)
     matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:

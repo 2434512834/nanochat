@@ -19,7 +19,18 @@ from nanochat.training_config import BASE_DEFAULT_DATA_RATIO, base_batch_lr_scal
 from scripts.ampere_verify import identical, tensor_digest
 from scripts.d32_preflight import resolve
 from scripts.model_scale import build_model_meta
-from scripts.training_cli import base_parser, phase_multiplier
+from scripts.training_cli import base_parser
+
+
+def probe_lr_multiplier(step, steps):
+    """Preserve this equivalence probe's fixed historical curve."""
+    points = ((0, 0.05), (0.05, 1), (0.7, 1), (1, 0.1))
+    fraction = min(1., step / max(1, steps - 1))
+    for (left, a), (right, b) in zip(points, points[1:]):
+        if fraction <= right:
+            ratio = (fraction - left) / (right - left)
+            return a + (b - a) * ratio
+    raise ValueError("Invalid probe learning-rate schedule")
 
 
 def same(a, b, field):
@@ -111,9 +122,7 @@ def main():
     def schedule(arm, i):
         _, opt, args, decay = arm
         for group in opt.param_groups:
-            group["lr"] = group["initial_lr"] * phase_multiplier(
-                args.lr_phases, i, 131072
-            )
+            group["lr"] = group["initial_lr"] * probe_lr_multiplier(i, 131072)
             if group["kind"] == "muon":
                 group["momentum"] = 0.85 + 0.12 * min(1, i / 400)
                 group["weight_decay"] = (

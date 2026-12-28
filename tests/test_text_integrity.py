@@ -87,13 +87,9 @@ def test_strict_restart_rechecks_pool(tmp_path, monkeypatch):
 
 
 def test_sampled_lr_grid():
-    args = SimpleNamespace(lr_phases=[[0, 0], [.5, 1], [1, 0]], warmup_steps=2, warmdown_ratio=.65,
-                           final_lr_frac=0., lr_decay="cosine")
-    with pytest.raises(ValueError, match="actual update"):
-        validate_base_lr(args, 2, [.1])
+    args = SimpleNamespace(warmup_steps=2, warmdown_ratio=.65, final_lr_frac=0.)
     validate_base_lr(args, 3, [.1, 0])
-    args.lr_phases = None
-    for rates, steps in [([.1], 1), ([0], 12), ([1e-80], 8)]:
+    for rates, steps in [([0], 12), ([1e-80], 8)]:
         with pytest.raises(ValueError, match="actual update"):
             validate_base_lr(args, steps, rates)
     validate_base_lr(args, 2, [0., .1])

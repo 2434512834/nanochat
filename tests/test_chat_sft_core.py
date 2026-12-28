@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 
 from scripts.chat_sft_core import (
     peak_learning_rates,
-    ConversationPacker, capture_training_rng, effective_token_scale, inherited_base_lr_scale, lr_multiplier,
+    ConversationPacker, capture_training_rng, effective_token_scale, inherited_base_lr_scale,
     record_sft_event, restore_training_rng, validate_resume_metadata, resolve_sft_value,
     split_task_holdout, supervision_labels, validation_capacity,
 )
@@ -469,24 +469,12 @@ def test_resume_inherits_effective_context_and_batch_values():
         resolve_sft_value(None, 2048, None, {}, "max_seq_len")
 
 
-def test_committed_schedule_clamps_and_effective_token_scaling():
-    assert lr_multiplier(0, 0, 0.5, 0) == 1
-    assert lr_multiplier(0.5, 0, 0.5, 0) == 1
-    assert lr_multiplier(0.75, 0, 0.5, 0) == 0.5
-    assert lr_multiplier(1.1, 0, 0.5, 0) == 0
+def test_effective_token_scaling():
     scale = effective_token_scale(2, 100)
     # The optimizer AVG over ranks cancels the factor of world_size.
     assert (scale * 0 + scale * 100) / 2 == 1
     with pytest.raises(ValueError):
         effective_token_scale(2, 0)
-
-
-def test_warmup_keeps_first_update_and_never_exceeds_peak():
-    assert lr_multiplier(0., .1, .5, 0.) == 1e-8 / .1
-    assert lr_multiplier(.05, .1, .5, 0.) == (.05 + 1e-8) / .1
-    assert lr_multiplier(.1 - 1e-9, .1, .5, 0.) == 1.
-    assert lr_multiplier(0., 1e-10, .5, 0.) == 1.
-    assert lr_multiplier(1., 0., .5, 2.) == 2.
 
 
 def test_peak_learning_rates_validate_restored_groups():

@@ -114,13 +114,9 @@ def test_on_policy_candidates(tmp_path, monkeypatch):
     build_model(tmp_path/"dst", 1, torch.device("cpu"), "eval")
 
 
-def test_phase_and_retry(tmp_path, monkeypatch):
-    from scripts.training_cli import lr_phases, phase_multiplier
+def test_retry(tmp_path, monkeypatch):
     from nanochat.rollout.service import RemotePolicy
     from nanochat.rewards import score
-    points = lr_phases("[[0,0.2],[0.5,1],[1,0]]")
-    import pytest
-    assert [phase_multiplier(points,i,5) for i in range(5)] == pytest.approx([.2,.6,1.,.5,0.])
     remote = RemotePolicy(tmp_path, 1, 20, 1, retries=1)
     calls = []
     def request(*args):

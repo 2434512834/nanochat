@@ -12,7 +12,6 @@
     "unembedding-lr": 0.008,
     "scalar-lr": 0.5,
     "weight-decay": 0.28,
-    "lr-phases": "[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]",
     "eval-every": 500,
     "eval-tokens": 1048576,
     "save-every": 500,
@@ -23,8 +22,7 @@
   },
   "sft_options": {
     "total-batch-size": 262144,
-    "init-lr-frac": 0.8,
-    "warmup-ratio": 0,
+    "warmup-steps": 0,
     "warmdown-ratio": 0.5,
     "final-lr-frac": 0,
     "eval-tokens": 262144,

@@ -83,7 +83,7 @@ from scripts.chat_sft_core import (
     ConversationPacker, OversizedConversationError, advance_early_stopping,
     base_optimizer_layout, capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
     update_objective_ema,
-    effective_token_scale, lr_multiplier, peak_learning_rates,
+    effective_token_scale, peak_learning_rates,
     record_sft_event, resolve_sft_value, restore_training_rng,
     split_task_holdout, supervision_labels, mark_verifiable_answer, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
@@ -91,9 +91,10 @@ from scripts.chat_sft_core import (
 from scripts.chat_sft_offline import require_sft_offline_resources
 from nanochat import local_recipe
 from scripts.sft_admission import (
-    ADMITTED_LR_POLICY, STEP_LR_POLICY,
-    combine_admission_plans, prepare_examples, validate_lr_progress_policy,
+    ADMITTED_DATA_POLICY, STEP_DATA_POLICY,
+    combine_admission_plans, prepare_examples, validate_data_budget_policy,
 )
+from nanochat.training_routes.lr_schedule import effective_update_steps, get_lr_multiplier
 from contextlib import nullcontext
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 
@@ -160,9 +161,9 @@ if (args.adamw_weight_decay is not None
     parser.error("--adamw-weight-decay must be nonnegative and finite")
 if args.save_every < 0 or (args.resume_step is not None and (args.resume_step < 0 or args.model_step is not None)):
     parser.error("--save-every must be nonnegative; --resume-step requires a nonnegative step and no --model-step")
-if not 0 <= args.warmup_ratio <= 1 or not 0 <= args.warmdown_ratio <= 1 or args.warmup_ratio + args.warmdown_ratio > 1:
-    parser.error("SFT warmup/warmdown ratios must be nonnegative and sum to at most one")
-if args.init_lr_frac < 0 or args.final_lr_frac < 0:
+if args.warmup_steps < 0 or not 0 <= args.warmdown_ratio <= 1:
+    parser.error("SFT warmup steps must be nonnegative and warmdown ratio must be in [0, 1]")
+if args.final_lr_frac < 0:
     parser.error("SFT learning-rate fractions must be nonnegative")
 if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
     parser.error("SFT task repeat counts must be nonnegative")
@@ -184,7 +185,7 @@ for option in ("embedding_lr", "unembedding_lr", "matrix_lr"):
         parser.error(f"--{option.replace('_', '-')} must be nonnegative and finite")
 if args.eval_tokens <= 0:
     parser.error("--eval-tokens must be positive")
-for option in ("warmup_ratio", "warmdown_ratio", "init_lr_frac", "final_lr_frac"):
+for option in ("warmdown_ratio", "final_lr_frac"):
     if not math.isfinite(getattr(args, option)):
         parser.error(f"--{option.replace('_', '-')} must be finite")
 user_config = vars(args).copy()
@@ -388,6 +389,15 @@ if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
     raise ValueError("SFT checkpoint is missing effective resume configuration")
 saved_sft_config = saved_sft_state["config"] if resuming else {}
+if resuming and saved_sft_config.get("lr_policy") != "nanochat-linear-v1":
+    parser.error("SFT checkpoint uses a removed learning-rate schedule")
+if resuming:
+    for name in ("num_iterations", "warmup_steps", "warmdown_ratio", "final_lr_frac"):
+        saved_value = saved_sft_config[name]
+        if cli_supplied(name) and getattr(args, name) != saved_value:
+            parser.error(f"--{name.replace('_', '-')} conflicts with the SFT checkpoint schedule")
+        setattr(args, name, saved_value)
+    user_config.update(vars(args))
 chat_binding = chat_resume_binding(tokenizer_sha256(tokenizer))
 if resuming:
     require_training_chat_binding(meta, "sft_resume", chat_binding["tokenizer_sha256"])
@@ -651,12 +661,6 @@ scaler = torch.amp.GradScaler() if precision.dtype == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
-# Override the initial learning rate as a fraction of the base learning rate
-if not resuming:
-    for group in optimizer.param_groups:
-        group["lr"] = scaled_lr(group["lr"], args.init_lr_frac)
-        group["initial_lr"] = group["lr"]
-
 # SFT data mixture and DataLoader
 validation_partition = None
 if local_mix:
@@ -889,7 +893,7 @@ resume_config = {
         "max_seq_len", "device_batch_size", "total_batch_size",
         "num_iterations", "embedding_lr", "unembedding_lr", "matrix_lr", "max_grad_norm",
         "adamw_weight_decay", "sparse_lm_head_capacity",
-        "init_lr_frac", "warmup_ratio", "warmdown_ratio", "final_lr_frac",
+        "warmup_steps", "warmdown_ratio", "final_lr_frac",
         "sft_dataset_path", "verifiable_task_dir", "reasoning_corpus", "sft_sampling_recipe",
         "mmlu_epochs", "gsm8k_epochs",
         "attention_backend", "sft_shuffle_seed", "max_sft_chars",
@@ -942,13 +946,13 @@ resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
 resume_config["compute_dtype"] = str(precision.dtype)
 resume_config["strict_fp32"] = precision.strict_fp32
 resume_config["tf32_enabled"] = precision.tf32_enabled
-lr_progress_policy = (
-    saved_sft_config.get("lr_progress_policy")
-    if resuming else STEP_LR_POLICY if args.num_iterations > 0 else ADMITTED_LR_POLICY
+data_budget_policy = (
+    saved_sft_config.get("data_budget_policy")
+    if resuming else STEP_DATA_POLICY if args.num_iterations > 0 else ADMITTED_DATA_POLICY
 )
-validate_lr_progress_policy(lr_progress_policy, args.num_iterations)
-resume_config["lr_progress_policy"] = lr_progress_policy
-resume_config["lr_warmup_policy"] = "bounded-epsilon-v2"
+validate_data_budget_policy(data_budget_policy, args.num_iterations)
+resume_config["data_budget_policy"] = data_budget_policy
+resume_config["lr_policy"] = "nanochat-linear-v1"
 if validation_partition is not None:
     resume_config["validation_partition"] = validation_partition
 resume_meta = meta.get("sft_resume") if resuming else None
@@ -1108,7 +1112,7 @@ if args.sft_dataset_path or local_mix:
 admission_store = None
 admission_plan = None
 lr_epoch_examples = len(train_dataset)
-if lr_progress_policy == ADMITTED_LR_POLICY or args.reasoning_corpus:
+if data_budget_policy == ADMITTED_DATA_POLICY or args.reasoning_corpus:
     admission_started = time.monotonic()
     admission_error = None
     try:
@@ -1158,6 +1162,27 @@ if lr_progress_policy == ADMITTED_LR_POLICY or args.reasoning_corpus:
            f"local cache {'reused' if admission_store.reused else 'prepared'} in "
            f"{time.monotonic() - admission_started:.2f}s")
     mark_startup_phase("admission_prepare")
+if args.num_iterations > 0:
+    lr_total_steps = args.num_iterations
+else:
+    # Preview the exact finite stream with the same packer, before restoring its
+    # checkpoint cursor. Count globally nonempty accumulation windows, not rows.
+    preview = build_packer("train", repeat=False)
+    if admission_store is not None:
+        preview.prepared_examples = admission_store.worker_reader()
+    try:
+        local_batches = [sum(batch.item_target_counts) for batch in preview]
+    finally:
+        if preview.prepared_examples is not None:
+            preview.prepared_examples.close()
+    rank_batches = [local_batches] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(rank_batches, local_batches)
+    lr_total_steps = effective_update_steps(rank_batches, grad_accum_steps)
+    if lr_total_steps < 1:
+        raise ValueError("SFT finite epoch has no effective optimizer updates")
+if resuming and resume_meta.get("lr_total_steps") != lr_total_steps:
+    raise ValueError("SFT learning-rate update budget differs from the checkpoint")
 if resuming:
     packer_error = None
     try:
@@ -1191,7 +1216,7 @@ try:
     peak_lrs = peak_learning_rates(optimizer.param_groups)
     if not math.isfinite(max(peak_lrs) * max(1., args.final_lr_frac)):
         raise ValueError("SFT learning rate overflows at the requested final multiplier")
-    lr_setup = (args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac, peak_lrs)
+    lr_setup = (args.warmup_steps, args.warmdown_ratio, args.final_lr_frac, peak_lrs)
 except (KeyError, TypeError, ValueError, OverflowError) as error:
     lr_setup = None
     lr_setup_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
@@ -1769,6 +1794,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "format_version": SFT_RESUME_VERSION,
                 "chat_binding": chat_binding,
                 "step": step,
+                "lr_total_steps": lr_total_steps,
                 "data_fingerprint": data_fingerprint,
                 "config": resume_config,
                 "optimizer_groups": optimizer_group_policy,
@@ -2249,10 +2275,9 @@ while True:
     # loss sum by world_size / global_targets gives every valid target equal weight.
     # Do not also divide by the configured accumulation length: the last window
     # can be shorter than that length.
-    lr_progress = step / args.num_iterations if args.num_iterations > 0 else committed_examples / lr_epoch_examples
-    lrm = lr_multiplier(lr_progress, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
-    if health:
-        lrm *= health.lr_factor
+    lr_progress = step / lr_total_steps
+    lrm = get_lr_multiplier(step, lr_total_steps, args.warmup_steps,
+                            args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step)
     learning_rates = [scaled_lr(peak, lrm) for peak in peak_lrs]
     for group, rate in zip(optimizer.param_groups, learning_rates, strict=True):

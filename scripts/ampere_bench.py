@@ -89,7 +89,6 @@ def command(a, d, length, batch, case, steps, resume=None):
         "--ffn-activation=swiglu",
         "--ffn-align=128",
         "--ngram-buckets=0",
-        "--lr-phases=[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]",
         f"--max-seq-len={length}",
         f"--device-batch-size={batch}",
         f"--total-batch-size={a.tokens}",

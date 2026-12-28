@@ -14,11 +14,12 @@ from nanochat.gpt import GPT
 from nanochat.model_config import RoPEConfig, bind_model_config, parse_model_config
 from nanochat.optim import MuonAdamW
 from nanochat.training_routes.admission import parse_training_row, read_jsonl_snapshot
-from nanochat.training_routes.decay import base_lr_multiplier, scaled_lr
+from nanochat.training_routes.decay import scaled_lr
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from nanochat.training_routes.update_watch import watch_updates
 from scripts import formal_plan, training_cycle
 from scripts.chat_sft_core import peak_learning_rates
-from scripts.training_cli import base_parser, lr_phases, validate_base_lr
+from scripts.training_cli import base_parser, validate_base_lr
 
 DEVICES = [
     "cpu",
@@ -120,15 +121,12 @@ def test_mrope_checkpoint_compatibility_and_rejection(tmp_path):
         restored(idx, mrope_position_ids=pos, document_ids=idx, reset_document_positions=True)
 
 
-@pytest.mark.parametrize("decay", ["linear", "cosine", "sqrt"])
 @pytest.mark.parametrize("steps", [20, 21])
-def test_schedule_inactive_groups_and_retries(decay, steps):
+def test_schedule_inactive_groups_and_retries(steps):
     args = SimpleNamespace(
-        lr_phases=None,
         warmup_steps=5,
         warmdown_ratio=0.4,
         final_lr_frac=0.01,
-        lr_decay=decay,
     )
     rates = [0.0, 1e-3, 0.01]
     validate_base_lr(args, steps, rates)
@@ -138,9 +136,6 @@ def test_schedule_inactive_groups_and_retries(decay, steps):
         peak_learning_rates([{"initial_lr": x} for x in [*rates, 1e-44]])
     with pytest.raises(ValueError, match="learning rate"):
         scaled_lr(1e-300, 1e-300)
-    args.lr_phases = [[0, 1.0], [1, 1e-42]]
-    with pytest.raises(ValueError, match="learning rate"):
-        validate_base_lr(args, 11, rates)
     assert scaled_lr(0, 10) == scaled_lr(1, 0) == 0
 
 
@@ -150,8 +145,6 @@ def test_positive_input_never_becomes_a_frozen_group():
     for text in ("5e-324", "1e-999"):
         with pytest.raises(SystemExit):
             parser.parse_args(["--matrix-lr=" + text])
-        with pytest.raises(ValueError, match="learning rate"):
-            lr_phases("[[0, 1], [1, " + text + "]]")
 
 
 def optimizer_for(p, q):
@@ -226,7 +219,7 @@ def test_warmup_decay_accumulation_and_resume(device, tmp_path):
 
     def run(arm, i):
         p, q, opt = arm
-        factor = base_lr_multiplier(i, 8, 3, 0.5, 0.1, "cosine")
+        factor = get_lr_multiplier(i, 8, 3, 0.5, 0.1)
         opt.zero_grad(set_to_none=True)
         for g, rate in zip(opt.param_groups, (0.01, 0.02), strict=True):
             g["lr"] = scaled_lr(rate, factor)

@@ -28,7 +28,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.training_config import base_batch_lr_scale
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.decay import experimental_lr_multiplier
 
 BACKENDS = {"math": "MATH", "flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_ATTENTION",
             "cudnn": "CUDNN_ATTENTION"}
@@ -114,7 +114,7 @@ def build(args, device):
 
 
 def multiplier(args, step):
-    return base_lr_multiplier(step, args.steps + args.warmup, args.warmup, .5, .1, "cosine")
+    return experimental_lr_multiplier(step, args.steps + args.warmup, args.warmup, .5, .1, "cosine")
 
 
 def flat(tensors):

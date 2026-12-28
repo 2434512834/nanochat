@@ -54,6 +54,7 @@ def _base(meta, step, world, fp16):
     if (not isinstance(config, dict) or not isinstance(schedule, dict)
             or _count(schedule["num_iterations"], "iteration budget", 1) < step
             or schedule["lr_update_endpoint"] is not True
+            or schedule.get("lr_policy") != "nanochat-linear-v1"
             or schedule.get("matrix_optimizer", "muon") != "muon"
             or config.get("matrix_optimizer", "muon") != "muon"
             or not meta.get("optimizer_lr_policy") or not meta.get("validation_data_fingerprint")):
@@ -95,11 +96,19 @@ def _base(meta, step, world, fp16):
 
 
 def _sft(state, world, fp16):
-    from scripts.sft_admission import ADMITTED_LR_POLICY, validate_lr_progress_policy
+    from scripts.sft_admission import ADMITTED_DATA_POLICY, validate_data_budget_policy
+    from nanochat.training_routes.lr_schedule import get_lr_multiplier
 
     config = state["config"]
-    validate_lr_progress_policy(config.get("lr_progress_policy"), config.get("num_iterations"))
-    if config["lr_progress_policy"] == ADMITTED_LR_POLICY and not state.get("admission_plan"):
+    validate_data_budget_policy(config.get("data_budget_policy"), config.get("num_iterations"))
+    if (config.get("lr_policy") != "nanochat-linear-v1"
+            or type(state.get("lr_total_steps")) is not int
+            or state["lr_total_steps"] < max(1, state["step"])
+            or config["num_iterations"] > 0 and state["lr_total_steps"] != config["num_iterations"]):
+        raise ValueError("Invalid SFT learning-rate budget")
+    get_lr_multiplier(state["step"], state["lr_total_steps"], config.get("warmup_steps"),
+                      config.get("warmdown_ratio"), config.get("final_lr_frac"))
+    if config["data_budget_policy"] == ADMITTED_DATA_POLICY and not state.get("admission_plan"):
         raise ValueError("Missing SFT admission plan for finite-epoch training")
     if (state.get("rng_lineage_verified") is not True
             or not isinstance(state["optimizer_groups"], list) or not state["optimizer_groups"]

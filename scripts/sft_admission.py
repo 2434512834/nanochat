@@ -74,16 +74,16 @@ def verify_lccc_rendered_overlap(train, validation, test, root, binding):
 
 
 ADMISSION_VERSION = 2
-ADMITTED_LR_POLICY = "admitted-examples-v1"
-STEP_LR_POLICY = "optimizer-steps-v1"
+ADMITTED_DATA_POLICY = "admitted-examples-v2"
+STEP_DATA_POLICY = "optimizer-steps-v2"
 
 
-def validate_lr_progress_policy(policy, iterations):
-    if policy not in (STEP_LR_POLICY, ADMITTED_LR_POLICY):
-        raise ValueError("Unsupported SFT learning-rate progress policy")
+def validate_data_budget_policy(policy, iterations):
+    if policy not in (STEP_DATA_POLICY, ADMITTED_DATA_POLICY):
+        raise ValueError("Unsupported SFT data budget policy")
     if (type(iterations) is not int or iterations == 0 or iterations < -1
-            or (policy == STEP_LR_POLICY) != (iterations > 0)):
-        raise ValueError("SFT learning-rate progress policy differs from its training horizon")
+            or (policy == STEP_DATA_POLICY) != (iterations > 0)):
+        raise ValueError("SFT data budget policy differs from its training horizon")
 
 
 def _json(value):

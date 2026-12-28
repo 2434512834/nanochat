@@ -40,7 +40,6 @@
         "--model-type=dense",
         "--fim-rate=0.1",
         "--core-metric-every=-1",
-        "--lr-phases=[[0,0.05],[0.05,1],[0.7,1],[1,0.1]]",
         "--depth=32",
         "--aspect-ratio=64",
         "--head-dim=128",

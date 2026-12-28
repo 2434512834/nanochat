@@ -171,7 +171,7 @@ def test_base_joint_routes(tmp_path):
     options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
                "--router-balance=.01", "--router-z-loss=.001",
                "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
-               "--lr-decay=cosine"]
+               "--warmdown-ratio=0.65"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
     last = _run_training(args + ["--resume-from-step=1"], base_dir=base, send_signal=False)

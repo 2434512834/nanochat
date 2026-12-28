@@ -10,7 +10,7 @@ from nanochat.ffn import swiglu
 from nanochat.gpt import GPT, GPTConfig, _supervised_cross_entropy, norm
 from nanochat.model_config import validate_model_config
 from nanochat.optim import MuonAdamW, NonFiniteGradientError
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.decay import experimental_lr_multiplier
 
 
 DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
@@ -339,7 +339,7 @@ def _optimizer(device):
         param.grad = torch.full_like(param, bad)
         rejects(optimizer.step, NonFiniteGradientError)
         require(not optimizer.state and torch.equal(param.double(), start), "nonfinite step mutated state")
-    rates = [base_lr_multiplier(i, 4, 2, .5, .1, "linear") for i in range(4)]
+    rates = [experimental_lr_multiplier(i, 4, 2, .5, .1, "linear") for i in range(4)]
     require(rates == [.5, 1., .55, .1], f"bad LR schedule {rates}")
     reference = torch.nn.Parameter(start.clone())
     oracle = torch.optim.AdamW([reference], lr=.01, betas=(.9, .95), weight_decay=.1,

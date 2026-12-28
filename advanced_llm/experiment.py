@@ -13,7 +13,7 @@ import time
 
 import torch
 
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.decay import experimental_lr_multiplier
 from scripts.bench_dense_zh import gpu_samples
 
 from .checkpoint import publish, read, record, restore, save, source_id
@@ -92,7 +92,7 @@ def step(net, opt, batch, index):
         raise ValueError("Empty or incomplete training window")
     net.train()
     opt.zero_grad(set_to_none=True)
-    lr = t.lr * base_lr_multiplier(
+    lr = t.lr * experimental_lr_multiplier(
         index, t.steps, t.warmup, (t.steps - t.warmup - 1) / t.steps, t.min_lr_ratio, t.scheduler
     )
     for group in opt.param_groups:

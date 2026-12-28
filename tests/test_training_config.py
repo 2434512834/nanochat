@@ -6,7 +6,7 @@ from nanochat.training_config import (
     accumulation_plan, align_base_batch_size, head_layout, validate_distributed_launch,
     validate_sft_context_length,
 )
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 
 
 @pytest.mark.parametrize("estimate, microbatch_tokens, expected", [
@@ -19,19 +19,17 @@ def test_base_auto_batch_aligns_to_whole_global_microbatches(estimate, microbatc
     assert align_base_batch_size(estimate, microbatch_tokens) == expected
 
 
-@pytest.mark.parametrize("decay", ["linear", "cosine", "sqrt"])
 @pytest.mark.parametrize("steps, warmup_steps", [(1, 40), (2, 40), (10, 40), (10, 0), (100, 4)])
-def test_base_lr_reaches_final_fraction_on_last_update(decay, steps, warmup_steps):
-    curve = [base_lr_multiplier(step, steps, warmup_steps, 0.65, 0.05, decay)
-             for step in range(steps)]
+def test_base_lr_reaches_final_fraction_at_horizon(steps, warmup_steps):
+    curve = [get_lr_multiplier(step, steps, warmup_steps, 0.65, 0.05)
+             for step in range(steps + 1)]
     assert curve[-1] == 0.05
-    if steps > 1:
-        assert max(curve) == 1.0
+    assert max(curve) == 1.0
 
 
 def test_base_lr_endpoint_and_no_warmdown():
-    assert base_lr_multiplier(9, 10, 0, 0.65, 0.05, "linear") == pytest.approx(0.05)
-    assert base_lr_multiplier(9, 10, 40, 0, 0.05, "linear") == 1.0
+    assert get_lr_multiplier(10, 10, 0, 0.65, 0.05) == pytest.approx(0.05)
+    assert get_lr_multiplier(9, 10, 40, 0, 0.05) == 1.0
 
 
 def test_base_parser_rejects_abbreviated_resume_options(capsys):

@@ -20,55 +20,14 @@ from nanochat.training_routes.fim import fim_options
 from nanochat.training_routes.recompute import memory_options
 from nanochat.training_routes.decay import lr_number
 
-def lr_phases(raw):
-    import json
-    import math
-    points = json.loads(raw, parse_float=lr_number)
-    if not isinstance(points, list) or len(points) < 2:
-        raise ValueError("Expected two or more [progress, multiplier] pairs")
-    last = -1
-    for point in points:
-        if not isinstance(point, list) or len(point) != 2 or not all(
-                type(x) in (float, int) and math.isfinite(x) for x in point):
-            raise ValueError("Invalid phase")
-        progress, scale = point
-        if not last < progress <= 1 or scale < 0:
-            raise ValueError("Invalid progress or multiplier")
-        last = progress
-    if points[0][0] != 0 or last != 1:
-        raise ValueError("Schedule must cover [0,1]")
-    return points
-
-
-def phase_multiplier(points, step, steps):
-    fraction = min(1., step / max(1, steps-1))
-    for (left, a), (right, b) in zip(points, points[1:]):
-        if fraction <= right:
-            ratio = (fraction-left)/(right-left)
-            value = a + (b-a) * ratio
-            # Preserve historical arithmetic except for cancellation of a positive endpoint.
-            return b if value == 0 and fraction == right and b > 0 else value
-    raise ValueError("Invalid schedule")
-
-
 def validate_base_lr(args, steps, rates):
     """Validate the discrete updates, including peaks between two optimizer steps."""
     import math
-    from nanochat.training_routes.decay import base_lr_multiplier
-    if args.lr_phases:
-        # Each segment is affine. Only the grid points bracketing its ends
-        # can maximize it, even when a whole segment is never sampled.
-        indices = {index for progress, _ in args.lr_phases
-                   for index in (math.floor(progress * (steps - 1)), math.ceil(progress * (steps - 1)))}
-        indices.update(i + delta for i in tuple(indices) for delta in (-1, 1)
-                       if 0 <= i + delta < steps)
-        scales = [phase_multiplier(args.lr_phases, i, steps) for i in indices]
-    else:
-        start = steps - round(args.warmdown_ratio * steps)
-        indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
-        scales = [base_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
-                                     args.final_lr_frac, args.lr_decay)
-                  for i in indices if 0 <= i < steps]
+    from nanochat.training_routes.lr_schedule import get_lr_multiplier
+    start = steps - round(args.warmdown_ratio * steps)
+    indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
+    scales = [get_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
+                                args.final_lr_frac) for i in indices if 0 <= i < steps]
     from nanochat.training_routes.decay import check_stage_lr
     active = [x for x in scales if x != 0]
     rates = [r for r in rates if r != 0]
@@ -210,7 +169,6 @@ def base_parser():
     parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
                         help="GDN QKV Muon orthogonalization boundary")
     parser.add_argument("--scalar-lr", type=lr_number, default=0.5, help="learning rate for scalars and smear/backout parameters")
-    parser.add_argument("--lr-phases", type=lr_phases, help="Override LR curve with JSON [progress, multiplier] points")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
     parser.add_argument("--final-lr-frac", type=lr_number, default=0.05, help="final LR as fraction of initial LR")
@@ -249,7 +207,6 @@ def base_parser():
                         help="Compile the Base model before explicit forward/backward CUDA Graph capture")
     parser.add_argument("--keep-python-gc", action="store_true",
                         help="Leave Python GC under the caller's control when hosting multiple Base runs in one process")
-    parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
     return parser
 
 
@@ -314,10 +271,9 @@ def sft_parser():
     parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
     parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
                         help="override one supervised region in token_weighted mode; may be repeated")
-    parser.add_argument("--init-lr-frac", type=lr_number, default=0.8, help="initial LR as fraction of base LR")
-    parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
+    parser.add_argument("--warmup-steps", type=int, default=0, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
-    parser.add_argument("--final-lr-frac", type=lr_number, default=0.0, help="final LR as fraction of initial LR")
+    parser.add_argument("--final-lr-frac", type=lr_number, default=0.0, help="final LR as fraction of peak LR")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
     parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")

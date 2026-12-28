@@ -18,7 +18,7 @@ from runner import (
     resolve_precision_policy,
     splits,
 )
-from nanochat.training_routes.decay import base_lr_multiplier
+from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.model_config import bind_model_config
 from transfer import mixed, make
@@ -38,13 +38,12 @@ def optimizer_check():
     u = r["user_config"]
     c = r["training_schedule"]
     fs = [
-        base_lr_multiplier(
+        get_lr_multiplier(
             i,
             20,
             c["warmup_steps"],
             c["warmdown_ratio"],
             c["final_lr_frac"],
-            u.get("lr_decay", "linear"),
         )
         for i in range(20)
     ]

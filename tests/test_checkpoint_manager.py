@@ -38,6 +38,7 @@ def base_resume_metadata(world_size=1, *, total=8):
         "training_schedule": {
             "num_iterations": total, "total_batch_size": 8 * world_size, "grad_accum_steps": 1,
             "warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "lr_policy": "nanochat-linear-v1",
             "lr_update_endpoint": True, "weight_decay_scaled": 0.0,
             "effective_muon_decay": 0.0, "data_shuffle_seed": 42,
         },
@@ -62,7 +63,7 @@ def base_resume_metadata(world_size=1, *, total=8):
 
 def sft_resume_metadata(tokenizer, step, parent_id):
     from scripts.chat_sft_core import ConversationPacker, capture_training_rng
-    from scripts.sft_admission import STEP_LR_POLICY
+    from scripts.sft_admission import STEP_DATA_POLICY
 
     chat = chat_resume_binding(checkpoint_manager.tokenizer_sha256(tokenizer))
     binding = {"chat": chat, "data_fingerprint": "a" * 64, "split": "train"}
@@ -74,7 +75,10 @@ def sft_resume_metadata(tokenizer, step, parent_id):
             "format_version": 3, "step": step, "chat_binding": chat,
             "data_fingerprint": binding["data_fingerprint"], "rng_lineage_verified": True,
             "config": {"world_size": 1, "device_type": "cpu", "compute_dtype": "torch.float32",
-                       "lr_progress_policy": STEP_LR_POLICY, "num_iterations": 4},
+                       "data_budget_policy": STEP_DATA_POLICY, "num_iterations": 4,
+                       "lr_policy": "nanochat-linear-v1", "warmup_steps": 0,
+                       "warmdown_ratio": 0.5, "final_lr_frac": 0.0},
+            "lr_total_steps": 4,
             "optimizer_groups": [{"kind": "adamw", "initial_lr": 0.01}],
             "committed_examples": step, "committed_targets": step, "processed_input_tokens": 8 * step,
             "skipped_empty_windows": 0, "epoch_exhausted": False, "smooth_train_loss": 1.0,
@@ -847,9 +851,11 @@ def test_unvalidated_base_uses_null_and_old_nonfinite_metadata_is_rejected(tmp_p
 @pytest.mark.parametrize("stage,damage", [
     ("base", "loop_state"), ("base", "training_schedule"), ("base", "cursor"),
     ("base", "warmup_steps"), ("base", "warmdown_ratio"), ("base", "final_lr_frac"),
+    ("base", "old_lr_policy"),
     ("base", "scaler"), ("base", "optimizer"), ("sft", "scaler"), ("sft", "rng"),
     ("sft", "packer"), ("sft", "rng_lineage_verified"), ("sft", "optimizer_groups"),
     ("sft", "unknown_policy"), ("sft", "wrong_horizon"), ("sft", "missing_admission"),
+    ("sft", "old_lr_policy"), ("sft", "bad_lr_budget"),
 ])
 def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_path, stage, damage):
     tokenizer = make_tokenizer()
@@ -868,13 +874,20 @@ def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_p
         saved["precision_policy"]["compute_dtype"] = "float16"
         if stage == "sft":
             saved["sft_resume"]["config"]["compute_dtype"] = "torch.float16"
+    elif damage == "old_lr_policy":
+        if stage == "base":
+            saved["training_schedule"].pop("lr_policy")
+        else:
+            saved["sft_resume"]["config"].pop("lr_policy")
+    elif damage == "bad_lr_budget":
+        saved["sft_resume"]["lr_total_steps"] = 1
     elif damage == "unknown_policy":
-        saved["sft_resume"]["config"]["lr_progress_policy"] = "unsupported-v9"
+        saved["sft_resume"]["config"]["data_budget_policy"] = "unsupported-v9"
     elif damage == "wrong_horizon":
         saved["sft_resume"]["config"]["num_iterations"] = -1
     elif damage == "missing_admission":
-        from scripts.sft_admission import ADMITTED_LR_POLICY
-        saved["sft_resume"]["config"].update(lr_progress_policy=ADMITTED_LR_POLICY, num_iterations=-1)
+        from scripts.sft_admission import ADMITTED_DATA_POLICY
+        saved["sft_resume"]["config"].update(data_budget_policy=ADMITTED_DATA_POLICY, num_iterations=-1)
     elif damage in ("warmup_steps", "warmdown_ratio", "final_lr_frac"):
         # Both copies are independently valid but disagree about future updates.
         saved["user_config"][damage] = 1 if damage == "warmup_steps" else 0.25
