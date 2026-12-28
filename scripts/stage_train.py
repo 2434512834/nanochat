@@ -171,8 +171,8 @@ def main(mode):
         parser.error("--run-id requires --resume")
     if getattr(args, "dsa_exact_short_backward", False) and (
             args.parallel != "single" or args.teacher_dir or args.cuda_graph != "off"
-            or args.optimizer != "adamw" or args.continual_config):
-        parser.error("--dsa-exact-short-backward requires single-device AdamW response CE, "
+            or args.continual_config):
+        parser.error("--dsa-exact-short-backward requires single-device response CE, "
                      "--cuda-graph off and no continual objective")
     if mode == "distill" and (not 1 <= args.student_candidates <= 16 or
             (args.student_candidates > 1 and not args.on_policy_fraction)):
@@ -645,7 +645,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         "reference": checkpoint_identity(reference_meta) if reference_meta else None,
         "inputs": inputs,
         "settings": settings,
-        "optimizer": "AdamW" if args.optimizer == "adamw" else "CPUAdamW",
+        "optimizer": "Muon+AdamW",
     }
     if mode != "cpt":
         from scripts.chat_rl_state import stage_provenance
@@ -1003,7 +1003,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     raise SystemExit(130)
                 if quant_schedule:
                     quant_schedule.begin(update)
-                optimizer.param_groups[0]["lr"] = step_lr(update)
+                for group_params in optimizer.param_groups:
+                    group_params["lr"] = step_lr(update)
                 optimizer.zero_grad(set_to_none=True)
                 sampled_splits.clear()
                 agent_draws.clear()

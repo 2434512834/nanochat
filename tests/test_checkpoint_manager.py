@@ -33,12 +33,12 @@ def base_resume_metadata(world_size=1, *, total=8):
     """Small but resumable boundaries for storage and fault-injection tests."""
     return {
         "precision_policy": {"device": "cpu", "compute_dtype": "float32"},
-        "user_config": {"matrix_optimizer": "muon", "warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1},
-        "optimizer_lr_policy": {"matrix_optimizer": "muon"},
+        "user_config": {"warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1},
+        "optimizer_lr_policy": {"version": 2},
         "training_schedule": {
             "num_iterations": total, "total_batch_size": 8 * world_size, "grad_accum_steps": 1,
             "warmup_steps": 0, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
-            "matrix_optimizer": "muon", "lr_update_endpoint": True, "weight_decay_scaled": 0.0,
+            "lr_update_endpoint": True, "weight_decay_scaled": 0.0,
             "effective_muon_decay": 0.0, "data_shuffle_seed": 42,
         },
         "validation_data_fingerprint": "a" * 64,

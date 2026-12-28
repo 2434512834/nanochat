@@ -120,7 +120,7 @@ def parent(tmp_path):
     return src, tok, cfg
 
 
-@pytest.mark.parametrize("case", ["tiny", "decay", "cpu-adamw", "retry", "duplicate", "bad_head", "wrong_width", "runtime"])
+@pytest.mark.parametrize("case", ["tiny", "decay", "retry", "duplicate", "bad_head", "wrong_width", "runtime"])
 def test_reject_before_update_or_checkpoint(parent, tmp_path, monkeypatch, case):
     src, tok, cfg = parent
     out = tmp_path / "run"
@@ -162,18 +162,17 @@ def test_reject_before_update_or_checkpoint(parent, tmp_path, monkeypatch, case)
         error = "Duplicate JSON key"
     else:
         argv.extend(["--lr", "1e-45" if case == "decay" else "1e-50"])
-        if case == "cpu-adamw":
-            argv.extend(["--optimizer", "cpu-adamw"])
         error = "learning rate"
     monkeypatch.setattr(sys, "argv", argv)
     updates = []
-    step = torch.optim.AdamW.step
+    from nanochat.optim import MuonAdamW
+    step = MuonAdamW.step
 
     def record(opt, *args, **kwargs):
         updates.append(1)
         return step(opt, *args, **kwargs)
 
-    monkeypatch.setattr(torch.optim.AdamW, "step", record)
+    monkeypatch.setattr(MuonAdamW, "step", record)
     with pytest.raises(ValueError, match=error):
         stage_train.main(mode)
     assert not updates
@@ -235,7 +234,8 @@ def step(*args, **kwargs):
     raise AssertionError("Optimizer advanced on invalid reward")
 
 GPT.generate = generate
-torch.optim.AdamW.step = step
+from nanochat.optim import MuonAdamW
+MuonAdamW.step = step
 rlvr_train.learned_score = lambda *a, **kw: float("nan") if rank == 0 else 0.5
 head = f"head{rank}" if fault in ("head", "missing") else "head0"
 sys.argv.extend(["--online-reward", str(root / head)])

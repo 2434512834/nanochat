@@ -4,6 +4,7 @@ from pathlib import Path
 from functools import lru_cache
 from collections import Counter
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from nanochat.gpt import GPT,GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
 
@@ -160,7 +161,7 @@ def train(folder,codec,data,identity,steps,seed,name,batch=24,width=128,stop=Non
     model=model_for(codec,f,seed)
     if init:model.load_state_dict(torch.load(init,weights_only=True,map_location='cuda'))
     initial=model.lm_head.weight.detach().clone()
-    opt=torch.optim.AdamW(model.parameters(),lr=.002,weight_decay=.01,betas=(.9,.98),capturable=True,fused=True)
+    opt=mixed_optimizer(model, lr=.002, weight_decay=.01, betas=(.9,.98))
     history=[]
     begin=0
     for candidate in sorted(folder.glob("resume-*.pt"),reverse=True):

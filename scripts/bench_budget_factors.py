@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow.parquet as pq
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat import stage_ring
 from nanochat.gpt import GPT, GPTConfig
@@ -65,7 +66,7 @@ def model_opt(capturable=False):
         model=GPT(cfg)
     model.init_weights()
     model.configure_attention_backend(torch.device("cuda"),"sdpa")
-    opt=torch.optim.AdamW(model.parameters(),lr=1e-4,fused=True,capturable=capturable)
+    opt=mixed_optimizer(model, lr=1e-4)
     return model,opt
 
 

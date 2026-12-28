@@ -9,6 +9,7 @@ import random
 import time
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint, tokenizer_sha256
 from nanochat.gpt import GPT, GPTConfig
@@ -120,7 +121,7 @@ def run(a):
     if a.source_dir:
         model.load_state_dict(state)
         del state
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=.01)
+    opt = mixed_optimizer(model, lr=a.lr, weight_decay=.01)
     start, curve = a.resume_step or 0, []
     if start:
         weights, optimizer, meta, _ = load_checkpoint_with_tokenizer(a.output, start, "cpu", load_optimizer=True)

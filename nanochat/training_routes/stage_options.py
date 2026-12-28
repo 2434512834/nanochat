@@ -88,7 +88,6 @@ def parse_routes(parser, mode):
     parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
     parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
     parser.add_argument("--parallel", choices=("single", "data"), default="single")
-    parser.add_argument("--optimizer", choices=("adamw", "cpu-adamw"), default="adamw")
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
     parser.add_argument("--sampler", choices=("uniform", "length", "hard", "fair"), default="uniform")
@@ -224,7 +223,7 @@ def stage_settings(args):
         settings.pop("example_storage")
     for key, default in {"online_max_tokens": 256, "online_attempts": 4,
                          "attention_backend": None, "recompute": "off", "loss_chunk_size": 0, "preference": "dpo",
-                         "optimizer": "adamw", "compute_dtype": "float32", "skip_prompt_logits": False,
+                         "compute_dtype": "float32", "skip_prompt_logits": False,
                          "flat_completion_ce": False, "reference_cache_size": 0, "rlvr_active_only": False,
                          "batch_preference_pairs": False,
                          "parallel": "single", "data_guard": "off", "sampler": "uniform", "initial_fraction": 0.25,

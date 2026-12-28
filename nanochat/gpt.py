@@ -641,14 +641,7 @@ class GPT(ModelStats, nn.Module):
 
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
                         weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None,
-                        gdn_qkv_split="whole", muon_ns_steps=5, matrix_optimizer="muon"):
-        if matrix_optimizer not in ("muon", "adamw"):
-            raise ValueError("Expected matrix_optimizer to be muon or adamw")
-        if matrix_optimizer == "adamw":
-            if gdn_qkv_split != "whole" or muon_ns_steps != 5:
-                raise ValueError("GDN QKV splits and custom Muon NS steps require --matrix-optimizer=muon")
-            if getattr(self, "expert_parallel", False):
-                raise ValueError("Expert parallelism requires --matrix-optimizer=muon")
+                        gdn_qkv_split="whole", muon_ns_steps=5):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -725,14 +718,6 @@ class GPT(ModelStats, nn.Module):
                        and self.get_device().type == "cuda"
                        and any(isinstance(m, DeepSeekSparseAttention) for m in self.modules()))
         for (_, block_rows), group_params in sorted(buckets.items()):
-            if matrix_optimizer == "adamw":
-                # Preserve bucket order and BASE matrix schedules across optimizer arms.
-                param_groups.append(dict(
-                    kind="adamw", matrix=True, params=group_params, lr=matrix_lr,
-                    betas=(0.9, 0.95), eps=1e-8,
-                    weight_decay=weight_decay if adamw_weight_decay is None else adamw_weight_decay,
-                ))
-                continue
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
                 block_rows=block_rows,

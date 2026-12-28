@@ -47,7 +47,8 @@ def run(seed,steps):
     train,test=data()
     model=build(seed)
     params=list(model.parameters())
-    opt=torch.optim.AdamW(params,lr=.003,weight_decay=.01)
+    from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+    opt=mixed_optimizer(model,lr=.003,weight_decay=.01)
     X=torch.tensor([q+y[:-1] for q,y in train])
     Y=torch.tensor([[-100]*(len(q)-1)+y for q,y in train])
     batch=torch.randint(len(train),(max(steps),24),generator=torch.Generator().manual_seed(seed+7812))

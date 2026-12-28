@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from nanochat.fp8 import Float8Linear, convert_to_float8_training
 
 
@@ -209,7 +210,7 @@ def main():
     if mode not in ("bf16","fp8"):
         return
     m.train()
-    opt = torch.optim.AdamW(m.parameters(), lr=1e-5, fused=True)
+    opt = mixed_optimizer(m, lr=1e-5)
     result["loss"] = []
     result["grad_norm"] = []
     for i, x in enumerate(train.split(1)):

@@ -65,10 +65,6 @@ class Training:
     lr: float = 0.001
     min_lr_ratio: float = 0.1
     scheduler: str = "cosine"
-    optimizer: str = "adamw"
-    beta1: float = 0.9
-    beta2: float = 0.95
-    eps: float = 1e-8
     decay: float = 0.1
     clip: float = 1.0
     recompute: str = "none"
@@ -205,7 +201,7 @@ def validate(recipe):
     if (
         t.precision not in {"float32", "bfloat16"}
         or t.recompute not in {"none", "block", "alternate"}
-        or (t.optimizer, t.scheduler, t.world_size) != ("adamw", "cosine", 1)
+        or (t.scheduler, t.world_size) != ("cosine", 1)
     ):
         raise ValueError("Unsupported training backend, precision or world size")
     if not (
@@ -215,9 +211,6 @@ def validate(recipe):
         and 0 < t.min_lr_ratio <= 1
         and 0 < t.lr <= 1
         and 0 <= t.decay * t.lr < 1
-        and 0 <= t.beta1 < 1
-        and 0 <= t.beta2 < 1
-        and t.eps > 0
         and t.clip > 0
         and min(t.accumulation, t.micro_batch, t.loss_chunk, t.save_every) >= 1
     ):

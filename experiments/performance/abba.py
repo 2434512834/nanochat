@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from scripts.bench_attention import build_case
 from nanochat.attention_report import hybrid_execution
@@ -23,7 +24,7 @@ def one(label, warmup, steps):
     for layer in model.transformer.h:
         layer.attn.full_sequence_backend = "fla" if label == "optimized" else None
         layer.attn.local_4060_kernels = label == "optimized"
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    optimizer = mixed_optimizer(model, lr=3e-4)
 
     def step(events=None):
         optimizer.zero_grad(set_to_none=True)

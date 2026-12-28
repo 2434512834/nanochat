@@ -28,7 +28,6 @@
     "accumulation_steps": 128
   },
   "resource_limit": {
-    "matrix_optimizer": "muon",
     "vram_bytes": 85899345920,
     "reserve_vram_bytes": 6442450944,
     "min_cpu_free_bytes": 12884901888

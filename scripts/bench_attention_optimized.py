@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention import RECURRENT, VENDORS
 from scripts.bench_attention import build_case
@@ -35,7 +36,7 @@ def main():
                 block.attn.full_sequence_backend = backend
                 block.attn.fast_full = True
                 block.attn.local_4060_kernels = True
-        optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, fused=True)
+        optimizer = mixed_optimizer(model, lr=0.0003)
 
         def step(train=train, optimizer=optimizer):
             loss = train()

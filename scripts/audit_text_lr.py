@@ -31,7 +31,7 @@ def audit(plan):
     opt = model.setup_optimizer(**{k: getattr(args, k) * scale for k in
                                   ("embedding_lr", "unembedding_lr", "scalar_lr", "matrix_lr")},
                                 weight_decay=wd, muon_ns_steps=args.muon_ns_steps,
-                                gdn_qkv_split=args.gdn_qkv_split, matrix_optimizer=args.matrix_optimizer)
+                                gdn_qkv_split=args.gdn_qkv_split)
     names = {id(p): n for n, p in model.named_parameters() if p.requires_grad}
     grouped = [id(p) for g in opt.param_groups for p in g["params"]]
     assert set(grouped) == set(names) and len(grouped) == len(names)

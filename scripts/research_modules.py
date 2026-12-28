@@ -22,11 +22,11 @@ FIELDS = {
     "position": {"position", "rope-mode", "rope-factor"},
     "experts": {"model-type", "experts", "expert-top-k", "first-dense-layers", "expert-hidden-dim",
                 "expert-latent-dim", "shared-expert", "router-bias-rate", "router-balance", "router-z-loss"},
-    "optimizer": {"matrix-optimizer", "gdn-qkv-split", "muon-ns-steps"},
+    "optimizer": {"gdn-qkv-split", "muon-ns-steps"},
 }
 
 # These controls affect training without changing the model configuration.
-TRAINING_CONTROLS = ("matrix_optimizer", "gdn_qkv_split", "muon_ns_steps", "router_balance", "router_z_loss")
+TRAINING_CONTROLS = ("gdn_qkv_split", "muon_ns_steps", "router_balance", "router_z_loss")
 
 
 def components(spec):
@@ -84,9 +84,6 @@ def describe(args, vocab_size):
         raise ValueError("Choose one FFN width policy")
     if args.model_type == "dense" and args.experts:
         raise ValueError("Dense FFN cannot have routed experts")
-    if args.matrix_optimizer == "adamw" and (
-            args.expert_parallel or args.gdn_qkv_split != "whole" or args.muon_ns_steps != 5):
-        raise ValueError("AdamW cannot use expert sharding or Muon-only tuning")
     if args.router_bias_rate and args.router_balance:
         raise ValueError("Choose either bias-based or loss-based balancing")
     model = preview_model(args, vocab_size, args.compute_dtype if args.compute_dtype != "auto" else None)
@@ -142,14 +139,12 @@ def verify_module_schedule(row, meta, options):
         if meta["training_policy"].get(key) is not expected:
             raise ValueError(f"Checkpoint differs from the planned document policy on {key}")
     schedule = meta["training_schedule"]
-    if schedule.get("matrix_optimizer", "muon") != options.matrix_optimizer:
-        raise ValueError("Optimizer schedule differs from module selection")
     for key in ("warmup_steps", "warmdown_ratio", "final_lr_frac"):
         if type(schedule.get(key)) not in (int, float) or schedule[key] != getattr(options, key):
             raise ValueError(f"Checkpoint differs from the planned schedule on {key}")
     # BASE scales decay using an architecture-dependent D12 reference and
     # may cap it for short runs. Equal CLI values do not imply equal decay.
-    decay = schedule.get(f"effective_{options.matrix_optimizer}_decay")
+    decay = schedule.get("effective_muon_decay")
     if (type(decay) not in (int, float) or not 0 <= decay < math.inf
             or (options.weight_decay == 0 and decay != 0)):
         raise ValueError("Missing or invalid effective matrix decay")

@@ -33,7 +33,7 @@ def project(record):
         model_config=row.get("model_config") or config.get("model_config"),
         model_parameters=config.get("model_parameters"), device=row.get("hardware") or config.get("device_type"),
         precision=config.get("compute_dtype"), attention_backend=config.get("attention_backend"),
-        optimizer=config.get("matrix_optimizer") or params.get("matrix_optimizer"),
+        optimizer="muon+adamw" if row.get("stage") in ("base", "sft", "rl") else None,
         learning_rate=row.get("learning_rate"), batch_size=config.get("total_batch_size"),
         sequence_length=config.get("max_seq_len"), seed=row.get("random_seed"), training_stage=row.get("stage"),
         parent_checkpoint=row.get("parent_checkpoint_id") or (row.get("source_checkpoint") or {}).get("checkpoint_id"),

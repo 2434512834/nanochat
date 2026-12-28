@@ -164,7 +164,7 @@ def finite_state(model, optimizer):
 
 def optimizer_for(model, tokens):
     scale = base_batch_lr_scale(tokens)
-    optimizer = model.setup_optimizer(matrix_optimizer="muon", embedding_lr=.3 * scale,
+    optimizer = model.setup_optimizer(embedding_lr=.3 * scale,
                                       unembedding_lr=.008 * scale, matrix_lr=.02 * scale,
                                       scalar_lr=.5 * scale)
     optimizer.set_gradient_policy(1.0)

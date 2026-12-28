@@ -8,6 +8,7 @@ import resource
 import time
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 import torch.nn.functional as F
 
 from experiments.tool_call import action
@@ -118,7 +119,7 @@ def main():
             guide_setup_seconds = time.perf_counter() - guide_started
             report["guide_id"] = gmeta["checkpoint_id"]
         model.train()
-        opt = torch.optim.AdamW(model.parameters(), lr=0.0001)
+        opt = mixed_optimizer(model, lr=0.0001)
         rng = random.Random(a.seed)
         active = inputs = student_slots = guide_slots = guide_inputs = 0
         visited_prompts = set()

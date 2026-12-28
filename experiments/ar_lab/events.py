@@ -137,7 +137,8 @@ def run(seed, train, held, tok, budget, steps, device):
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
     params = list(model.parameters())
-    optimizer = torch.optim.AdamW(params, lr=.003, weight_decay=.01)
+    from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+    optimizer = mixed_optimizer(model, lr=.003, weight_decay=.01)
     x, y = train
     indices = torch.randint(x.size(0), (steps,24), generator=torch.Generator().manual_seed(seed+7812)).to(device)
     initial = model.lm_head.weight.detach().clone()

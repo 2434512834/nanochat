@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
@@ -174,7 +175,7 @@ def main():
         print(data.shape, flush=True)
         if data.size(1) != model.config.sequence_len:
             raise ValueError("Encoded example length differs from model context")
-        opt = torch.optim.AdamW(model.parameters(), lr=0.001, fused=True)
+        opt = mixed_optimizer(model, lr=0.001)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, args.steps, eta_min=0.00008
         )

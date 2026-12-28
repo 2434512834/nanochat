@@ -11,6 +11,7 @@ import sys
 import time
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention_report import hybrid_execution, package_version
 from nanochat.engine import KVCache
@@ -62,7 +63,7 @@ def checked_backend(model, gdn="fla"):
 
 
 def optimizer(model):
-    return torch.optim.AdamW(model.parameters(), lr=1.e-4, weight_decay=.01, fused=True)
+    return mixed_optimizer(model, lr=1.e-4, weight_decay=.01)
 
 
 def step(model, opt, batch):
@@ -222,7 +223,7 @@ def trial(group, length, args):
                   seed=args.seed, warmup=args.warmup, steps=args.steps, decode=args.decode,
                   gpu=torch.cuda.get_device_name(), torch=str(torch.__version__), cuda=torch.version.cuda,
                   triton=package_version("triton"), fla=package_version("fla-core"), gdn_train="fla",
-                  gdn_cached="torch", optimizer="AdamW fused", quality=quality, train=train,
+                  gdn_cached="torch", optimizer="Muon+AdamW", quality=quality, train=train,
                   prefill=pre, decode_stats=dec, rope_bytes=model.cos.nbytes + model.sin.nbytes)
     if args.profile:
         from scripts.qsa_profile import profile_qsa

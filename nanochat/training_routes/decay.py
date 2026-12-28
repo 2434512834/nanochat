@@ -40,7 +40,7 @@ def base_optimizer_lineage(source):
     if "optimizer_group_initial_lrs" not in source:
         return {}  # legacy or independent CPT
     fields = ("optimizer_group_initial_lrs", "optimizer_lr_policy", "base_lr_scale")
-    options = ("matrix_optimizer", "matrix_lr", "embedding_lr", "unembedding_lr", "scalar_lr",
+    options = ("matrix_lr", "embedding_lr", "unembedding_lr", "scalar_lr",
                "muon_ns_steps", "gdn_qkv_split", "expert_parallel")
     lineage = {k: source[k] for k in fields if k in source}
     lineage["user_config"] = {k: v for k, v in source.get("user_config", {}).items() if k in options}
@@ -49,8 +49,7 @@ def base_optimizer_lineage(source):
 
 
 def is_matrix_group(group):
-    # Original Muon checkpoints predate the AdamW matrix role.
-    return group["kind"] == "muon" or group.get("matrix", False)
+    return group["kind"] == "muon"
 
 
 def safe_decay_product(lr, decay, *, bf16=False):
@@ -99,7 +98,7 @@ def safe_matrix_decay(groups, scaled, reference, max_multiplier, *, resume=False
     if not resume and math.isfinite(reference) and 0 <= reference < scaled and safe(reference):
         # Keep batch scaling, omit D_ref/D when the requested horizon is too short.
         return reference
-    raise ValueError("Unsafe Muon or AdamW matrix schedule: peak effective lr * weight_decay >= 1. "
+    raise ValueError("Unsafe Muon matrix schedule: peak effective lr * weight_decay >= 1. "
                      "Start a new run with lower decay or a longer schedule.")
 
 

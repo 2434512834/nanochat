@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
 
@@ -68,7 +69,7 @@ def main():
     width = max(map(len, answers))
     labels = torch.tensor([a + [-1]*(width-len(a)) for a in answers], device="cuda")
     inputs = torch.cat((prompts, labels[:, :-1].clamp_min(0)), dim=1)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.002, fused=True)
+    opt = mixed_optimizer(model, lr=0.002)
     for step in range(2001):
         if step % 25 == 0:
             preds = generate(model, prompts, tok, eos)

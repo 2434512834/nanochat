@@ -10,6 +10,7 @@ import time
 
 import tiktoken
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
@@ -161,7 +162,7 @@ def run(arm, seed, steps, directory):
     model.configure_attention_backend("cpu", "sdpa")
     for block in model.transformer.h:
         block.attn.full_sequence_backend = "torch"
-    opt = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=0.)
+    opt = mixed_optimizer(model, lr=.001, weight_decay=0.)
     trace = []
     # All copy arms see the same number of draws. Shuffling the same multiset
     # across batches isolates length mixing from changes in the example pool.

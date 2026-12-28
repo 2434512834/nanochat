@@ -111,8 +111,8 @@ def check_resume_contract(plan, meta):
         or schedule["num_iterations"] < 1
         or type(meta["step"]) is not int
         or not 0 <= meta["step"] <= schedule["num_iterations"]
-        or schedule["matrix_optimizer"] != training["matrix_optimizer"]
-        or schedule["matrix_optimizer"] != meta["user_config"]["matrix_optimizer"]
+        or schedule.get("matrix_optimizer", "muon") != "muon"
+        or meta["user_config"].get("matrix_optimizer", "muon") != "muon"
         or schedule.get("strict_replay", False) is not training["strict_replay"]
         or schedule["lr_update_endpoint"] is not True
         or not _matches(schedule["total_batch_size"], training["total_batch_size"])

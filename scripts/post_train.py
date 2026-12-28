@@ -16,7 +16,6 @@ from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.admission import read_jsonl_snapshot
 from nanochat.training_routes.decay import check_stage_lr
 from nanochat.training_routes.stage_options import preference_beta
-from nanochat.training_routes.stage_optimizer import stage_adamw
 from nanochat.training_routes.experts import finish_routing
 from nanochat.training_routes.update_watch import watch_updates
 from nanochat.stage_objectives import dpo_margin_loss
@@ -200,7 +199,9 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
     if graph_enabled(a, device):
         enable_training_graphs(model)
-    optimizer = stage_adamw(model.parameters(), lr=a.lr, foreach=False)
+    optimizer = model.setup_optimizer(unembedding_lr=a.lr, embedding_lr=a.lr,
+                                      matrix_lr=a.lr, scalar_lr=a.lr, weight_decay=0.01,
+                                      adamw_weight_decay=0.01)
     watch_updates(optimizer)
     if a.resume:
         optimizer.load_state_dict(load_optimizer_checkpoint(
@@ -231,7 +232,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     started = time.monotonic()
     for (step, ref, length, fair_state), tensors in batches(train_batches(), device):
         check_budget()
-        optimizer.param_groups[0]["lr"] = step_lr(step)
+        for group in optimizer.param_groups:
+            group["lr"] = step_lr(step)
         optimizer.zero_grad(set_to_none=True)
         loss = (objective(model, (tensors, ref), a.beta) if ref is not None
                 else nll(model, tensors[0]) / length)

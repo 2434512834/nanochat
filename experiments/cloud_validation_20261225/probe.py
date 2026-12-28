@@ -8,6 +8,7 @@ import time
 import zipfile
 import pyarrow.parquet as pq
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch.nn.functional import cross_entropy
 
 from nanochat.gpt import GPT, GPTConfig
@@ -126,7 +127,7 @@ def distance_test(model,seed):
     for local in (True,False):
         model.load_state_dict(parent)
         model.train()
-        opt=torch.optim.AdamW(model.parameters(),lr=.0003,weight_decay=.01)
+        opt=mixed_optimizer(model, lr=.0003, weight_decay=.01)
         for i in range(100):
             x,y,_=batch(10_000_000+seed*1000+i,8,2048,True,"direct",local=local)
             opt.zero_grad(set_to_none=True)
@@ -146,7 +147,7 @@ def run(seed, condition, steps, distance=False):
     model = GPT(cfg).cuda()
     model.init_weights()
     model.configure_attention_backend("cuda","sdpa")
-    opt = torch.optim.AdamW(model.parameters(),lr=.002,weight_decay=.01)
+    opt = mixed_optimizer(model, lr=.002, weight_decay=.01)
     mode = "direct" if condition in ("fixed","shuffled") else "mixed"
     weights = resolve_region_weights("token_weighted",1.,["reasoning=0.2","verification=0.1"]
                                      if condition=="weighted" else [])

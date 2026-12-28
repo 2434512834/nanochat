@@ -61,7 +61,7 @@ def test_install_preserves_projection_weights_rng_and_strict_state_dict(monkeypa
     assert all(sink.shape == (8, 1) and sink.dtype == torch.float32 for sink in sinks)
     assert sinks[0] is not sinks[1]
 
-    optimizer = model.setup_optimizer(matrix_optimizer="muon")
+    optimizer = model.setup_optimizer()
     ids = torch.arange(11).unsqueeze(0)
     loss = model(ids, targets=ids + 1)
     loss.backward()

@@ -24,7 +24,6 @@
     "accumulation_steps": 2
   },
   "resource_limit": {
-    "matrix_optimizer": "muon",
     "min_cpu_free_bytes": 1073741824
   },
   "checkpoint": {

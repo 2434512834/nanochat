@@ -32,17 +32,13 @@ _MIB = 1024 ** 2
 
 def _limits(values):
     default = dict(reserve_vram_bytes=512 * _MIB, min_cpu_free_bytes=0, min_shared_memory_bytes=0,
-                   min_temp_bytes=0, compile_bytes=0, cuda_graph_bytes=0, loss_chunk_size=0,
-                   matrix_optimizer="muon")
+                   min_temp_bytes=0, compile_bytes=0, cuda_graph_bytes=0, loss_chunk_size=0)
     optional = {"vram_bytes", "historical_peak_bytes", "historical_tokens_per_second", "supervised_fraction"}
     if not isinstance(values, dict) or values.keys() - default.keys() - optional:
         raise ValueError(f"invalid resource_limit keys: {values}")
     limits = default | values
     for name, value in limits.items():
-        if name == "matrix_optimizer":
-            if value not in ("muon", "adamw"):
-                raise ValueError("matrix_optimizer must be muon or adamw")
-        elif name in {"historical_tokens_per_second", "supervised_fraction"}:
+        if name in {"historical_tokens_per_second", "supervised_fraction"}:
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be positive and finite")
             if name == "supervised_fraction" and value > 1:
@@ -52,7 +48,7 @@ def _limits(values):
     return limits
 
 
-def _model_inventory(config, dtype, world_size, matrix_optimizer):
+def _model_inventory(config, dtype, world_size):
     if isinstance(config, dict):
         required = {"vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd", "sequence_len"}
         if missing := required - config.keys():
@@ -70,7 +66,7 @@ def _model_inventory(config, dtype, world_size, matrix_optimizer):
             model.transformer.wte.to(dtype=model.compute_dtype)
             if model.ngram is not None:
                 model.ngram.to(dtype=model.compute_dtype)
-    groups = model.setup_optimizer(matrix_optimizer=matrix_optimizer).param_groups
+    groups = model.setup_optimizer().param_groups
     optimizer, communication, scratch, stacked = 0, 0, 0, 0
     for group in groups:
         params = group["params"]
@@ -332,7 +328,7 @@ def resource_preflight(model_config, checkpoint_dir, *, micro_batch, sequence_le
         config = budget_config({} if training_budget is None else training_budget)
         device = torch.device(device)
         with redirect_stdout(sys.stderr):
-            model, fixed = _model_inventory(model_config, dtype, world_size, limits["matrix_optimizer"])
+            model, fixed = _model_inventory(model_config, dtype, world_size)
         hardware = _inventory(device, world_size, model.compute_dtype, blockers)
         result["hardware"] = hardware
         backend = _backend(model, attention_backend, device, hardware["gpus"], blockers)

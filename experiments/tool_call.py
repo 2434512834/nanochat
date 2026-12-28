@@ -8,6 +8,7 @@ import random
 from collections import defaultdict
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 import torch.nn.functional as F
 
 from experiments.stats_cold_start import encode, evaluate, stats_case
@@ -113,7 +114,7 @@ def build_examples(tok, keys, full_pairs=False):
 def train(model, examples, steps, contrast, full_pairs=False):
     model.train()
     rng = random.Random(321)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.00035)
+    opt = mixed_optimizer(model, lr=0.00035)
     for step in range(steps):
         batch = rng.sample(examples, 10)
         width = max(len(x) for x,y,c in batch)

@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 import torch.distributed as dist
 from filelock import FileLock, Timeout
 from torch.nn.parallel import DistributedDataParallel
@@ -104,7 +105,7 @@ def fit(args, rank, world, device):
     contract = dict(version=1, manifest=sha(manifest_raw), arm=args.arm, weights=list(weights),
                     steps=args.steps, micro_batch=args.micro_batch, accum=args.accum, world=world,
                     lr=args.lr, device=device.type, dtype=dtype, backend="sdpa", scheduler="constant",
-                    optimizer="AdamW", initial_id=manifest["initial_id"], initial_sha256=manifest["initial_sha256"])
+                    optimizer="Muon+AdamW", initial_id=manifest["initial_id"], initial_sha256=manifest["initial_sha256"])
     model, tok, meta = build_model(directory if existing else root/"initial", start, device, "train",
                                    attention_backend="sdpa", precision_policy=resolve_precision_policy(device,dtype))
     if tokenizer_sha256(tok) != manifest["tokenizer_sha256"]:
@@ -123,7 +124,7 @@ def fit(args, rank, world, device):
     sampler = WindowSampler(len(records), manifest["seed"], cursor)
     net = (DistributedDataParallel(model, device_ids=[device.index] if device.type=="cuda" else None,
                                    broadcast_buffers=False, find_unused_parameters=True) if world>1 else model)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    opt = mixed_optimizer(model, lr=args.lr)
     schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.)
     seed = manifest["seed"] + rank
     torch.manual_seed(seed)

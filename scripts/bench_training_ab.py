@@ -26,12 +26,9 @@ def build(args, variant):
     model.configure_attention_backend("cuda", "sdpa")
     model.loss_chunk_size = args.chunk if variant == "chunk" else 0
     model.recompute_mode = "block" if variant == "recompute" else "off"
-    if args.optimizer == "nanochat":
-        opt = model.setup_optimizer()
-        for group in opt.param_groups:
-            group["lr"] *= .02
-    else:
-        opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    opt = model.setup_optimizer()
+    for group in opt.param_groups:
+        group["lr"] *= .02
     return model.train(), opt
 
 
@@ -163,7 +160,7 @@ def report(args, rows, checks):
                   checks=checks, summary=summary, gains_pct=gains, verdict=decision, trials=rows)
     (args.out / "report.json").write_text(
         json.dumps(result, indent=2, default=str, ensure_ascii=False, allow_nan=False), encoding="utf8")
-    lines = ["# GPT 单卡训练对照", "", f"{gpu} · {args.optimizer} · {args.rounds} 轮 ABBA",
+    lines = ["# GPT 单卡训练对照", "", f"{gpu} · Muon+AdamW · {args.rounds} 轮 ABBA",
              "", f"**{decision}**，各轮吞吐变化的中位数为 {stats.median(gains):+.2f}%。",
              "", "|方案|每步墙钟 ms|tokens/s|GPU P50 ms|GPU P95 ms|墙钟 CV %|峰值 MiB|",
              "|---|---:|---:|---:|---:|---:|---:|"]
@@ -186,7 +183,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label, default in (("a", "recompute"), ("b", "plain")):
         parser.add_argument("--"+label, choices=["plain", "chunk", "recompute"], default=default)
-    parser.add_argument("--optimizer", choices=["adamw", "nanochat"], default="adamw")
     parser.add_argument("--out", type=Path, default=Path("outputs/training_ab"))
     parser.add_argument("--host", action="store_true", help="Include copies from pinned CPU memory")
     for key, default in dict(rounds=3, steps=20, warmup=5, batch=2, seq=512, layers=4,

@@ -512,8 +512,9 @@ class MuonAdamW(torch.optim.Optimizer):
               'state_dtype' ('param' or 'float32')
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
     """
-    def __init__(self, param_groups: list[dict]):
+    def __init__(self, param_groups: list[dict], *, distributed: bool = True):
         super().__init__(param_groups, defaults={})
+        self.distributed = distributed
         for group in self.param_groups:
             if group["kind"] == "muon":
                 if type(group["use_bf16"]) is not bool:
@@ -779,7 +780,7 @@ class MuonAdamW(torch.optim.Optimizer):
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
             raise ValueError("Optimizer parameter group count does not match checkpoint")
-        world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        world_size = dist.get_world_size() if self.distributed and dist.is_available() and dist.is_initialized() else 1
         wrapped_state = dict(state_dict["state"])
         # PyTorch maps IDs with dict(zip(...)), silently overwriting duplicate
         # keys. Check every slot, including non-owner rows in Muon stacks.
@@ -1163,7 +1164,7 @@ class MuonAdamW(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         # On a single rank (no multi-rank process group), all communication is skipped
-        if dist.is_available() and dist.is_initialized():
+        if self.distributed and dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()
             world_size = dist.get_world_size()
         else:

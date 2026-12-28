@@ -6,6 +6,7 @@ import traceback
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from transformers import AutoTokenizer
 from scripts.qwen_quant_check import load
 
@@ -55,7 +56,7 @@ def check(mode, tok, ids, result):
     train = mode in ("bf16", "fp8")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"state.pt"
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-5, fused=True) if train else None
+        opt = mixed_optimizer(model, lr=1e-5) if train else None
         if train:
             result["first"] = update(model, opt, ids)
         torch.save((model.state_dict(), opt.state_dict() if train else None), path)
@@ -70,7 +71,7 @@ def check(mode, tok, ids, result):
         weights, state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         restore_weights(model, weights, mode)
         if train:
-            opt = torch.optim.AdamW(model.parameters(), lr=1e-5, fused=True)
+            opt = mixed_optimizer(model, lr=1e-5)
             opt.load_state_dict(state)
             result["resumed"] = update(model, opt, ids)
         restored, _, new_tokens = inference(model, ids)

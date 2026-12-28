@@ -451,8 +451,6 @@ def preflight(spec, *, device_check):
             length = integer(st, "max-seq-len")
             batch = integer(st, "total-batch-size")
             limits = dict(config.get("resource_limit", {}))
-            if limits.setdefault("matrix_optimizer", args.matrix_optimizer) != args.matrix_optimizer:
-                failures.append("Resource optimizer differs from the actual BASE optimizer")
             forecast = dict(budget)
             if st is base:
                 forecast.setdefault("planned_steps", base["steps"])

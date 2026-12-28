@@ -269,7 +269,6 @@ def admit(window, spec):
     context = mid_train.check_context(spec.get("mid_training", {"stages": []}), args.max_seq_len)
     limits = dict(ops.get("resource_limit", {}))
     limits["reserve_vram_bytes"] = max(limits.get("reserve_vram_bytes", 0), window.budget.get("reserve_vram_bytes") or 0)
-    limits["matrix_optimizer"] = args.matrix_optimizer
     resources = []
     shapes = [(args.max_seq_len, args.device_batch_size, args.total_batch_size)]
     if context > args.max_seq_len:

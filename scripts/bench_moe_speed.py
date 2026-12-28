@@ -11,6 +11,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.gpu_profiles import loss, moe
@@ -45,7 +46,7 @@ def _capture_step(step, sample):
 
 def _measure(model, mode, data, initial, rng, steps, rounds):
     _configure_mode(model, mode, data.size(1), data.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True, capturable=True)
+    optimizer = mixed_optimizer(model, lr=1e-4)
 
     def rewind():
         # Preserve captured addresses, including AdamW step counters and both moments.

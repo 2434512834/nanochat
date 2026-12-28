@@ -18,7 +18,7 @@ from nanochat.training_routes.recompute import configure_memory
 from scripts.bench_dense_zh import gpu_samples
 
 MODES = ("native", "compact", "indexed", "mlp", "block", "attention", "chunked", "swiglu",
-         "adamw", "fused-adamw", "selective")
+         "selective")
 
 
 def configuration(a):
@@ -99,12 +99,9 @@ def build(a, mode, seed):
                 torch.nn.init.normal_(p, std=.01)
     model.configure_attention_backend("cuda", "sdpa")
     configure(model, mode, a)
-    if mode in ("adamw", "fused-adamw"):
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=mode == "fused-adamw", foreach=False)
-    else:
-        opt = model.setup_optimizer()
-        for group in opt.param_groups:
-            group["lr"] *= .01
+    opt = model.setup_optimizer()
+    for group in opt.param_groups:
+        group["lr"] *= .01
     return model.train(), opt
 
 

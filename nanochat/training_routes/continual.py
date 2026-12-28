@@ -410,7 +410,6 @@ class Continual:
             with optimizer_restore_guard("Continual rollback"):
                 backup.seek(0)
                 weights, state, grads, pending = torch.load(backup, weights_only=True)
-                # CPUAdamW restores its masters against the just-restored model.
                 self.model.load_state_dict(weights)
                 optimizer.load_state_dict(state)
                 for p, grad in zip(params, grads, strict=True):

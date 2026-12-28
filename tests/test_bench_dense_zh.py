@@ -40,25 +40,17 @@ def test_validation_uses_global_targets_and_bytes():
     assert model.training
 
 
-def test_optimizer_arms_share_initial_weights_and_update():
+def test_mixed_optimizer_updates():
     args = SimpleNamespace(seed=73, kv_heads=4, batch=2, seq=16, vocab=128, warmup=3, steps=5)
-    model, mixed = build(args, "muon", "cpu")
-    other, adam = build(args, "adamw", "cpu")
-    assert tree_equal(model.state_dict(), other.state_dict())
-    assert all(group["kind"] == "adamw" for group in adam.param_groups)
+    model, mixed = build(args, "cpu")
     assert any(group["kind"] == "muon" for group in mixed.param_groups)
-    assert [group["lr"] for group in mixed.param_groups] == [g["lr"] for g in adam.param_groups]
+    assert any(group["kind"] == "adamw" for group in mixed.param_groups)
     assert multiplier(args, 2) == 1.
     assert multiplier(args, 7) == pytest.approx(.1)
     ids = torch.arange(32).view(1, 2, 16)
-    snapshots = []
-    for net, opt in ((model, mixed), (other, adam)):
-        sample = {}
-        loss, norm = update(args, net, opt, (ids, ids + 1), 0, sample)
-        assert torch.isfinite(loss) and norm > 0 and sample["delta"].norm() > 0
-        snapshots.append(sample)
-    assert torch.equal(snapshots[0]["gradient"], snapshots[1]["gradient"])
-    assert not torch.equal(snapshots[0]["delta"], snapshots[1]["delta"])
+    sample = {}
+    loss, norm = update(args, model, mixed, (ids, ids + 1), 0, sample)
+    assert torch.isfinite(loss) and norm > 0 and sample["delta"].norm() > 0
 
 
 def test_exact_resume_requires_equal_keys_and_dtypes():

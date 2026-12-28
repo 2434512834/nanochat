@@ -11,6 +11,7 @@ import time
 import numpy as np
 import pyarrow.parquet as pq
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import get_tokenizer
@@ -58,7 +59,7 @@ def main(output):
             model = GPT(cfg)
         model.init_weights()
         model.configure_attention_backend(torch.device("cuda"), "sdpa")
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)
+        opt = mixed_optimizer(model, lr=1e-4)
         os.environ.pop("NANOCHAT_PREFETCH_BATCHES", None)
         if mode == "cap8":
             os.environ["NANOCHAT_PREFETCH_BATCHES"] = "8"

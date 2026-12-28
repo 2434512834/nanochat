@@ -7,6 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
 from experiments.arithmetic.addition_4060 import generate
@@ -86,7 +87,7 @@ def main():
     pad = torch.nn.utils.rnn.pad_sequence
     inputs = pad(seqs,batch_first=True).cuda()
     labels = pad(targets,batch_first=True,padding_value=-1).cuda()
-    opt = torch.optim.AdamW(model.parameters(),lr=0.001,fused=True)
+    opt = mixed_optimizer(model, lr=0.001)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,args.steps,eta_min=0.0001)
     best = -1
     for step in range(args.steps+1):

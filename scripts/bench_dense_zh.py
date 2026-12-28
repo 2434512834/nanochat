@@ -34,7 +34,6 @@ BACKENDS = {"math": "MATH", "flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_
             "cudnn": "CUDNN_ATTENTION"}
 OPS = {"math": "_scaled_dot_product_attention_math", "flash": "_scaled_dot_product_flash_attention",
        "efficient": "_scaled_dot_product_efficient_attention", "cudnn": "_scaled_dot_product_cudnn_attention"}
-OPTIMIZERS = ("muon", "adamw")
 VALID_BATCHES = 4
 
 
@@ -98,7 +97,7 @@ def corpus(args):
             dict(files=files, tokenizer_sha256=digest(tok.to_snapshot_bytes()), vocab=tok.get_vocab_size()))
 
 
-def build(args, optimizer, device):
+def build(args, device):
     torch.manual_seed(args.seed)
     cfg = GPTConfig(n_layer=2, n_head=4, n_kv_head=args.kv_heads, n_embd=256, sequence_len=args.seq,
                     vocab_size=args.vocab, window_pattern="L", compute_dtype="bfloat16",
@@ -110,14 +109,6 @@ def build(args, optimizer, device):
     scale = base_batch_lr_scale(args.batch * args.seq)
     opt = model.setup_optimizer(unembedding_lr=.004 * scale, embedding_lr=.2 * scale,
                                 matrix_lr=.02 * scale, scalar_lr=.5 * scale, weight_decay=.28 * scale)
-    if optimizer == "adamw":
-        # Share AdamW kernels, per-group base LR, WD, clipping and training loop.
-        # Only the mixed optimizer's matrix groups are replaced.
-        for group in opt.param_groups:
-            if group["kind"] == "muon":
-                for key in ("block_rows", "momentum", "ns_steps", "beta2", "use_bf16"):
-                    group.pop(key, None)
-                group.update(kind="adamw", betas=(.9, .95), eps=1e-8)
     opt.set_gradient_policy(1.)
     return model.train(), opt
 
@@ -189,8 +180,8 @@ def snapshot(args, model, opt, cursor):
                 cuda_rng=torch.cuda.get_rng_state())
 
 
-def audit_resume(args, variant, train, val, reference):
-    model, opt = build(args, variant, "cuda")
+def audit_resume(args, train, val, reference):
+    model, opt = build(args, "cuda")
     sample = {}
     initial = validate(model, val)
     losses, norms = [], []
@@ -212,7 +203,7 @@ def audit_resume(args, variant, train, val, reference):
         original = snapshot(args, model, opt, 4)
         checkpoint.seek(0)
         saved = torch.load(checkpoint, weights_only=True)
-    restored_model, restored_opt = build(args, variant, "cuda")
+    restored_model, restored_opt = build(args, "cuda")
     restored_model.load_state_dict(saved["model"])
     restored_opt.load_state_dict(saved["optimizer"], require_initialized=True)
     torch.set_rng_state(saved["rng"])
@@ -281,7 +272,7 @@ def profile_step(args, backend, model, opt, train):
 def trial(args, backend, variant, train, val, samples, profile):
     gc.collect()
     torch.cuda.empty_cache()
-    model, opt = build(args, variant, "cuda")
+    model, opt = build(args, "cuda")
     losses, norms = [], []
     events = [torch.cuda.Event(enable_timing=True) for _ in range(args.steps + 1)]
     for event in events:
@@ -346,7 +337,6 @@ def main():
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--backends", choices=list(BACKENDS), nargs="+", default=list(BACKENDS))
-    parser.add_argument("--optimizers", choices=OPTIMIZERS, nargs="+", default=list(OPTIMIZERS))
     parser.add_argument("--kv-heads", type=int, choices=(1, 2, 4), default=4)
     parser.add_argument("--warmup", type=int, default=32)
     parser.add_argument("--steps", type=int, default=192)
@@ -358,7 +348,7 @@ def main():
     args = parser.parse_args()
     if (min(args.batch, args.seq, args.warmup, args.steps, args.repeats) < 1
             or args.warmup + args.steps <= 4 or args.backends[0] != "math"
-            or len(set(args.backends)) != len(args.backends) or len(set(args.optimizers)) != len(args.optimizers)):
+            or len(set(args.backends)) != len(args.backends)):
         parser.error("Expected unique arms, math first, positive dimensions and >4 total updates")
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         parser.error("Requires a BF16 CUDA GPU")
@@ -366,7 +356,7 @@ def main():
     train_cpu, valid_cpu, byte_counts, provenance = corpus(args)
     train = tuple(t.cuda() for t in train_cpu)
     val = tuple(t.cuda() for t in (*valid_cpu, byte_counts))
-    model, optimizer = build(args, "muon", "cuda")
+    model, optimizer = build(args, "cuda")
     params = {k: v for k, v in vars(args).items() if k not in ("dataset", "out")}
     manifest = dict(args=params, data=provenance, config=asdict(model.config),
                     parameters=sum(p.numel() for p in model.parameters()),
@@ -389,11 +379,11 @@ def main():
     refs = {}
     unsupported = {}
     for backend in args.backends:
-        for variant in args.optimizers:
+        for variant in ("muon",):
             case = f"{backend}-{variant}"
             try:
                 with sdpa_kernel(getattr(SDPBackend, BACKENDS[backend])):
-                    result, sample = audit_resume(args, variant, train, val, refs.get(variant))
+                    result, sample = audit_resume(args, train, val, refs.get(variant))
             except RuntimeError as exc:
                 if backend == "math" or not any(s in str(exc) for s in ("No available kernel",
                                                 "No viable backend", "No execution plans support")):

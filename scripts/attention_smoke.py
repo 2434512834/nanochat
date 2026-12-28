@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention.config import BLOCKS, PATTERNS
 from nanochat.gpt import GPT
@@ -52,7 +53,7 @@ def main():
         model = GPT(cfg)
         model.init_weights()
         model.configure_attention_backend("cpu", "auto")
-        optimizer = torch.optim.AdamW(model.parameters(), lr=.003)
+        optimizer = mixed_optimizer(model, lr=.003)
 
         @torch.no_grad()
         def validation():

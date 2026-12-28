@@ -41,7 +41,12 @@ def run(mode, seed, steps):
         ctrl.level=torch.nn.Embedding(4,64)
         torch.nn.init.normal_(ctrl.level.weight,std=.1)
         params=list(model.parameters())+list(ctrl.level.parameters())
-    opt=torch.optim.AdamW(params,lr=.003,weight_decay=.01)
+    opt=model.setup_optimizer(unembedding_lr=.003,embedding_lr=.003,matrix_lr=.003,
+                              scalar_lr=.003,weight_decay=.01,adamw_weight_decay=.01)
+    extra=params[len(list(model.parameters())):]
+    if extra:
+        opt.add_param_group(dict(kind='adamw',params=extra,lr=.003,initial_lr=.003,
+                                 betas=(.9,.95),eps=1e-8,weight_decay=.01))
     def logits(x,levels):
         h=model(x,logits_mode='hidden')
         c=ctrl.level(levels if mode!='blind' else torch.zeros_like(levels))[:,None,:]

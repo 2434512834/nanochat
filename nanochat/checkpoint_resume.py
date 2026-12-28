@@ -54,14 +54,14 @@ def _base(meta, step, world, fp16):
     if (not isinstance(config, dict) or not isinstance(schedule, dict)
             or _count(schedule["num_iterations"], "iteration budget", 1) < step
             or schedule["lr_update_endpoint"] is not True
-            or schedule["matrix_optimizer"] != config["matrix_optimizer"]
+            or schedule.get("matrix_optimizer", "muon") != "muon"
+            or config.get("matrix_optimizer", "muon") != "muon"
             or not meta.get("optimizer_lr_policy") or not meta.get("validation_data_fingerprint")):
         raise ValueError("missing or inconsistent BASE training schedule")
     _count(schedule["total_batch_size"], "batch size", 1)
     _count(schedule["grad_accum_steps"], "gradient accumulation", 1)
     validate_base_lr_schedule(config, schedule)
-    for key in ("weight_decay_scaled",
-                f"effective_{schedule['matrix_optimizer']}_decay"):
+    for key in ("weight_decay_scaled", "effective_muon_decay"):
         _number(schedule[key], key)
     loop = meta["loop_state"]
     for key in ("smooth_train_loss", "total_training_time"):
@@ -225,8 +225,8 @@ def validate_optimizer_shard(meta, shard):
         from nanochat.optimizer_state import validate_slot_layout
         validate_slot_layout(groups, state, require_initialized=bool(updates))
     else:
-        from nanochat.training_routes.stage_optimizer import validate_stage_adamw_layout
-        validate_stage_adamw_layout(shard, require_initialized=bool(updates))
+        from nanochat.optimizer_state import validate_slot_layout
+        validate_slot_layout(groups, state, require_initialized=bool(updates))
         rng = shard["stage_rng"]
         random.Random(0).setstate(rng["sampler"])
         torch.Generator(device="cpu").set_state(rng["cpu"])

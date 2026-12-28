@@ -45,7 +45,7 @@ ACTUAL_CONFIG_KEYS = (
     "audit_logp", "audit_logp_update", "audit_trajectories", "policy_probe_every",
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
-    "validation_partition", "model_seed", "sft_shuffle_seed", "matrix_optimizer", "lr_phases",
+    "validation_partition", "model_seed", "sft_shuffle_seed", "lr_phases",
     "model_config", "model_parameters", "experiment_name",
 )
 

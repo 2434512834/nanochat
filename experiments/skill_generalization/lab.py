@@ -242,14 +242,8 @@ def run(
     rng = torch.Generator(device="cuda").manual_seed(seed + 73)
     schedule = torch.randint(len(train), (steps, batch), device="cuda", generator=rng)
     offsets = torch.randint(0, 64, (steps, batch, 1), device="cuda", generator=rng)
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=0.002,
-        betas=(0.9, 0.98),
-        weight_decay=0.01,
-        fused=True,
-        capturable=True,
-    )
+    from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+    opt = mixed_optimizer(model, lr=0.002, betas=(0.9, 0.98), weight_decay=0.01)
     choice = schedule[0].clone()
     shift = offsets[0].clone()
     model.offset = shift if index else 0
@@ -269,20 +263,14 @@ def run(
         for i in range(steps):
             choice.copy_(schedule[i])
             shift.copy_(offsets[i])
-            if i == 5 and graph:
-                capture = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(capture, stream=stream):
-                    results = step()
-            if i >= 5 and graph:
-                capture.replay()
-                traces[i].copy_(results)
-            else:
-                traces[i].copy_(step())
+            traces[i].copy_(step())
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     delta = (model.lm_head.weight - initial).detach().float().norm().item()
     assert torch.isfinite(traces).all() and delta > 0
-    assert int(next(iter(opt.state.values()))["step"].item()) == steps
+    assert all(slot["step"] == steps for group in opt.param_groups
+               if group["kind"] == "adamw" for param in group["params"]
+               if (slot := opt.state.get(param)))
     meta.update(
         loss_start=traces[:10, 0].mean().item(),
         loss_end=traces[-10:, 0].mean().item(),

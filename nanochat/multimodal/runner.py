@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.training_routes.admission import parse_training_row
 
@@ -135,7 +136,7 @@ def train(spec, *, config, data, out, device="cpu", epochs=1, lr=0.001, resume=N
         ):
             raise ValueError("Resume data, configuration or training state mismatch")
         _load_weights(model, previous)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = mixed_optimizer(model, lr=lr, weight_decay=0.0)
     if resume is not None:
         _resume_optimizer(model, optimizer, previous)
     model.train()

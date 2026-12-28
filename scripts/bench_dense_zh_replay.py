@@ -23,15 +23,15 @@ def compare(a, b):
                 moments=difference(moments(a), moments(b)))
 
 
-def replay(args, variant, train):
-    model, opt = build(args, variant, "cuda")
+def replay(args, train):
+    model, opt = build(args, "cuda")
     original = [update(args, model, opt, train, i)[0].item() for i in range(2)]
     state = snapshot(args, model, opt, 2)
     with tempfile.TemporaryFile() as f:
         torch.save(state, f)
         f.seek(0)
         checkpoint = torch.load(f, weights_only=True)
-    restored, other = build(args, variant, "cuda")
+    restored, other = build(args, "cuda")
     restored.load_state_dict(checkpoint["model"])
     other.load_state_dict(checkpoint["optimizer"], require_initialized=True)
     torch.set_rng_state(checkpoint["rng"])
@@ -76,9 +76,11 @@ def main():
     for path in sorted(cli.run.glob("audit-*.json")):
         case = path.stem.removeprefix("audit-")
         backend, variant = case.split("-")
+        if variant != "muon":
+            continue
         try:
             with sdpa_kernel(getattr(SDPBackend, BACKENDS[backend])):
-                results[case] = [replay(args, variant, train) for _ in range(3)]
+                results[case] = [replay(args, train) for _ in range(3)]
         except RuntimeError as exc:
             if not cli.deterministic or "No available kernel" not in str(exc):
                 raise

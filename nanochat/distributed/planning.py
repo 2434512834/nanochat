@@ -20,15 +20,12 @@ class Training:
     gpus_per_node: int
     device_batch_size: int
     total_batch_size: int
-    matrix_optimizer: str = "muon"
     available_mib: int | None = None
     strict_replay: bool = False
 
     def __post_init__(self):
         if type(self.strict_replay) is not bool:
             raise ValueError("strict_replay must be boolean")
-        if self.matrix_optimizer not in ("muon", "adamw"):
-            raise ValueError("invalid matrix_optimizer")
         if type(self.gpus_per_node) is not int or self.gpus_per_node < 1:
             raise ValueError("invalid gpus_per_node")
         if self.available_mib is not None and (type(self.available_mib) is not int or self.available_mib < 1):
@@ -73,8 +70,6 @@ def _inputs(config):
     p.check_experts(m.experts)
     if (p.fsdp or p.reducer == "ddp") and (m.experts or m.compute_dtype == "float16"):
         raise ValueError("FSDP2 and DDP require dense BF16/FP32")
-    if (p.fsdp or p.expert_parallel > 1) and t.matrix_optimizer != "muon":
-        raise ValueError("FSDP2 and EP require Muon")
     if any(
         width % p.tensor_parallel
         for width in (m.n_head, m.n_kv_head, ffn_width(m), m.expert_hidden_dim or ffn_width(m))
@@ -164,7 +159,7 @@ def _stage(p, m, t, index):
         if hi == m.n_layer:
             add("backout_lambda", (1,), kind="frozen" if m.n_layer == 1 and m.backout_mode != "legacy" else None)
 
-    matrix = t.matrix_optimizer
+    matrix = "muon"
     add("q", (d // tp, d), count, matrix)
     add("kv", (kv, d), 2 * count, matrix)
     add("output", (d, d // tp), count, matrix)
@@ -220,7 +215,7 @@ def _stage(p, m, t, index):
         (x["shape"], x["count"] * (p.expert_parallel if x["kind"] == "private" else 1), x["kind"] != "frozen")
         for x in tensors
     )
-    memory = estimate_memory(p, shapes, buffers, matrix)
+    memory = estimate_memory(p, shapes, buffers)
     required = sum(memory.values())
     if t.available_mib is not None and required > t.available_mib << 20:
         raise ValueError(f"stage {index} requires {required} bytes, exceeding available_mib")

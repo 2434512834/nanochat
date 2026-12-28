@@ -138,20 +138,19 @@ def test_swiglu_against_cpu_double(device, dtype, limit):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
 @pytest.mark.parametrize("experts", [0, 2])
-def test_gate_up_down_update(device, optimizer, experts):
+def test_gate_up_down_update(device, experts):
     torch.manual_seed(21)
     model = GPT(GPTConfig(n_layer=2, n_head=4, n_kv_head=2, n_embd=64, sequence_len=32,
                           ffn_activation="swiglu", vocab_size=128, experts=experts,
                           shared_expert=bool(experts), compute_dtype="float32")).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
-    opt = model.setup_optimizer(matrix_optimizer=optimizer)
+    opt = model.setup_optimizer()
     matrices = {n:p for n,p in model.named_parameters() if ".mlp." in n and
                 n.endswith(("c_gate.weight", "c_fc.weight", "c_proj.weight"))}
     assert len(matrices) == 6 * (experts+1)
-    slots = [id(p) for g in opt.param_groups if g["kind"] == optimizer for p in g["params"]]
+    slots = [id(p) for g in opt.param_groups if g["kind"] == "muon" for p in g["params"]]
     assert all(slots.count(id(p)) == 1 for p in matrices.values())
     for i in range(3):
         x = torch.randint(128, (4,32), device=device)

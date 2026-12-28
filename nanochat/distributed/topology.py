@@ -160,7 +160,7 @@ class ParallelConfig(ParallelLayout):
         if self.fsdp:
             if args.attention != "mha" and not (args.attention or "").startswith("gqa-"):
                 raise ValueError("block FSDP2 is restricted to dense MHA/GQA")
-            if (args.matrix_optimizer != "muon" or args.gdn_qkv_split != "whole" or args.muon_update_chunk
+            if (args.gdn_qkv_split != "whole" or args.muon_update_chunk
                     or args.native_ablation or args.length_warmup or args.gap_every or args.fp8
                     or args.residual_gate_probe_every or args.mtp_depth or model.config.experts
                     or model.config.mx_qat or model.stream_readout is not None or model.vision is not None

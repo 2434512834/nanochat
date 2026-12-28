@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch.profiler import ProfilerActivity, profile
 
 from scripts.bench_attention import build_case
@@ -13,7 +14,7 @@ def run(optimized):
     for layer in model.transformer.h:
         layer.attn.full_sequence_backend = "fla" if optimized else None
         layer.attn.local_4060_kernels = optimized
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    optimizer = mixed_optimizer(model, lr=3e-4)
     def step():
         optimizer.zero_grad(set_to_none=True)
         loss = model(tokens[:, :2048], targets=tokens[:, 1:2049])

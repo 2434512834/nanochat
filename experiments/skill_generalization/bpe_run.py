@@ -86,14 +86,8 @@ def trial(folder, tok, mode, seed, steps, groups):
         targets.append(ans + [eos] + [-1] * (9 - len(ans)))
     x, pos, targets = [torch.tensor(t, device="cuda") for t in (x, pos, targets)]
     batch = 64
-    opt = torch.optim.AdamW(
-        net.parameters(),
-        lr=0.002,
-        betas=(0.9, 0.98),
-        weight_decay=0.01,
-        fused=True,
-        capturable=True,
-    )
+    from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+    opt = mixed_optimizer(net, lr=0.002, betas=(0.9, 0.98), weight_decay=0.01)
     gen = torch.Generator(device="cuda").manual_seed(seed + 73)
     idx = torch.randint(len(x), (steps, batch), generator=gen, device="cuda")
     shift = torch.randint(0, 64, (steps, batch, 1), generator=gen, device="cuda")
@@ -117,18 +111,12 @@ def trial(folder, tok, mode, seed, steps, groups):
         for i in range(steps):
             ids.copy_(idx[i])
             net.offset.copy_(shift[i])
-            if i == 5:
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    result = step()
-            if i < 5:
-                trace[i].copy_(step())
-            else:
-                graph.replay()
-                trace[i].copy_(result)
+            trace[i].copy_(step())
     torch.cuda.current_stream().wait_stream(stream)
     assert torch.isfinite(trace).all() and idx.unique().numel() == len(x)
-    assert int(next(iter(opt.state.values()))["step"].item()) == steps
+    assert all(slot["step"] == steps for group in opt.param_groups
+               if group["kind"] == "adamw" for param in group["params"]
+               if (slot := opt.state.get(param)))
     torch.save(net.state_dict(), folder / "model.pt")
     write(folder / "trace.json", trace.tolist())
     scores = {}

@@ -25,16 +25,9 @@ from .model import Routed, build
 
 def make_optimizer(net):
     t = net.recipe.training
-    groups = {True: [], False: []}
-    for p in net.parameters():
-        if p.requires_grad:
-            groups[p.ndim >= 2].append(p)
-    return torch.optim.AdamW(
-        [dict(params=ps, weight_decay=t.decay if decay else 0.0) for decay, ps in groups.items()],
-        lr=t.lr,
-        betas=(t.beta1, t.beta2),
-        eps=t.eps,
-        foreach=False,
+    return net.setup_optimizer(
+        unembedding_lr=t.lr, embedding_lr=t.lr, matrix_lr=t.lr,
+        scalar_lr=t.lr, weight_decay=t.decay, adamw_weight_decay=t.decay,
     )
 
 

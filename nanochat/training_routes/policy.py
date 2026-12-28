@@ -59,8 +59,8 @@ def check_options(parser, args):
         parser.error("GSPO requires one undiscounted advantage and one ratio per sequence")
     if args.advantage == "ppo":
         if (args.joint_policy or args.normalize_tasks or args.dynamic_retries or args.expert_parallel
-                or args.continual_config or args.optimizer != "adamw" or getattr(args, "agent_audit", False)):
-            parser.error("PPO requires AdamW and ordinary RLVR without group filtering, joint, EP, continual or agent audit")
+                or args.continual_config or getattr(args, "agent_audit", False)):
+            parser.error("PPO requires ordinary RLVR without group filtering, joint, EP, continual or agent audit")
         if (not 0 <= args.gamma <= 1 or not 0 <= args.gae_lambda <= 1
                 or not 0 < args.value_clip < math.inf or not 0 < args.value_coef < math.inf
                 or args.length_mode == "mean"):

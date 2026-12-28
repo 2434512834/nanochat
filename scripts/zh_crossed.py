@@ -82,7 +82,7 @@ def initialize_probe(course, output):
         model.init_weights()
     meta = dict(
         bind_model_config(config),
-        user_config={"matrix_optimizer": "adamw"},
+        user_config={},
         base_lr_scale=1.0,
         training_schedule={"total_batch_size": 2048},
         initialization="random_probe",

@@ -20,14 +20,13 @@ def _model(**options):
     return model
 
 
-@pytest.mark.parametrize("matrix_optimizer", ["muon", "adamw"])
-def test_frozen_vision_and_other_frozen_parameters_are_absent(matrix_optimizer):
+def test_frozen_vision_and_other_frozen_parameters_are_absent():
     model = _model(vision_image_size=16, vision_patch_size=8)
     model.vision.requires_grad_(False)
     model.transformer.h[0].requires_grad_(False)
     model.lm_head.requires_grad_(False)
     frozen = {p: p.detach().clone() for p in model.parameters() if not p.requires_grad}
-    optimizer = model.setup_optimizer(matrix_optimizer=matrix_optimizer)
+    optimizer = model.setup_optimizer()
     params = [p for group in optimizer.param_groups for p in group["params"]]
     assert all(group["params"] for group in optimizer.param_groups)
     assert len(params) == len(set(params))

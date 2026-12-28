@@ -7,7 +7,6 @@
   "base_options": {
     "max-seq-len": 2048,
     "total-batch-size": 262144,
-    "matrix-optimizer": "muon",
     "matrix-lr": 0.02,
     "embedding-lr": 0.3,
     "unembedding-lr": 0.008,

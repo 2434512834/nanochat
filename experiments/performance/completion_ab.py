@@ -36,7 +36,7 @@ def run(mode, path, dtype, steps):
     model, ref = create(), create().eval().requires_grad_(False)
     if mode == "dpo":
         ref.load_state_dict(model.state_dict())
-    args = SimpleNamespace(optimizer="adamw", lr=1e-5, preference="dpo", beta=.1, simpo_margin=.5,
+    args = SimpleNamespace(lr=1e-5, preference="dpo", beta=.1, simpo_margin=.5,
                            kd_loss="forward", temperature=2., soft_weight=.5, skip_prompt_logits=mode=="dpo" and path=="suffix",
                            kd_active_only=mode=="distill" and path=="active")
     optimizer = make_optimizer(model, args)

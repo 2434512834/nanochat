@@ -4,6 +4,7 @@ import json
 import random
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch.nn.functional import cross_entropy
 import pyarrow.parquet as pq
 from nanochat.gpt import GPT, GPTConfig
@@ -38,7 +39,7 @@ def main():
         model=GPT(cfg).cuda()
         model.init_weights()
         model.configure_attention_backend("cuda","sdpa")
-        opt=torch.optim.AdamW(model.parameters(),lr=.001)
+        opt=mixed_optimizer(model, lr=.001)
         counts,exposures=Counter(),Counter()
         before=model.lm_head.weight.detach().clone()
         for offset in range(0,len(mapping),8):

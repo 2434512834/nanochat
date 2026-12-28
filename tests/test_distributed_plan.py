@@ -130,10 +130,8 @@ def test_invalid_configuration(section, key, value):
         ("ddp", {"model": {"compute_dtype": "float16"}}),
         ("ddp", {"model": {"experts": 8}}),
         ("fsdp2", {"parallel": {"recompute": "block"}}),
-        ("fsdp2", {"training": {"matrix_optimizer": "adamw"}}),
         ("fsdp2", {"model": {"ffn_hidden_dim": 510}}),
         ("ep", {"model": {"experts": 6}}),
-        ("ep", {"training": {"matrix_optimizer": "adamw"}}),
         ("example", {"model": {"n_layer": 1}}),
         ("example", {"model": {"sequence_len": 2046}}),
         ("example", {"model": {"n_kv_head": 1}}),
@@ -310,5 +308,5 @@ def test_inventory_vs_cpu_model_and_prior_preflight(name, extra):
         "activations_and_workspace": p.activation_mib << 20,
         "reserve": p.reserve_mib << 20,
     }
-    assert estimate_memory(p, shapes, buffers, "muon") == expected == plan["stages"][0]["estimated_bytes"]
+    assert estimate_memory(p, shapes, buffers) == expected == plan["stages"][0]["estimated_bytes"]
     assert not torch.distributed.is_initialized()

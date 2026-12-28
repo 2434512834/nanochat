@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch import nn
 from torch.nn import functional as F
 from nanochat.gpt import GPT, GPTConfig, norm
@@ -70,7 +71,7 @@ def experiment(seed, kind):
     if kind != "base":
         m.plan = Plan()
         m.transformer.h[1].register_forward_hook(m.plan.inject)
-    opt = torch.optim.AdamW(m.parameters(), lr=0.003)
+    opt = mixed_optimizer(m, lr=0.003)
     _, x, n = data("train")
     rng = torch.Generator().manual_seed(seed)
     for step, idx in enumerate(torch.randint(len(x), (32, 200), generator=rng).T):

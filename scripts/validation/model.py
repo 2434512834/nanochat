@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.ffn import swiglu
 from nanochat.gpt import GPT, GPTConfig, _supervised_cross_entropy, norm
@@ -228,7 +229,7 @@ def _architecture_case(ctx, name, opts):
         options.update(mtp_depth=1, mtp_bos=0)
     if name == "conditional":
         options.update(control_level=torch.arange(64, device=ctx.device).expand_as(tokens) % 4)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=.001, weight_decay=0)
+    optimizer = mixed_optimizer(model, lr=.001, weight_decay=0)
     tracked = {"lm_head": model.lm_head.weight, "embedding": model.transformer.wte.weight}
     for idx, block in enumerate(model.transformer.h):
         tracked[f"attn_{idx}"] = block.attn.c_proj.weight

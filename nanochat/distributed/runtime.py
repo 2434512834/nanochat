@@ -90,8 +90,7 @@ def preflight(config, args, model, dtype, device, checkpoint_id=None):
     if device.type != "cuda":
         return {"ranks": inventory, "memory_estimate": None}
     components = estimate_memory(config, ((p.shape, 1, p.requires_grad) for p in model.parameters()),
-                                 sum(p.numel() * p.element_size() for p in model.buffers()),
-                                 args.matrix_optimizer)
+                                 sum(p.numel() * p.element_size() for p in model.buffers()))
     required = sum(components.values())
     if min(rank["free_bytes"] for rank in inventory) < required:
         raise MemoryError(f"parallel preflight requires {required} bytes per rank: {components}, ranks={inventory}")

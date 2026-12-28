@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.agent.session import Session
 from nanochat.checkpoint_manager import build_model, save_checkpoint
@@ -95,7 +96,7 @@ def main():
                   train_examples=len(samples), held=held, max_training_length=length)
     report["before"] = evaluate(model, tok, held)
     model.train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
+    optimizer = mixed_optimizer(model, lr=0.001, weight_decay=0.01)
     for step in range(1, args.updates + 1):
         batch = rng.sample(range(len(samples)), 12)
         optimizer.zero_grad(set_to_none=True)

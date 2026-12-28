@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention import RECURRENT, VENDORS
 from nanochat.attention_report import profile_attention_call
@@ -92,7 +93,7 @@ def run(name, optimized, warmup, steps, *, dense_backend=None):
             model, lambda: model(tokens[:, :2048], targets=tokens[:, 1:2049]), requested=backend,
         )
     def make_optimizer():
-        return torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True, capturable=True)
+        return mixed_optimizer(model, lr=3e-4)
 
     opt = make_optimizer()
 
@@ -149,7 +150,7 @@ def run(name, optimized, warmup, steps, *, dense_backend=None):
     columns=list(zip(*samples))
     gpu_steps=[sum(x) for x in samples]
     return dict(**base, optimized=optimized, backend=backend, warmup=warmup, steps=steps,
-                timing_scope="synthetic_complete_optimizer_update", optimizer="fused_adamw",
+                timing_scope="synthetic_complete_optimizer_update", optimizer="muon+adamw",
                 status="PASS", validation_steps=warmup+steps, execution=execution,
                 stage=dict(forward_ms=statistics.median(columns[0]),
                            backward_ms=statistics.median(columns[1]), reduction_ms=0.,

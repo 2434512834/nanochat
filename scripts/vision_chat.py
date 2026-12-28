@@ -55,7 +55,11 @@ def train(args, model, tokenizer, meta):
     if args.freeze_text:
         model.requires_grad_(False)
         model.vision.requires_grad_(True)
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
+    if args.freeze_text:
+        optimizer = torch.optim.AdamW(model.vision.parameters(), lr=args.lr)
+    else:
+        from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+        optimizer = mixed_optimizer(model, lr=args.lr)
     capacity = model.context_policy.runtime_max_len
     step = 0
     digest = hashlib.sha256()

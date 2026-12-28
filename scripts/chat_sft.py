@@ -339,10 +339,10 @@ if resuming and not explicit_precision:
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 lr_source = meta if resuming else meta.get("base_optimizer", meta)
 pretrain_user_config = lr_source.get("user_config", {})
-matrix_optimizer = pretrain_user_config.get("matrix_optimizer", "muon")
+if pretrain_user_config.get("matrix_optimizer", "muon") != "muon":
+    raise ValueError("Full-parameter AdamW checkpoints cannot seed mixed-optimizer SFT")
 validate_runtime_signature({
     "conditional_embedding": args.conditional_embedding,
-    "matrix_optimizer": matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
     "tf32_enabled": precision.tf32_enabled,
@@ -579,11 +579,9 @@ assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
 
 # Explicit SFT overrides use the model-width policy.
 base_lr_scale = 1.0 if resuming else inherited_base_lr_scale(lr_source)
-user_config["matrix_optimizer"] = matrix_optimizer
 user_config["muon_ns_steps"] = pretrain_user_config.get("muon_ns_steps", 5)
 user_config["gdn_qkv_split"] = pretrain_user_config.get("gdn_qkv_split", "whole")
 optimizer = model.setup_optimizer(
-    matrix_optimizer=matrix_optimizer,
     muon_ns_steps=user_config["muon_ns_steps"],
     gdn_qkv_split=user_config["gdn_qkv_split"],
     unembedding_lr=args.unembedding_lr * (1.0 if cli_supplied("unembedding_lr") else base_lr_scale),
@@ -938,7 +936,6 @@ if args.conditional_embedding:
     if any(error or policy != local_control[0] for policy, error in control_states):
         raise ValueError(f"Conditional SFT data or rank mismatch: {control_states}")
     print0("SFT control examples (0..3): " + str([control_by_split["train"].count(i) for i in range(1, 5)]))
-resume_config["matrix_optimizer"] = matrix_optimizer
 resume_config["loss_policy"] = loss_policy
 resume_config["sampling_recipe_sha256"] = sampling_recipe_sha256
 resume_config["content_cluster_map_sha256"] = content_cluster_map_sha256
@@ -1393,7 +1390,7 @@ if master_process:
             run_id=prior_run_id,
             effective_config={
                 "fixture": ops_config.get("experiment", {}).get("fixture", False),
-                "sft_shuffle_seed": args.sft_shuffle_seed, "matrix_optimizer": matrix_optimizer,
+                "sft_shuffle_seed": args.sft_shuffle_seed,
                 "model_config": asdict(orig_model.config),
                 "model_parameters": sum(p.numel() for p in orig_model.parameters()),
                 "experiment_name": ops_config.get("experiment", {}).get("id") or args.run,

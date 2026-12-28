@@ -150,22 +150,6 @@ def test_mtp_boundaries():
     assert torch.isfinite(model.lm_head.weight.grad).all()
 
 
-def test_host_optimizer_resume():
-    from nanochat.training_routes.stage_optimizer import CPUAdamW
-    p = torch.nn.Parameter(torch.tensor([2.0], dtype=torch.bfloat16))
-    opt = CPUAdamW([p], .003)
-    p.grad = torch.ones_like(p)
-    opt.step()
-    q = torch.nn.Parameter(p.detach().clone())
-    restored = CPUAdamW([q], .003)
-    import copy
-    restored.load_state_dict(copy.deepcopy(opt.state_dict()))
-    q.grad = torch.ones_like(q)
-    opt.step()
-    restored.step()
-    torch.testing.assert_close(opt.masters, restored.masters, rtol=0, atol=0)
-
-
 def test_base_joint_routes(tmp_path):
     from test_base_signal_resume import _make_tokenizer, _write_shard, _run_training
     from nanochat.checkpoint_manager import build_model
@@ -217,7 +201,7 @@ def test_stage_algorithm_checkpoint(tmp_path, monkeypatch, route):
     save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(config), tokenizer=tok)
     mode = "dpo" if route in ("ipo", "simpo") else "distill"
     argv = [mode, "--source-dir", str(source), "--source-step", "0", "--output-dir", str(out),
-            "--device", "cpu", "--steps", "2", "--optimizer", "cpu-adamw", "--sampler", "hard",
+            "--device", "cpu", "--steps", "2", "--sampler", "hard",
             "--recompute", "mlp", "--data-guard", "reject"]
     if mode == "dpo":
         argv += ["--preference", route]

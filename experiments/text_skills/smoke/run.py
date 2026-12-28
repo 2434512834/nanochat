@@ -58,7 +58,7 @@ def main():
             o=call('-m','scripts.chat_dpo' if dpo else 'scripts.distill_train',
                    '--source-dir',temp/'write' if dpo else src,'--source-step',2 if dpo else 0,
                    '--output-dir',temp/label,'--train',lab/train,'--validation',lab/dev,
-                   '--steps',2,'--device','cpu','--optimizer','cpu-adamw','--cuda-graph','off')
+                   '--steps',2,'--device','cpu','--cuda-graph','off')
             if not (temp/label/'meta_000002.json').exists():raise RuntimeError(label)
             metrics={k:v for l in o.splitlines() if l.startswith(('{"before"', '{"after"')) for k,v in json.loads(l).items()}
             if set(metrics)!=set(['before','after']):raise RuntimeError(o)

@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from experiments.tool_cold_start import action, example, task
 from nanochat.agent.session import Session
@@ -217,7 +218,7 @@ def main():
     report["reply_budget"] = args.reply_budget
     report["before"] = evaluate(model, tok, cases, args.reply_budget)
     model.train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0007)
+    optimizer = mixed_optimizer(model, lr=0.0007)
     for step in range(args.updates):
         batch = rng.sample(range(len(samples)), 12)
         optimizer.zero_grad(set_to_none=True)

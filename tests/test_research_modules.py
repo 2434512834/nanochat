@@ -20,9 +20,9 @@ def recipe():
 def test_one_module_at_a_time(tmp_path, capsys):
     spec = recipe()
     variants = components(spec)
-    assert len(variants) == 17
+    assert len(variants) == 16
     jobs = dict(plan(spec, True))
-    assert len(jobs) == 51
+    assert len(jobs) == 48
     for name, args in jobs.items():
         choice, seed = name.rsplit("-seed", 1)
         resolved = base_parser().parse_args(args)
@@ -61,7 +61,7 @@ def test_replace_drops_inapplicable_arguments():
 
 
 def test_explicit_false_survives_planning():
-    spec = dict(recipe(), only=["optimizer"], seeds=[42])
+    spec = dict(recipe(), only=["ffn"], seeds=[42])
     spec["base"].update({"prefetch": False, "strict-fp32": False})
     for _, flags in plan(spec, True):
         parsed = base_parser().parse_args(flags)
@@ -141,11 +141,10 @@ def test_effective_windows_scaling_and_optimizer_are_distinct(tmp_path, capsys):
     path = tmp_path / "recipe.json"
     path.write_text(json.dumps(spec))
     launch_text.main(["a100", "ablation", str(path), "--output", str(tmp_path / "unused"),
-                      "--only", "attention", "--only", "position", "--only", "optimizer", "--estimate"])
+                      "--only", "attention", "--only", "position", "--estimate"])
     rows = json.loads(capsys.readouterr().out)
     assert rows["attention__short-seed42"]["layout"]["window_sizes"] == [[64, 0]] * 3 + [[512, 0]]
     assert rows["position__linear-seed42"]["layout"]["rope_factor"] == 2.0
-    assert rows["optimizer__adamw-seed42"]["layout"]["matrix_optimizer"] == "adamw"
 
 
 @pytest.mark.parametrize("length", [12288, 131072, 1048576])
@@ -165,13 +164,13 @@ def test_native_long_context_planning(length, tmp_path, capsys):
         assert row["tokens"] == length * spec["base"]["num-iterations"]
 
 
-@pytest.mark.parametrize("choice", ["baseline", "optimizer__adamw"])
+@pytest.mark.parametrize("choice", ["baseline", "ffn__geglu"])
 def test_checkpoint_controls_use_effective_decay_and_reject_resume_drift(choice):
-    spec = dict(recipe(), only=["optimizer"], seeds=[42])
+    spec = dict(recipe(), only=["ffn"], seeds=[42])
     spec["base"]["weight-decay"] = 0.28
     args = base_parser().parse_args(dict(plan(spec, True))[f"{choice}-seed42"])
-    key = f"effective_{args.matrix_optimizer}_decay"
-    schedule = dict(matrix_optimizer=args.matrix_optimizer, warmup_steps=args.warmup_steps,
+    key = "effective_muon_decay"
+    schedule = dict(warmup_steps=args.warmup_steps,
                     warmdown_ratio=args.warmdown_ratio, final_lr_frac=args.final_lr_frac, weight_decay_scaled=1.5)
     meta = dict(user_config=vars(args), training_schedule=schedule,
                 training_policy=dict(independent_documents=True, reset_document_positions=False))
@@ -195,12 +194,12 @@ def test_checkpoint_controls_use_effective_decay_and_reject_resume_drift(choice)
 
 
 def test_paired_deltas_expose_unequal_cost_and_reject_data_drift():
-    spec = dict(recipe(), only=["optimizer"], seeds=[42])
+    spec = dict(recipe(), only=["ffn"], seeds=[42])
     baseline = dict(steps=10, supervised_tokens=1250, tokens=1280, params=20, active_matmul_params=12,
                     estimated_flops=10000, bpb=1.25, train_dataset_signature="a", tokenizer_sha256="b",
                     validation_data_fingerprint="c", validation_scored_bytes=500, effective_matrix_decay=0.0)
-    rows = {"baseline-seed42": baseline, "optimizer__adamw-seed42": dict(baseline, bpb=1., params=21)}
-    result = module_results(rows, spec)["optimizer__adamw"]
+    rows = {"baseline-seed42": baseline, "ffn__geglu-seed42": dict(baseline, bpb=1., params=21)}
+    result = module_results(rows, spec)["ffn__geglu"]
     assert result["by_seed"]["42"]["bpb"] == -.25
     assert not result["equal_parameter_count"]
     for key in ("supervised_tokens", "validation_data_fingerprint", "train_dataset_signature", "tokenizer_sha256",

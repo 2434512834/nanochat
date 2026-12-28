@@ -27,7 +27,8 @@ def run(device, mode, steps, seed):
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
     params = list(model.parameters())
-    optimizer = torch.optim.AdamW([dict(params=params[i::6]) for i in range(6)], lr=.001)
+    optimizer = model.setup_optimizer(unembedding_lr=.001, embedding_lr=.001,
+                                      matrix_lr=.001, scalar_lr=.001)
     assert {id(p) for g in optimizer.param_groups for p in g["params"]} == {id(p) for p in model.parameters()}
     data = torch.randint(0, 512, (steps+10, 8, 65), device=device)
     losses = []

@@ -373,7 +373,7 @@ if resuming:
     if not isinstance(saved_user_options, dict):
         parser.error("BASE resume requires the saved training configuration")
     frozen_options = (
-        "matrix_optimizer", "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
+        "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
         "router_balance", "router_z_loss", "fim_rate",
         "lr_phases", "lr_decay", "recompute", "loss_chunk_size", "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
@@ -434,9 +434,9 @@ if resuming:
     strict_eager_model = saved_schedule.get("strict_eager_model", False)
     if type(strict_eager_model) is not bool or (strict_eager_model and not strict_replay):
         parser.error("Invalid BASE checkpoint model execution policy")
-    if saved_schedule.get("matrix_optimizer") != args.matrix_optimizer:
-        parser.error("Checkpoint matrix optimizer differs from the training schedule")
-    if args.matrix_optimizer == "muon" and saved_schedule.get("muon_momentum_schedule") != muon_schedule:
+    if saved_schedule.get("matrix_optimizer", "muon") != "muon" or saved_user_options.get("matrix_optimizer", "muon") != "muon":
+        parser.error("Full-parameter AdamW checkpoints cannot be resumed")
+    if saved_schedule.get("muon_momentum_schedule") != muon_schedule:
         parser.error("Unsupported BASE Muon momentum schedule")
     for option in ("num_iterations", "total_batch_size"):
         saved_value = saved_schedule[option]
@@ -869,7 +869,7 @@ if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
 if type(args.muon_update_chunk) is not int or (args.muon_update_chunk != 0 and args.muon_update_chunk < 2):
     parser.error("--muon-update-chunk must be zero or at least two")
-if args.muon_update_chunk and (distributed or args.matrix_optimizer != "muon"):
+if args.muon_update_chunk and distributed:
     parser.error("--muon-update-chunk requires single-rank Muon")
 if args.muon_update_chunk and (not os.getenv("NANOCHAT_TRIAL_RESULT")
                                or os.getenv("NANOCHAT_GRID_CHUNK") not in ("1", "2")):
@@ -1019,7 +1019,6 @@ fp8_preflight_report = enable_fp8(model, device, args.fp8_recipe, print0) if arg
 
 validate_runtime_signature({
     **({"qsa_model_sha256": model_config_binding["model_config_sha256"]} if model.config.qsa_budget else {}),
-    "matrix_optimizer": args.matrix_optimizer,
     "compute_dtype": str(precision.dtype),
     "strict_fp32": precision.strict_fp32,
     "tf32_enabled": precision.tf32_enabled,
@@ -1163,7 +1162,7 @@ if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# The shared optimizer implements both the mixed and all-AdamW schedules.
+# The shared optimizer assigns matrices to Muon and other parameters to AdamW.
 block_fsdp = parallel_config is not None and parallel_config.fsdp
 if block_fsdp:
     from nanochat.distributed import fsdp as fsdp_runtime
@@ -1175,7 +1174,6 @@ optimizer = model.setup_optimizer(
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
     # Transformer matrix hyperparameters
-    matrix_optimizer=args.matrix_optimizer,
     matrix_lr=args.matrix_lr * batch_lr_scale,
     gdn_qkv_split=args.gdn_qkv_split,
     muon_ns_steps=args.muon_ns_steps,
@@ -1209,13 +1207,13 @@ diagnostic_optimizer = fsdp_runtime.LocalDiagnostics(orig_model, optimizer) if b
 watch_updates(diagnostic_optimizer)
 print0("Resolved BASE: " + json.dumps(dict(
     depth=orig_model.config.n_layer, context=args.max_seq_len, dsa_top_k=orig_model.config.dsa_top_k,
-    matrix_optimizer=args.matrix_optimizer, muon_update_chunk=optimizer.muon_update_chunk,
+    muon_update_chunk=optimizer.muon_update_chunk,
     embedding_precision=orig_model.config.embedding_precision,
     parameters=sorted({str(p.dtype) for p in orig_model.parameters()}),
     embedding=str(orig_model.transformer.wte.weight.dtype), lm_head=str(orig_model.lm_head.weight.dtype),
     compile_graph_model=args.compile_graph_model, max_grad_norm=args.max_grad_norm, watch_updates=True,
 )))
-matrix_decay_key = f"effective_{args.matrix_optimizer}_decay"
+matrix_decay_key = "effective_muon_decay"
 if resuming and matrix_decay_key not in saved_schedule:
     parser.error("Checkpoint is missing the matrix decay policy")
 peak_multiplier = (max(value for _, value in args.lr_phases) if args.lr_phases
@@ -1560,7 +1558,7 @@ if master_process:
             effective_config={
                 "fixture": ops_config.get("experiment", {}).get("fixture", False),
                 **({"parallel": parallel_config.contract()} if parallel_config is not None else {}),
-                "model_seed": args.model_seed, "matrix_optimizer": args.matrix_optimizer, "lr_phases": args.lr_phases,
+                "model_seed": args.model_seed, "lr_phases": args.lr_phases,
                 "model_config": model_config_kwargs, "model_parameters": num_params,
                 "experiment_name": ops_config.get("experiment", {}).get("id") or args.run,
                 "device_type": device_type, "world_size": ddp_world_size,
@@ -1934,8 +1932,7 @@ while True:
                     "final_lr_frac": args.final_lr_frac,
                     "lr_update_endpoint": True,
                     "weight_decay_scaled": weight_decay_scaled,
-                    "matrix_optimizer": args.matrix_optimizer,
-                    **({"muon_momentum_schedule": muon_schedule} if args.matrix_optimizer == "muon" else {}),
+                    "muon_momentum_schedule": muon_schedule,
                     matrix_decay_key: effective_matrix_decay,
                     "model_seed": args.model_seed,
                     "data_shuffle_seed": args.data_shuffle_seed,

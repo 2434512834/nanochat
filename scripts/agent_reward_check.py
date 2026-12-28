@@ -6,6 +6,7 @@ from statistics import mean, median, pstdev
 import time
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.agent.inference import offline, report_file
 from nanochat.checkpoint_manager import build_model
@@ -23,7 +24,7 @@ def compare(model, tok, device, warmup, repeats):
 
     def measure(size):
         actor = deepcopy(model)
-        optimizer = torch.optim.AdamW(actor.parameters(), lr=1e-4, weight_decay=0.)
+        optimizer = mixed_optimizer(actor, lr=1e-4, weight_decay=0.)
         hidden, masks, independent = [], [], []
 
         def observe(module, args, output):

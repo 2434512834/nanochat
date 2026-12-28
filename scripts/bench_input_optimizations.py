@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.prefetch import Ring
 
@@ -48,7 +49,7 @@ def trial(mode, args, conn, ring, free, ready):
     torch.cuda.empty_cache()
     model = torch.nn.Sequential(torch.nn.Embedding(args.vocab, args.width),
                                 torch.nn.Linear(args.width, args.vocab)).cuda()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    opt = mixed_optimizer(model, lr=1e-4)
     count = args.warmup + args.steps
     if mode != "off":
         conn.send((mode, count))

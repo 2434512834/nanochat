@@ -130,9 +130,8 @@ def boundary(tmp_path):
         "parallel": plan["checkpoint"]["parallel"],
         "optimizer_ranks": ranks,
         "device_batch_size": 2,
-        "user_config": {"matrix_optimizer": "muon"},
+        "user_config": {},
         "training_schedule": {
-            "matrix_optimizer": "muon",
             "total_batch_size": 65536,
             "num_iterations": 8,
             "grad_accum_steps": 4,

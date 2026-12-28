@@ -220,8 +220,12 @@ def train_model(args, workers):
                     layer.cast_fp8 = flat_cast
     wrapped = workers.wrap(model)
     torch.manual_seed(42 + workers.rank)
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                            lr=1e-4 if adapter else 1e-5, fused=args.device=="cuda")
+    if adapter:
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                lr=1e-4, fused=args.device == "cuda")
+    else:
+        from nanochat.training_routes.mixed_optimizer import mixed_optimizer
+        opt = mixed_optimizer(model, lr=1e-5)
     first = 0
     if args.resume:
         if state["mode"] != args.mode or state["model"] != args.model:

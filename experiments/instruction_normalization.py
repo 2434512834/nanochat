@@ -7,6 +7,7 @@ import random
 from tempfile import TemporaryDirectory
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from data.zh_skills.instruction_normalization import broad_dataset, dataset
 from nanochat.chat_protocol import chat_protocol_record
@@ -38,7 +39,7 @@ def train(args):
     model = GPT(cfg).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
-    optim = torch.optim.AdamW(model.parameters(), lr=.002)
+    optim = mixed_optimizer(model, lr=.002)
     encoded = [tok.render_conversation(row) for row in rows]
     width = max(len(ids) for ids, _ in encoded) - 1
     if width > cfg.sequence_len:

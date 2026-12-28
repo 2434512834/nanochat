@@ -158,7 +158,7 @@ def probe(length, device, seed=42, *, verify_update=False, fa2_single_split=Fals
     model.fused_softcap_ce = False
     requested = "fa2" if fa2_single_split else ("fa2-torch" if cuda else "sdpa")
     backend = model.configure_attention_backend(device, requested, fa2_single_split=fa2_single_split)
-    optimizer = model.setup_optimizer(matrix_optimizer="adamw", matrix_lr=0.001)
+    optimizer = model.setup_optimizer(matrix_lr=0.001)
     tokens = torch.randint(cfg.vocab_size, (1, length + 1), device=device)
     head = model.lm_head.weight
     initial = {p: p.detach().clone() for p in model.parameters() if p.requires_grad} if verify_update else None

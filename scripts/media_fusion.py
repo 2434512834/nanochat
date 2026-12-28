@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from data.parquet.quality import sha256_file
 from nanochat.checkpoint_manager import build_model
@@ -104,7 +105,7 @@ def run(args):
         if args.epochs < 1:
             raise ValueError("Positive epochs required")
         net.train()
-        opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.0)
+        opt = mixed_optimizer(net, lr=1e-4, weight_decay=0.0)
         if saved is not None:
             completed = manifest["updates"]
             if (

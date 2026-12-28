@@ -16,6 +16,7 @@ from statistics import median
 from types import SimpleNamespace
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import cosine_similarity
 
@@ -85,7 +86,7 @@ def build(case, candidate, state, device, *, dtype="bfloat16"):
         if candidate and not pack_inference_weights(model):
             raise RuntimeError("Expected packed FFN projections")
         return model, None
-    return model.train(), torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.0)
+    return model.train(), mixed_optimizer(model, lr=1e-4, weight_decay=0.0)
 
 
 def step(model, optimizer, batch):

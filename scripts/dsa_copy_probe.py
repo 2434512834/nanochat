@@ -6,6 +6,7 @@ import random
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.gpt import GPT, GPTConfig
@@ -70,7 +71,7 @@ def train(args, policy, tokenizer, pools, tests):
     model.configure_attention_backend(args.device, "sdpa")
     for block in model.transformer.h:
         block.attn.full_sequence_backend = "torch"
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.)
+    optimizer = mixed_optimizer(model, lr=0.001, weight_decay=0.)
     for step in range(args.steps):
         rows, targets = rng.choice(pools)
         indices = torch.randint(len(rows), (32,), device=rows.device)

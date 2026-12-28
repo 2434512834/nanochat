@@ -5,6 +5,7 @@ import random
 import time
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from experiments.architecture_promotion import batches, OUT
 from nanochat.gpt import GPT, GPTConfig
 
@@ -49,7 +50,7 @@ def main():
                           compute_dtype="float32",mtp_attention=True)).cuda()
     model.init_weights()
     model.configure_attention_backend("cuda","sdpa")
-    opt = torch.optim.AdamW(model.parameters(),lr=.001)
+    opt = mixed_optimizer(model, lr=.001)
     for b in batches(docs[480:],40,41):
         opt.zero_grad(set_to_none=True)
         loss = model(b[:,:-1],targets=b[:,1:],loss_reduction="sum",mtp_depth=2,mtp_bos=-2)/256

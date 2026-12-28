@@ -202,8 +202,6 @@ def base_parser():
     parser.add_argument("--total-batch-size", type=int, default=None, help="global tokens per update (default: one global microbatch, -1: opt into automatic scaling)")
     parser.add_argument("--embedding-lr", type=lr_number, default=0.3, help="learning rate for embedding parameters (Adam)")
     parser.add_argument("--unembedding-lr", type=lr_number, default=0.008, help="learning rate for unembedding parameters (Adam)")
-    parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default="muon",
-                        help="Transformer matrix optimizer. Embeddings, LM head and scalars always use AdamW")
     parser.add_argument("--weight-decay", type=float, default=0.28, help="scheduled weight decay for Transformer matrices")
     parser.add_argument("--matrix-lr", type=lr_number, default=0.02, help="learning rate for Transformer matrices before batch scaling")
     parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)

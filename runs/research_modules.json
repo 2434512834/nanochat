@@ -56,10 +56,6 @@
     "experts": {
       "baseline": {"model-type": "dense"},
       "top2": {"model-type": "moe", "experts": 4, "expert-top-k": 2, "expert-hidden-dim": 576, "router-balance": 0.01}
-    },
-    "optimizer": {
-      "baseline": {"matrix-optimizer": "muon"},
-      "adamw": {"matrix-optimizer": "adamw"}
     }
   }
 }

@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention.config import BUDGETED, VARIANTS, VENDORS
 from nanochat.attention_report import hybrid_execution, package_version
@@ -69,7 +70,7 @@ def benchmark(args):
             raise ValueError("The indexed training experiments require DSA")
         from nanochat.attention.indexed_train import enable_experiment
         enable_experiment(model, args.full, b, t)
-    optim = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True, capturable=True)
+    optim = mixed_optimizer(model, lr=3e-4)
 
     gen = torch.Generator().manual_seed(1024)
     tokens = torch.randint(config.vocab_size, (b, t + 1), generator=gen)

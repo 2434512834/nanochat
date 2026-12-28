@@ -66,8 +66,9 @@ def require_finite_state(model_state, optimizer_state=None, stage_step=None):
             raise FloatingPointError(f"Nonfinite checkpoint scalar in {path}")
 
     if isinstance(optimizer_state, dict) and (stage_step is not None or "stage_rng" in optimizer_state):
-        from nanochat.training_routes.stage_optimizer import validate_stage_adamw_layout
-        validate_stage_adamw_layout(optimizer_state, require_initialized=bool(stage_step))
+        from nanochat.optimizer_state import validate_slot_layout
+        validate_slot_layout(optimizer_state["param_groups"], optimizer_state["state"],
+                             require_initialized=bool(stage_step))
     if isinstance(optimizer_state, dict) and isinstance(optimizer_state.get("state"), dict):
         from nanochat.optimizer_state import validate_master, validate_slot_layout
         groups = optimizer_state.get("param_groups")

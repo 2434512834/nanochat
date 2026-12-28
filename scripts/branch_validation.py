@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from nanochat.attention.config import ATTENTION_CHOICES, ATTENTION_KV_HEADS, BLOCKS, BUDGETED, PATTERNS, VARIANTS
 from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig
@@ -55,7 +56,7 @@ def probe(name, device, seed):
     m.init_weights()
     m.configure_attention_backend(device, "sdpa")
     args = {"control_level": 2} if cfg.conditional_embedding else {}
-    opt = torch.optim.AdamW(m.parameters(), lr=.001)
+    opt = mixed_optimizer(m, lr=.001)
     batches = torch.randint(256, (4, 2, 34), device=device)
     before = [[p.detach().clone() for p in b.attn.parameters()] for b in m.transformer.h]
     losses, norms = [], []

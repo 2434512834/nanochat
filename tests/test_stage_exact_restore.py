@@ -11,8 +11,7 @@ from scripts import stage_train
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
-@pytest.mark.parametrize("kind", ["adamw", "cpu-adamw"])
-def test_stage_resume_and_fault(tmp_path, monkeypatch, kind):
+def test_stage_resume_and_fault(tmp_path, monkeypatch):
     tok = make_tokenizer()
     torch.manual_seed(42)
     cfg = small_config(tok)
@@ -26,7 +25,7 @@ def test_stage_resume_and_fault(tmp_path, monkeypatch, kind):
     val.write_text('{"text":"ijk"}\n', encoding="utf-8")
     argv = ["cpt", "--source-dir", str(source), "--source-step", "0",
             "--train", str(train), "--validation", str(val), "--steps", "4",
-            "--accumulation-steps", "2", "--device", "cpu", "--optimizer", kind,
+            "--accumulation-steps", "2", "--device", "cpu",
             "--save-every", "2"]
     make_optimizer = stage_train.make_optimizer
     traces = {"full": [], "split": [], "fault": []}
@@ -82,7 +81,7 @@ def test_stage_resume_and_fault(tmp_path, monkeypatch, kind):
             model, state, meta = load_checkpoint(tmp_path / name, step, torch.device("cpu"), load_optimizer=True)
             return model, state, meta["stage_training"]["after"]
         torch.testing.assert_close(checkpoint("split"), checkpoint("full"), rtol=0, atol=0)
-    print("EXACT_CPT", kind)
+    print("EXACT_CPT", "muon+adamw")
     run("fault", stop=True)
     with pytest.raises(ValueError, match="exp_avg"):
         run("fault", resume=True)

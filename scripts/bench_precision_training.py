@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.gpt import GPT, GPTConfig
@@ -30,7 +31,7 @@ def build(case, attention_policy="best"):
     model.configure_attention_backend("cuda", "sdpa" if dtype == "float32" or attention_policy == "sdpa" else "fa2")
     if case == "fp8_tensorwise":
         enable_fp8(model, "cuda", "tensorwise", lambda _: None)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True, capturable=True)
+    optimizer = mixed_optimizer(model, lr=3e-4)
     scaler = torch.amp.GradScaler("cuda") if case == "fp16" else None
     return model.train(), optimizer, scaler, policy
 

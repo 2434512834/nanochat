@@ -9,6 +9,7 @@ from threading import Lock
 from time import perf_counter
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.checkpoint_manager import build_model
 from nanochat.training_routes import policy
@@ -68,7 +69,7 @@ def modules(root, output, batch):
     path = output / "plan.json"
     path.write_text(json.dumps(plan))
     replay = create(path, model, tok, "base")
-    opt = torch.optim.AdamW(model.parameters(), lr=0.0001)
+    opt = mixed_optimizer(model, lr=0.0001)
     inputs = torch.tensor([[1, 2, 3]], device="cuda")
     mix = 0.0
     history = []

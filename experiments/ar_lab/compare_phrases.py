@@ -9,6 +9,7 @@ else:
     from experiment import build,data,ABC,ids
     from phrases import rank
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 import torch.nn.functional as F
 
 
@@ -22,7 +23,7 @@ def options(q):
 def replay(seed):
     model=build(seed)
     train,test=data()
-    opt=torch.optim.AdamW(model.parameters(),lr=.003,weight_decay=.01)
+    opt=mixed_optimizer(model, lr=.003, weight_decay=.01)
     X=torch.tensor([q+y[:-1] for q,y in train])
     Y=torch.tensor([[-100]*(len(q)-1)+y for q,y in train])
     batch=torch.randint(len(train),(240,24),generator=torch.Generator().manual_seed(seed+7812))

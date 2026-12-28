@@ -10,7 +10,6 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from eval.loss_eval import evaluate_sft_metrics
-from nanochat.checkpoint_manager import optimizer_restore_guard
 from nanochat.gpt import GPT
 from nanochat.reasoning.protocol import REGION_IDS
 from nanochat.stage_objectives import dpo_margin_loss
@@ -18,10 +17,8 @@ from nanochat.stage_prefetch import batches, pair_tensors
 from nanochat.supervised_loss import resolve_region_weights
 from nanochat.training_routes.actor_critic import ActorCritic
 from nanochat.training_routes.conditional_kd import sample_candidates
-from nanochat.training_routes.continual import Continual
 from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.policy import action_rows, token_logps, trajectory_plan
-from nanochat.training_routes.stage_optimizer import CPUAdamW
 from nanochat.training_routes.stage_options import stage_settings
 from scripts.rlvr_train import backward_group
 from test_checkpoint_manager import make_tokenizer, small_config
@@ -308,73 +305,6 @@ def test_chunked_sft_rejects_invalid_size_and_nonfinite_tail():
         evaluate_sft_metrics(*args, eval_chunk_size=2)
 
 
-@pytest.mark.parametrize("problem", ["missing", "count", "shape", "dtype", "nonfinite", "swapped"])
-def test_cpu_adamw_master_preflight_before_any_copy(problem):
-    params = [torch.nn.Parameter(torch.full((2,), v, dtype=torch.bfloat16)) for v in (1., 2.)]
-    opt = CPUAdamW(params, .01)
-    state = deepcopy(opt.state_dict())
-    masters = state["fp32_masters"]
-    masters[0].add_(.001)  # still rounds to 1, detects premature copy on failure
-    if problem == "missing":
-        state.pop("fp32_masters")
-    elif problem == "count":
-        masters.pop()
-    elif problem == "shape":
-        masters[1] = masters[1][:1]
-    elif problem == "dtype":
-        masters[1] = masters[1].half()
-    elif problem == "nonfinite":
-        masters[1][0] = torch.inf
-    else:
-        masters.reverse()
-    initial = deepcopy(opt.state_dict())
-    with pytest.raises(ValueError, match="CPUAdamW"):
-        opt.load_state_dict(state)
-    torch.testing.assert_close(opt.state_dict(), initial, rtol=0, atol=0)
-    assert ("fp32_masters" in state) == (problem != "missing")
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_cpu_adamw_repeated_load_and_next_update(dtype):
-    p = torch.nn.Parameter(torch.tensor([1., 2.], dtype=dtype))
-    source = CPUAdamW([p], .001)
-    p.grad = torch.ones_like(p)
-    source.step()
-    state = deepcopy(source.state_dict())
-    q = torch.nn.Parameter(torch.zeros_like(p))
-    target = CPUAdamW([q], .001)
-    with torch.no_grad():
-        q.copy_(p)
-    target.load_state_dict(state)
-    target.load_state_dict(state)
-    assert ("fp32_masters" in state) == (dtype != torch.float32)
-    p.grad = q.grad = torch.tensor([.5, -.1], dtype=dtype)
-    source.step()
-    target.step()
-    torch.testing.assert_close(target.masters, source.masters, rtol=0, atol=0)
-    torch.testing.assert_close(q, p, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_continual_rejection_restores_host_weights_moments_and_gradients(dtype):
-    model = torch.nn.Linear(2, 1, bias=False, dtype=dtype)
-    model.weight.detach().fill_(1.)
-    opt = CPUAdamW(model.parameters(), .001)
-    model.weight.grad = torch.ones_like(model.weight)
-    opt.step()
-    saved = deepcopy(opt.state_dict())
-    before = model.weight.detach().clone()
-    masters = deepcopy(opt.masters)
-    guard = SimpleNamespace(model=model, retries=1, decay=.5, evaluate=lambda: {},
-                            compare=lambda _: (["forced rejection"], {}))
-    with pytest.raises(RuntimeError, match="retry limit"):
-        Continual.step(guard, opt)
-    torch.testing.assert_close(model.weight, before, rtol=0, atol=0)
-    torch.testing.assert_close(opt.masters, masters, rtol=0, atol=0)
-    torch.testing.assert_close(opt.state_dict(), saved, rtol=0, atol=0)
-    torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight))
-
-
 @pytest.mark.parametrize("scores", [(2., 2., 1.), (1., 2., 2.), (2., float("nan"), 1.), (2., 1., -torch.inf)])
 def test_student_candidates_keep_first_maximum_and_reject_bad_scores(monkeypatch, scores):
     args = SimpleNamespace(student_candidates=3, self_distill=False, teacher_route=None,
@@ -415,13 +345,6 @@ def _rank_failure_worker(rank, url):
         result = evaluate_sft_metrics(model, [batch] if rank == 0 else [], 1,
                                       torch.ones(5, dtype=torch.long), 4, eval_chunk_size=1)
         assert result["valid_targets"] == 2
-        opt = CPUAdamW([torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))], .001)
-        state = opt.state_dict()
-        if rank:
-            state.pop("fp32_masters")
-        with pytest.raises(ValueError, match="rank 1.*CPUAdamW"):
-            with optimizer_restore_guard("Stage"):
-                opt.load_state_dict(state)
     finally:
         dist.destroy_process_group()
 

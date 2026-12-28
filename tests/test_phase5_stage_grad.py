@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from nanochat.training_routes.parallel import StageGroup
-from nanochat.training_routes.stage_optimizer import stage_adamw
+from nanochat.optim import MuonAdamW
 
 
 def _stage_worker(rank, rendezvous, layout):
@@ -38,9 +38,14 @@ def _stage_worker(rank, rendezvous, layout):
         assert (backing[:, ::2] == -17).all()
         assert torch.equal(grad, reference.grad)
 
-        # Compare the actual post-reduction clip and stage AdamW update.
-        actual = stage_adamw(model.parameters(), lr=.01)
-        expected = stage_adamw([reference], lr=.01)
+        # Compare the actual post-reduction clip and stage Muon update.
+        def make(params):
+            return MuonAdamW([dict(kind="muon", params=list(params), lr=.01,
+                                   momentum=.95, beta2=.9, ns_steps=5,
+                                   weight_decay=0., use_bf16=False)], distributed=False)
+
+        actual = make(model.parameters())
+        expected = make([reference])
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
         ref_norm = torch.nn.utils.clip_grad_norm_([reference], 1., error_if_nonfinite=True)
         assert torch.equal(norm, ref_norm)

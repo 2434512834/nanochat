@@ -8,6 +8,7 @@ from itertools import islice
 from pathlib import Path
 
 import torch
+from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
@@ -105,7 +106,7 @@ def main():
         model.init_weights()
         if args.warm:
             model.load_state_dict(state["model"])
-        opt = torch.optim.AdamW(model.parameters(), lr=0.001, fused=True)
+        opt = mixed_optimizer(model, lr=0.001)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, args.steps, eta_min=0.00008
         )

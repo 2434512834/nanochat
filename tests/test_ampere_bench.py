@@ -92,7 +92,7 @@ def test_dsa_plan_matches_ampere_command(tmp_path, capsys, gpu, backend):
     bench = base_parser().parse_args(command(options, 32, 2048, 2, "baseline", 20)[4:])
     for key in ("attention", "attention_backend", "full_sequence_backend", "dsa_top_k", "dsa_score_gap",
                 "max_seq_len", "device_batch_size", "total_batch_size", "compute_dtype", "embedding_precision",
-                "fim_rate", "ffn_activation", "matrix_optimizer", "cuda_graph", "fused_ce"):
+                "fim_rate", "ffn_activation", "cuda_graph", "fused_ce"):
         assert getattr(plan, key) == getattr(bench, key), key
 
 

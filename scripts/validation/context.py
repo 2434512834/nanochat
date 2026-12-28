@@ -121,7 +121,7 @@ def physical(ctx, model, length, item):
 def update(model, ids):
     import torch
     model.train()
-    optimizer = model.setup_optimizer(matrix_optimizer="adamw", matrix_lr=0.001)
+    optimizer = model.setup_optimizer(matrix_lr=0.001)
     head = model.lm_head.weight
     before = head.detach().clone()
     loss = model(ids, targets=ids.roll(-1, dims=1))

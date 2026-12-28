@@ -12,7 +12,7 @@ def adamw_sharded(shape, world):
     return world > 1
 
 
-def estimate_memory(config, shapes, buffer_bytes, matrix_optimizer):
+def estimate_memory(config, shapes, buffer_bytes):
     """Conservative pre-EP/resharding budget. shapes yields (shape, count, trainable)."""
     matrices = Counter()
     elements = trainable = 0
@@ -35,7 +35,7 @@ def estimate_memory(config, shapes, buffer_bytes, matrix_optimizer):
         "buffers": buffer_bytes,
         "ddp_buckets": 4 * trainable if config.reducer == "ddp" else 0,
         "gather_and_scatter": 4 * (padded + 2 * padded // world),
-        "polar_workspace": 4 * polar if matrix_optimizer == "muon" else 0,
+        "polar_workspace": 4 * polar,
         "activations_and_workspace": config.activation_mib << 20,
         "reserve": config.reserve_mib << 20,
     }

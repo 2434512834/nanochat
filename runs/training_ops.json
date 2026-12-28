@@ -33,8 +33,7 @@
     "vram_bytes": 85899345920,
     "reserve_vram_bytes": 6442450944,
     "min_cpu_free_bytes": 12884901888,
-    "min_temp_bytes": 1073741824,
-    "matrix_optimizer": "muon"
+    "min_temp_bytes": 1073741824
   },
   "monitor": {
     "enabled": true,

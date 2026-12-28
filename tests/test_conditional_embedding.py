@@ -92,7 +92,7 @@ def test_packed_documents_isolate_levels_and_gradients():
         torch.testing.assert_close(logits[:, part], model(ids[:, part], control_level=level))
     assert not torch.equal(logits[:, :3], logits[:, 3:])
     model.train()
-    optimizer = model.setup_optimizer(matrix_optimizer="adamw")
+    optimizer = model.setup_optimizer()
     param = model.control_embedding
     assert sum(p is param for group in optimizer.param_groups for p in group["params"]) == 1
     before = param.detach().clone()

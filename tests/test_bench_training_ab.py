@@ -34,7 +34,7 @@ def test_decision(gains, expected):
 def test_reject_bad_loss(tmp_path, monkeypatch, value, reason):
     monkeypatch.setattr("torch.cuda.get_device_name", lambda: "test")
     args = argparse.Namespace(out=tmp_path, batch=1, seq=64, a="chunk", b="plain",
-                              optimizer="adamw", rounds=3, check_steps=2, host=False,
+                              rounds=3, check_steps=2, host=False,
                               atol=1e-5, rtol=1e-3)
     trials = rows()+rows()+rows()
     trials[-1]["losses"][1] = value

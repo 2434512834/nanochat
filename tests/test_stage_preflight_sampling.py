@@ -15,7 +15,6 @@ import torch.distributed as dist
 from nanochat.checkpoint_manager import (
     CheckpointError, find_last_step, load_checkpoint, load_optimizer_checkpoint, save_checkpoint,
 )
-from nanochat.checkpoint_resume import validate_optimizer_shard
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes import checkpoint_probe, sampling
@@ -71,45 +70,6 @@ def _payload(group):
                  stage_rng=dict(sampler=random.Random(5 + group.rank).getstate(),
                                 cpu=torch.get_rng_state(), cuda=None))
     return weights, state, meta, tok
-
-
-@pytest.mark.parametrize("kind", ["adamw", "cpu-adamw"])
-@pytest.mark.parametrize("missing", ["exp_avg", "exp_avg_sq"])
-def test_stage_missing_moment_rejected_before_publication_and_resume(tmp_path, monkeypatch, kind, missing):
-    weights, shard, meta, tok = _payload(SimpleNamespace(rank=0, size=1))
-    model = torch.nn.Module()
-    model.register_parameter("table", torch.nn.Parameter(weights["table"]))
-    model.register_parameter("unused", torch.nn.Parameter(torch.zeros(1)))
-    optimizer = make_optimizer(model, SimpleNamespace(optimizer=kind, lr=.01))
-    for step in (1, 2):
-        model.table.grad = torch.ones_like(model.table)
-        optimizer.step()
-        shard.update(deepcopy(optimizer.state_dict()))
-        meta["step"] = meta["stage_resume"]["completed"] = step
-        if step == 1:
-            save_checkpoint(tmp_path, step, model.state_dict(), shard, meta, tokenizer=tok)
-
-    del shard["state"][0][missing]
-    with pytest.raises(ValueError, match=missing):
-        validate_optimizer_shard(meta, shard)
-    with pytest.raises(CheckpointError, match=missing):
-        save_checkpoint(tmp_path, 2, model.state_dict(), shard, meta, tokenizer=tok)
-    for name in ("meta_000002.json", "model_000002.pt", "optim_000002_rank0.pt"):
-        assert not (tmp_path / name).exists()
-    assert find_last_step(tmp_path, purpose="resume") == 1
-
-    # A legacy writer published this incomplete slot with a valid file manifest.
-    with monkeypatch.context() as legacy:
-        legacy.setattr("nanochat.training_ops.health.require_finite_state", lambda *args: None)
-        save_checkpoint(tmp_path, 2, model.state_dict(), shard, meta, tokenizer=tok)
-    assert find_last_step(tmp_path, purpose="model") == 2
-    assert find_last_step(tmp_path, purpose="resume") == 1
-    with pytest.raises(CheckpointError, match=missing):
-        load_optimizer_checkpoint(tmp_path, 2, "cpu")
-    with pytest.raises(CheckpointError, match=missing):
-        load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
-    with pytest.raises(ValueError, match=missing):
-        optimizer.load_state_dict(shard)
 
 
 def test_probe_is_private_optional_and_does_not_touch_live_state(tmp_path, monkeypatch):
@@ -202,10 +162,10 @@ def test_two_rank_errors_arrive_before_next_collective(tmp_path):
     assert not list(directory.iterdir())
 
 
-def _cpt_peer_fault(rank, root, kind):
+def _cpt_peer_fault(rank, root):
     out = root / "out"
     argv = ["cpt", "--parallel=data", "--device=cpu", "--steps=3", "--save-every=1",
-            "--accumulation-steps=2", "--optimizer", kind, "--output-dir", str(out),
+            "--accumulation-steps=2", "--output-dir", str(out),
             "--source-dir", str(root / "src"), "--source-step=0",
             "--train", str(root / "train"), "--validation", str(root / "val")]
     updates = []
@@ -259,8 +219,7 @@ def _cpt_peer_fault(rank, root, kind):
             assert len(updates) == 2
 
 
-@pytest.mark.parametrize("kind", ["adamw", "cpu-adamw"])
-def test_cpt_missing_moment_on_peer_aborts_publish_and_resume(tmp_path, kind):
+def test_cpt_missing_moment_on_peer_aborts_publish_and_resume(tmp_path):
     tok = make_tokenizer()
     config = small_config(tok)
     config.compute_dtype = "float32"
@@ -269,7 +228,7 @@ def test_cpt_missing_moment_on_peer_aborts_publish_and_resume(tmp_path, kind):
     save_checkpoint(tmp_path / "src", 0, model.state_dict(), None, bind_model_config(config), tokenizer=tok)
     (tmp_path / "train").write_text('{"text":"abc"}\n{"text":"defgh"}\n', encoding="utf8")
     (tmp_path / "val").write_text('{"text":"ijk"}\n', encoding="utf8")
-    torch.multiprocessing.spawn(_cpt_peer_fault, args=(tmp_path, kind), nprocs=2)
+    torch.multiprocessing.spawn(_cpt_peer_fault, args=(tmp_path,), nprocs=2)
     out = tmp_path / "out"
     assert find_last_step(out, purpose="model") == 2
     step, rejected = find_last_step(out, purpose="resume", return_details=True)
