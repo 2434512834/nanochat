@@ -14,8 +14,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
     extensions["experts"] = resolve_expert_count(getattr(args, "model_type", None), getattr(args, "experts", None))
-    if extensions["text_profile"] == "qwen4" and (getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0)):
-        extensions["mtp_attention"] = True
+    extensions["mtp_attention"] = bool(getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0))
     if aspect_ratio is not None and attention == "mha":
         # Preserve the historical reference on every previously valid run.
         # A deep target can have more dense prefix layers than this reference.

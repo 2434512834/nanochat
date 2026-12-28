@@ -207,10 +207,8 @@ if (args.short_window is not None and not args.resume and args.resume_from_step 
     parser.error("--short-window must be between 1 and the long window")
 if args.resume_from_step == -1 and not args.resume:
     try:
-        if args.mtp_block_attention and not args.mtp_attention:
-            parser.error("--mtp-block-attention requires --mtp-attention")
-        if args.mtp_attention and not resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth")):
-            parser.error("--mtp-attention requires --mtp or a positive --mtp-depth")
+        if args.mtp_block_attention and not resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth")):
+            parser.error("--mtp-block-attention requires --mtp or a positive --mtp-depth")
         head_layout(args.depth, args.aspect_ratio, args.head_dim,
                     ATTENTION_KV_HEADS.get(args.attention or profile_attention(args.text_profile, DEFAULT_TRAIN_ATTENTION)))
     except ValueError as error:
@@ -993,7 +991,7 @@ args.mtp = bool(args.mtp_depth)
 if args.text_profile == "plain" and args.mtp:
     parser.error("plain text training does not support MTP")
 if args.mtp and model.mtp_layer is None:
-    parser.error("MTP requires --mtp-attention and a dedicated attention decoder")
+    parser.error("MTP requires a dedicated attention decoder")
 if model.mtp_layer is not None and not args.mtp:
     parser.error("A dedicated MTP decoder requires a positive MTP depth")
 if type(args.mtp_block_attention) is not bool or (args.mtp_block_attention and model.mtp_layer is None):

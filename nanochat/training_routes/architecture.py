@@ -36,7 +36,6 @@ def architecture_options(parser):
                         help="Native dense MHA/GQA sigmoid gate before output projection")
     parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
                         help="Initialization only, never overwrite a loaded residual coefficient.")
-    parser.add_argument("--mtp-attention", action="store_true", help="Use a dedicated causal MTP decoder")
     parser.add_argument("--mx-qat", action="store_true",
                         help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
     parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"), default="native",

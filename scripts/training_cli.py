@@ -241,11 +241,11 @@ def base_parser():
     parser.add_argument("--router-balance", type=float, default=0.0)
     parser.add_argument("--router-z-loss", type=float, default=0.0)
     parser.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None,
-                        help="Enable dedicated attention multi-token prediction (requires --mtp-attention; one extra horizon by default)")
+                        help="Enable dedicated attention multi-token prediction (one extra horizon by default)")
     parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
     parser.add_argument("--mtp-block-attention", action="store_true",
-                        help="Use bounded query blocks and recompute packed SDPA masks for --mtp-attention")
+                        help="Use bounded query blocks and recompute packed SDPA masks for MTP")
     fim_options(parser)
     parser.add_argument("--compile-graph-model", action="store_true",
                         help="Compile the Base model before explicit forward/backward CUDA Graph capture")

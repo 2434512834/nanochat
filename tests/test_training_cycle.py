@@ -10,6 +10,10 @@ from scripts.training_cycle import assess
 
 
 def test_mtp_switch():
+    from scripts.training_cli import base_parser
+
+    with pytest.raises(SystemExit):
+        base_parser().parse_args(["--mtp-attention"])
     assert resolve_depth(None, 0) == 0
     assert resolve_depth(True, 0) == 1
     assert resolve_depth(True, 3, explicit=True) == 3
@@ -50,7 +54,7 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
                     "--attention=mha", "--window-pattern=L", "--max-seq-len=64", "--ffn-align=64",
                     "--embedding-precision=C", "--device-batch-size=1",
                     "--total-batch-size=64", "--packing-buffer-size=4", "--eval-every=-1", "--fim-rate=1",
-                    "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1", "--mtp", "--mtp-attention"])])
+                    "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1", "--mtp"])])
     if indexer:
         base = spec["stages"][1]["args"]
         base.remove("--attention=mha")
@@ -72,6 +76,7 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
     from nanochat.checkpoint_manager import _verify_candidate_checkpoint
     saved = _verify_candidate_checkpoint(root / "base_checkpoints" / "stage1", 1, purpose="model")
     assert saved["user_config"]["mtp_depth"] == 1 and saved["user_config"]["mtp"] is True
+    assert saved["model_config"]["mtp_attention"] is True
     promoted = json.loads((root / "promoted.json").read_bytes())
     if indexer:
         assert promoted["mode"] == "indexer"

@@ -186,7 +186,7 @@ def test_base_joint_routes(tmp_path):
     ]
     options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
                "--router-balance=.01", "--router-z-loss=.001",
-               "--rope-factor=2", "--mtp-attention", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
+               "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4", "--recompute=block",
                "--lr-decay=cosine"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
@@ -195,6 +195,7 @@ def test_base_joint_routes(tmp_path):
     model, _, meta = build_model(base / "base_checkpoints" / "routes", 2, torch.device("cpu"), "eval")
     assert model.config.experts == 3 and model.config.rope_factor == 2
     assert meta["user_config"]["mtp_depth"] == 1
+    assert model.config.mtp_attention is True
 
 
 @pytest.mark.parametrize("route", ["ipo", "simpo", "reverse", "topk"])
