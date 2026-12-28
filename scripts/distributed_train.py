@@ -23,8 +23,8 @@ def main(argv=None):
         parser.error("invalid --node-rank or --max-restarts")
     if args.base_args[:1] != ["--"] or not args.base_args[1:]:
         parser.error("provide BASE arguments after --")
-    if any(opt.split("=", 1)[0] in ("--parallel-config", "--qwen") for opt in args.base_args[1:]):
-        parser.error("nested parallel config and Qwen dispatch are not supported")
+    if any(opt.split("=", 1)[0] == "--parallel-config" for opt in args.base_args[1:]):
+        parser.error("nested parallel config is not supported")
     if "RANK" in os.environ or "LOCAL_RANK" in os.environ:
         parser.error("do not nest distributed_train inside torchrun")
     command = [sys.executable, "-m", "torch.distributed.run",

@@ -1,12 +1,22 @@
 import pytest
 import torch
 from nanochat.quantization.cache import make_cache, row_bytes
-from nanochat.quantization.qwen import config
+from nanochat.quantization import QuantizationConfig
 from nanochat.quantization.codec import encode
 from nanochat.quantization.linear import Packed
 from nanochat.continuous_batch import ContinuousBatch
 from nanochat.engine import Engine
 from test_quantization_native import model
+
+
+def config(mode, group):
+    native = mode == "native"
+    return QuantizationConfig(
+        enabled=True, method="rtn", compute_dtype="bfloat16",
+        weight_dtype="int8" if native else "int4", group_size=group,
+        activation_dtype="int8" if native else "none",
+        granularity="channel" if native else "group", backend=mode,
+    )
 
 
 @pytest.mark.parametrize("kind", ["none", "int8", "int4", "e4m3"])
@@ -100,23 +110,12 @@ def test_prepared(mode, width, rows):
 
 @torch.inference_mode()
 def test_dense_prompt_keeps_packed_history():
-    from types import SimpleNamespace
     from nanochat.quantization.cache import PackedCache
 
-    m = SimpleNamespace(
-        config=SimpleNamespace(
-            model_type="qwen3",
-            max_position_embeddings=12,
-            num_key_value_heads=2,
-            head_dim=64,
-            num_hidden_layers=1,
-        ),
-        training=False,
-        device="cpu",
-        dtype=torch.bfloat16,
-    )
-    a, b = [PackedCache.for_qwen(m, 1, 10, "int4", block=True) for _ in range(2)]
-    x, y = torch.randn(2, 1, 5, 2, 64, dtype=m.dtype)
+    m, _ = model()
+    a, b = [PackedCache(m, 1, 10, "int4", block=True) for _ in range(2)]
+    width = m.config.attention_head_dim
+    x, y = torch.randn(2, 1, 5, m.config.n_kv_head, width)
     k, v = a.store_quantized(0, x, y, 0, dense_prefill=True)
     assert k is x and v is y
     b.store_quantized(0, x, y, 0)
@@ -126,6 +125,7 @@ def test_dense_prompt_keeps_packed_history():
         strict=True,
     ):
         assert torch.equal(u, w)
-    assert a.ks.shape[-1] == 2 and a.k_cache.shape[-1] == 32
+    assert a.ks.shape[-1] == (width + 31) // 32
+    assert a.k_cache.shape[-1] == width // 2
     with pytest.raises(ValueError):
         a.store_quantized(0, x, y, 6, dense_prefill=True)

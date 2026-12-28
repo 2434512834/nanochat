@@ -14,12 +14,6 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 import os
 import sys
 
-# Dispatch before importing the native GPT stack and its optional dependencies.
-if __name__ == "__main__" and sys.argv[1:2] == ["--qwen"]:
-    from scripts.qwen_train import main as qwen_main
-    qwen_main(sys.argv[2:])
-    raise SystemExit(0)
-
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 # Strict replay also applies to direct CLI launches without the validation
 # supervisor. Configure cuBLAS before Torch can create the first CUDA handle.

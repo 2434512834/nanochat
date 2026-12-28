@@ -57,11 +57,8 @@ class ModelResponder:
     def from_checkpoint(cls, source_dir, source_step, *, device="cpu", **options):
         import torch
         from nanochat.checkpoint_manager import build_model
-        from nanochat.qwen_runtime import resolve_qwen
         if not Path(source_dir).is_dir() or type(source_step) is not int or source_step < 0:
             raise ValueError("Provide an existing local checkpoint directory and nonnegative step")
-        if resolve_qwen(source_dir, source_step) is not None:
-            raise ValueError("Agent inference requires a native nanochat checkpoint")
         model, tokenizer, metadata = build_model(source_dir, source_step, torch.device(device), "eval")
         return cls(model, tokenizer, metadata["checkpoint_id"], **options)
 

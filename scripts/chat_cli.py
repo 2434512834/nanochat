@@ -47,91 +47,6 @@ def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settin
     return first if status == "passed" else None, report
 
 
-def qwen_chat(args, generation, device):
-    """Use HF's Qwen template and KV cache with the common checkpoint selector."""
-    import torch
-    from nanochat.qwen_runtime import resolve_qwen, load_qwen
-    from nanochat.qwen_inference import GreedyGraph, prepare_inference
-    path = resolve_qwen(args.qwen, args.step)
-    if path is None:
-        raise ValueError("Expected a local Qwen model, adapter or training directory")
-    model, tok, meta = load_qwen(path, args.step, device, "eval", args.attention_backend)
-    mode = meta["mode"]
-    if mode in ("bf16", "fp8") and not getattr(model, "peft_config", None):
-        if device.type == "cuda":
-            if args.qwen_precision == "auto":
-                mode = "bf16"
-                if args.qwen_priority == "memory":
-                    mode = "fp8" if torch.cuda.get_device_capability(device) >= (8, 9) else "int8"
-            elif args.qwen_precision != "checkpoint":
-                mode = args.qwen_precision
-            if args.qwen_keep_bf16 != "auto":
-                prepare_inference(model, mode, cache=args.resident_weights, keep_bf16=args.qwen_keep_bf16)
-        else:
-            if args.qwen_precision not in ("checkpoint","auto"):
-                raise ValueError("Explicit Qwen quantization needs CUDA")
-            mode = "float32"
-    elif args.qwen_precision not in ("checkpoint","auto") or args.qwen_graph:
-        raise ValueError("Adapter inference preserves its original precision and uses eager decoding")
-    if args.inference_dtype not in (None, "auto", str(model.dtype).split(".")[-1]):
-        raise ValueError("Requested inference dtype does not match Qwen base weights")
-    limit = model.config.max_position_embeddings
-    if args.inference_context_len is not None:
-        limit = min(limit, args.inference_context_len)
-    graph = None
-    calibration = {}
-    torch.manual_seed(generation.seed)
-    initial = [{"role": "system", "content": args.system}] if args.system else []
-    history = initial.copy()
-    while True:
-        if args.prompt is None:
-            try:
-                prompt = input("User: ").strip()
-            except EOFError:
-                return
-            if prompt in ("quit", "exit"):
-                return
-            if prompt == "clear":
-                history = initial.copy()
-                continue
-            if not prompt:
-                continue
-        else:
-            prompt = args.prompt
-        history.append({"role": "user", "content": prompt})
-        text = tok.apply_chat_template(history, tokenize=False, add_generation_prompt=True,
-                                       enable_thinking=False)
-        batch = tok(text, add_special_tokens=False, return_tensors="pt").to(device)
-        length = batch.input_ids.size(1)
-        needed = length + generation.max_new_tokens
-        if needed > limit:
-            raise ValueError(f"Qwen context limit exceeded: {needed} > {limit}")
-        if args.qwen_keep_bf16 == "auto" and not calibration:
-            prepare_inference(model, mode, keep_bf16="auto", calibration_ids=batch.input_ids[:, :512],
-                              max_error=args.qwen_max_error, report=calibration)
-        sample = generation.temperature > 0
-        if args.qwen_graph:
-            if graph is None or graph.capacity < needed:
-                graph = GreedyGraph(model, min(limit, 1 << (needed-1).bit_length()))
-            ids = graph.generate(batch.input_ids, generation.max_new_tokens, model.generation_config.eos_token_id)
-        else:
-            tokens = model.generate(**batch, use_cache=True, max_new_tokens=generation.max_new_tokens,
-                                    do_sample=sample, temperature=generation.temperature if sample else None,
-                                    top_k=(generation.top_k or 0) if sample else None,
-                                    top_p=args.top_p if sample else None)
-            ids = tokens[0, length:]
-        answer = tok.decode(ids, skip_special_tokens=True)
-        history.append({"role":"assistant", "content":answer})
-        response = dict(content=answer, step=meta["step"], mode=mode)
-        if calibration:
-            response["protected_projections"] = [k for k, v in calibration.items() if v["bf16"]]
-        if args.qwen_keep_bf16 != "none":
-            response["keep_bf16"] = args.qwen_keep_bf16
-        print(json.dumps(response, ensure_ascii=False) if args.json else answer)
-        if args.prompt is not None:
-            return
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS,
@@ -156,16 +71,6 @@ def main(argv=None):
                         help="Optional compression level for a conditional SFT checkpoint (default: no injection)")
     parser.add_argument("-i", "--source", default="sft", help="Model source: base, cpt, sft, distill, dpo, rl or rlvr")
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
-    parser.add_argument("--qwen", help="Local Qwen checkpoint or training run directory")
-    parser.add_argument("--qwen-precision", choices=("checkpoint","auto","bf16","fp8","fp8-row","int8","nf4","fp4"),
-                        default="checkpoint")
-    parser.add_argument("--qwen-keep-bf16", choices=("none", "edges", "attention-edges", "auto"), default="none",
-                        help="Auto calibrates on up to 512 tokens from the first prompt")
-    parser.add_argument("--qwen-max-error", type=float, default=0.10,
-                        help="Maximum relative projection output error for auto calibration")
-    parser.add_argument("--qwen-priority", choices=("speed","memory"), default="speed",
-                        help="Auto: BF16 for speed, packed FP8 on SM89+ or INT8 for memory")
-    parser.add_argument("--qwen-graph", action="store_true", help="Reusable CUDA greedy decoding (-t 0)")
     parser.add_argument("-s", "--step", type=int, help="Step to load")
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
@@ -215,16 +120,14 @@ def run_chat(args, parser):
         parser.error("--ins-sampler requires two-pass-gpu-resident")
     if not two_pass and (args.show_understanding or args.ins_timeout is not None or args.ins_total_budget is not None):
         parser.error("Understanding output, ISN timeout and total budget require a two-pass mode")
-    if two_pass and (args.qwen or args.control_level is not None or args.speculative or args.system
+    if two_pass and (args.control_level is not None or args.speculative or args.system
                      or args.answer_mode != "chat" or args.verify_arithmetic or args.prefix_cache_mib
                      or args.prefill_chunk_size or args.repetition_penalty != 1 or args.tools == "calculator"
                      or args.enable_tools or args.temperature not in (None, 0) or args.generation_config
                      or args.max_new_tokens is not None or args.top_p != 1 or args.top_k not in (None, 0)):
         parser.error("ISN uses independent greedy native requests and dedicated phase budgets")
     overrides = {k: getattr(args, k) for k in QSA_DEFAULTS if getattr(args, k) is not None}
-    if overrides and args.qwen:
-        parser.error("QSA overrides require a native GDN+QSA checkpoint")
-    if args.control_level is not None and (args.qwen or args.speculative or args.verify_arithmetic):
+    if args.control_level is not None and (args.speculative or args.verify_arithmetic):
         parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
     if not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
@@ -232,26 +135,12 @@ def run_chat(args, parser):
         validate_repetition_penalty(args.repetition_penalty)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.repetition_penalty != 1 and (args.qwen or args.speculative):
+    if args.repetition_penalty != 1 and args.speculative:
         parser.error("--repetition-penalty requires ordinary native decoding")
     if args.mtp_draft_cache and not args.speculative:
         parser.error("--mtp-draft-cache requires --speculative")
-    if (args.packed_mx or args.moe_skip_empty) and args.qwen:
-        parser.error("--packed-mx and --moe-skip-empty require native checkpoints")
-    if args.prepack_qkv and args.qwen:
-        parser.error("--prepack-qkv requires a native checkpoint")
-    if args.speculative and (args.qwen or args.prefix_cache_mib or args.prefill_chunk_size):
+    if args.speculative and (args.prefix_cache_mib or args.prefill_chunk_size):
         parser.error("--speculative requires the native engine with ordinary prefill")
-    if args.qwen_keep_bf16 != "none" and args.qwen_precision not in ("fp8-row", "nf4", "fp4"):
-        parser.error("--qwen-keep-bf16 requires --qwen-precision fp8-row, nf4 or fp4")
-    if args.qwen_graph and args.qwen_precision in ("nf4", "fp4"):
-        parser.error("4-bit Qwen inference uses eager decoding")
-    if not args.qwen and (args.qwen_graph or args.qwen_precision != "checkpoint" or args.qwen_priority != "speed"):
-        parser.error("Qwen options require --qwen")
-    if args.qwen_priority == "memory" and args.qwen_precision != "auto":
-        parser.error("--qwen-priority memory requires --qwen-precision auto")
-    if args.qwen and args.inference_context_len is not None and args.inference_context_len < 1:
-        parser.error("--inference-context-len must be positive")
     if args.prefix_cache_mib < 0:
         parser.error("--prefix-cache-mib must be non-negative")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
@@ -278,20 +167,6 @@ def run_chat(args, parser):
     with redirect_stdout(sys.stderr) if args.json else nullcontext():
         device_type = args.device_type or autodetect_device_type()
         _, _, _, _, device = compute_init(device_type)
-        if args.qwen:
-            if args.qwen_graph and (device.type != "cuda" or generation.temperature != 0):
-                parser.error("--qwen-graph requires CUDA and greedy decoding (-t 0)")
-            if args.context_validation_report or (not args.resident_weights and (
-                    args.qwen_precision in ("int8","fp8-row","nf4","fp4") or args.qwen_priority == "memory")):
-                parser.error("Unsupported Qwen context report or non-resident packed projection")
-            if (args.verify_arithmetic or args.prefix_cache_mib or args.prefill_chunk_size or args.model_tag
-                    or args.tools == "calculator" or generation.num_samples != 1 or args.answer_mode == "steps"):
-                parser.error("Qwen supports one chat or direct response without nanochat tools or prefix caching")
-            with redirect_stdout(output):
-                try:
-                    return qwen_chat(args, generation, device)
-                except ValueError as exc:
-                    parser.error(str(exc))
         model, tokenizer, meta = load_model(
             args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,

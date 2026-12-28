@@ -49,21 +49,3 @@ def test_live_graphs_recapture_and_restore_rng(inference_first):
     sample = torch.rand(8, device="cuda")
     torch.cuda.set_rng_state(rng)
     _exact(torch.rand_like(sample), sample)
-
-
-def test_greedy_graph_reuses_inference_cache_from_no_grad():
-    transformers = pytest.importorskip("transformers")
-    from nanochat.qwen_inference import GreedyGraph
-
-    config = transformers.Qwen3Config(vocab_size=128, hidden_size=64, intermediate_size=128,
-                                      num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
-                                      head_dim=32, max_position_embeddings=32, attention_dropout=0.)
-    config._attn_implementation = "sdpa"
-    model = transformers.Qwen3ForCausalLM(config).eval().cuda().to(torch.bfloat16)
-    ids = torch.tensor([[3, 5, 8]], device="cuda")
-    graph = GreedyGraph(model, 16)
-    with torch.inference_mode():
-        graph.generate(ids, 3, [])
-    with torch.no_grad():
-        short = ids[:, :2]
-        assert graph.generate(short, 3, []) == GreedyGraph(model, 16).generate(short, 3, [])

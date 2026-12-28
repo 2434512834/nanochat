@@ -797,14 +797,6 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     - meta data saved during base model training
     """
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
-    from nanochat.qwen_runtime import resolve_qwen, load_qwen
-    hf_path = resolve_qwen(checkpoint_dir, step)
-    if hf_path is not None:
-        if qsa_overrides:
-            raise CheckpointCompatibilityError("QSA overrides require a native GDN+QSA checkpoint")
-        if expert_group is not None or precision_policy is not None:
-            raise CheckpointCompatibilityError("Qwen uses HF precision and parallelism settings")
-        return load_qwen(hf_path, step, device, phase, attention_backend)
     model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
     )
@@ -1368,14 +1360,6 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
                         precision_policy=None, qsa_overrides=None,
                         allow_precision_change=False, attention_selector=None, preserve_sft_backend=False):
-    from nanochat.qwen_runtime import resolve_qwen, load_qwen
-    hf_path = resolve_qwen(Path(checkpoints_dir) / (model_tag or ""), step)
-    if hf_path is not None:
-        if qsa_overrides:
-            raise CheckpointCompatibilityError("QSA overrides require a native GDN+QSA checkpoint")
-        if precision_policy is not None or phase not in ("train", "eval"):
-            raise CheckpointCompatibilityError("Qwen requires HF precision and train/eval phase")
-        return load_qwen(hf_path, step, device, phase, attention_backend)
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
         model_tag = find_largest_model(checkpoints_dir)

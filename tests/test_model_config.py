@@ -53,7 +53,6 @@ def test_legacy_float16_checkpoint_config_is_read_only():
 
 
 def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
-    from nanochat import qwen_runtime
 
     tokenizer = make_tokenizer()
     source = GPT(_config(tokenizer))
@@ -63,7 +62,6 @@ def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
     metadata = bind_model_config(_config(tokenizer, compute_dtype="float16"), allow_legacy_float16=True)
     metadata["precision_policy"] = {"compute_dtype": "float16", "strict_fp32": False,
                                     "tf32_enabled": False, "device": "cpu"}
-    monkeypatch.setattr(qwen_runtime, "resolve_qwen", lambda *args: None)
     monkeypatch.setattr(checkpoint_manager, "load_checkpoint_with_tokenizer",
                         lambda *args, **kwargs: (weights, None, metadata.copy(), tokenizer))
     loaded, _, record = checkpoint_manager.build_model(tmp_path, 1, "cpu", "eval", attention_backend="sdpa")

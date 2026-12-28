@@ -3,26 +3,6 @@
 from .admission import distill_messages, preference_trajectories, rlvr_messages
 
 
-def hf_completion_prefix(tokenizer, history):
-    """Use the same non-thinking assistant prefix as Qwen inference."""
-    return tokenizer.apply_chat_template(
-        history, tokenize=True, add_generation_prompt=True, enable_thinking=False,
-    )
-
-
-def _hf_reply(tokenizer, messages):
-    prefix = hf_completion_prefix(tokenizer, messages[:-1])
-    reply = tokenizer.encode(messages[-1]["content"], add_special_tokens=False)
-    if not prefix or not reply or tokenizer.eos_token_id is None:
-        raise ValueError("Expected a chat prefix, reply and EOS token")
-    if set(reply).intersection(tokenizer.all_special_ids):
-        raise ValueError("Unexpected control token in assistant reply")
-    # Keep the complete template (including any prior assistant turns) out
-    # of the loss. Train the final response and its terminator only.
-    ids = prefix + reply + [tokenizer.eos_token_id]
-    return ids, [0] * len(prefix) + [1] * (len(reply) + 1)
-
-
 def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0):
     from .admission import validate_declared_split
 
@@ -31,18 +11,8 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
         content = row["text"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("text must be a nonempty string")
-        if hasattr(tokenizer, "get_bos_token_id"):
-            bos = tokenizer.get_bos_token_id()
-            tokens = tokenizer.encode(content)
-        else:
-            bos = tokenizer.bos_token_id
-            if bos is None:
-                # Qwen3's tokenizer leaves BOS unset. Its model starts at <|endoftext|>.
-                bos = (tokenizer.convert_tokens_to_ids("<|endoftext|>")
-                       if "<|endoftext|>" in tokenizer.all_special_tokens else tokenizer.eos_token_id)
-            if bos is None:
-                raise ValueError("CPT requires a document boundary token")
-            tokens = tokenizer.encode(content, add_special_tokens=False)
+        bos = tokenizer.get_bos_token_id()
+        tokens = tokenizer.encode(content)
         if overlap is not None:
             overlap.check(tokens, validation)
         if not tokens:
@@ -68,8 +38,6 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
         if not isinstance(prompt, list) or not prompt or not isinstance(prompt[-1], dict) or prompt[-1].get("role") != "user":
             raise ValueError("prompt must be user text or messages ending with a user turn")
         if trajectory:
-            if not hasattr(tokenizer, "render_conversation"):
-                raise ValueError("Trajectory preferences require the native nanochat chat protocol")
             conversations = [{"messages": prompt + branch} for branch in preference_trajectories(row)]
         else:
             chosen, rejected = row["chosen"], row["rejected"]
@@ -84,23 +52,17 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
     agent = "agent_metadata" in row
     stats = {}
     for conversation in conversations:
-        native = hasattr(tokenizer, "render_conversation")
         if agent:
             from .agent_examples import agent_mask, attach_metadata, clean_messages
-            if not native:
-                raise ValueError("Agent trajectories require the native nanochat chat protocol")
             messages, skip = clean_messages(conversation["messages"], mode)
             conversation = {"messages": messages}
-        if native:
-            ids, mask = tokenizer.render_conversation(conversation)
-        else:
-            ids, mask = _hf_reply(tokenizer, conversation["messages"])
+        ids, mask = tokenizer.render_conversation(conversation)
         if len(ids) - 1 > limit:
             raise ValueError(f"conversation exceeds {limit} input tokens")
         final_only = row.get("supervise_final_only", False)
         if type(final_only) is not bool or (final_only and (mode != "distill" or agent)):
             raise ValueError("supervise_final_only requires a plain distillation conversation")
-        if native and (mode in ("dpo", "rlvr") or final_only):
+        if mode in ("dpo", "rlvr") or final_only:
             # The common prefix is never a target. For trajectories retain all
             # assistant actions after it, leaving observation labels masked.
             first = {"messages": conversation["messages"][:len(prompt)+1]} if trajectory else conversation

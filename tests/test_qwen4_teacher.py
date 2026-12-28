@@ -15,24 +15,21 @@ def prompts(path):
     return rows
 
 
-def test_local_teacher_verified_publication_and_reuse(tmp_path, monkeypatch):
-    source, output = tmp_path / "source", tmp_path / "pack"
-    rows = prompts(source)
-    calls = []
+def write_responses(path, rows, *, model=teacher.COMPACT):
+    attempts = [
+        dict(sample_id=row["sample_id"], prompt=row["prompt"], model=model,
+             finish_reason="length" if i == 1 else "stop",
+             response="wrong" if i == 2 else str(i))
+        for i, row in enumerate(rows)
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in attempts))
 
-    def api(port, windows, body=None):
-        if body is None:
-            return {"data": [{"id": teacher.COMPACT}]}
-        idx = len(calls)
-        assert body["messages"] == [{"role": "user", "content": rows[idx]["prompt"]}]
-        calls.append(body)
-        return {"model": teacher.COMPACT, "choices": [{
-            "finish_reason": "length" if idx == 1 else "stop",
-            "message": {"role": "assistant", "content": "wrong" if idx == 2 else str(idx)}}]}
 
-    monkeypatch.setattr(teacher, "api", api)
-    report = teacher.produce(source, output)
-    assert report["rejected"] == ["1", "2"] and len(calls) == 4
+def test_offline_teacher_verified_publication_and_reuse(tmp_path):
+    source, responses, output = (tmp_path / name for name in ("source", "responses", "pack"))
+    write_responses(responses, prompts(source))
+    report = teacher.produce(source, output, responses=responses)
+    assert report["rejected"] == ["1", "2"]
     assert report == teacher.check_pack(output)
     original = (output / "prompts.jsonl").read_bytes()
     (output / "prompts.jsonl").write_bytes(original + b" ")
@@ -40,30 +37,28 @@ def test_local_teacher_verified_publication_and_reuse(tmp_path, monkeypatch):
         teacher.check_pack(output)
     (output / "prompts.jsonl").write_bytes(original)
     with pytest.raises(FileExistsError):
-        teacher.produce(source, output)
+        teacher.produce(source, output, responses=responses)
     (output / "train.jsonl").write_text("{}\n")
     with pytest.raises(ValueError, match="changed"):
         teacher.check_pack(output)
 
 
 @pytest.mark.parametrize("key,value", [("split", "test"), ("prompt", "question 0"), ("sample_id", "0")])
-def test_bad_sources_never_reach_teacher(tmp_path, monkeypatch, key, value):
+def test_bad_sources_are_rejected_before_reading_responses(tmp_path, key, value):
     source, output = tmp_path / "source", tmp_path / "pack"
     rows = prompts(source)
     rows[-1][key] = value
     source.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    monkeypatch.setattr(teacher, "api", lambda *a: pytest.fail("unexpected generation"))
     with pytest.raises(ValueError):
-        teacher.produce(source, output)
+        teacher.produce(source, output, responses=tmp_path / "unavailable")
     assert not output.exists()
 
 
-def test_wrong_identity_keeps_no_output(tmp_path, monkeypatch):
-    source, output = tmp_path / "source", tmp_path / "pack"
-    prompts(source)
-    monkeypatch.setattr(teacher, "api", lambda *a: {"data": [{"id": "another-model"}]})
-    with pytest.raises(ValueError, match="does not list"):
-        teacher.produce(source, output)
+def test_wrong_identity_keeps_no_output(tmp_path):
+    source, responses, output = (tmp_path / name for name in ("source", "responses", "pack"))
+    write_responses(responses, prompts(source), model="another-model")
+    with pytest.raises(ValueError):
+        teacher.produce(source, output, responses=responses)
     assert not output.exists()
 
 

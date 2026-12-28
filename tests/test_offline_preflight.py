@@ -1,5 +1,4 @@
 import errno
-import hashlib
 import io
 import json
 import os
@@ -33,54 +32,6 @@ def isolate_offline_settings(monkeypatch):
         else:
             monkeypatch.setenv(key, "")
             monkeypatch.delenv(key)
-
-
-@pytest.mark.parametrize("complete_part", [False, True])
-def test_hf_range_retries_from_committed_offset_or_reuses_complete_part(tmp_path, monkeypatch, complete_part):
-    from scripts import qwen4_download_official_ranges as download
-
-    body = b"0123456789"
-    row = {"name": "fixture.safetensors", "bytes": len(body),
-           "declared_sha256": hashlib.sha256(body).hexdigest()}
-    parts = tmp_path / "range_parts"
-    parts.mkdir()
-    part = parts / "fixture.safetensors.part"
-    part.write_bytes(body if complete_part else body[:2])
-    final = tmp_path / row["name"]
-    monkeypatch.setattr(download, "DESTINATION", tmp_path)
-    monkeypatch.setattr(download, "PARTS", parts)
-    retries = []
-    monkeypatch.setattr(download.time, "sleep", retries.append)
-    offsets = []
-
-    class Response(io.BytesIO):
-        status = 206
-
-        def __init__(self, offset, fail):
-            super().__init__(body[offset:])
-            self.headers = {"Content-Range": f"bytes {offset}-{len(body) - 1}/{len(body)}"}
-            self.fail = fail
-
-        def read(self, size=-1):
-            if self.fail and self.tell():
-                raise TimeoutError("simulated download interruption")
-            return super().read(3 if self.fail else size)
-
-    def open_range(request, *, timeout):
-        offset = int(request.get_header("Range").removeprefix("bytes=").removesuffix("-"))
-        assert not final.exists()
-        assert part.read_bytes() == body[:offset]
-        offsets.append(offset)
-        return Response(offset, fail=len(offsets) == 1)
-
-    monkeypatch.setattr(download.urllib.request, "urlopen", open_range)
-    result = download.download_shard(row, max_attempts=2)
-
-    assert offsets == ([] if complete_part else [2, 5])
-    assert retries == ([] if complete_part else [5])
-    assert result["sha256"] == row["declared_sha256"]
-    assert final.read_bytes() == body and not part.exists()
-    assert download.download_shard(row, max_attempts=1)["reused"]
 
 
 @pytest.mark.parametrize("initial,expected", [(None, "offline"), ("online", "offline"),

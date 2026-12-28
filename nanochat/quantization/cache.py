@@ -37,31 +37,6 @@ class PackedCache(KVCache):
             block,
         )
 
-    @classmethod
-    def for_qwen(cls, model, batch, capacity, kind, *, block=False):
-        cfg = model.config
-        if (
-            model.training
-            or cfg.model_type != "qwen3"
-            or getattr(cfg, "sliding_window", None)
-            or kind not in ("int4", "int8", "e4m3", "e5m2")
-            or not 0 < capacity <= cfg.max_position_embeddings
-        ):
-            raise ValueError("Expected a full-attention Qwen3 eval cache")
-        cache = cls.__new__(cls)
-        cache._allocate(
-            batch,
-            cfg.num_key_value_heads,
-            capacity,
-            cfg.head_dim,
-            cfg.num_hidden_layers,
-            model.device,
-            model.dtype,
-            kind,
-            block,
-        )
-        return cache
-
     def _allocate(self, batch, heads, capacity, width, layers, dev, dtype, kind, block):
         self.policy = QuantizationConfig(
             enabled=True,

@@ -59,11 +59,3 @@ def test_blind_questions_incomplete_answers_and_protocol(tmp_path):
         grade(local + local[:1])
     with pytest.raises(ValueError, match="Unexpected"):
         grade([dict(local[0], id="unknown")])
-
-
-def test_reference_eos_counts_first_stop_and_excludes_leftover_padding():
-    from advanced_llm.local_reference import unpack
-
-    assert unpack([1, 9, 8, 8], [8, 9]) == ([1], "end", 2)
-    assert unpack([8, 8], [8, 9]) == ([], "end", 1)
-    assert unpack([1, 2, 3], [8, 9]) == ([1, 2, 3], "budget", 3)

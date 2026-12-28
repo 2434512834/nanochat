@@ -42,6 +42,3 @@ wandb/
 /outputs/skill_transfer_*/aux/
 /outputs/scale-pilot/
 /outputs/**/node_modules/
-/outputs/qwen_plus/
-/outputs/qwen4_official_parity/reference_env/
-/outputs/qwen4_official_parity/checkpoint/

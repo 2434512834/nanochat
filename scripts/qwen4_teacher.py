@@ -1,9 +1,8 @@
-"""Verify text targets from offline Qwen4-35B-A3B responses or a loopback server."""
+"""Verify text targets from saved teacher responses for native student training."""
 import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 
 from data.session_identity import compact_hash
@@ -15,19 +14,6 @@ MODEL = "Qwen/Qwen4-35B-A3B"
 COMPACT = "qwen4-35b-a3b-compact"
 PACK = Path("data/teachers/qwen4_35b_a3b")
 SPLITS = ("train", "validation")
-
-
-def api(port, windows, body=None):
-    # WSL can use the Windows loopback without exposing the teacher on the LAN.
-    endpoint = "models" if body is None else "chat/completions"
-    command = ["curl.exe" if windows else "curl", "--disable", "--noproxy", "*",
-               "--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize", "2097152"]
-    if body is not None:
-        command.extend(["-H", "Content-Type: application/json", "--data-binary", "@-"])
-    command.append(f"http://127.0.0.1:{port}/v1/{endpoint}")
-    reply = subprocess.run(command, input=None if body is None else json.dumps(body, ensure_ascii=False).encode(),
-                           stdout=subprocess.PIPE, check=True, timeout=310)
-    return parse_training_row(reply.stdout.decode("utf-8"))
 
 
 def records(path):
@@ -159,22 +145,6 @@ def _questions(raw, offline):
     return rows
 
 
-def _generate(rows, port, windows, server_id, max_tokens):
-    if server_id not in {item["id"] for item in api(port, windows)["data"]}:
-        raise ValueError(f"Teacher service does not list {server_id}")
-    for row in rows:
-        result = api(port, windows, dict(model=server_id, stream=False, temperature=0,
-                     max_tokens=max_tokens, messages=[dict(role="user", content=row["prompt"])]))
-        if result.get("model") != server_id or len(result.get("choices", [])) != 1:
-            raise ValueError("Unexpected teacher identity or choice count")
-        choice = result["choices"][0]
-        message = choice["message"]
-        text = message.get("content")
-        reason = choice.get("finish_reason") if message.get("role") == "assistant" else "wrong_role"
-        yield dict(sample_id=row["sample_id"], prompt=row["prompt"], model=server_id,
-                   finish_reason=reason or "unknown", response=text if isinstance(text, str) else "")
-
-
 def _jsonl(rows):
     return b"".join((json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode() for row in rows)
 
@@ -211,26 +181,21 @@ def _check_export(root, meta):
     return meta
 
 
-def produce(prompts, output, *, port=18089, windows=False, server_id=COMPACT, max_tokens=192, responses=None):
+def produce(prompts, output, *, responses, server_id=COMPACT):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Use a new output directory: {output}")
-    if not 1 <= port <= 65535 or not 1 <= max_tokens <= 8192:
-        raise ValueError("Invalid port or generation limit")
     teacher_name(server_id)
     raw = prompts.read_bytes()
-    offline = responses is not None
-    rows = _questions(raw, offline)
-    candidates = responses.read_bytes() if offline else _jsonl(_generate(rows, port, windows, server_id, max_tokens))
+    rows = _questions(raw, offline=True)
+    candidates = responses.read_bytes()
     files, stats = _export(rows, candidates, server_id)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "pack"
         stage.mkdir()
         meta = dict(version=2, model=MODEL, server_id=server_id, prompt_sha256=sha256(raw).hexdigest(),
-                    response_sha256=sha256(candidates).hexdigest(), source="offline" if offline else "loopback",
+                    response_sha256=sha256(candidates).hexdigest(), source="offline",
                     includes_prompts=True, **stats)
-        if not offline:
-            meta.update(max_tokens=max_tokens, temperature=0)
         (stage / "prompts.jsonl").write_bytes(raw)
         (stage / "responses.jsonl").write_bytes(candidates)
         for name, content in files.items():
@@ -239,8 +204,8 @@ def produce(prompts, output, *, port=18089, windows=False, server_id=COMPACT, ma
             path.write_bytes(content)
         (stage / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         check_pack(stage)
-        if prompts.read_bytes() != raw or (offline and responses.read_bytes() != candidates):
-            raise ValueError("Teacher source changed during generation")
+        if prompts.read_bytes() != raw or responses.read_bytes() != candidates:
+            raise ValueError("Teacher source changed during import")
         stage.rename(output)
     return meta
 
@@ -249,9 +214,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompts", type=Path, default=Path("data/teachers/qwen4_prompts.jsonl"))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--responses", type=Path, help="Offline candidate JSONL. Never contact a teacher service.")
-    parser.add_argument("--port", type=int, default=18089)
+    parser.add_argument("--responses", type=Path, required=True, help="Saved teacher response JSONL")
     parser.add_argument("--server-id", default=COMPACT)
-    parser.add_argument("--windows", action="store_true", help="Use the Windows loopback from WSL")
-    parser.add_argument("--max-tokens", type=int, default=192)
     print(json.dumps(produce(**vars(parser.parse_args())), indent=2))

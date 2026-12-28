@@ -148,52 +148,26 @@ def answer(index, question, generate, *, retries=1, k=3, minimum=0.12):
     }
 
 
-def local_generator(path, step, device, budget, qwen):
+def local_generator(path, step, device, budget):
     import torch
 
     if not 1 <= budget <= 2048:
         raise ValueError("Invalid reply budget")
-    if qwen:
-        from nanochat.qwen_runtime import load_qwen, resolve_qwen
-        from nanochat.training_routes.encoding import hf_completion_prefix
+    from nanochat.checkpoint_manager import build_model
 
-        source = resolve_qwen(path, step)
-        if source is None:
-            raise ValueError("No Qwen checkpoint")
-        model, tok, _ = load_qwen(source, step, device, "eval", "sdpa")
+    if step is None:
+        raise ValueError("Native checkpoint needs --step")
+    model, tok, _ = build_model(path, step, torch.device(device), "eval")
 
-        @torch.inference_mode()
-        def generate(prompt):
-            prefix = hf_completion_prefix(tok, [{"role": "user", "content": prompt}])
-            # A JSON object prefix keeps chat models from enclosing it in Markdown.
-            prefix = list(prefix) + tok.encode("{", add_special_tokens=False)
-            if len(prefix) + budget > model.config.max_position_embeddings:
-                raise ValueError("Question plus evidence exceeds the model context")
-            x = torch.tensor([prefix], device=device)
-            tokens = model.generate(
-                input_ids=x,
-                attention_mask=torch.ones_like(x),
-                max_new_tokens=budget,
-                do_sample=False,
-                pad_token_id=tok.eos_token_id,
-            )
-            return "{" + tok.decode(tokens[0, len(prefix) :], skip_special_tokens=True)
-    else:
-        from nanochat.checkpoint_manager import build_model
-
-        if step is None:
-            raise ValueError("Native checkpoint needs --step")
-        model, tok, _ = build_model(path, step, torch.device(device), "eval")
-
-        def generate(prompt):
-            ids = []
-            for token in model.generate(
-                tok.render_next_turn(prompt), budget, temperature=0
-            ):
-                if token == tok.encode_special("<|assistant_end|>"):
-                    break
-                ids.append(token)
-            return tok.decode(ids)
+    def generate(prompt):
+        ids = []
+        for token in model.generate(
+            tok.render_next_turn(prompt), budget, temperature=0
+        ):
+            if token == tok.encode_special("<|assistant_end|>"):
+                break
+            ids.append(token)
+        return tok.decode(ids)
 
     return generate
 
@@ -204,7 +178,6 @@ def main():
     p.add_argument("--query", required=True)
     p.add_argument("--model", type=Path, help="Omit to return ranked sources only")
     p.add_argument("--step", type=int)
-    p.add_argument("--qwen", action="store_true")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     p.add_argument("--budget", type=int, default=96)
     p.add_argument("--retries", type=int, default=1)
@@ -212,7 +185,7 @@ def main():
     a = p.parse_args()
     index = LocalIndex(a.documents)
     if a.model:
-        generate = local_generator(a.model, a.step, a.device, a.budget, a.qwen)
+        generate = local_generator(a.model, a.step, a.device, a.budget)
         report = answer(index, a.query, generate, k=a.k, retries=a.retries)
     else:
         report = index.search(a.query, k=a.k)

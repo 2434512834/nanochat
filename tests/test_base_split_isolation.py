@@ -251,22 +251,6 @@ isolation.scan_split_rows = scan_and_replace
     assert not report["complete"] and not report["passed"]
 
 
-def test_qwen_base_dispatch_also_checks_test_split(tmp_path):
-    for split, dialogue in (("train", ["learn"]), ("valid", ["a b"]), ("test", ["ab"])):
-        (tmp_path / f"LCCC-base_{split}.json").write_text(json.dumps([dialogue]), encoding="utf-8")
-    root = tmp_path / "qwen"
-    result = subprocess.run(
-        [sys.executable, "-m", "scripts.base_train", "--qwen", "--device", "cpu",
-         "--data", str(tmp_path), "--output", str(root), "--model", str(tmp_path / "unused")],
-        capture_output=True, text=True, timeout=180,
-    )
-    assert_rejected(result, root, "exact duplicate across splits (test and val, exact)")
-    assert "LCCC-base_test.json" in result.stderr and "LCCC-base_valid.json" in result.stderr
-    report, = reports(root)
-    assert report["complete"] and not report["passed"]
-    assert not list(root.glob("step-*"))
-
-
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_torchrun_ranks_share_one_failed_base_audit(tmp_path):
     _, root, args = prepare(tmp_path, leaking=True)

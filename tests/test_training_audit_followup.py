@@ -85,17 +85,6 @@ def _eval_worker(rank, path):
         with pytest.raises(ValueError, match="rank 0.*aligned"):
             evaluate_bpb(model, [bad], 4, byte_counts, expert_parallel=True)
         assert model.calls == 2
-
-        from pathlib import Path
-        from nanochat.qwen_runtime import Workers
-        from scripts.qwen_train import attempt_metrics, write_attempt_metric
-
-        workers = Workers(torch.device("cpu"))
-        with attempt_metrics(workers, Path(path).parent, 4) as stream:
-            if rank == 0:
-                stream.close()
-            with pytest.raises(OSError, match="Cannot write Qwen attempt metrics"):
-                write_attempt_metric(workers, stream, {"step": 5})
     finally:
         dist.destroy_process_group()
 
@@ -324,21 +313,6 @@ def test_rlvr_temperature_and_audited_group_normalization(monkeypatch):
                                      {task_key((one,)): ("exact",)}, group, device, None, 0., op)
     assert (result["sampled_trajectories"], result["active_trajectories"],
             result["retry_groups"], result["policy_epochs"]) == (4, 2, 1, 1)
-
-
-def test_qwen_restarts_preserve_attempt_logs_and_surface_write_failure(tmp_path):
-    from scripts.qwen_train import attempt_metrics, write_attempt_metric
-
-    workers = SimpleNamespace(rank=0, gather=lambda error: [error])
-    with attempt_metrics(workers, tmp_path, 2) as stream:
-        write_attempt_metric(workers, stream, {"step": 3})
-    with attempt_metrics(workers, tmp_path, 2) as stream:
-        write_attempt_metric(workers, stream, {"step": 4})
-        stream.close()
-        with pytest.raises((ValueError, OSError), match="Cannot write Qwen attempt metrics"):
-            write_attempt_metric(workers, stream, {"step": 5})
-    assert len(list(tmp_path.glob("metrics-2-*.jsonl"))) == 1
-    assert json.loads((tmp_path / "metrics-2.jsonl").read_text()) == {"step": 3}
 
 
 @pytest.mark.parametrize("buffer,accumulation,committed", [(1, 1, 1), (8, 1, 1), (1, 2, 0), (8, 2, 0)])

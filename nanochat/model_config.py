@@ -45,6 +45,7 @@ class GPTConfig:
     router_bias_rate: float = 0.
     residual_mode: str = "standard"
     residual_streams: int = 3
+    # Saved native GPT checkpoints use this field for the four-stream ablation.
     qwen_gated_streams: bool = False
     experts: int = 0
     expert_top_k: int = 1

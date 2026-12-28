@@ -117,11 +117,7 @@ def test_offline_cli_and_training_views(tmp_path):
 
 @pytest.mark.parametrize("fault", ["missing", "model", "prompt", "nonfinite", "duplicate", "surrogate",
                                    "wrong_answer", "legacy", "all_bad", "leakage", "bad_facts"])
-def test_offline_refusals_are_atomic(tmp_path, monkeypatch, fault):
-    def fail(*args):
-        pytest.fail("offline input contacted a teacher")
-
-    monkeypatch.setattr(teacher, "api", fail)
+def test_offline_refusals_are_atomic(tmp_path, fault):
     prompts, responses, output = tmp_path / "prompts", tmp_path / "responses", tmp_path / "pack"
     rows, candidates = examples()
     if fault == "missing":
@@ -150,22 +146,31 @@ def test_offline_refusals_are_atomic(tmp_path, monkeypatch, fault):
     assert not output.exists()
 
 
-def test_loopback_does_not_send_trusted_answers_and_rechecks_source(tmp_path, monkeypatch):
-    prompts, output = tmp_path / "prompts", tmp_path / "pack"
-    rows, candidates = examples()
-    write(prompts, rows)
-    replies = {item["prompt"]: item["response"] for item in candidates}
+def test_native_teacher_rejection_retry(tmp_path, monkeypatch):
+    from scripts import kd_generate
 
-    def api(port, windows, body=None):
-        if body is None:
-            return {"data": [{"id": teacher.COMPACT}]}
-        message, = body["messages"]
-        assert message == {"role": "user", "content": message["content"]}
-        prompts.write_bytes(b"")
-        return {"model": teacher.COMPACT, "choices": [{"finish_reason": "stop",
-                "message": {"role": "assistant", "content": replies[message["content"]]}}]}
+    source = tmp_path / "teacher"
+    prompts = tmp_path / "prompts.jsonl"
+    output = tmp_path / "result.jsonl"
+    prompts.write_text(json.dumps(dict(prompt="1+2", answer="3", verifier="numeric_last")) + "\n")
+    monkeypatch.setattr(kd_generate, "build_model", lambda *args: (None, None, {"checkpoint_id": "native-teacher@0"}))
+    argv = ["kd_generate", "--source", str(source), "--source-step", "0",
+            "--prompts", str(prompts), "--output", str(output), "--reject-samples"]
+    monkeypatch.setattr("sys.argv", [*argv, "3"])
+    seeds = []
 
-    monkeypatch.setattr(teacher, "api", api)
-    with pytest.raises(ValueError, match="source changed"):
-        teacher.produce(prompts, output)
+    def sample(*args, seed, **kwargs):
+        seeds.append(seed)
+        return "1" if seed < 45 else "1+2=3"
+
+    monkeypatch.setattr(kd_generate, "generate", sample)
+    with pytest.raises(ValueError, match="No teacher responses"):
+        kd_generate.main()
     assert not output.exists()
+    assert seeds == [42, 43, 44]
+    seeds.clear()
+    monkeypatch.setattr("sys.argv", [*argv, "4"])
+    kd_generate.main()
+    assert seeds == [42, 43, 44, 45]
+    assert json.loads(output.read_text()) == dict(prompt="1+2", response="1+2=3",
+                                                teacher="native-teacher@0")

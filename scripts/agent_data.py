@@ -23,7 +23,6 @@ def main(argv=None):
     verify = commands.add_parser("check", help="Rebuild from seed and compare every view and digest")
     verify.add_argument("--input", type=Path, required=True)
     kd = commands.add_parser("distill", help="Verify actions sampled from a local Dense teacher or student")
-    kd.add_argument("--teacher-format", choices=("native", "qwen"), default="native")
     kd.add_argument("--input", type=Path, required=True)
     kd.add_argument("--output", type=Path, required=True)
     kd.add_argument("--role", choices=("teacher", "student"), required=True)
@@ -47,16 +46,9 @@ def main(argv=None):
         from data.agent_zh.distill import distill
         from nanochat.agent.inference import ModelResponder, offline
         offline()
-        if args.teacher_format == "qwen":
-            from data.agent_zh.distill import QwenTeacher
-            if args.role != "teacher":
-                parser.error("Qwen is only available as an offline teacher")
-            model = QwenTeacher(args.source_dir, args.source_step, args.device, args.temperature,
-                                args.reply_budget, args.episode_budget)
-        else:
-            model = ModelResponder.from_checkpoint(
-                args.source_dir, args.source_step, device=args.device, temperature=args.temperature,
-                seed=args.seed, reply_budget=args.reply_budget, episode_budget=args.episode_budget)
+        model = ModelResponder.from_checkpoint(
+            args.source_dir, args.source_step, device=args.device, temperature=args.temperature,
+            seed=args.seed, reply_budget=args.reply_budget, episode_budget=args.episode_budget)
         result = distill(args.input, args.output, model, role=args.role, attempts=args.attempts, seed=args.seed)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if not result.get("ready", True):

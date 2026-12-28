@@ -266,20 +266,18 @@ else:
     assert not list(out.glob("meta*.json")) and not list(out.glob("*.pt"))
 
 
-def test_teacher_jsonl_preserves_embedded_separators(tmp_path, monkeypatch):
+def test_teacher_jsonl_preserves_embedded_separators(tmp_path):
     from scripts import qwen4_teacher as teacher
     path, output = tmp_path / "source", tmp_path / "pack"
     rows = [dict(sample_id=str(i), split=split, prompt=f"user\u2028{i}", answer="42")
             for i, split in enumerate(("train", "validation"))]
     path.write_bytes(b"".join((json.dumps(row, ensure_ascii=False) + "\r\n").encode() for row in rows))
 
-    def local_api(port, windows, body=None):
-        if body is None:
-            return {"data": [{"id": teacher.COMPACT}]}
-        return {"model": teacher.COMPACT, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "42"}}]}
-
-    monkeypatch.setattr(teacher, "api", local_api)
-    report = teacher.produce(path, output)
+    responses = tmp_path / "responses"
+    attempts = [dict(sample_id=row["sample_id"], prompt=row["prompt"], model=teacher.COMPACT,
+                     finish_reason="stop", response="42") for row in rows]
+    responses.write_text("".join(json.dumps(row) + "\n" for row in attempts))
+    report = teacher.produce(path, output, responses=responses)
     assert report == teacher.check_pack(output)
     assert path.read_bytes() == (output / "prompts.jsonl").read_bytes()
 
