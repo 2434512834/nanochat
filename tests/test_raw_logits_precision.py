@@ -7,7 +7,6 @@ import torch
 from eval.core_eval import forward_model
 from eval.loss_eval import evaluate_sft_metrics
 from nanochat.gpt import GPT, GPTConfig, _supervised_cross_entropy
-from nanochat.training_routes.chunked_loss import projected_loss
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -46,8 +45,7 @@ def test_qwen4_projection_stays_raw_but_loss_paths_are_float(dtype):
         ref = torch.nn.functional.cross_entropy(raw.float().reshape(-1, 67), y.flatten(),
                                                 ignore_index=-1, reduction="sum") / (y != -1).sum().clamp_min(1)
         for loss in (model._training_loss(states, y, "mean"),
-                     model._sparse_supervised_loss(states, y, "mean", 5),
-                     projected_loss(model._project_logits, states, y, 4, "mean", loss_fn=model._training_loss)):
+                     model._sparse_supervised_loss(states, y, "mean", 5)):
             torch.testing.assert_close(loss, ref, atol=1e-6, rtol=1e-6)
             grad, = torch.autograd.grad(loss, states)
             assert torch.isfinite(grad).all()

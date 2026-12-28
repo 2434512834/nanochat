@@ -82,7 +82,6 @@
         "clip": 1.0,
         "decay": 0.1,
         "eps": 1e-08,
-        "loss_chunk": 1024,
         "lr": 0.001,
         "micro_batch": 2,
         "min_lr_ratio": 0.1,

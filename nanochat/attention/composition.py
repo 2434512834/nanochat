@@ -40,4 +40,6 @@ def load_attention_composition(path):
         raise ValueError("unknown attention composition options")
     if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= options.keys():
         raise ValueError("attention composition requires explicit layout and schedule")
+    if options["attention_layout"] == "auto" or options["attention_last_readout"] == "auto":
+        raise ValueError("auto attention policies are reserved for old checkpoints")
     return _PAIRS[pair], options

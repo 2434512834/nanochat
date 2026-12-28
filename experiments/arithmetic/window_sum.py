@@ -1,17 +1,17 @@
 """Autoregressive decimal columns. The inference driver never adds operands."""
 
 import argparse
-import json
 import random
 import re
 import tempfile
 from pathlib import Path
 
 import torch
-from nanochat.training_routes.mixed_optimizer import mixed_optimizer
-
-from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer
+from experiments.arithmetic.common.dataset import write_json, write_jsonl
+from experiments.arithmetic.common.generation import decode_until_eos, greedy_tokens
+from experiments.arithmetic.common.model import build_model, load_state, save_state
+from experiments.arithmetic.common.tokenizer import load_tokenizer, special_ids
+from experiments.arithmetic.common.training import optimizer, update
 
 PLACES = "ABCDEFGHIJKL"
 WIDTH = len(PLACES)
@@ -96,7 +96,7 @@ def predict(model, tok, expressions):
     model.eval()
     traces = [[] for _ in expressions]
     current = [terms[0] for terms in expressions]
-    eos = tok.encode_special("<|assistant_end|>")
+    eos = special_ids(tok)[1]
     for j in range(1, max(map(len, expressions))):
         active = [
             i
@@ -110,12 +110,11 @@ def predict(model, tok, expressions):
             [[tok.get_bos_token_id()] + tok.encode(s) for s in prompts], device="cuda"
         )
         start = x.size(1)
-        for _ in range(model.config.sequence_len - start):
-            x = torch.cat([x, model(x, logits_mode="last").argmax(-1)], dim=1)
-        for i, ids in zip(active, x[:, start:].tolist()):
-            raw = tok.decode(ids[: ids.index(eos)] if eos in ids else ids)
+        generated = greedy_tokens(model, x, model.config.sequence_len - start)
+        for i, ids in zip(active, generated.tolist()):
+            raw, ended, _ = decode_until_eos(tok, ids, eos)
             try:
-                current[i] = decode(raw) if eos in ids else None
+                current[i] = decode(raw) if ended else None
             except ValueError:
                 current[i] = None
             traces[i].append({"raw": raw, "subtotal": current[i]})
@@ -137,18 +136,10 @@ def main():
         p.error("--expr requires --load")
     torch.manual_seed(42)
     root = Path("dev-ignore/4060")
-    state = torch.load(
-        args.load or args.init,
-        map_location="cpu",
-        weights_only=True,
-    )
-    tok = RustBPETokenizer.from_directory(
-        str(args.tokenizer), expected_sha256=state["sha256"]
-    )
+    state = load_state(args.load or args.init)
+    tok = load_tokenizer(str(args.tokenizer), state["sha256"])
     state["config"]["sequence_len"] = WIDTH * 8 + 3
-    model = GPT(GPTConfig(**state["config"])).cuda()
-    model.init_weights()
-    model.load_state_dict(state["model"])
+    model = build_model(state["config"], weights=state["model"])
     if args.expr:
         if not re.fullmatch(r"[0-9]+(?:\+[0-9]+)+", args.expr):
             p.error("Supply --load checkpoint --expr 12+345+6+78")
@@ -159,9 +150,9 @@ def main():
     print(out, flush=True)
     train, val = corpus()
     for name, rows in (("train", train), ("val", val)):
-        (out / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        write_jsonl(out / f"{name}.jsonl", rows)
     if not args.load:
-        bos, eos = tok.get_bos_token_id(), tok.encode_special("<|assistant_end|>")
+        bos, eos = special_ids(tok)
         data = torch.tensor(
             [
                 [bos]
@@ -175,10 +166,7 @@ def main():
         print(data.shape, flush=True)
         if data.size(1) != model.config.sequence_len:
             raise ValueError("Encoded example length differs from model context")
-        opt = mixed_optimizer(model, lr=0.001)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt, args.steps, eta_min=0.00008
-        )
+        opt, sched = optimizer(model, lr=0.001, steps=args.steps, eta_min=0.00008)
         for step in range(1, args.steps + 1):
             model.train()
             batch = data[torch.randint(len(train), (48,), device="cuda")]
@@ -187,12 +175,7 @@ def main():
             loss = torch.nn.functional.cross_entropy(
                 logits.flatten(0, 1), batch[:, WIDTH * 4 + 2 :].flatten()
             )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 1.0, error_if_nonfinite=True
-            )
-            opt.step()
-            sched.step()
+            update(model, opt, loss, scheduler=sched)
             if step % 500 == 0 or step == args.steps:
                 sample = predict(model, tok, [r["terms"][:2] for r in val])
                 score = sum(
@@ -200,18 +183,18 @@ def main():
                     for r, y in zip(val, sample)
                 )
                 print(step, loss.item(), score, sample[0], flush=True)
-                torch.save(
+                save_state(
+                    out / "model.pt",
                     {
                         "model": model.state_dict(),
                         "step": step,
                         "config": state["config"],
                         "sha256": state["sha256"],
                     },
-                    out / "model.pt",
                 )
     pred = predict(model, tok, [r["terms"] for r in val])
     results = [r | y for r, y in zip(val, pred)]
-    (out / "results.json").write_text(json.dumps(results, indent=2))
+    write_json(out / "results.json", results, indent=2)
     print("Exact", sum(r["output"] == r["answer"] for r in results), len(results))
 
 

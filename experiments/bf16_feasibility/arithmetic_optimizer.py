@@ -38,9 +38,8 @@ def bf16_add(a, b, generator=None, measure=False):
                                 threshold.sum() >> 8, invalid.sum()))
 
 
-class BF16ArithmeticMuonAdamW(torch.optim.Optimizer):
-    """All floating optimizer tensors are BF16. Library accumulators may be wider."""
-
+class BF16OptimizerBase(torch.optim.Optimizer):
+    """Common stochastic-rounding state and group dispatch for BF16 experiments."""
     def __init__(self, groups, sr, seed):
         super().__init__(groups, {})
         self.sr = sr
@@ -49,6 +48,22 @@ class BF16ArithmeticMuonAdamW(torch.optim.Optimizer):
         self.measure_sr = False
         self.sr_counts = None
         self.valid = None
+
+    @torch.no_grad()
+    def step(self):
+        device = self.param_groups[0]["params"][0].device
+        self.valid = torch.ones((), dtype=torch.bool, device=device)
+        if self.measure_sr:
+            self.sr_counts = torch.zeros(4, dtype=torch.int64, device=device)
+        for group in self.param_groups:
+            if group["kind"] == "adamw":
+                self._adam(group)
+            else:
+                self._muon(group)
+
+
+class BF16ArithmeticMuonAdamW(BF16OptimizerBase):
+    """All floating optimizer tensors are BF16. Library accumulators may be wider."""
 
     def state_dict(self):
         return super().state_dict() | {"sr_rng": self.generator.get_state(),
@@ -140,15 +155,3 @@ class BF16ArithmeticMuonAdamW(torch.optim.Optimizer):
         self._write(state["second_momentum_buffer"], second)
         for p, value in zip(params, values):
             self._write(p, value)
-
-    @torch.no_grad()
-    def step(self):
-        device = self.param_groups[0]["params"][0].device
-        self.valid = torch.ones((), dtype=torch.bool, device=device)
-        if self.measure_sr:
-            self.sr_counts = torch.zeros(4, dtype=torch.int64, device=device)
-        for group in self.param_groups:
-            if group["kind"] == "adamw":
-                self._adam(group)
-            else:
-                self._muon(group)

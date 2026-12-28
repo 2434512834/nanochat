@@ -32,22 +32,6 @@ def paired_logps(logits, targets, lengths, *, flat_ce=False):
     return -torch.stack([part.sum() for part in nll.split(lengths)])
 
 
-def chunked_completion_logps(project, states, targets, lengths, size, *, flat_ce=False):
-    """Project a compact row, then sum by response even when a block straddles the pair."""
-    from .training_routes.chunked_loss import projected_loss
-
-    if (states.ndim != 3 or states.size(0) != 1 or states.shape[:2] != targets.shape
-            or len(lengths) not in (1, 2) or min(lengths) <= 0 or sum(lengths) != targets.size(1)):
-        raise ValueError("Expected nonempty responses covering all selected preference positions")
-
-    def evaluate(rows, labels, reduction):
-        logits = project(rows.unsqueeze(0))
-        return _completion_nll(logits, labels.unsqueeze(0), flat_ce, preselected=True).squeeze(0)
-
-    nll = projected_loss(project, states, targets, size, "none", loss_fn=evaluate)
-    return -torch.stack([part.sum() for part in nll.split(lengths)])
-
-
 def dpo_loss(policy_logps, reference_logps, beta):
     return dpo_margin_loss(policy_logps[0] - policy_logps[1],
                            reference_logps[0] - reference_logps[1], beta)

@@ -1,14 +1,12 @@
 """Free generation on the selection set and fresh, non-overlapping chains."""
 
-import json
 import random
 import argparse
 from pathlib import Path
 
-import torch
-
-from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer
+from experiments.arithmetic.common.dataset import write_json, write_jsonl
+from experiments.arithmetic.common.model import build_model, load_state
+from experiments.arithmetic.common.tokenizer import load_tokenizer
 from experiments.arithmetic.check_window_sum import audit, read
 from experiments.arithmetic.sum_sweep import ROOT, expand
 from experiments.arithmetic.window_sum import pair, predict
@@ -42,13 +40,9 @@ def main():
     args = parser.parse_args()
     path = args.path
     ROOT.mkdir(parents=True, exist_ok=True)
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    tok = RustBPETokenizer.from_directory(
-        args.tokenizer, expected_sha256=state["sha256"]
-    )
-    model = GPT(GPTConfig(**state["config"])).cuda()
-    model.init_weights()
-    model.load_state_dict(state["model"])
+    state = load_state(path)
+    tok = load_tokenizer(args.tokenizer, state["sha256"])
+    model = build_model(state["config"], weights=state["model"])
     val = read(args.data_dir / "val.jsonl")
     held = {pair(a, b) for a, b in expand(val)}
     training_pairs = {pair(*row["terms"]) for row in read(path.with_suffix(".jsonl"))}
@@ -66,11 +60,9 @@ def main():
         out = ROOT / (path.parent.name + "-" + path.stem + "-" + name)
         out.mkdir()
         (out / "train.jsonl").write_bytes(path.with_suffix(".jsonl").read_bytes())
-        (out / "val.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        write_jsonl(out / "val.jsonl", rows)
         pred = predict(model, tok, [r["terms"] for r in rows])
-        (out / "results.json").write_text(
-            json.dumps([r | y for r, y in zip(rows, pred, strict=True)], indent=2)
-        )
+        write_json(out / "results.json", [r | y for r, y in zip(rows, pred, strict=True)], indent=2)
         print(name, flush=True)
         audit(out, args.previous_train)
 

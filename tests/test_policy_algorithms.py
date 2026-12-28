@@ -48,9 +48,9 @@ def test_ppo_gae_detached_targets_and_clipped_value_fit():
     torch.testing.assert_close(pred.grad, torch.tensor([0., -.9]))
 
 
-@pytest.mark.parametrize("active_only,chunk", [(False, 0), (True, 0), (False, 1), (True, 1)])
+@pytest.mark.parametrize("active_only", [False, True])
 @pytest.mark.parametrize("algorithm", ["ppo", "gspo", "dapo"])
-def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_only, chunk):
+def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_only):
     from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
     from nanochat.gpt import GPT
     from nanochat.model_config import bind_model_config
@@ -75,8 +75,6 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_
         argv += ["--overlong-buffer=3"]
     if active_only:
         argv += ["--rlvr-active-only"]
-    if chunk:
-        argv += ["--kl-coef=.01", f"--loss-chunk-size={chunk}"]
     replies = iter(["2", "2"] if algorithm == "ppo" else ["2", "3"] * 2)
 
     def generate(self, prefix, budget, *, temperature, seed):
@@ -102,10 +100,6 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_
         assert interrupted.value.code == 130
     cpu = torch.device("cpu")
     first = load_optimizer_checkpoint(out, 1, cpu, rank=0)
-    if chunk:
-        monkeypatch.setattr(sys, "argv", argv[:-1] + ["--loss-chunk-size=2", "--resume-step=1"])
-        with pytest.raises(ValueError, match="Resume contract"):
-            main("rlvr")
     monkeypatch.setattr(sys, "argv", argv + ["--resume-step=1"])
     main("rlvr")
     last = load_optimizer_checkpoint(out, 2, cpu, rank=0)
@@ -113,7 +107,6 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_
     assert any(not torch.equal(x, y) for x, y in zip(initial.parameters(), trained.parameters(), strict=True))
     assert meta["stage_training"]["budget"]["successful_updates"] == 4
     assert meta["stage_training"]["settings"].get("rlvr_active_only", False) is active_only
-    assert meta["stage_training"]["settings"].get("rlvr_loss_chunk_size", 0) == chunk
     if algorithm == "ppo":
         assert first["rlvr_critic"]["weight"].count_nonzero()
         assert not torch.equal(first["rlvr_critic"]["weight"], last["rlvr_critic"]["weight"])

@@ -20,7 +20,9 @@ def attention_class(config, layer_idx):
     variant = config.attention_variant
     readout = hybrid_readout_layer(layer_idx, config.attention_readout_stride)
     if layer_idx == config.n_layer - 1 and variant in ("kda+dsa", "kda+gated-mla"):
-        if config.attention_last_readout != "periodic":
+        if config.attention_last_readout == "auto":
+            readout = readout or config.resolved_attention_last_readout
+        elif config.attention_last_readout != "periodic":
             readout = config.attention_last_readout == "readout"
     if variant in BLOCKS:
         from .blocks import CLASSES

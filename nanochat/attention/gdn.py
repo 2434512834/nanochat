@@ -22,7 +22,7 @@ class GatedDeltaNet(nn.Module):
         self.layer_idx = layer_idx
         c, h = config.n_embd, config.n_head
         self.heads, self.dim = h, c // h
-        self.grouped_values = config.attention_layout == "grouped-qsa"
+        self.grouped_values = config.resolved_attention_layout == "grouped-qsa"
         # The diagnostic Qwen4 reference graph preserves the official BF16
         # gated-norm cast order. Formal training keeps its existing path.
         self.reference_gated_norm = self.grouped_values and config.qsa_reference_graph

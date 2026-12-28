@@ -36,7 +36,7 @@ def test_mixed_lengths_and_sparse_projection(device):
     expected = reference(net, prefix, ids, length_power=.5)
     assert rank(net, prefix, ids, length_power=.5) == expected
     with patch.object(net, "_project_logits", wraps=net._project_logits) as project:
-        actual = e.rank_replies("选一个", replies, batch_size=8, projection_chunk=3, length_power=.5)
+        actual = e.rank_replies("选一个", replies, batch_size=8, length_power=.5)
     sizes = [call.args[0].size(0) for call in project.call_args_list]
     assert max(sizes) <= 3 and sum(sizes) == sum(map(len, ids[:-1]))
     assert not e.prefix_cache.entries
@@ -47,7 +47,7 @@ def test_mixed_lengths_and_sparse_projection(device):
         assert a["logp"] == pytest.approx(b["logp"], abs=1e-5)
     # Different prefix lengths in the same forward, including a one-token final choice.
     data = [([1, 2], [3, 4, 5]), ([6, 7, 8, 9], [9]), ([2], [6])]
-    values = score_pairs(net, data, batch_size=3, projection_chunk=1)
+    values = score_pairs(net, data, batch_size=3)
     for (p, y), v in zip(data, values, strict=True):
         assert v == pytest.approx(reference(net, p, [y])[0]["logp"], abs=1e-5)
 
@@ -72,7 +72,7 @@ def test_preflight_failures_and_nonfinite():
     e = engine()
     m = e.model
     with patch.object(m, "forward", side_effect=AssertionError):
-        for kwargs in ({"batch_size":True}, {"projection_chunk":0}, {"length_power": float("nan")},
+        for kwargs in ({"batch_size":True}, {"length_power": float("nan")},
                        {"min_margin":-1}, {"check":lambda _: 1}):
             with pytest.raises(ValueError):
                 e.rank_replies("q", ["ab"], **kwargs)
@@ -96,7 +96,7 @@ def test_invalid_candidates_cannot_advance_cache():
     e.rank_replies("状态", ["开", "关"])
     assert not e.prefix_cache.entries
     with pytest.raises(ValueError):
-        e.rank_replies("状态", ["开", "关"], projection_chunk=0)
+        e.rank_replies("状态", ["开", "关"])
     assert not e.prefix_cache.entries
 
 

@@ -406,6 +406,9 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
     saved_config = state.get("config")
     if isinstance(saved_config, dict) and saved_config.get("reset_conversation_positions"):
         raise ValueError("Segmented SFT checkpoints with position resets cannot resume with continuous RoPE")
+    if isinstance(saved_config, dict) and ({"sparse_loss_chunk_size", "sft_eval_chunk_size"} & saved_config.keys()):
+        saved_config = {key: value for key, value in saved_config.items()
+                        if key not in ("sparse_loss_chunk_size", "sft_eval_chunk_size")}
     if saved_config != config:
         raise ValueError("SFT training configuration or distributed layout differs")
     if state.get("optimizer_groups") != optimizer_groups:

@@ -32,7 +32,7 @@ _MIB = 1024 ** 2
 
 def _limits(values):
     default = dict(reserve_vram_bytes=512 * _MIB, min_cpu_free_bytes=0, min_shared_memory_bytes=0,
-                   min_temp_bytes=0, compile_bytes=0, cuda_graph_bytes=0, loss_chunk_size=0)
+                   min_temp_bytes=0, compile_bytes=0, cuda_graph_bytes=0)
     optional = {"vram_bytes", "historical_peak_bytes", "historical_tokens_per_second", "supervised_fraction"}
     if not isinstance(values, dict) or values.keys() - default.keys() - optional:
         raise ValueError(f"invalid resource_limit keys: {values}")
@@ -112,7 +112,7 @@ def _components(model, fixed, batch, length, backend, limits, cuda):
     keys = min(length, c.dsa_top_k or c.qsa_budget or length)
     workspace = (tokens * c.n_head * 4 if backend and backend.startswith("fa")
                  else tokens * c.n_head * keys * 4)
-    projected = min(tokens, limits["loss_chunk_size"] or tokens)
+    projected = tokens
     logits = projected * model.lm_head.weight.shape[0] * width
     ce = projected * c.vocab_size * 4
     return fixed | dict(activations=activations, attention_workspace=workspace,

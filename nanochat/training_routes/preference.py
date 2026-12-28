@@ -1,7 +1,6 @@
 import torch
 import torch.nn.functional as F
-from nanochat.stage_objectives import checked_preference_margin, chunked_completion_logps, dpo_loss, paired_logps
-from .loss_chunk import recompute
+from nanochat.stage_objectives import checked_preference_margin, dpo_loss, paired_logps
 
 
 def _supervised_spans(targets):
@@ -16,21 +15,6 @@ def _supervised_spans(targets):
             start = i
     if start is not None:
         yield slice(start, len(targets))
-
-
-def response_spans(x, y, targets):
-    if x.shape != (1, len(targets)) or y.shape != x.shape:
-        raise ValueError("Preference input and shifted target lengths differ")
-    spans = tuple(_supervised_spans(targets))
-    if not spans:
-        raise ValueError("Preference example has no supervised targets")
-    return spans
-
-
-def compact_response(tensor, spans):
-    # Materialize even a single span so a frozen reference slice retained by
-    # checkpointing doesn't keep the entire prompt's hidden states alive.
-    return torch.cat([tensor[:, part] for part in spans], dim=1)
 
 
 def batched_preference_loss(model, reference, example, prepared, args, device):
@@ -64,9 +48,6 @@ def batched_preference_loss(model, reference, example, prepared, args, device):
         states = net(inputs, logits_mode="hidden")
         active = torch.cat([states[i:i + 1, part] for i, part in spans], dim=1)
         flat_ce = getattr(args, "flat_completion_ce", False)
-        size = getattr(args, "loss_chunk_size", 0)
-        if size:
-            return chunked_completion_logps(net._project_logits, active, labels, counts, size, flat_ce=flat_ce)
         return paired_logps(net._project_logits(active), labels, counts, flat_ce=flat_ce)
 
     with torch.no_grad():
@@ -116,25 +97,6 @@ def kto_feedback(policy, reference, labels, desirable, beta):
     active = labels.ne(-100)
     terms = _kto_terms(policy[active], reference[active], labels[active])
     return _kto_result(*terms, desirable, beta)
-
-
-def chunked_kto_feedback(model, reference, x, y, targets, desirable, beta, size):
-    spans = response_spans(x, y, targets)
-    labels = compact_response(y, spans).squeeze(0)
-    with torch.no_grad():
-        fixed = compact_response(reference(x, logits_mode="hidden"), spans).squeeze(0)
-    states = compact_response(model(x, logits_mode="hidden"), spans).squeeze(0)
-
-    def evaluate(rows, ref_rows, tokens):
-        with torch.no_grad():
-            baseline = reference._project_logits(ref_rows)
-        return _kto_terms(model._project_logits(rows), baseline, tokens)
-
-    parts = []
-    for chunk in zip(states.split(size), fixed.split(size), labels.split(size), strict=True):
-        parts.append(recompute(evaluate, *chunk) if torch.is_grad_enabled() else evaluate(*chunk))
-    ratios, kls = zip(*parts, strict=True)
-    return _kto_result(torch.stack(ratios).sum(), torch.stack(kls).sum(), desirable, beta)
 
 
 def preference_loss(kind, policy, reference, beta, lengths, margin):

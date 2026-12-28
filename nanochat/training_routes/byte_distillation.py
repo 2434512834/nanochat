@@ -5,7 +5,6 @@ from torch.nn import functional as F
 
 from .admission import distill_messages, required_text
 from .agent_examples import StageExample
-from .loss_chunk import recompute
 from .teachers import selected_states
 
 
@@ -76,7 +75,6 @@ class ByteTeacher:
         count = len(info["teacher_positions"])
         if not count or positions is None or positions.shape != (count,):
             raise ValueError("Expected matching nonempty shared byte boundaries")
-        size = getattr(args, "kd_chunk_size", 0)
         temperature = args.temperature
         reverse = args.kd_loss == "reverse"
         with torch.no_grad():
@@ -85,8 +83,8 @@ class ByteTeacher:
             fixed = selected_states(self.teacher, teacher_ids, teacher_pos)
             # Keep only byte/control distributions. The teacher projection and
             # its hidden rows need not survive into student forward or replay.
-            targets = tuple(bucket_log_probs(self.teacher._project_logits(rows), self.teacher_buckets,
-                                             self.size, temperature) for rows in fixed.split(size or count))
+            targets = bucket_log_probs(self.teacher._project_logits(fixed), self.teacher_buckets,
+                                       self.size, temperature)
             del fixed
 
         def evaluate(rows, q):
@@ -96,11 +94,5 @@ class ByteTeacher:
             return F.kl_div(p, q, reduction="sum", log_target=True)
 
         states = selected_states(model, x, positions)
-        if not size:
-            total = evaluate(states, targets[0])
-        else:
-            parts = []
-            for rows, q in zip(states.split(size), targets, strict=True):
-                parts.append(recompute(evaluate, rows, q) if torch.is_grad_enabled() else evaluate(rows, q))
-            total = torch.stack(parts).sum()
+        total = evaluate(states, targets)
         return (total / count) * temperature**2

@@ -157,59 +157,6 @@ def test_dpo_positive_infinite_margin_is_not_a_successful_zero_loss():
 TRAJECTORY = ([1, 2, 3, 4, 5, 6, 7], [-100, 3, 4, -100, -100, 7, 8])
 
 
-@pytest.mark.parametrize("ppo", [False, True])
-@pytest.mark.parametrize("size", [1, 3, 12])
-def test_action_blocks_match_full_temperature_logps_and_gradients(ppo, size):
-    actor, control = _model(721), _model(721)
-    critic = ActorCritic(actor, "cpu") if ppo else None
-    full_critic = ActorCritic(control, "cpu") if ppo else None
-    if ppo:
-        for net in (critic, full_critic):
-            torch.nn.init.constant_(net.critic.weight, .075)
-    rows = action_rows(TRAJECTORY)
-    (_, staged), = batches([(None, trajectory_plan(rows))], "cpu")
-    widths, calls = [], []
-    actor.lm_head.register_forward_pre_hook(lambda _, xs: widths.append(xs[0].shape[-2]))
-    actor.register_forward_pre_hook(lambda _, xs: calls.append(xs[0].tolist()))
-    opts = dict(temperature=.67, actor_critic=critic, chunk_size=size)
-    expected = token_logps(control, TRAJECTORY, "cpu", actor_critic=full_critic, temperature=.67)
-    blocks = [min(size, 4 - start) for start in range(0, 4, size)]
-    with torch.no_grad():
-        old = token_logps(actor, rows, "cpu", **opts)
-    assert widths == blocks
-    actual = token_logps(actor, staged, "cpu", **opts)
-    assert widths == blocks * 2
-    torch.testing.assert_close(old, expected, atol=2e-6, rtol=2e-5)
-    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
-
-    def objective(output):
-        logps, values = output if ppo else (output, None)
-        weights = logps.new_tensor([.1, .5, -.3, 1.2])
-        loss = (logps * weights).sum()
-        return loss if values is None else loss + (values - weights).square().mean()
-
-    objective(actual).backward()
-    objective(expected).backward()
-    assert len(widths) > 2 * len(blocks) and max(widths) <= size
-    assert calls == [[TRAJECTORY[0]]] * 2
-    trained, dense = (critic, full_critic) if ppo else (actor, control)
-    for a, b in zip(trained.parameters(), dense.parameters(), strict=True):
-        torch.testing.assert_close(a.grad, b.grad, atol=3e-6, rtol=2e-5)
-    with pytest.raises(ValueError, match="action positions"):
-        token_logps(actor, TRAJECTORY, "cpu", **opts)
-
-
-def test_group_chunking_uses_original_group_size_and_ignores_zero_advantage():
-    actor, control = _model(372), _model(372)
-    group = [(TRAJECTORY, .75), (([1, 2], [-100, 6]), -.25), (TRAJECTORY, 0.)]
-    backward_group(control, group, "cpu", .5)
-    backward_group(actor, group, "cpu", .5, chunk_size=3)
-    for a, b in zip(actor.parameters(), control.parameters(), strict=True):
-        torch.testing.assert_close(a.grad, b.grad, atol=2e-6, rtol=2e-5)
-    with pytest.raises(ValueError, match="action"):
-        backward_group(actor, [(([1], [-100]), 1.)], "cpu", 1., chunk_size=2)
-
-
 def test_active_policy_preserves_full_context_and_group_denominator():
     model = _model(3)
     seq = TRAJECTORY
@@ -268,9 +215,8 @@ class _Scores:
         return states
 
 
-@pytest.mark.parametrize("size", [1, 4, 32])
 @pytest.mark.parametrize("detailed", [False, True])
-def test_chunked_sft_preserves_regions_content_and_eos(size, detailed):
+def test_sft_preserves_regions_content_and_eos(detailed):
     model = _Scores()
     x = torch.tensor([[0, 1], [1, 3], [2, 4], [4, 0]]).T
     y = torch.tensor([[-1, 2], [1, 3], [2, 4], [4, -1]]).T
@@ -288,21 +234,19 @@ def test_chunked_sft_preserves_regions_content_and_eos(size, detailed):
                 region_weights=resolve_region_weights("token_weighted", answer_weight=2.))
     dense = evaluate_sft_metrics(*args, **opts)
     model.widths.clear()
-    result = evaluate_sft_metrics(*args, eval_chunk_size=size, **opts)
+    result = evaluate_sft_metrics(*args, **opts)
     assert result == dense
-    assert sum(model.widths) == 6 and max(model.widths) <= size
+    assert sum(model.widths) > 0
     assert len(model.inputs) == 2 and model.inputs[-1][1]["document_ids"] is docs
     assert "reset_document_positions" not in model.inputs[-1][1]
     assert result["assistant_end_count"] == 2 and result["answer_target_count"] == 4
 
 
-def test_chunked_sft_rejects_invalid_size_and_nonfinite_tail():
+def test_sft_rejects_nonfinite_tail():
     batch = (torch.tensor([[1, 2, 0]]), torch.tensor([[1, 2, 4]]), None)
     args = (_Scores(), [batch], 1, torch.ones(5, dtype=torch.long), 4)
-    with pytest.raises(ValueError, match="nonnegative"):
-        evaluate_sft_metrics(*args, eval_chunk_size=-1)
     with pytest.raises(ValueError, match="NaN or Inf"):
-        evaluate_sft_metrics(*args, eval_chunk_size=2)
+        evaluate_sft_metrics(*args)
 
 
 @pytest.mark.parametrize("scores", [(2., 2., 1.), (1., 2., 2.), (2., float("nan"), 1.), (2., 1., -torch.inf)])
@@ -339,11 +283,11 @@ def _rank_failure_worker(rank, url):
         for other in ([], [(seq, torch.full_like(seq, -1), None)]):
             with pytest.raises(ValueError, match="expert-parallel"):
                 evaluate_sft_metrics(model, [batch] if rank == 0 else other, 1,
-                                     torch.ones(5, dtype=torch.long), 4, eval_chunk_size=1)
+                                     torch.ones(5, dtype=torch.long), 4)
         assert not model.inputs
         model.expert_parallel = False
         result = evaluate_sft_metrics(model, [batch] if rank == 0 else [], 1,
-                                      torch.ones(5, dtype=torch.long), 4, eval_chunk_size=1)
+                                      torch.ones(5, dtype=torch.long), 4)
         assert result["valid_targets"] == 2
     finally:
         dist.destroy_process_group()

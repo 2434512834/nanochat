@@ -6,8 +6,6 @@ import torch
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.advantages import group_advantages
-from nanochat.training_routes.chunked_loss import projected_loss
-from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from nanochat.training_routes.sampling import prepare_datasets, draw
 from nanochat.training_routes.decay import decay_fraction
 from nanochat.training_routes.distillation import kd_loss
@@ -32,8 +30,12 @@ def test_gradients(reduction):
         return loss.detach(), [p.grad for p in model.parameters()]
 
     expected = run()
-    configure_loss_chunk(model, SimpleNamespace(loss_chunk_size=5))
-    torch.testing.assert_close(run(), expected, atol=2e-5, rtol=1e-4)
+    model.zero_grad()
+    hidden = model(x, logits_mode="hidden")
+    direct = model._training_loss(hidden, y, reduction)
+    direct.sum().backward()
+    torch.testing.assert_close((direct.detach(), [p.grad for p in model.parameters()]),
+                               expected, atol=2e-5, rtol=1e-4)
     y.fill_(-1)
     assert run()[0].sum() == 0
 
@@ -51,7 +53,9 @@ def test_token_weighted_accumulation_against_dense_double(micro):
     w.requires_grad_()
     count = y.ne(-1).sum()
     for states, labels in zip(x.split(micro), y.split(micro), strict=True):
-        total = projected_loss(lambda z: torch.nn.functional.linear(z, w), states, labels, 5, "sum")
+        total = torch.nn.functional.cross_entropy(
+            torch.nn.functional.linear(states, w).flatten(0, 1), labels.flatten(),
+            ignore_index=-1, reduction="sum")
         (total / count).backward()
     torch.testing.assert_close(w.grad.double(), ref.grad, atol=1e-7, rtol=1e-5)
 
@@ -141,7 +145,6 @@ def test_mtp_boundaries():
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")
     x = labels.clamp_min(0)
-    model.loss_chunk_size = 3
     base = model(x, labels, loss_reduction="sum")
     loss = model(x, labels, loss_reduction="sum", mtp_depth=2, mtp_bos=0)
     assert loss > base
@@ -169,7 +172,7 @@ def test_base_joint_routes(tmp_path):
     ]
     options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
                "--router-balance=.01", "--router-z-loss=.001",
-               "--rope-factor=2", "--mtp-depth=1", "--loss-chunk-size=4",
+               "--rope-factor=2", "--mtp-depth=1",
                "--warmdown-ratio=0.65"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr

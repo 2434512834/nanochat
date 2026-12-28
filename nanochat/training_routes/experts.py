@@ -225,6 +225,13 @@ def dispatch_ranks(experts, tokens, counts):
     return all_to_all_single(torch.empty_like(tokens), output.contiguous(), send, recv)
 
 
+def report_training_routing(model, step, print_fn):
+    """Finish expert routing after an optimizer update and print periodic usage."""
+    routing = finish_routing(model, report=step % 100 == 0)
+    if routing:
+        print_fn(f"Router usage at step {step}: {routing}")
+
+
 @torch.no_grad()
 def finish_routing(model, *, discard=False, report=False):
     """Update selection offsets once per successful optimizer step, across data ranks."""

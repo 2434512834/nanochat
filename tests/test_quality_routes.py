@@ -80,7 +80,7 @@ def test_request_local_prefill_and_boundaries(device, batch):
     pairs = [(prefix, a) for a in answers]
     expected = score_pairs(net, pairs)
     with patch.object(net, "forward", wraps=net.forward) as calls:
-        actual = score_pairs(net, pairs, reuse_prefix=True, batch_size=batch, projection_chunk=2)
+        actual = score_pairs(net, pairs, reuse_prefix=True, batch_size=batch)
         assert sum(c.args[0].numel() for c in calls.call_args_list) == len(prefix)-1+sum(map(len, answers))
     assert actual == pytest.approx(expected, abs=1e-5)
     assert score_pairs(net, pairs) == expected

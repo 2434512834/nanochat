@@ -35,7 +35,7 @@ def test_tf32_gqa_cached_tokens(tf32_inference, seed, math_only):
 
 @pytest.mark.parametrize("math_only", [False, True])
 @torch.inference_mode()
-def test_tf32_gqa_group_layout_and_budget(tf32_inference, math_only):
+def test_tf32_gqa_group_layout(tf32_inference, math_only):
     generator = torch.Generator(device="cuda").manual_seed(101)
     # Non-contiguous cache, two KV heads, three queries sharing each KV head.
     q = torch.randn(2, 7, 6, 16, generator=generator, device="cuda").bfloat16().transpose(1, 2)
@@ -46,7 +46,7 @@ def test_tf32_gqa_group_layout_and_budget(tf32_inference, math_only):
         q.double(), k.double().repeat_interleave(3, 1), v.double().repeat_interleave(3, 1), attn_mask=mask
     )
     with sdpa_kernel(SDPBackend.MATH) if math_only else nullcontext():
-        actual = _causal_gqa_inference(q, k, v, (5, 0), score_budget=2 * 6 * 19 * 4)
+        actual = _causal_gqa_inference(q, k, v, (5, 0))
     torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
 
 

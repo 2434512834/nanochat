@@ -207,13 +207,11 @@ def test_sft_changed_pending_token_rejects_resume_before_next_update(tmp_path, c
     assert not (directory / "meta_000002.json").exists()
 
 
-@pytest.mark.parametrize("trim,train_chunk", [(False, 0), (True, 0), (True, 7)])
-def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path, trim, train_chunk):
+@pytest.mark.parametrize("trim", [False, True])
+def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path, trim):
     args, continuous, resumed = _prepare_run(tmp_path, False, attention_dropout=0.2)
     args = [arg for arg in args if not arg.startswith(("--model-tag=", "--eval-every="))]
     args.append("--eval-every=1")  # First eligible validation publishes step zero.
-    if train_chunk:
-        args.append(f"--loss-chunk-size={train_chunk}")
     if trim:
         args.append("--sft-eval-trim-padding")
     result = _run(args, continuous)
@@ -224,7 +222,6 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
     boundary = json.loads((source / "meta_000000.json").read_text())
     assert boundary["user_config"]["model_tag"] == "trajectory"
     assert boundary["sft_resume"]["config"].get("sft_eval_trim_padding", False) is trim
-    assert boundary["sft_resume"]["config"].get("sparse_loss_chunk_size", 0) == train_chunk
     rng = boundary["sft_resume"]["rank_states"][0]["rng"]
     seed = boundary["sft_resume"]["config"]["sft_shuffle_seed"]
     assert rng["torch_cpu"] == torch.Generator().manual_seed(seed).get_state().tolist()
@@ -234,11 +231,6 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
     for path in source.glob("*_000000*"):
         shutil.copy2(path, target / path.name)
     resume_args = [arg for arg in args if not arg.startswith("--model-step=") and arg != "--sft-eval-trim-padding"]
-    if train_chunk:
-        resume_args = [arg for arg in resume_args if not arg.startswith("--loss-chunk-size=")]
-        conflict = _run([*resume_args, "--resume-step=0", "--loss-chunk-size=3"], resumed)
-        assert conflict.returncode != 0
-        assert "loss_chunk_size conflicts" in conflict.stdout + conflict.stderr
     if trim:
         conflict = _run([*resume_args, "--resume-step=0", "--no-sft-eval-trim-padding"], resumed)
         assert conflict.returncode != 0
@@ -260,11 +252,9 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
         assert actual[2]["sft_eval_protocol"].get("trim_padding", False) is trim
 
 
-@pytest.mark.parametrize("chunk_size,trim", [(0, False), (7, False), (7, True)])
-def test_token_weighted_final_test_scores_region_batches(tmp_path, chunk_size, trim):
+@pytest.mark.parametrize("trim", [False, True])
+def test_token_weighted_final_test_scores_region_batches(tmp_path, trim):
     args, root, diagnostic = _prepare_run(tmp_path, False, ("train", "val", "test"))
-    if chunk_size:
-        args = [*args, f"--sft-eval-chunk-size={chunk_size}"]
     if trim:
         args = [*args, "--sft-eval-trim-padding"]
     result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
@@ -292,7 +282,6 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path, chunk_size, t
     states = [load_checkpoint_with_tokenizer(path, 2, torch.device("cpu"), load_optimizer=True)
               for path in (saved, other)]
     for _, _, meta, _ in states:
-        assert meta["sft_resume"]["config"].get("sft_eval_chunk_size", 0) == chunk_size
         assert meta["sft_resume"]["config"].get("sft_eval_trim_padding", False) is trim
     for index in (0, 1):
         _assert_identical(states[0][index], states[1][index])

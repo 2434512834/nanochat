@@ -22,7 +22,6 @@ def main(argv=None):
     p.add_argument("--max-chars", type=int)
     p.add_argument("--draft", help="Keep this completed reply if it exactly matches an eligible choice")
     p.add_argument("--batch-size", type=int, default=1, help="Larger batches may alter BF16 scores")
-    p.add_argument("--projection-chunk", type=int, default=128)
     p.add_argument("--reuse-prefix", action="store_true",
                    help="Share prompt prefill within one call. Low-precision scores can differ.")
     p.add_argument("--share-answer-prefix", action="store_true",
@@ -42,7 +41,7 @@ def main(argv=None):
                                      attention_backend="sdpa")
         result = Engine(net, tok).rank_replies(a.prompt, a.choice, check=allowed, draft=a.draft,
                                                length_power=a.length_power, min_margin=a.min_margin,
-                                               batch_size=a.batch_size, projection_chunk=a.projection_chunk,
+                                               batch_size=a.batch_size,
                                                reuse_prefix=a.reuse_prefix, share_answer_prefix=a.share_answer_prefix)
     print(json.dumps(dict(checkpoint=meta["checkpoint_id"], **result), ensure_ascii=False, allow_nan=False))
 

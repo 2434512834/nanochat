@@ -105,7 +105,7 @@ def trajectory_plan(rows):
     return tuple(Matrix([row]) for row in rows)
 
 
-def token_logps(model, example, device, *, actor_critic=None, temperature=1., chunk_size=0, entropy=None):
+def token_logps(model, example, device, *, actor_critic=None, temperature=1., entropy=None):
     ids, labels, *indices = example
     positions = None
     if indices:
@@ -116,15 +116,8 @@ def token_logps(model, example, device, *, actor_critic=None, temperature=1., ch
         inputs, targets = ids, labels.squeeze(0)
     else:
         inputs, targets = torch.tensor([ids], device=device), torch.tensor(labels, device=device)
-    if chunk_size and positions is None:
-        raise ValueError("Chunked RLVR requires explicit action positions")
     if actor_critic is not None:
-        return actor_critic(inputs, targets, temperature, positions=positions, chunk_size=chunk_size)
-    if chunk_size:
-        from .chunked_loss import chunked_action_logps
-        from .teachers import selected_states
-        states = selected_states(model, inputs, positions)
-        return chunked_action_logps(model._project_logits, states, targets, chunk_size, temperature)
+        return actor_critic(inputs, targets, temperature, positions=positions)
     if positions is None:
         mask = targets != -100
         logits = model(inputs)[0][mask].float()
@@ -203,7 +196,7 @@ def _stage_trajectories(groups, device):
 
 def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, group, device,
                   reference, beta, optimizer, observed=None, *, joint=None, splits=None, sampler=None, continual=None,
-                  evidence=None, actor_critic=None, chunk_size=0, plain_sequence_objective=False):
+                  evidence=None, actor_critic=None, plain_sequence_objective=False):
     from .joint import InvalidReward, credit
     ppo = args.advantage == "ppo"
     gspo = args.advantage == "gspo"
@@ -295,7 +288,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                     if evidence is not None:
                         tokens = sum(t != -100 for _, labels in seqs for t in labels)
                         evidence.group(rewards, verified, tokens, slots[id(item)])
-                    if chunk_size or getattr(args, "rlvr_active_only", False):
+                    if getattr(args, "rlvr_active_only", False):
                         try:
                             seqs = [action_rows(seq) for seq in seqs]
                         except InvalidReward:
@@ -351,7 +344,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
     hits = 0
     # Old policy, reference and current actor must use the same action order,
     # temperature and projection shapes. EP placeholders remain single-token.
-    scoring = dict(temperature=temperature, chunk_size=chunk_size)
+    scoring = dict(temperature=temperature)
     prepared = _stage_trajectories(groups, device) if args.policy_epochs > 1 or beta or ppo else None
     for task, seqs, rewards, lengths, verified in groups:
         hits += verified

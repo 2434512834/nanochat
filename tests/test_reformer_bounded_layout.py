@@ -17,13 +17,11 @@ def test_packed_reference_descriptor_retains_the_window():
 
 
 @pytest.mark.parametrize("training", [True, False])
-def test_reformer_tiled_layout_matches_explicit_mask(training):
+def test_reformer_full_layout_matches_explicit_mask(training):
     torch.manual_seed(31)
     cfg = GPTConfig(n_layer=2, n_head=2, n_kv_head=2, n_embd=32, sequence_len=33)
     layer = ReformerAttention(cfg, 0).train(training)
     layer.reset_attention_parameters()
-    layer.routing_mask_elements = 2 * 33 * 4
-    layer.training_routing_mask_elements = layer.routing_mask_elements
     x = torch.randn(1, 33, 32, requires_grad=True)
     pos = torch.arange(33)
     seg = (pos >= 13).long().unsqueeze(0)

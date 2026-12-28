@@ -1,14 +1,15 @@
 """Run an arithmetic profile with optional command-line overrides."""
 
 import argparse
-import json
 from pathlib import Path
 import runpy
 import sys
 
+from experiments.arithmetic.common.dataset import read_json
+
 
 def main():
-    profiles = json.loads(Path(__file__).with_name("profiles.json").read_text(encoding="utf-8"))
+    profiles = read_json(Path(__file__).with_name("profiles.json"), encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=profiles)
     parser.add_argument("args", nargs=argparse.REMAINDER)

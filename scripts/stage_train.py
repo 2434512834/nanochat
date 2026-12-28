@@ -37,7 +37,6 @@ from nanochat.training_routes.objectives import make_objective
 from nanochat.training_routes.sampling import prepare_datasets, draw, hard_window
 from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
-from nanochat.training_routes.loss_chunk import configure_loss_chunk, effective_projection_chunk
 
 
 def load_examples(path, encode, *, storage=None):
@@ -343,7 +342,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     if hasattr(args, "quant_config"):
         from nanochat.quantization.qat import Schedule
         quant_schedule = Schedule(model, args, mode, group.size)
-    configure_loss_chunk(model, args)
     if mode in ("distill", "cpt") and args.kd_loss == "topk" and not 1 <= args.teacher_top_k <= model.config.vocab_size:
         parser.error("teacher-top-k outside vocabulary")
     reward_path = getattr(args, "online_reward", None)
@@ -614,9 +612,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         if any(task[0] == "numeric_last" for task in tasks.values()):
             from eval.fixed_scoring import NUMERIC_LAST_RULE
             settings["numeric_last_rule"] = NUMERIC_LAST_RULE
-        rlvr_chunk = effective_projection_chunk(args.loss_chunk_size, saved, "rlvr_loss_chunk_size")
-        if rlvr_chunk:
-            settings["rlvr_loss_chunk_size"] = rlvr_chunk
     if mode == "rlvr":
         changed_temperature = (getattr(args, "temperature", 1.) != 1.
                                and args.advantage not in ("gspo", "ppo", "dapo"))
@@ -749,7 +744,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 if isinstance(training, dict) and isinstance(training.get("settings"), dict):
                     saved_contract = dict(saved_contract, training=dict(training))
                     saved_contract["training"]["settings"] = dict(training["settings"])
-                    saved_contract["training"]["settings"].pop("recompute", None)
+                    for key in ("recompute", "loss_chunk_size", "kd_chunk_size", "rlvr_loss_chunk_size"):
+                        saved_contract["training"]["settings"].pop(key, None)
             if saved_contract != expected or resume.get("completed") != completed:
                 raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
             state = load_optimizer_checkpoint(
@@ -1037,7 +1033,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                             model, tokenizer, examples, rng, limit, args, scorer, tasks,
                             group, device, reference, beta, optimizer, observed if adaptive else None,
                             joint=joint, splits=sampled_splits, sampler=sampler,
-                            continual=continual, evidence=evidence, actor_critic=actor_critic, chunk_size=rlvr_chunk,
+                            continual=continual, evidence=evidence, actor_critic=actor_critic,
                             plain_sequence_objective=plain_sequence_objective)
                         if args.joint_rollout_audit:
                             metrics["policy_version"] = getattr(sampler, "version", f"{source['checkpoint_id']}:before-{update}")
@@ -1061,7 +1057,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                 if policy_budget is not None or controls.timed:
                                     policy_tokens += sum(t != -100 for (_, labels), adv in batch if adv for t in labels)
                                 backward_group(model, batch, device, 1 / (group.size * len(examples)),
-                                               active_only=args.rlvr_active_only, chunk_size=rlvr_chunk,
+                                               active_only=args.rlvr_active_only,
                                                temperature=getattr(args, "temperature", 1.))
                     except InvalidReward as exc:
                         invalid = exc

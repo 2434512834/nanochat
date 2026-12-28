@@ -12,8 +12,8 @@ from test_ar_candidates import engine
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs GPU"))])
-@pytest.mark.parametrize("chunk,batch", [(1, 1), (3, 2), (128, 6)])
-def test_shared_scores_mixed_lengths_and_request_local_cache(device, chunk, batch):
+@pytest.mark.parametrize("batch", [1, 2, 6])
+def test_shared_scores_mixed_lengths_and_request_local_cache(device, batch):
     e = engine(device)
     net = e.model
     prompt = [2, 3, 4]
@@ -23,14 +23,14 @@ def test_shared_scores_mixed_lengths_and_request_local_cache(device, chunk, batc
     expected = score_pairs(net, pairs)
     with (patch.object(net, "forward", wraps=net.forward) as calls,
           patch.object(net, "_project_logits", wraps=net._project_logits) as head):
-        actual = score_pairs(net, iter(pairs), batch_size=batch, projection_chunk=chunk,
+        actual = score_pairs(net, iter(pairs), batch_size=batch,
                              share_answer_prefix=True)
     assert actual == pytest.approx(expected, abs=1e-5)
     assert calls.call_args_list[0].args[0].tolist() == [prompt + [7, 6]]
     suffixes = sum(len(a) - 3 for a in answers)
     assert sum(c.args[0].numel() for c in calls.call_args_list) == len(prompt) + 2 + suffixes
     rows = [c.args[0].size(0) for c in head.call_args_list]
-    assert max(rows) <= chunk and sum(rows) == 3 + suffixes
+    assert sum(rows) == 3 + suffixes
     assert not e.prefix_cache.entries
     assert score_pairs(net, pairs) == expected
 
@@ -45,7 +45,7 @@ def test_shared_last_distribution_needs_no_branch_cache(answers):
     expected = score_pairs(net, pairs)
     with (patch("nanochat.reasoning.phrases._cache", side_effect=AssertionError),
           patch.object(net, "forward", wraps=net.forward) as calls):
-        actual = score_pairs(net, pairs, share_answer_prefix=True, projection_chunk=1)
+        actual = score_pairs(net, pairs, share_answer_prefix=True)
     assert calls.call_count == 1
     assert calls.call_args.args[0].size(1) == net.config.sequence_len - 1
     assert actual == pytest.approx(expected, abs=1e-5)
@@ -83,7 +83,7 @@ def test_rank_cli_preserves_eligibility_lengths_and_terminator(monkeypatch, caps
     monkeypatch.setattr(rank_replies, "build_model", lambda *a, **kw: (
         e.model, e.tokenizer, {"checkpoint_id": "demo"}))
     args = ["--source-dir=.", "--source-step=3", "--prompt=进度", "--device=cpu", "--length-power=.5",
-            "--forbid=拒绝", "--share-answer-prefix", "--batch-size=2", "--projection-chunk=2"]
+            "--forbid=拒绝", "--share-answer-prefix", "--batch-size=2"]
     capsys.readouterr()
     with patch.object(e.model, "forward", wraps=e.model.forward) as calls:
         rank_replies.main(args + ["--choice=" + s for s in options])

@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.layer_monitor import loss_spike_context, observe
-from nanochat.training_routes.chunked_loss import projected_loss
 from test_gdn_qsa import make_model
 
 
@@ -93,7 +92,7 @@ def test_qsa_tied_underfilled_and_over_budget_rows_match_causal_oracle(device, s
     args = (torch.zeros(2, n, 4, 8, device=device), torch.zeros(2, n, 8, device=device),
             model.cos[:, :n].expand(2, -1, -1, -1), model.sin[:, :n].expand(2, -1, -1, -1), mask)
     dense = layer._mask(*args)
-    parts = layer._mask(*args, compact=True, chunk_size=5)
+    parts = layer._mask(*args, compact=True)
     ids, bias = [torch.cat(rows, 1) for rows in zip(*parts, strict=True)]
     for row, labels in enumerate(docs.tolist()):
         for pos, label in enumerate(labels):
@@ -105,10 +104,10 @@ def test_qsa_tied_underfilled_and_over_budget_rows_match_causal_oracle(device, s
             assert sorted(picked) == expected
 
 
-@pytest.mark.parametrize("route", ["ordinary", "chunked", "softcap", "linear"])
+@pytest.mark.parametrize("route", ["ordinary", "softcap"])
 @pytest.mark.parametrize("empty_first", [True, False])
 def test_empty_microbatch_preserves_supervised_gradient_and_sgd_step(route, empty_first):
-    device = "cuda" if route in ("softcap", "linear") else "cpu"
+    device = "cuda" if route == "softcap" else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
@@ -124,15 +123,10 @@ def test_empty_microbatch_preserves_supervised_gradient_and_sgd_step(route, empt
     def loss(labels):
         if route == "ordinary":
             return F.cross_entropy(project(x[0]), labels[0], ignore_index=-1, reduction="sum")
-        if route == "linear":
-            from experiments.projected_ce import linear_ce
-            return linear_ce(x, w, labels, 4, "sum", None)
-        fused = None
         if route == "softcap":
             from nanochat.training_routes.softcap_ce import softcap_ce
-            def fused(states, targets, mode):
-                return softcap_ce(F.linear(states, w), targets, mode)
-        return projected_loss(project, x, labels, 4, "sum", loss_fn=fused)
+            return softcap_ce(F.linear(x, w), labels, "sum")
+        return F.cross_entropy(project(x[0]), labels[0], ignore_index=-1, reduction="sum")
 
     count = y.ne(-1).sum()
     expected = torch.autograd.grad(loss(y) / count, (x, w))

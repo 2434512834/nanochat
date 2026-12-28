@@ -54,7 +54,7 @@ def test_qsa_packed_keys_match_cache_group_mean(monkeypatch, device, dtype):
 
 
 @pytest.mark.parametrize("kv_heads", [1, 2, 4])
-def test_qsa_merged_tiles_preserve_repeated_key_gradients(kv_heads):
+def test_qsa_full_queries_preserve_repeated_key_gradients(kv_heads):
     cfg = GPTConfig(n_layer=4, n_embd=64, n_head=4, n_kv_head=kv_heads, qsa_budget=8)
     layer = QwenSparseAttention(cfg, 3)
     rng = torch.Generator().manual_seed(64)
@@ -65,8 +65,7 @@ def test_qsa_merged_tiles_preserve_repeated_key_gradients(kv_heads):
     parts = list(zip(ids.split(3, 1), bias.split(3, 1)))
     original = torch.cat([layer._attend_selected(u, k, v, i, b)
                           for u, (i, b) in zip(q.split(3, 1), parts)], 1)
-    grouped = torch.cat([layer._attend_selected(u, k, v, i, b, tile=3)
-                         for u, (i, b) in zip(q.split(12, 1), layer._merge_tiles(parts))], 1)
+    grouped = layer._attend_selected(q, k, v, ids, bias)
     torch.testing.assert_close(original, grouped, atol=1e-12, rtol=1e-12)
     grad = torch.randn(original.shape, generator=rng, dtype=q.dtype)
     expected = torch.autograd.grad(original, (q, k, v, bias), grad)

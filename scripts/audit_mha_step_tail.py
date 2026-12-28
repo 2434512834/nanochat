@@ -68,7 +68,7 @@ def main():
     torch.set_num_threads(1)
     length = 4096
     trial = SimpleNamespace(**vars(args), arch="mha", backend="fa2", reference_backend=None,
-                            ffn=1408, loss_chunk_size=0, unfused_swiglu=False, fuse_qkv=False,
+                            ffn=1408, unfused_swiglu=False, fuse_qkv=False,
                             fused_ce=False, projection=False, norm=False,
                             compile_model=False)
     model, config, _, _ = build(trial, length)

@@ -119,7 +119,15 @@ class GPTConfig:
     @property
     def attention_head_dim(self):
         width = self.n_embd // self.n_head
-        return 2 * width if self.attention_layout == "grouped-qsa" else width
+        return 2 * width if self.resolved_attention_layout == "grouped-qsa" else width
+
+    @property
+    def resolved_attention_layout(self):
+        return ("grouped-qsa" if self.text_profile == "qwen4" else "standard") if self.attention_layout == "auto" else self.attention_layout
+
+    @property
+    def resolved_attention_last_readout(self):
+        return self.text_profile == "kimi-pro" if self.attention_last_readout == "auto" else self.attention_last_readout == "readout"
 
 
 _CONFIG_FIELDS = frozenset(field.name for field in fields(GPTConfig))
@@ -226,6 +234,10 @@ def model_config_document(config, *, allow_legacy_float16=False, schema_version=
                 ("attention_layout", "attention_last_readout", "attention_readout_stride")
                 and not (key == "shared_expert" and schema_version >= 2)):
             del values[key]
+    if (schema_version == 1 and config.attention_layout == config.attention_last_readout == "auto"
+            and config.attention_readout_stride == 4):
+        for key in ("attention_layout", "attention_last_readout", "attention_readout_stride"):
+            del values[key]
     if config.text_profile == "qwen4":
         values["qwen_gated_streams"] = config.qwen_gated_streams
     return {
@@ -249,7 +261,12 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
     if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= values.keys():
-        raise ValueError("model_config requires explicit attention layout and schedule")
+        if document.get("model_config_schema_version") == 1:
+            values.setdefault("attention_layout", "auto")
+            values.setdefault("attention_last_readout", "auto")
+            values.setdefault("attention_readout_stride", 4)
+        else:
+            raise ValueError("model_config requires explicit attention layout and schedule")
     unknown = values.keys() - _CONFIG_FIELDS
     if unknown:
         raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")

@@ -3,7 +3,6 @@
 import pytest
 import torch
 
-from nanochat import flash_attention
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.mtp import auxiliary_loss, future_labels
 
@@ -14,12 +13,11 @@ def _model():
     net = GPT(cfg)
     net.init_weights()
     net.configure_attention_backend("cpu", "sdpa")
-    net.loss_chunk_size = 5
     return net
 
 
 @pytest.mark.parametrize("use_documents", [False, True])
-def test_mtp_block_replays_masks_and_matches_dense_gradients(monkeypatch, use_documents):
+def test_mtp_block_replays_masks_and_matches_dense_gradients(use_documents):
     torch.manual_seed(31)
     dense, blocked = _model(), _model()
     blocked.load_state_dict(dense.state_dict())
@@ -33,24 +31,9 @@ def test_mtp_block_replays_masks_and_matches_dense_gradients(monkeypatch, use_do
     expected = auxiliary_loss(dense, x, labels, 3, 0, docs)
     expected.backward()
 
-    # Uneven tails exercise all three horizons, without a large CPU model.
-    monkeypatch.setattr(flash_attention, "DOCUMENT_QUERY_BLOCK", 3)
-    calls = []
-    original = flash_attention._document_block
-
-    def record(q, k, v, positions, segments, start, end, left, *rest):
-        assert positions.shape == (q.size(2),) and segments.shape == (2, q.size(2))
-        assert left == -1 and 0 < end - start <= 3
-        calls.append((q.size(2), start))
-        return original(q, k, v, positions, segments, start, end, left, *rest)
-
-    monkeypatch.setattr(flash_attention, "_document_block", record)
     actual = auxiliary_loss(blocked, y, labels, 3, 0, docs)
-    forward = [(n, start) for n in (10, 9, 8) for start in range(0, n, 3)]
-    assert calls == forward
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
     actual.backward()
-    assert sorted(calls) == sorted(forward * 2)
     torch.testing.assert_close(y.grad, x.grad, atol=1e-5, rtol=1e-5)
     for a, b in zip(blocked.parameters(), dense.parameters(), strict=True):
         torch.testing.assert_close(a.grad, b.grad, atol=1e-5, rtol=1e-5)
@@ -100,7 +83,7 @@ def test_base_mtp_block_policy_bound_to_resume(tmp_path, blocked):
     base = tmp_path / "base"
     _make_tokenizer(base / "tokenizer")
     args = _periodic_args(tmp_path / "data", validate=False, steps=2, save_every=1)
-    opts = ["--mtp-depth=2", "--loss-chunk-size=3"]
+    opts = ["--mtp-depth=2"]
     if blocked:
         opts.append("--mtp-block-attention")
     first = _run_training(args + opts, base_dir=base, send_signal=True)

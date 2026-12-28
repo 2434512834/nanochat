@@ -161,23 +161,23 @@ def validate_extensions(c):
             or (not size and patch != DEFAULTS["vision_patch_size"])):
         raise ValueError("Vision needs a square image divisible by patch size, with room for image and text tokens")
     validate_qsa_options(c)
-    if c.attention_layout not in ("standard", "grouped-qsa"):
+    if c.attention_layout not in ("auto", "standard", "grouped-qsa"):
         raise ValueError("Invalid attention_layout")
-    if c.attention_last_readout not in ("periodic", "recurrent", "readout"):
+    if c.attention_last_readout not in ("auto", "periodic", "recurrent", "readout"):
         raise ValueError("Invalid attention_last_readout")
     if type(c.attention_readout_stride) is not int or c.attention_readout_stride < 1:
         raise ValueError("attention_readout_stride must be a positive integer")
     if c.attention_readout_stride != 4 and not (c.qsa_budget is not None or c.attention_variant in
             ("kda+dsa", "kda+gated-mla", "kda+mla", "kda+mha", "gdn+swa", "gdn+gated-full")):
         raise ValueError("attention_readout_stride requires a recurrent/readout composition")
-    if c.attention_layout == "grouped-qsa" and c.qsa_budget is None:
+    if c.resolved_attention_layout == "grouped-qsa" and c.qsa_budget is None:
         raise ValueError("grouped-qsa layout requires GDN+QSA")
-    if c.attention_last_readout != "periodic" and c.attention_variant not in ("kda+dsa", "kda+gated-mla"):
+    if c.attention_last_readout not in ("auto", "periodic") and c.attention_variant not in ("kda+dsa", "kda+gated-mla"):
         raise ValueError("attention_last_readout requires KDA with gated readout")
     if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.qsa_budget is None):
         raise ValueError("upstream QSA tie ordering requires GDN+QSA")
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
-            (c.attention_layout != "grouped-qsa" or c.qsa_budget is None)):
+            (c.resolved_attention_layout != "grouped-qsa" or c.qsa_budget is None)):
         raise ValueError("qsa_reference_graph requires grouped-qsa GDN+QSA")
     if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro"):
         raise ValueError("Invalid text_profile")

@@ -3,7 +3,6 @@ import math
 from pathlib import Path
 
 from .fim import check_fim_rates, fim_options
-from .loss_chunk import loss_chunk_options
 
 
 def preference_beta(text):
@@ -48,8 +47,6 @@ def parse_routes(parser, mode):
         parser.add_argument("--teacher-top-k", type=int, default=32)
         parser.add_argument("--kd-active-only", action="store_true",
                             help="Project teacher and student vocabulary only on supervised positions")
-        parser.add_argument("--kd-chunk-size", type=int, default=0,
-                            help="Block KD projections by supervised tokens or shared byte boundaries (0 disables)")
     if mode in ("distill", "dpo"):
         parser.add_argument("--online-max-tokens", type=int, default=256,
                             help="Maximum generated tokens per attempt including the stop token")
@@ -57,7 +54,7 @@ def parse_routes(parser, mode):
                             help="Attempt cap per KD candidate or DPO pair")
     if mode == "distill":
         parser.add_argument("--response-active-only", action="store_true",
-                            help="Project supervised text-teacher rows only, optionally in --loss-chunk-size blocks")
+                            help="Project supervised text-teacher rows only")
         parser.add_argument("--student-candidates", type=int, default=1)
         parser.add_argument("--on-policy-fraction", type=float)
         parser.add_argument("--self-distill", choices=("sdpo", "sdft"),
@@ -84,7 +81,6 @@ def parse_routes(parser, mode):
     parser.add_argument("--retention-every", type=int, default=0)
     parser.add_argument("--max-retention-drop", type=float, default=.05)
     parser.add_argument("--max-loss-drift", type=float, default=.1)
-    loss_chunk_options(parser)
     parser.add_argument("--example-storage", choices=("memory", "disk"), default="memory")
     parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
     parser.add_argument("--parallel", choices=("single", "data"), default="single")
@@ -122,9 +118,6 @@ def parse_routes(parser, mode):
             parser.error("max-seq-len must match the extension target")
     if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward" or args.kd_active_only) and not args.teacher_dir:
         parser.error("Selected KD objective requires --teacher-dir")
-    if mode in ("distill", "cpt") and args.kd_chunk_size and (
-            args.kd_chunk_size < 0 or not args.kd_active_only):
-        parser.error("--kd-chunk-size requires a nonnegative size and supervised positions (--kd-active-only)")
     if mode == "distill" and args.response_active_only and (args.teacher_dir or args.cuda_graph != "off"):
         parser.error("--response-active-only requires text targets and --cuda-graph=off")
     if mode == "distill" and args.on_policy_fraction and (
@@ -143,10 +136,6 @@ def parse_routes(parser, mode):
         if (args.reference_cache_size < 0 or args.preference not in ("dpo", "ipo")
                 or args.online_reward or args.expert_parallel):
             parser.error("--reference-cache-size requires a nonnegative capacity and offline DPO/IPO without EP")
-    if args.loss_chunk_size < 0:
-        parser.error("--loss-chunk-size must be nonnegative")
-    if args.loss_chunk_size and getattr(args, "teacher_dir", None):
-        parser.error("Use --kd-chunk-size instead of --loss-chunk-size with a distillation teacher")
     return args
 
 
@@ -187,8 +176,6 @@ def stage_settings(args):
             settings.pop(key, None)
     if not settings.get("kd_active_only"):
         settings.pop("kd_active_only", None)
-    if settings.get("kd_chunk_size") == 0:
-        settings.pop("kd_chunk_size")
     if not settings.get("response_active_only"):
         settings.pop("response_active_only", None)
     if not settings.get("continual_config"):
@@ -222,7 +209,7 @@ def stage_settings(args):
     if settings.get("example_storage") == "memory":
         settings.pop("example_storage")
     for key, default in {"online_max_tokens": 256, "online_attempts": 4,
-                         "attention_backend": None, "loss_chunk_size": 0, "preference": "dpo",
+                         "attention_backend": None, "preference": "dpo",
                          "compute_dtype": "float32", "skip_prompt_logits": False,
                          "flat_completion_ce": False, "reference_cache_size": 0, "rlvr_active_only": False,
                          "batch_preference_pairs": False,

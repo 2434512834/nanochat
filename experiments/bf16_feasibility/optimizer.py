@@ -5,7 +5,7 @@ import math
 import torch
 from nanochat.optim import adamw_step_fused, muon_step_fused
 
-from .arithmetic_optimizer import BF16ArithmeticMuonAdamW
+from .arithmetic_optimizer import BF16ArithmeticMuonAdamW, BF16OptimizerBase
 from .stochastic_rounding import stochastic_round
 
 
@@ -13,21 +13,12 @@ def _cpu_scalars(*values):
     return [torch.tensor(value, dtype=torch.float32, device="cpu") for value in values]
 
 
-class BF16MuonAdamW(torch.optim.Optimizer):
+class BF16MuonAdamW(BF16OptimizerBase):
     """Invoke native kernels with per-group FP32 scratch and write back to BF16.
 
     FP32 scratch is scoped to one update and never kept in optimizer state.
     Muon still orthogonalizes in BF16. This adapter is single-GPU only.
     """
-
-    def __init__(self, groups, sr, seed):
-        super().__init__(groups, {})
-        self.sr = sr
-        self.generator = torch.Generator(device=self.param_groups[0]["params"][0].device)
-        self.generator.manual_seed(seed)
-        self.measure_sr = False
-        self.sr_counts = None
-        self.valid = None
 
     def state_dict(self):
         return super().state_dict() | {"sr_rng": self.generator.get_state(), "sr": self.sr}
@@ -93,19 +84,6 @@ class BF16MuonAdamW(torch.optim.Optimizer):
         self._write(state["second_momentum_buffer"], second)
         for p, w in zip(params, weights):
             self._write(p, w)
-
-    @torch.no_grad()
-    def step(self):
-        device = self.param_groups[0]["params"][0].device
-        self.valid = torch.ones((), dtype=torch.bool, device=device)
-        if self.measure_sr:
-            self.sr_counts = torch.zeros(4, dtype=torch.int64, device=device)
-        for group in self.param_groups:
-            if group["kind"] == "adamw":
-                self._adam(group)
-            else:
-                self._muon(group)
-
 
 def make_optimizer(model, cfg, arm):
     native = model.setup_optimizer(**cfg["learning_rates"], weight_decay=cfg["weight_decay"])

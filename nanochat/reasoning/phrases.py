@@ -27,15 +27,11 @@ def _branch_states(model, base, start, ids):
     return model(ids, kv_cache=cache, logits_mode="hidden")
 
 
-def _token_losses(model, states, targets, chunk):
-    # Bound the temporary vocabulary matrix even for multi-paragraph options.
-    return torch.cat([
-        F.cross_entropy(model._project_logits(h).float(), y, reduction="none")
-        for h, y in zip(states.split(chunk), targets.split(chunk), strict=True)
-    ])
+def _token_losses(model, states, targets):
+    return F.cross_entropy(model._project_logits(states).float(), targets, reduction="none")
 
 
-def _shared_answer_scores(model, prompt, groups, batch_size, chunk):
+def _shared_answer_scores(model, prompt, groups, batch_size):
     """Score a common path and its next-token distribution once per request."""
     entries = [entry for group in groups.values() for entry in group]
     answers = [a for _, _, a in entries]
@@ -52,7 +48,7 @@ def _shared_answer_scores(model, prompt, groups, batch_size, chunk):
     states = model(ids, kv_cache=base, logits_mode="hidden")[0]
     shared_loss = 0.
     if common:
-        shared_loss = _token_losses(model, states[len(prompt)-1:-1], ids[0, len(prompt):], chunk).sum()
+        shared_loss = _token_losses(model, states[len(prompt)-1:-1], ids[0, len(prompt):]).sum()
     # All branches use the same full-vocabulary denominator, including
     # alternatives with identical first tokens or no remaining suffix.
     next_ids = torch.tensor([a[common] for a in answers], device=device)
@@ -70,7 +66,7 @@ def _shared_answer_scores(model, prompt, groups, batch_size, chunk):
             # The branch token is an input only for answers that continue.
             tail = torch.tensor([a[common:] for _, _, a in batch], device=device)
             states = _branch_states(model, base, start, tail[:, :-1].contiguous())
-            loss = _token_losses(model, states.flatten(0, 1), tail[:, 1:].reshape(-1), chunk)
+            loss = _token_losses(model, states.flatten(0, 1), tail[:, 1:].reshape(-1))
             totals[pos:pos+len(batch)].add_(loss.view(len(batch), -1).sum(dim=1))
             del states, loss
             pos += len(batch)
@@ -81,7 +77,7 @@ def _shared_answer_scores(model, prompt, groups, batch_size, chunk):
 
 
 @torch.inference_mode()
-def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None,
+def score_pairs(model, pairs, *, batch_size=1, policy=None,
                 reuse_prefix=False, share_answer_prefix=False):
     """For each (prefix, continuation) return log p(continuation | prefix).
 
@@ -95,8 +91,8 @@ def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None
         raise ValueError("reuse_prefix and share_answer_prefix must be boolean")
     if model.training:
         raise ValueError("Scoring requires model.eval()")
-    if any(type(n) is not int or n < 1 for n in (batch_size, projection_chunk)):
-        raise ValueError("Batch and projection sizes must be positive integers")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("Batch size must be a positive integer")
     policy = policy or getattr(model, "context_policy", None) or resolve_context_policy(model.config)
     vocab = model.config.vocab_size
     groups = {}
@@ -115,7 +111,7 @@ def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None
         groups.setdefault(length, []).append((count, prefix, answer))
         count += 1
     if share_answer_prefix and count > 1:
-        return _shared_answer_scores(model, shared, groups, batch_size, projection_chunk)
+        return _shared_answer_scores(model, shared, groups, batch_size)
     device = model.get_device()
     scores = [None] * count
     base = None
@@ -135,7 +131,7 @@ def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None
                 states = model(ids, logits_mode="hidden")
             else:
                 states = _branch_states(model, base, start, ids)
-            if len(batch) == 1 and targets.numel() <= projection_chunk:
+            if len(batch) == 1:
                 # Match the reference reduction (including its rounding) and avoid
                 # copying the entire prefix or allocating a token-loss vector.
                 logits = model._project_logits(states[0, -targets.numel():]).float()
@@ -145,7 +141,7 @@ def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None
                 continue
             selected = torch.cat([states[i, -len(a):] for i, (_, _, a) in enumerate(batch)])
             del states
-            loss = _token_losses(model, selected, targets, projection_chunk)
+            loss = _token_losses(model, selected, targets)
             sizes = [len(a) for _, _, a in batch]
             totals = torch.stack([part.sum() for part in loss.split(sizes)]).tolist()
             del selected, loss
@@ -155,7 +151,7 @@ def score_pairs(model, pairs, *, batch_size=1, projection_chunk=128, policy=None
 
 
 def rank(model, prefix, options, *, check=None, bonus=None, length_power=0.,
-         batch_size=1, projection_chunk=128, policy=None, reuse_prefix=False, share_answer_prefix=False):
+         batch_size=1, policy=None, reuse_prefix=False, share_answer_prefix=False):
     """Rank unique token sequences. Hard eligibility precedes scoring and any bonus."""
     if not 0 <= _number(length_power, "length_power") <= 1:
         raise ValueError("length_power must be in [0, 1]")
@@ -173,7 +169,7 @@ def rank(model, prefix, options, *, check=None, bonus=None, length_power=0.,
         unique[ids] = allowed
     accepted = [ids for ids, allowed in unique.items() if allowed]
     values = score_pairs(model, ((prefix, ids) for ids in accepted), policy=policy,
-                         batch_size=batch_size, projection_chunk=projection_chunk,
+                         batch_size=batch_size,
                          reuse_prefix=reuse_prefix, share_answer_prefix=share_answer_prefix)
     result = []
     for ids, logp in zip(accepted, values, strict=True):
@@ -184,7 +180,7 @@ def rank(model, prefix, options, *, check=None, bonus=None, length_power=0.,
 
 
 def rank_replies(engine, prompt, replies, *, check=None, length_power=0., min_margin=0.,
-                 batch_size=1, projection_chunk=128, draft=None, reuse_prefix=False, share_answer_prefix=False):
+                 batch_size=1, draft=None, reuse_prefix=False, share_answer_prefix=False):
     """Score supplied answers or keep an explicitly completed, admissible draft.
 
     A caller that supplies a draft opts into repair-only mode. The margin
@@ -198,8 +194,8 @@ def rank_replies(engine, prompt, replies, *, check=None, length_power=0., min_ma
         raise ValueError("Expected a completed draft string")
     if engine.model.training or not 0 <= _number(length_power, "length_power") <= 1:
         raise ValueError("Expected eval mode and a length power in [0, 1]")
-    if any(type(n) is not int or n < 1 for n in (batch_size, projection_chunk)):
-        raise ValueError("Batch and projection sizes must be positive integers")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("Batch size must be a positive integer")
     if type(reuse_prefix) is not bool or type(share_answer_prefix) is not bool:
         raise ValueError("reuse_prefix and share_answer_prefix must be boolean")
     tokenizer = engine.tokenizer
@@ -228,7 +224,7 @@ def rank_replies(engine, prompt, replies, *, check=None, length_power=0., min_ma
                 return dict(answer=draft, reason="retained", margin=None, candidates=[],
                             filtered=len(lookup)-len(eligible))
     rows = rank(engine.model, prefix, eligible, policy=engine.context_policy,
-                length_power=length_power, batch_size=batch_size, projection_chunk=projection_chunk,
+                length_power=length_power, batch_size=batch_size,
                 reuse_prefix=reuse_prefix, share_answer_prefix=share_answer_prefix)
     for row in rows:
         ids = row.pop("ids")

@@ -53,7 +53,6 @@
     "scheduler": "cosine",
     "decay": 0.1,
     "clip": 1.0,
-    "loss_chunk": 1024,
     "save_every": 240,
     "world_size": 1,
     "stage": "sft"

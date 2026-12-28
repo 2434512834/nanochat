@@ -60,7 +60,6 @@ from nanochat.update_diagnostics import capture_update_probe, summarize_update_p
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
-from nanochat.training_routes.loss_chunk import configure_loss_chunk, effective_projection_chunk
 from scripts.training_cli import cli_supplied, sft_parser
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
@@ -155,8 +154,6 @@ if (args.early_stop_patience < 0 or not math.isfinite(args.early_stop_min_delta)
     parser.error("SFT early-stopping thresholds must be finite and nonnegative; validation counts must be positive")
 if args.sparse_lm_head_capacity is not None and args.sparse_lm_head_capacity < 0:
     parser.error("--sparse-lm-head-capacity must be nonnegative")
-if args.sft_eval_chunk_size < 0:
-    parser.error("--sft-eval-chunk-size must be nonnegative")
 if (args.adamw_weight_decay is not None
         and (not math.isfinite(args.adamw_weight_decay) or args.adamw_weight_decay < 0)):
     parser.error("--adamw-weight-decay must be nonnegative and finite")
@@ -228,16 +225,9 @@ if args.resume:
     args.resume_step = selected_run["checkpoint_step"]
 from nanochat.gpu_profiles import detect, attention as gpu_attention
 gpu_profile = detect.select(args, device, parser)
-try:
-    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
-                                         fp32_matmul_mode=args.fp32_matmul_mode)
-    apply_precision_policy(precision)
-except (ValueError, RuntimeError) as error:
-    parser.error(str(error))
-if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype != torch.bfloat16:
-    parser.error(f"attention backend {requested_backend} requires BF16 compute dtype")
-if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
-    parser.error("attention backend fa3 requires BF16 compute dtype")
+from nanochat.training import configure_training_precision
+precision = configure_training_precision(
+    device, args, parser, requested_backend)
 master_process = ddp_rank == 0
 offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".cache" / "nanochat")
 recipe_snapshot = {}
@@ -423,17 +413,6 @@ if args.sft_packing_policy is None:
         else "epoch_first" if args.num_iterations > 0 else "best_fit"
     )
 if resuming:
-    saved_chunk = saved_sft_config.get("sft_eval_chunk_size", 0)
-    if type(saved_chunk) is not int or saved_chunk < 0:
-        parser.error("Invalid SFT evaluation chunk size in checkpoint")
-    if cli_supplied("sft_eval_chunk_size") and args.sft_eval_chunk_size != saved_chunk:
-        parser.error("--sft-eval-chunk-size conflicts with the SFT checkpoint")
-    args.sft_eval_chunk_size = saved_chunk
-    for key in ("loss_chunk_size",):
-        saved = meta["user_config"][key]
-        if cli_supplied(key) and getattr(args, key) != saved:
-            parser.error(f"{key} conflicts with the SFT checkpoint")
-        setattr(args, key, saved)
     saved_chatcore_every = saved_sft_config["chatcore_every"]
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
         parser.error("--chatcore-every conflicts with the SFT checkpoint training policy")
@@ -573,12 +552,6 @@ if args.expert_parallel:
 orig_model = model
 if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
-configure_loss_chunk(model, args)
-sparse_chunk = effective_projection_chunk(
-    args.loss_chunk_size if args.sparse_lm_head_capacity else 0,
-    saved_sft_config if resuming else None, "sparse_loss_chunk_size",
-)
-model.sparse_loss_chunk_size = sparse_chunk
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
@@ -917,12 +890,8 @@ resume_config = {
 # Keep the legacy metadata keys so checkpoints without position resets can replay exactly.
 resume_config.update(world_size=ddp_world_size, isolate_conversations=args.isolate_conversations,
                      reset_conversation_positions=0)
-if args.sft_eval_chunk_size:
-    resume_config["sft_eval_chunk_size"] = args.sft_eval_chunk_size
 if args.sft_eval_trim_padding:
     resume_config["sft_eval_trim_padding"] = True
-if sparse_chunk:
-    resume_config["sparse_loss_chunk_size"] = sparse_chunk
 if ops_config:
     resume_config["training_ops_sha256"] = local_recipe.digest(ops_config)
 control_by_split = {}
@@ -1917,7 +1886,6 @@ def run_final_test():
     test_loader = build_test_loader()
     test_sft_metrics = evaluate_sft_metrics(
         sft_eval_model, test_loader, test_eval_steps, token_bytes, assistant_end_id,
-        eval_chunk_size=args.sft_eval_chunk_size,
         control_codes=control_by_split.get("test"),
         task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
         isolate_conversations=bool(args.isolate_conversations),
@@ -2009,7 +1977,6 @@ while True:
         val_loader = build_val_loader()
         val_metrics = evaluate_sft_metrics(
             sft_eval_model, val_loader, val_eval_steps, token_bytes, assistant_end_id,
-            eval_chunk_size=args.sft_eval_chunk_size,
             control_codes=control_by_split.get("val"),
             task_diagnostics=args.sft_task_diagnostics, short_answer_tokens=args.sft_short_answer_tokens,
             content_accuracy=args.sft_content_accuracy,
@@ -2363,10 +2330,8 @@ while True:
         else:
             optimizer.step()
     if orig_model.config.experts and not continual:
-        from nanochat.training_routes.experts import finish_routing
-        routing = finish_routing(orig_model, report=step % 100 == 0)
-        if routing:
-            print0(f"Router usage at step {step}: {routing}")
+        from nanochat.training_routes.experts import report_training_routing
+        report_training_routing(orig_model, step, print0)
     update_probe_stats = summarize_update_probe(update_probe) if update_probe is not None else None
     if update_probe_stats is not None:
         bad_update = torch.tensor(int(not update_probe_stats["all_finite"]), device=device)

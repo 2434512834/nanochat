@@ -35,8 +35,7 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
                   device=torch.cuda.get_device_name(device) if device.type == "cuda" else device.type,
                   attention=model.attention_backend, dtype=str(model.compute_dtype),
                   attention_backend_evidence="configured_path",
-                  microbatch=args.device_batch_size, fp8=args.fp8,
-                  loss_chunk_size=model.loss_chunk_size)
+                  microbatch=args.device_batch_size, fp8=args.fp8)
     report["moe_fallbacks"] = moe_fallbacks
     report["local_4060_kernels"] = local_attention
     report["fused_ce"] = loss.configure(model, args, device, required=requested_ce == "on")

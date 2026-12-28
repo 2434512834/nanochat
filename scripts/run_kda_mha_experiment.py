@@ -13,7 +13,7 @@ import sys
 LENGTHS = (512, 1024, 2048, 4096, 8192, 12288, 16384, 32768, 65536)
 LENGTH_CHOICES = tuple(sorted((*LENGTHS, 3072, 6144, 24576)))
 BACKENDS = {"mha": ("math", "auto", "flash", "efficient", "cudnn", "fa2-torch",
-                    "fa2", "fa3", "chunked", "merged-graph"),
+                    "fa2", "fa3"),
             "kda": ("scan", "chunk", "torch", "fla")}
 OPTIONS = {"plain": (), "ce": ("--fused-ce",), "projection": ("--projection",),
            "norm": ("--norm",), "graph": ("--graph",), "compile": ("--compile-model",),
@@ -24,7 +24,7 @@ OPTIONS = {"plain": (), "ce": ("--fused-ce",), "projection": ("--projection",),
            "kda-pack-qkv": ("--kda-pack-qkv",),
            "unfused-swiglu": ("--unfused-swiglu",), "eager-optimizer": ("--eager-optimizer",),
            "fuse-qkv": ("--fuse-qkv",),
-           "long-memory": ("--fused-ce", "--loss-chunk-size", "2048")}
+           "long-memory": ("--fused-ce",)}
 
 
 def configurations(args):

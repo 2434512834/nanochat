@@ -1,8 +1,6 @@
 import pytest
 import torch
-from torch.nn import functional as F
 
-from experiments.projected_ce import linear_ce
 from nanochat.layer_monitor import observe
 from nanochat.length_warmup import LengthPlan
 from nanochat.offline_mixture import bounded_weights
@@ -35,32 +33,6 @@ def test_spike_monitor_and_bounded_update():
     assert weights == pytest.approx(dict(a=.8, b=.2, bad=0))
     with pytest.raises(ValueError):
         bounded_weights(dict(a=1), dict(a=0), dict(a=False))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("reduction", ["sum", "mean", "none"])
-@pytest.mark.parametrize("empty", [False, True])
-def test_linear_ce(dtype, reduction, empty):
-    torch.manual_seed(104)
-    x = torch.randn(2, 17, 64, device="cuda", dtype=dtype, requires_grad=True)
-    w = (torch.randn(257, 64, device="cuda", dtype=dtype)/8).requires_grad_()
-    y = torch.randint(0, len(w), x.shape[:-1], device="cuda")
-    y[:, ::3] = -1
-    if empty:
-        y.fill_(-1)
-    coeff = torch.linspace(.1, 2., y.numel(), device="cuda")
-    actual = linear_ce(x, w, y, 9, reduction, coeff)
-    z = 15*torch.tanh(F.linear(x.flatten(0, 1), w).float()/15)
-    ref = F.cross_entropy(z, y.flatten(), ignore_index=-1, reduction="none")*coeff
-    if reduction != "none":
-        ref = ref.sum()
-    if reduction == "mean":
-        ref = ref/coeff[y.flatten() >= 0].sum().clamp_min(1)
-    torch.testing.assert_close(actual, ref, atol=5e-4, rtol=5e-4)
-    grad = torch.randn_like(ref)
-    a, b = [torch.autograd.grad(v, (x, w), grad) for v in (actual, ref)]
-    torch.testing.assert_close(a, b, atol=.012, rtol=.025)
 
 
 def test_fragment_window(tmp_path):

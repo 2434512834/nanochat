@@ -1,13 +1,13 @@
 """Offline audit of saved data and model traces. No model imports."""
 
-import json
 import argparse
 from collections import Counter
 from pathlib import Path
+from experiments.arithmetic.common.dataset import read_json, read_jsonl, write_json
 
 
 def read(path):
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return read_jsonl(path)
 
 
 def key(terms):
@@ -20,7 +20,7 @@ def audit(run, previous_train=()):
         for row in read(path):
             seen.add(key(row["terms"] if "terms" in row else row["prompt"].rstrip("=").split("+")))
     val = read(run / "val.jsonl")
-    results = json.loads((run / "results.json").read_text())
+    results = read_json(run / "results.json")
     counts, correct = Counter(), Counter()
     failed = skipped = 0
     steps = subtotal_ok = trace_ok = carries = 0
@@ -75,7 +75,7 @@ def audit(run, previous_train=()):
         "unique_training_pairs": len(seen),
     }
     print(report)
-    (run / "audit.json").write_text(json.dumps(report, indent=2))
+    write_json(run / "audit.json", report, indent=2)
 
 
 if __name__ == "__main__":

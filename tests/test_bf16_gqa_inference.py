@@ -9,12 +9,11 @@ from nanochat.flash_attention import _causal_gqa_inference
 
 @pytest.mark.parametrize("left", [-1, 0, 3, 18])
 @pytest.mark.parametrize("query_len", [1, 7, 19])
-def test_causal_gqa_chunks_preserve_visible_keys(left, query_len):
+def test_causal_gqa_full_queries_preserve_visible_keys(left, query_len):
     gen = torch.Generator().manual_seed(37)
     q = torch.randn(2, 4, query_len, 8, generator=gen).bfloat16()
     k, v = torch.randn(2, 2, 2, 19, 8, generator=gen).bfloat16()
-    # Budget forces multi-chunk evaluation even for a tiny prompt.
-    actual = _causal_gqa_inference(q, k, v, (left, 0), score_budget=2 * 4 * 19 * 3)
+    actual = _causal_gqa_inference(q, k, v, (left, 0))
     ends = torch.arange(19 - query_len, 19)[:, None]
     positions = torch.arange(19)
     mask = positions <= ends

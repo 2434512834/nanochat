@@ -8,10 +8,10 @@ from itertools import islice
 from pathlib import Path
 
 import torch
-from nanochat.training_routes.mixed_optimizer import mixed_optimizer
-
-from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer
+from experiments.arithmetic.common.dataset import write_json, write_jsonl
+from experiments.arithmetic.common.model import build_model, load_state, save_state
+from experiments.arithmetic.common.tokenizer import load_tokenizer, special_ids
+from experiments.arithmetic.common.training import optimizer, update
 from experiments.arithmetic.check_window_sum import read
 from experiments.arithmetic.window_sum import WIDTH, pair, question, reference
 
@@ -76,22 +76,19 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="sweep-", dir=ROOT))
     print(out, vars(args), flush=True)
-    (out / "args.json").write_text(json.dumps(vars(args)))
-    state = torch.load(
-        args.init, weights_only=True, map_location="cpu"
-    )
+    write_json(out / "args.json", vars(args))
+    state = load_state(args.init)
     state["config"]["sequence_len"] = WIDTH * 8 + 3
-    tok = RustBPETokenizer.from_directory(
-        args.tokenizer, expected_sha256=state["sha256"]
-    )
+    tok = load_tokenizer(args.tokenizer, state["sha256"])
+    bos, eos = special_ids(tok)
 
     def encode(rows):
         return torch.tensor(
             [
-                [tok.get_bos_token_id()]
+                [bos]
                 + tok.encode(question(a, b))
                 + tok.encode(reference(a, b))
-                + [tok.encode_special("<|assistant_end|>")]
+                + [eos]
                 for a, b in rows
             ],
             device="cuda",
@@ -102,14 +99,8 @@ def main():
     start = WIDTH * 4 + 2
     for n in args.sizes:
         torch.manual_seed(args.seed)
-        model = GPT(GPTConfig(**state["config"])).cuda()
-        model.init_weights()
-        if args.warm:
-            model.load_state_dict(state["model"])
-        opt = mixed_optimizer(model, lr=0.001)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt, args.steps, eta_min=0.00008
-        )
+        model = build_model(state["config"], weights=state["model"] if args.warm else None)
+        opt, sched = optimizer(model, lr=0.001, steps=args.steps, eta_min=0.00008)
         for _ in range(args.steps):
             batch = data[torch.randint(n, (32,), device="cuda")]
             opt.zero_grad(set_to_none=True)
@@ -117,12 +108,7 @@ def main():
             loss = torch.nn.functional.cross_entropy(
                 logits.flatten(0, 1), batch[:, start:].flatten()
             )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 1.0, error_if_nonfinite=True
-            )
-            opt.step()
-            sched.step()
+            update(model, opt, loss, scheduler=sched)
         model.eval()
         with torch.no_grad():
             flags = torch.cat(
@@ -146,20 +132,17 @@ def main():
         with (out / "scores.jsonl").open("a") as f:
             print(json.dumps(report), file=f)
         if exact == len(val):
-            torch.save(
+            save_state(
+                out / f"{n}.pt",
                 {
                     "model": model.state_dict(),
                     "config": state["config"],
                     "sha256": state["sha256"],
                 },
-                out / f"{n}.pt",
             )
-            (out / f"{n}.jsonl").write_text(
-                "".join(
-                    json.dumps({"terms": [a, b], "target": reference(a, b)}) + "\n"
-                    for a, b in train[:n]
-                )
-            )
+            write_jsonl(out / f"{n}.jsonl", (
+                {"terms": [a, b], "target": reference(a, b)} for a, b in train[:n]
+            ))
 
 
 if __name__ == "__main__":

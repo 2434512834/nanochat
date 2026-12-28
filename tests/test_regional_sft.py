@@ -134,8 +134,7 @@ def test_extreme_equal_sft_weights_keep_positive_loss_and_gradients(weight, devi
 
 
 @pytest.mark.parametrize("mode", ["uniform", "token_weighted"])
-@pytest.mark.parametrize("chunk", [0, 2])
-def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode, chunk):
+def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode):
     torch.manual_seed(41)
     model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=1, n_kv_head=1, n_embd=32,
                           window_pattern="L", compute_dtype="float32"))
@@ -153,7 +152,6 @@ def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode, chunk):
     dense.backward()
     reference = [parameter.grad.clone() for parameter in model.parameters()]
     model.zero_grad(set_to_none=True)
-    model.sparse_loss_chunk_size = chunk
     sparse_losses = model(inputs, targets, loss_reduction="none", sparse_lm_head_capacity=4).view_as(targets)
     sparse = (sparse_losses * coefficients[regions]).sum()
     sparse.backward()

@@ -47,7 +47,7 @@ from nanochat.model_config import (
 )
 
 
-from nanochat.training_routes.chunked_loss import projected_loss, supervised_mean
+from nanochat.supervised_loss import supervised_mean
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import rotary_limits, scale_frequencies
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
@@ -226,9 +226,7 @@ class _WeightRevision:
 
 class GPT(ModelStats, nn.Module):
     block_type = Block
-    loss_chunk_size = 0
     # Recorded separately because old SFT runs chunked only the dense fallback.
-    sparse_loss_chunk_size = 0
 
     def __init__(self, config, pad_vocab_size_to=64):
         """
@@ -734,13 +732,7 @@ class GPT(ModelStats, nn.Module):
             return None
 
         def score_rows(rows, labels):
-            if not self.sparse_loss_chunk_size:
-                return self._projected_ce(rows, labels, reduction)
-
-            # Include spare capacity with ignore_index=-1. In particular a
-            # local all-masked microbatch must keep a connected zero gradient.
-            return projected_loss(self._project_logits, rows.unsqueeze(0), labels,
-                                  self.sparse_loss_chunk_size, reduction, loss_fn=self._projected_ce)
+            return self._projected_ce(rows, labels, reduction)
 
         def sparse_path(x, y):
             flat_y = y.reshape(-1)
@@ -766,8 +758,6 @@ class GPT(ModelStats, nn.Module):
         valid = flat_targets != -1
         if torch.compiler.is_compiling():
             def dense_path(x, y):
-                if self.sparse_loss_chunk_size:
-                    return score_rows(x.reshape(-1, x.size(-1)), y.reshape(-1))
                 return self._projected_ce(x, y, reduction)
             return torch.cond(valid.sum() > capacity, dense_path, sparse_path, (states, targets))
         if int(valid.sum().item()) > capacity:
@@ -1075,9 +1065,7 @@ class GPT(ModelStats, nn.Module):
             return output
 
         if mtp_depth or report_router:
-            size = self.loss_chunk_size or targets.numel()
-            primary = projected_loss(self._project_logits, x, targets, size, "sum",
-                                     loss_fn=self._training_loss)
+            primary = self._training_loss(x, targets, "sum")
             if report_router:
                 routed_layers = self.config.n_layer - self.config.first_dense_layers
                 penalty = penalties * targets.ne(-1).sum() / routed_layers
@@ -1095,9 +1083,6 @@ class GPT(ModelStats, nn.Module):
             if sparse_loss is not None:
                 return sparse_loss
 
-        if self.loss_chunk_size:
-            return projected_loss(self._project_logits, x, targets, self.loss_chunk_size, loss_reduction,
-                                  loss_fn=self._training_loss)
         return self._training_loss(x, targets, loss_reduction)
 
     def _training_loss(self, x, targets, loss_reduction):

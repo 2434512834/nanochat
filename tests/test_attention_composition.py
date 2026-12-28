@@ -60,14 +60,13 @@ def test_kda_can_keep_periodic_final_layer_recurrent():
     assert attention_class(config, 3).__name__ == "KimiDeltaAttention"
 
 
-def test_attention_auto_and_implicit_checkpoint_are_rejected():
-    from nanochat.model_config import validate_model_config
-
-    with pytest.raises(ValueError, match="Invalid attention_layout"):
-        validate_model_config(GPTConfig(attention_layout="auto"))
-    with pytest.raises(ValueError, match="Invalid attention_last_readout"):
-        validate_model_config(GPTConfig(attention_last_readout="auto"))
+def test_legacy_auto_checkpoint_and_new_explicit_fields():
     document = bind_model_config(GPTConfig())
     del document["model_config"]["attention_layout"]
     with pytest.raises(ValueError, match="explicit attention"):
         parse_model_config(document)
+    legacy = GPTConfig(qsa_budget=4, text_profile="qwen4",
+                       attention_layout="auto", attention_last_readout="auto")
+    old_document = bind_model_config(legacy, schema_version=1)
+    assert "attention_layout" not in old_document["model_config"]
+    assert parse_model_config(old_document, require_digest=True) == legacy

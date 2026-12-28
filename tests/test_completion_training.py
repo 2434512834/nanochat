@@ -159,13 +159,13 @@ def test_suffix_loss_gradients_and_projection_lengths(route):
         make_objective(mode, model, reference, args, DEVICE)((([1], [-100]),))
 
 
-@pytest.mark.parametrize("entry,flat_ce,cache_size,batch_pairs,chunk_size", [
-    ("chat_dpo", False, 0, False, 0), ("chat_dpo", True, 0, False, 0), ("chat_dpo", True, 8, False, 0),
-    ("chat_dpo", True, 0, True, 0), ("distill_train", False, 0, False, 0), ("cpt_train", False, 0, False, 0),
-    ("chat_dpo", False, 8, False, 2), ("chat_dpo", True, 0, True, 3),
-    ("distill_train", False, 0, False, 2),
+@pytest.mark.parametrize("entry,flat_ce,cache_size,batch_pairs,text_response", [
+    ("chat_dpo", False, 0, False, False), ("chat_dpo", True, 0, False, False),
+    ("chat_dpo", True, 8, False, False), ("chat_dpo", True, 0, True, False),
+    ("distill_train", False, 0, False, False), ("cpt_train", False, 0, False, False),
+    ("distill_train", False, 0, False, True),
 ])
-def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_size, batch_pairs, chunk_size):
+def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_size, batch_pairs, text_response):
     from scripts import stage_train
 
     model, tok = make_model()
@@ -173,7 +173,6 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
     save_checkpoint(src, 0, model.cpu().state_dict(), None, bind_model_config(model.config), tokenizer=tok)
     args = [entry, "--source-dir", str(src), "--source-step", "0", "--device", DEVICE,
             "--steps", "2", "--data-guard", "reject", "--example-storage", "disk"]
-    text_response = entry == "distill_train" and chunk_size > 0
     if text_response:
         args.append("--cuda-graph=off")
     elif entry == "distill_train":
@@ -210,8 +209,6 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
         flags.append("--batch-preference-pairs")
     if cache_size:
         flags.append(f"--reference-cache-size={cache_size}")
-    if chunk_size:
-        flags.append(f"--loss-chunk-size={chunk_size}")
     execute(full, *flags)
     with monkeypatch.context() as stop:
         polls = iter([False, True])
@@ -232,7 +229,7 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
     with pytest.raises(ValueError, match="Resume contract"):
         execute(out, "--resume-step=1")
     if entry == "chat_dpo":
-        if cache_size or batch_pairs or chunk_size:
+        if cache_size or batch_pairs:
             with pytest.raises(ValueError, match="Resume contract"):
                 execute(out, *flags[:-1], "--resume-step=1")
         alternate = [flag] if flat_ce else [flag, "--flat-completion-ce"]
@@ -249,7 +246,6 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
                                load_optimizer_checkpoint(full, 2, cpu), atol=0, rtol=0)
     training = meta["stage_training"]
     assert training["settings"][flag[2:].replace("-", "_")]
-    assert training["settings"].get("loss_chunk_size", 0) == chunk_size
     if text_response:
         assert training["objective"] == "response_ce" and training["reference"] is None
     if entry == "chat_dpo":

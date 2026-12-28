@@ -60,7 +60,7 @@ def extension_args(length, cfg, data):
             f"--train={folder / 'train.jsonl'}", f"--validation={folder / 'val.jsonl'}",
             f"--replay={short / 'train.jsonl'}", f"--replay-validation={short / 'val.jsonl'}",
             f"--replay-fraction={cfg['replay_fraction']}", "--require-full-length",
-            "--loss-chunk-size=512", "--example-storage=disk", "--cuda-graph=off"]
+            "--example-storage=disk", "--cuda-graph=off"]
     for split in ("train", "validation", "replay", "replay_validation"):
         window, overlap = (2048, 0) if split.startswith("replay") else (length, 256)
         args.extend(["--corpus-context", split, str(window), str(overlap)])

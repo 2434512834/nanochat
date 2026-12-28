@@ -8,16 +8,14 @@ import statistics
 import time
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
 from nanochat.attention.dsa import DeepSeekSparseAttention
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from scripts.bench_dense_zh import gpu_samples
 
-MODES = ("native", "compact", "indexed", "chunked", "swiglu")
+MODES = ("native", "compact", "indexed", "swiglu")
 
 
 def configuration(a):
@@ -43,7 +41,6 @@ def configuration(a):
 
 def configure(model, mode, a):
     from nanochat.attention.indexed_train import indexed_training
-    configure_loss_chunk(model, SimpleNamespace(loss_chunk_size=512 if mode == "chunked" else 0))
     count = 0
     for layer in model.transformer.h:
         attn = layer.attn

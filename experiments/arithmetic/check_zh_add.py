@@ -1,10 +1,10 @@
 """Independent check of the Chinese arithmetic transcripts and split keys."""
 
 import hashlib
-import json
 import re
 import argparse
 from pathlib import Path
+from experiments.arithmetic.common.dataset import read_json, read_jsonl, write_json
 
 
 def verify(row):
@@ -30,7 +30,7 @@ def verify(row):
 
 
 def audit(path):
-    train = [json.loads(s) for s in path.with_suffix(".jsonl").read_text().splitlines()]
+    train = read_jsonl(path.with_suffix(".jsonl"))
     used = {tuple(sorted((r["a"], r["b"]))) for r in train}
     found = set()
     report = {
@@ -39,7 +39,7 @@ def audit(path):
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
     for split in ("seen", "dev", "test"):
-        rows = json.loads(path.with_suffix(f".{split}.json").read_text())
+        rows = read_json(path.with_suffix(f".{split}.json"))
         ordered = {(r["a"], r["b"]) for r in rows}
         keys = {tuple(sorted(k)) for k in ordered}
         if not (len(ordered) == len(rows) and not found & keys):
@@ -59,7 +59,7 @@ def audit(path):
     if not (found == {(a, b) for a in range(101) for b in range(a, 101)}):
         raise ValueError("Incomplete operand coverage")
     print(report)
-    path.with_suffix(".audit.json").write_text(json.dumps(report, indent=2))
+    write_json(path.with_suffix(".audit.json"), report, indent=2)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,6 @@ import zipfile
 import tempfile
 import argparse
 import math
-from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 import torch.distributed as dist
@@ -36,7 +35,6 @@ from filelock import FileLock
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import build_model, load_model
-from nanochat.gpt import GPT
 from eval.core_eval import evaluate_task
 from nanochat.dataloader import (tokenizing_distributed_data_loader_bos_bestfit,
                                  tokenizing_distributed_data_loader_with_state_bos_bestfit,
@@ -202,26 +200,6 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1, *, project_scored=F
     }
     return out
 
-@contextmanager
-def _bpb_loss_chunks(model, size):
-    """Bound the native LM head projection without splitting the attention context."""
-    if not size:
-        yield
-        return
-    # GPT normally inherits this setting from its class. Restore that distinction
-    # as well as any explicit per-model override, even when scoring fails.
-    had_override = 'loss_chunk_size' in vars(model)
-    previous = model.loss_chunk_size
-    model.loss_chunk_size = size
-    try:
-        yield
-    finally:
-        if had_override:
-            model.loss_chunk_size = previous
-        else:
-            del model.loss_chunk_size
-
-
 def _preview(engine, tokenizer, prompt, settings):
     tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
     options = preview_kwargs(settings, engine.context_policy, len(tokens))
@@ -264,9 +242,6 @@ def main():
     parser.add_argument('--core-project-scored', action='store_true',
                         help='Experimental CORE scoring with the native LM head only at continuation positions')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
-    parser.add_argument('--bpb-loss-chunk-size', type=int, default=0,
-                        help='Maximum token positions per native GPT output projection for BPB, '
-                             'including breakdowns (0 keeps the model default)')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
     parser.add_argument('--bpb-breakdown', action='store_true',
                         help='Report BPB by original text byte length, language, and domain')
@@ -301,10 +276,6 @@ def main():
         parser.error('--core-project-scored requires CORE evaluation')
     if args.split and 'bpb' not in eval_modes:
         parser.error('--split requires BPB evaluation')
-    if args.bpb_loss_chunk_size < 0:
-        parser.error('--bpb-loss-chunk-size must be nonnegative')
-    if args.bpb_loss_chunk_size and 'bpb' not in eval_modes:
-        parser.error('--bpb-loss-chunk-size requires BPB evaluation')
     if args.bpb_breakdown and 'bpb' not in eval_modes:
         parser.error('--bpb-breakdown requires BPB evaluation')
     if args.bpb_language_map and not args.bpb_breakdown:
@@ -332,8 +303,6 @@ def main():
         model, tokenizer, meta = load_model(
             args.source or "base", device, phase="eval", model_tag=args.model_tag, step=args.step, **options,
         )
-    if args.bpb_loss_chunk_size and not isinstance(model, GPT):
-        parser.error('--bpb-loss-chunk-size requires a native nanochat GPT checkpoint')
     sequence_len = meta["model_config"]["sequence_len"]
     saved_data_policy = meta.get('user_config', {})
     if args.independent_documents is None:
@@ -436,8 +405,6 @@ def main():
         if meta.get("training_policy", {}).get("reset_document_positions"):
             print0("Checkpoint trained with document position resets. BPB uses the current continuous policy.")
         print0(f"BPB packing buffer: {args.packing_buffer_size}")
-        if args.bpb_loss_chunk_size:
-            print0(f"BPB loss chunk size: {args.bpb_loss_chunk_size} token positions")
 
         splits = (args.split,) if args.split else ("train", "val")
         for split_name in splits:
@@ -473,11 +440,10 @@ def main():
                    if args.bpb_breakdown else {'report_eval_stats': True}),
             )
             if args.bpb_breakdown:
-                with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
-                    breakdown = evaluate_grouped_bpb(
-                        model, loader, steps, token_bytes,
-                        language_map=language_map, length_edges=length_edges,
-                    )
+                breakdown = evaluate_grouped_bpb(
+                    model, loader, steps, token_bytes,
+                    language_map=language_map, length_edges=length_edges,
+                )
                 bpb = breakdown['overall']['bpb']
                 unique_documents = breakdown['overall']['documents_started']
                 scored_bytes = breakdown['overall']['scored_bytes']
@@ -510,7 +476,6 @@ def main():
                                 'tokenizer_sha256': (meta.get('tokenizer') or {}).get('sha256'),
                                 'language_map_sha256': language_map_sha256,
                                 'device_batch_size': args.device_batch_size,
-                                'bpb_loss_chunk_size': args.bpb_loss_chunk_size,
                                 'sequence_len': sequence_len,
                                 'steps': steps,
                                 'observed_batch_steps': breakdown['max_batches'],
@@ -538,9 +503,8 @@ def main():
                     raise RuntimeError(f'Cannot publish BPB breakdown: {artifact_error}')
                 print0(f'{split_name} BPB breakdown: {output_path}')
             else:
-                with _bpb_loss_chunks(model, args.bpb_loss_chunk_size):
-                    details = evaluate_bpb(model, loader, steps, token_bytes,
-                                           return_details=True)
+                details = evaluate_bpb(model, loader, steps, token_bytes,
+                                       return_details=True)
                 bpb = details['bpb']
                 unique_documents = details['unique_documents']
                 scored_bytes = details['scored_bytes']

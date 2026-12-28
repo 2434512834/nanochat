@@ -141,7 +141,7 @@ def test_stale_or_mixed_recommendation_is_rejected(report, change):
     ["--max-grad-norm=100"],
     ["--ffn-hidden-dim", "256"], ["--ffn-activation=swiglu"], ["--ffn-h", "256"],
     ["--moe"], ["--experts=4"],
-    ["--loss-chunk-size=128"], ["--fa2-mode=merged-graph"], ["--cuda-graph=on"],
+    ["--fa2-mode=merged-graph"], ["--cuda-graph=on"],
 ])
 def test_extra_args_cannot_override_probed_configuration(report, extra):
     with pytest.raises(ValueError, match="override or bypass"):

@@ -13,19 +13,18 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.experts import finish_routing
 
 
-# microbatch, backend, grouped, fused, CE, graph, chunk
+# microbatch, backend, grouped, fused, CE, graph
 CASES = {
-    "default": (4, "fa2", True, True, True, True, 0),
-    "plain": (4, "sdpa", False, False, False, False, 0),
-    "grouped": (4, "sdpa", True, False, False, False, 0),
-    "fused": (4, "sdpa", True, True, False, False, 0),
-    "ce": (4, "sdpa", True, True, True, False, 0),
-    "sdpa": (4, "sdpa", True, True, True, True, 0),
-    "eager": (4, "fa2", True, True, True, False, 0),
-    "chunk": (4, "fa2", True, True, True, True, 1024),
-    "small": (2, "fa2", True, True, True, True, 0),
-    "large": (8, "fa2", True, True, True, True, 0),
-    "large_sdpa": (8, "sdpa", True, True, True, True, 0),
+    "default": (4, "fa2", True, True, True, True),
+    "plain": (4, "sdpa", False, False, False, False),
+    "grouped": (4, "sdpa", True, False, False, False),
+    "fused": (4, "sdpa", True, True, False, False),
+    "ce": (4, "sdpa", True, True, True, False),
+    "sdpa": (4, "sdpa", True, True, True, True),
+    "eager": (4, "fa2", True, True, True, False),
+    "small": (2, "fa2", True, True, True, True),
+    "large": (8, "fa2", True, True, True, True),
+    "large_sdpa": (8, "sdpa", True, True, True, True),
 }
 TILES = {"m128": (128, 64), "n128": (64, 128), "mn128": (128, 128)}
 for key in ("norm", "qk", "both"):
@@ -44,7 +43,7 @@ def run(name, steps, rounds, capture_stream):
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     torch.manual_seed(2026)
-    bs, backend, grouped, fused, ce, graph, chunk = CASES[name]
+    bs, backend, grouped, fused, ce, graph = CASES[name]
     warmup_steps = max(steps, (4 + (8 // bs) - 1) // (8 // bs))
     cfg = GPTConfig(sequence_len=1024, vocab_size=8192, n_layer=4, n_embd=512,
                     n_head=8, n_kv_head=8, compute_dtype="bfloat16",
@@ -63,7 +62,6 @@ def run(name, steps, rounds, capture_stream):
         bs = args.device_batch_size = memory.select_microbatch(profile, 8192, 1024, 1, 8)
     model.configure_attention_backend("cuda", backend)
     model.fused_softcap_ce = ce
-    model.loss_chunk_size = chunk
     for block in model.transformer.h:
         layer = block.mlp
         layer.grouped, layer.fused, layer.monitor = grouped, fused, True

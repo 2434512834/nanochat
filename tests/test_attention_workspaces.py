@@ -88,7 +88,7 @@ def test_sparse_mqa_gather_workspace_uses_one_physical_kv_head(monkeypatch):
 
     monkeypatch.setattr(layer, "_gather", gather)
     layer(torch.randn(4, 129, 512), (model.cos[:, :129], model.sin[:, :129]), (-1, 0), None)
-    assert observed == [64, 64, 1]
+    assert observed == [129]
 
 
 @pytest.mark.parametrize("length,packed,expected_slots", [

@@ -3,7 +3,6 @@ import pytest
 import torch
 
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_routes.chunked_loss import projected_loss
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -36,12 +35,8 @@ def test_mean_stays_finite_across_and_within_chunks(device):
     per_token = model._training_loss(states, labels, "none")
     assert per_token.isfinite().all() and per_token.sum().isinf()
     expected = per_token.double().sum().div(2).float()
-    for size in (0, 1, 2, 3):
-        if size:
-            loss = projected_loss(model._project_logits, states, labels, size, "mean",
-                                  loss_fn=model._training_loss)
-        else:
-            loss = model._training_loss(states, labels, "mean")
+    for _ in range(2):
+        loss = model._training_loss(states, labels, "mean")
         torch.testing.assert_close(loss, expected, rtol=0, atol=0)
         dx, dw = torch.autograd.grad(loss, (states, model.lm_head.weight))
         assert dx.isfinite().all() and dw.isfinite().all()

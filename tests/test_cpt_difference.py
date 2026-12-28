@@ -49,7 +49,7 @@ def _setup(root, *, tie=False, other_tokenizer=False):
     held.write_text(json.dumps(dict(text="held-out", document_id="reserved")), encoding="utf8")
     opts = dict(train=train, validation=[held], reference=(root / "models", 0),
                 teacher=(root / "models", 1), output_dir=root / "chosen",
-                max_seq_len=8, projection_chunk=2, keep_ratio=.5)
+                max_seq_len=8, keep_ratio=.5)
     return opts, tokenizer, models, rows
 
 

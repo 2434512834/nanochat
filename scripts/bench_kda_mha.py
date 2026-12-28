@@ -51,7 +51,6 @@ def build(args, length, reference=False):
                        embedding_precision="C", compute_dtype="bfloat16")
     model = GPT(config).cuda()
     model.init_weights()
-    model.loss_chunk_size = args.loss_chunk_size
     baseline = args.reference_backend or ("math" if variant in (None, "kda+mha") else "scan")
     backend = baseline if reference else args.backend
     model.configure_attention_backend("cuda", backend if backend in ("fa2", "fa3", "fa2-torch")
@@ -440,7 +439,7 @@ def main():
     parser.add_argument("--numerics-length", type=int,
                         help="Reference context length, capped at 128 by default")
     for key, default in dict(length=512, batch=1, accum=1, seed=217, ffn=1408, warmup=20,
-                             steps=30, loss_chunk_size=0).items():
+                             steps=30).items():
         parser.add_argument("--" + key.replace("_", "-"), type=int, default=default)
     parser.add_argument("--kda-chunk-size", type=int, choices=(32, 64), default=64)
     for flag in ("profile", "numerics", "graph", "documents", "fused-ce", "projection", "norm",
@@ -467,7 +466,7 @@ def main():
     if args.fuse_qkv and args.arch not in ("mha", "kda+mha"):
         parser.error("The QKV projection ablation requires MHA layers")
     if (min(args.batch, args.accum, args.length, args.steps, args.ffn) < 1
-            or args.warmup < 0 or args.loss_chunk_size < 0):
+            or args.warmup < 0):
         parser.error("Invalid shape or step count")
     if args.out.exists() or (args.profile and args.out.with_suffix(".trace.json").exists()):
         parser.error("Choose a fresh output path")

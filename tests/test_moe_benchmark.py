@@ -18,7 +18,6 @@ def test_each_mode_rewinds_model_adam_rng_and_batches(monkeypatch):
     data = torch.arange(32 * 1025).reshape(32, 1, 1025) % 8192
 
     class Tiny(torch.nn.Module):
-        loss_chunk_size = 0
 
         def __init__(self, cfg):
             super().__init__()

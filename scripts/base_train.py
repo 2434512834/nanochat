@@ -95,7 +95,6 @@ from nanochat.engine import Engine
 from nanochat.training_generation import preview_kwargs, training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
-from nanochat.training_routes.loss_chunk import configure_loss_chunk
 from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
 from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.fim import check_fim_rates
@@ -305,17 +304,9 @@ if args.expert_parallel:
         if getattr(args, switch) == "on":
             parser.error(f"--{switch.replace('_', '-')}=on is incompatible with --expert-parallel")
         setattr(args, switch, "off")
-try:
-    precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
-                                         fp32_matmul_mode=args.fp32_matmul_mode)
-    apply_precision_policy(precision)
-    args.fp32_matmul_mode = precision.fp32_matmul_mode
-except (ValueError, RuntimeError) as error:
-    parser.error(str(error))
-if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype != torch.bfloat16:
-    parser.error(f"attention backend {requested_backend} requires BF16 compute dtype")
-if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
-    parser.error("attention backend fa3 requires BF16 compute dtype")
+from nanochat.training import configure_training_precision
+precision = configure_training_precision(
+    device, args, parser, requested_backend, update_matmul_mode=True)
 stop_signals = StopSignals()
 stop_signals.install()
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
@@ -400,7 +391,7 @@ if resuming:
     frozen_options = (
         "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
         "router_balance", "router_z_loss", "fim_rate",
-        "loss_chunk_size", "mtp_depth", "mtp_weight",
+        "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
         "device_batch_size", "target_flops", "target_param_data_ratio",
         "embedding_lr", "unembedding_lr", "weight_decay", "matrix_lr", "scalar_lr",
@@ -437,16 +428,9 @@ if resuming:
     if cli_supplied("fp32_matmul_mode") and args.fp32_matmul_mode != saved_mode:
         parser.error("--fp32-matmul-mode conflicts with the resumed precision policy")
     args.fp32_matmul_mode = saved_mode
-    try:
-        precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
-                                             fp32_matmul_mode=args.fp32_matmul_mode)
-        apply_precision_policy(precision)
-    except (ValueError, RuntimeError) as error:
-        parser.error(str(error))
-    if requested_backend in ("fa2", "fa2-torch", "fa3") and precision.dtype != torch.bfloat16:
-        parser.error(f"attention backend {requested_backend} requires BF16 compute dtype")
-    if requested_backend == "fa3" and precision.dtype != torch.bfloat16:
-        parser.error("attention backend fa3 requires BF16 compute dtype")
+    from nanochat.training import configure_training_precision
+    precision = configure_training_precision(
+        device, args, parser, requested_backend)
     if args.fp8 and device_type != "cuda":
         parser.error("the resumed --fp8 training policy requires a CUDA device")
     if args.fp8_recipe != "tensorwise":
@@ -1079,7 +1063,6 @@ if args.expert_parallel:
         parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
     partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-configure_loss_chunk(model, args)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
@@ -2295,10 +2278,8 @@ while True:
         else:
             optimizer.step()
     if orig_model.config.experts and not continual:
-        from nanochat.training_routes.experts import finish_routing
-        routing = finish_routing(orig_model, report=step % 100 == 0)
-        if routing:
-            print0(f"Router usage at step {step}: {routing}")
+        from nanochat.training_routes.experts import report_training_routing
+        report_training_routing(orig_model, step, print0)
     if probe_due:
         # All ranks participate in the forward for sharded experts.
         probe_error = None

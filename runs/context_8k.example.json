@@ -68,7 +68,6 @@
         "replay_validation",
         "2048",
         "0",
-        "--loss-chunk-size=512",
         "--example-storage=disk"
       ],
       "gates": [
@@ -112,7 +111,6 @@
         "replay_validation",
         "2048",
         "0",
-        "--loss-chunk-size=512",
         "--example-storage=disk"
       ],
       "gates": [

@@ -94,11 +94,7 @@ class Continual:
         from nanochat.checkpoint_manager import build_model, tokenizer_sha256
         self.model, self.stage = model, stage
         cfg = parse_training_row(Path(path).read_bytes())
-        self.replay_chunk_size = cfg.get("replay_chunk_size", 0)
-        if type(self.replay_chunk_size) is not int or self.replay_chunk_size < 0:
-            raise ValueError("replay_chunk_size must be a nonnegative integer")
-        if self.replay_chunk_size and not callable(getattr(model, "_project_logits", None)):
-            raise ValueError("Chunked continual replay requires a native model output projection")
+        cfg.pop("replay_chunk_size", None)
         self.domains = cfg["domains"]
         self.coverage = cfg.get("coverage_window", 0)
         if type(self.coverage) is not int or (self.coverage and self.coverage < len(self.domains)):
@@ -182,7 +178,11 @@ class Continual:
             self.teacher = teacher.requires_grad_(False)
             self.contract["teacher"] = dict(dir=str(Path(source["dir"]).resolve()),step=source["step"],
                                             checkpoint_id=meta["checkpoint_id"])
-        if saved and saved["contract"] != self.contract:
+        saved_contract = saved["contract"] if saved else None
+        if saved_contract and "replay_chunk_size" in saved_contract.get("config", {}):
+            saved_contract = dict(saved_contract, config=dict(saved_contract["config"]))
+            saved_contract["config"].pop("replay_chunk_size")
+        if saved and saved_contract != self.contract:
             raise ValueError("Continual config, data or teacher changed on resume")
         if dist.is_initialized():
             contracts = [None]*dist.get_world_size()
@@ -206,61 +206,16 @@ class Continual:
             self.ratio = self.minimum+(self.maximum-self.minimum)*max(self.pressure.values())
 
     @staticmethod
-    def _compact_rows(pair):
-        # Host labels are already shifted. Keep the full input including all
-        # context, and transfer only the supervised targets and their indices.
-        ids, labels = pair
-        positions = [i for i, token in enumerate(labels) if token != -100]
-        if len(ids) != len(labels) or not positions:
-            raise ValueError("Continual replay needs matching inputs and nonempty supervision")
-        return (torch.tensor([ids], dtype=torch.long),
-                torch.tensor(positions, dtype=torch.long),
-                torch.tensor([labels[i] for i in positions], dtype=torch.long))
-
-    def _replay_rows(self, pair):
-        return self.transfer.stage(self._compact_rows(pair))
-
-    @staticmethod
     def _dense_rows(pair):
         from nanochat.stage_prefetch import pair_tensors
         return pair_tensors([pair])[0]
 
-    def _chunked_replay(self, pair, rows=None):
-        from .chunked_loss import chunked_row_mean
-        from .teachers import selected_states
-
-        x, positions, labels = self._replay_rows(pair) if rows is None else rows
-        model, teacher, temperature, weight = self.model, self.teacher, self.temp, self.kd
-        states = selected_states(model, x, positions)
-        with torch.no_grad():
-            fixed = (selected_states(teacher, x, positions),) if teacher is not None else ()
-
-        def evaluate(rows, targets, teacher_rows=None):
-            with torch.no_grad():
-                old = teacher._project_logits(teacher_rows).float() if teacher_rows is not None else None
-            return _replay_loss(model._project_logits(rows).float(), targets, old, weight, temperature)
-
-        return chunked_row_mean(evaluate, self.replay_chunk_size, states, labels, *fixed)
-
     def _pair_metrics(self, pair):
-        if not self.replay_chunk_size:
-            logits, labels = prediction(self.model, pair)
-            return F.cross_entropy(logits, labels, reduction="sum"), logits.argmax(-1).eq(labels).all(), labels.numel()
-        from .teachers import selected_states
-
-        x, positions, labels = self._replay_rows(pair)
-        states = selected_states(self.model, x, positions)
-        losses, hits = [], []
-        size = self.replay_chunk_size
-        for rows, targets in zip(states.split(size), labels.split(size), strict=True):
-            logits = self.model._project_logits(rows).float()
-            losses.append(F.cross_entropy(logits, targets, reduction="sum"))
-            hits.append(logits.argmax(-1).eq(targets).all())
-            del logits
-        return torch.stack(losses).sum(), torch.stack(hits).all(), labels.numel()
+        logits, labels = prediction(self.model, pair)
+        return F.cross_entropy(logits, labels, reduction="sum"), logits.argmax(-1).eq(labels).all(), labels.numel()
 
     def _validation_inputs(self, pairs):
-        if not self.prefetch_eval or self.replay_chunk_size:
+        if not self.prefetch_eval:
             yield from pairs
             return
         from nanochat.stage_prefetch import batches, pair_plan
@@ -335,20 +290,17 @@ class Continual:
     def mix(self, *, divisor=1):
         name, pair = self.sample()
         candidate, self.candidate = self.candidate, None
-        prepare = self._compact_rows if self.replay_chunk_size else self._dense_rows
+        prepare = self._dense_rows
         if candidate and candidate[:2] == (self.updates, name) and candidate[2] is pair:
             rows = candidate[3].result()
         else:
             rows = prepare(pair)
         rows = self.transfer.stage(rows)
-        if self.replay_chunk_size:
-            loss = self._chunked_replay(pair, rows)
-        else:
-            pair = rows
-            logits, labels = prediction(self.model, pair)
-            with torch.no_grad():
-                old = prediction(self.teacher, pair)[0] if self.teacher is not None else None
-            loss = _replay_loss(logits, labels, old, self.kd, self.temp)
+        pair = rows
+        logits, labels = prediction(self.model, pair)
+        with torch.no_grad():
+            old = prediction(self.teacher, pair)[0] if self.teacher is not None else None
+        loss = _replay_loss(logits, labels, old, self.kd, self.temp)
         value = loss.detach().item()
         if not math.isfinite(value):
             raise ValueError("Nonfinite continual replay loss")
@@ -399,7 +351,7 @@ class Continual:
                 if self.prefetch_candidate:
                     from nanochat.stage_prefetch import prepare_candidate
                     name, pair = self.sample()
-                    prepare = self._compact_rows if self.replay_chunk_size else self._dense_rows
+                    prepare = self._dense_rows
                     self.candidate = (self.updates, name, pair, prepare_candidate(prepare, pair))
                 print(json.dumps(dict(continual_update=self.updates,retries=attempt,metrics=metrics,
                                       replay=self.last,next_ratio=self.ratio)),flush=True)

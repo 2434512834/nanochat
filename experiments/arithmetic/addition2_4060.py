@@ -7,9 +7,10 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
-from nanochat.training_routes.mixed_optimizer import mixed_optimizer
-from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer
+from experiments.arithmetic.common.dataset import write_json, write_jsonl
+from experiments.arithmetic.common.model import build_model, load_state, save_state
+from experiments.arithmetic.common.tokenizer import encode_prompt, load_tokenizer, special_ids
+from experiments.arithmetic.common.training import optimizer, update
 from experiments.arithmetic.addition_4060 import generate
 
 
@@ -39,18 +40,16 @@ def main():
     p.add_argument("--prompt")
     args = p.parse_args()
     torch.manual_seed(123)
-    state = torch.load(args.load or args.init, map_location="cpu", weights_only=True)
-    tok = RustBPETokenizer.from_directory(args.tokenizer, expected_sha256=state["sha256"])
-    bos, eos = tok.get_bos_token_id(), tok.encode_special("<|assistant_end|>")
+    state = load_state(args.load or args.init)
+    tok = load_tokenizer(args.tokenizer, state["sha256"])
+    bos, eos = special_ids(tok)
     worked = state.get("worked",False) if args.load else args.worked
     if worked:
         state["config"]["sequence_len"] = 32
     limit = 21 if worked else 4
-    model = GPT(GPTConfig(**state["config"])).cuda()
-    model.init_weights()
-    model.load_state_dict(state["model"])
+    model = build_model(state["config"], weights=state["model"])
     def prompt(s):
-        return [bos]+tok.encode(s)
+        return encode_prompt(tok, s, bos)
     if args.prompt:
         print(generate(model,torch.tensor([prompt(args.prompt)],device="cuda"),tok,eos,limit))
         return
@@ -58,7 +57,7 @@ def main():
     out = Path(tempfile.mkdtemp(prefix="two-digit-",dir="dev-ignore/4060"))
     print(out, len(train), len(val), flush=True)
     for name, rows in (("train",train),("val",val)):
-        (out/f"{name}.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+        write_jsonl(out/f"{name}.jsonl", rows)
 
     def evaluate(rows, name):
         groups = defaultdict(list)
@@ -72,7 +71,7 @@ def main():
                 for r,y in zip(batch,generate(model,x,tok,eos,limit),strict=True):
                     answer = y["output"].split(";")[-1] if worked else y["output"]
                     results.append(r | y | dict(correct=y["ended"] and answer==r["answer"]))
-        (out/f"{name}_predictions.json").write_text(json.dumps(results,indent=2))
+        write_json(out/f"{name}_predictions.json", results, indent=2)
         return sum(r["correct"] for r in results)
 
     if args.load:
@@ -87,8 +86,7 @@ def main():
     pad = torch.nn.utils.rnn.pad_sequence
     inputs = pad(seqs,batch_first=True).cuda()
     labels = pad(targets,batch_first=True,padding_value=-1).cuda()
-    opt = mixed_optimizer(model, lr=0.001)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt,args.steps,eta_min=0.0001)
+    opt, sched = optimizer(model, lr=0.001, steps=args.steps, eta_min=0.0001)
     best = -1
     for step in range(args.steps+1):
         if step%250==0 or step==args.steps:
@@ -98,8 +96,8 @@ def main():
                 print(json.dumps(dict(step=step,correct=score,total=len(val))),file=f)
             if score>best:
                 best = score
-                torch.save(dict(config=state["config"],sha256=state["sha256"],
-                                step=step,worked=worked,model=model.state_dict()),out/"model.pt")
+                save_state(out/"model.pt", dict(config=state["config"],sha256=state["sha256"],
+                                step=step,worked=worked,model=model.state_dict()))
                 (out/"val_predictions.json").replace(out/"best_predictions.json")
             if step==args.steps or score==len(val):
                 break
@@ -107,10 +105,7 @@ def main():
         idx = torch.randint(len(train),(128,),device="cuda")
         opt.zero_grad(set_to_none=True)
         loss = model(inputs[idx],targets=labels[idx])
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
-        opt.step()
-        sched.step()
+        update(model, opt, loss, scheduler=sched)
 
 
 if __name__=="__main__":

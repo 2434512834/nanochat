@@ -14,5 +14,6 @@ even when it falls between intervals. `options.attention_layout` selects the
 standard or grouped QSA tensor layout independently of the text profile.
 The other `options` entries supply attention parameters that would otherwise
 be CLI flags. Checkpoints store the resolved attention architecture, so a
-resume does not need the JSON file. Checkpoint configs must contain these
-attention fields explicitly; older configs without them are rejected.
+resume does not need the JSON file. New checkpoint configs contain these
+attention fields explicitly. Version 1 checkpoints without them retain their
+original layout and final-layer behavior through the legacy `auto` policy.

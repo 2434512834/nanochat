@@ -19,7 +19,6 @@ from nanochat.checkpoint_manager import build_model, tokenizer_sha256
 from nanochat.common import resolve_precision_policy
 from nanochat.model_eligibility import require_eligible
 from nanochat.training_routes.admission import SplitGuard, parse_training_row
-from nanochat.training_routes.chunked_loss import projected_loss
 from nanochat.training_routes.context_extension import CorpusWindows
 from .release import new_directory
 
@@ -85,7 +84,7 @@ def _scan(path, visit, *, parse=True):
 
 
 @torch.inference_mode()
-def _document_score(model, windows, chunk):
+def _document_score(model, windows):
     """Sum over targets before normalizing. A partial final window is not a full document."""
     digest = hashlib.sha256()
     count = 0
@@ -101,8 +100,7 @@ def _document_score(model, windows, chunk):
         digest.update(pair)
         data = torch.from_numpy(pair).to(device)
         states = model(data[:1], logits_mode="hidden")
-        nll = projected_loss(model._project_logits, states[:, start:], data[1, start:],
-                             chunk, "none", loss_fn=model._training_loss)
+        nll = model._training_loss(states[:, start:], data[1, start:], "none")
         total.add_(nll.sum(dtype=torch.float64))
         count += len(labels) - start
         del states, nll
@@ -114,7 +112,7 @@ def _document_score(model, windows, chunk):
     return digest.hexdigest(), count, mean
 
 
-def _score_pass(db, source, guard, checkpoint, precision, limit, chunk, reference=None):
+def _score_pass(db, source, guard, checkpoint, precision, limit, reference=None):
     directory, step = checkpoint
     if type(step) is not int or step < 0 or not (Path(directory) / f"meta_{step:06d}.json").is_file():
         raise ValueError("Expected an explicit, local nanochat checkpoint directory and step")
@@ -140,7 +138,7 @@ def _score_pass(db, source, guard, checkpoint, precision, limit, chunk, referenc
         if reference is None:
             guard.check(row, False)
         encoded = windows.encode(row, "train", tokenizer, None, False)
-        token_hash, count, nll = _document_score(model, encoded, chunk)
+        token_hash, count, nll = _document_score(model, encoded)
         key = (line, hashlib.sha256(raw).hexdigest(), token_hash, count)
         if reference is None:
             db.execute("INSERT INTO scores VALUES (?, ?, ?, ?, ?, NULL)", (*key, nll))
@@ -194,12 +192,12 @@ def _export(db, root, source, identity, keep):
 
 
 def select_cpt_data(*, train, reference, teacher, output_dir, max_seq_len, keep_ratio,
-                    validation=(), projection_chunk=128, device="cpu", compute_dtype="auto"):
+                    validation=(), device="cpu", compute_dtype="auto"):
     """Write a new train.jsonl, score ledger and manifest. Never edit training inputs."""
     if type(keep_ratio) not in (int, float) or not 0 < keep_ratio <= 1:
         raise ValueError("keep_ratio must be in (0, 1]")
-    if any(type(n) is not int or n < 1 for n in (max_seq_len, projection_chunk)):
-        raise ValueError("Context and projection sizes must be positive integers")
+    if type(max_seq_len) is not int or max_seq_len < 1:
+        raise ValueError("Context size must be a positive integer")
     source = Path(train).resolve(strict=True)
     precision = resolve_precision_policy(device, compute_dtype)
     guard = SplitGuard("cpt", include_documents=True)
@@ -216,13 +214,13 @@ def select_cpt_data(*, train, reference, teacher, output_dir, max_seq_len, keep_
             db.execute("CREATE TABLE scores (line INTEGER PRIMARY KEY, row_sha256 TEXT NOT NULL, "
                        "windows_sha256 TEXT NOT NULL, tokens INTEGER NOT NULL, "
                        "reference_nll REAL NOT NULL, teacher_nll REAL)")
-            identity, ref = _score_pass(db, source, guard, reference, precision, max_seq_len, projection_chunk)
+            identity, ref = _score_pass(db, source, guard, reference, precision, max_seq_len)
             keep = int(Decimal(str(keep_ratio)) * identity["rows"])
             if not keep:
                 raise ValueError("keep_ratio would select zero documents")
             # Drop cycles from the first model before allocating the second model.
             gc.collect()
-            second, teach = _score_pass(db, source, guard, teacher, precision, max_seq_len, projection_chunk, ref)
+            second, teach = _score_pass(db, source, guard, teacher, precision, max_seq_len, ref)
             if second != identity:
                 raise ValueError("Source changed between scoring passes")
             summary = _export(db, root, source, identity, keep)
@@ -231,7 +229,7 @@ def select_cpt_data(*, train, reference, teacher, output_dir, max_seq_len, keep_
         manifest = dict(version=1, method=_METHOD,
                         tie_break="source_line_ascending", source=identity, validation=held,
                         reference=ref, teacher=teach, precision=precision.as_dict(), torch_version=str(torch.__version__),
-                        attention_backend="sdpa", max_seq_len=max_seq_len, projection_chunk=projection_chunk,
+                        attention_backend="sdpa", max_seq_len=max_seq_len,
                         keep_ratio=keep_ratio, **summary)
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False)
                                              + "\n", encoding="utf-8")

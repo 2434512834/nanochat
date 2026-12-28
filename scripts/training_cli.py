@@ -17,7 +17,6 @@ from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.fim import fim_options
-from nanochat.training_routes.loss_chunk import loss_chunk_options
 from nanochat.training_routes.decay import lr_number
 
 def validate_base_lr(args, steps, rates):
@@ -63,7 +62,6 @@ def _add_common_options(parser):
     parser.add_argument("--strict-fp32", action="store_true", help="legacy alias for strict FP32 matmul mode")
     parser.add_argument("--fp32-matmul-mode", choices=("strict", "tf32"),
                         help="FP32 matrix compute: strict (default for FP32) or TF32 on supported CUDA")
-    loss_chunk_options(parser)
 
 
 def add_ffn_options(parser):
@@ -265,8 +263,7 @@ def sft_parser():
     parser.add_argument("--adamw-weight-decay", type=float, default=None,
                         help="AdamW weight decay for fresh SFT (default: 0)")
     parser.add_argument("--sparse-lm-head-capacity", type=int, default=None,
-                        help="maximum supervised positions per sparse microbatch (0 disables). "
-                             "Use --loss-chunk-size to bound each projection after row selection.")
+                        help="maximum supervised positions per sparse microbatch (0 disables).")
     parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
                         help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
     parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
@@ -289,8 +286,6 @@ def sft_parser():
     parser.add_argument("--min-val-task-examples", type=int, default=None,
                         help="minimum distinct examples of each validation task")
     parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
-    parser.add_argument("--sft-eval-chunk-size", type=int, default=0,
-                        help="Project at most N supervised positions at once for validation/test (0 = dense)")
     parser.add_argument("--sft-eval-trim-padding", action=argparse.BooleanOptionalAction, default=None,
                         help="Trim empty rows and common trailing padding before eager dense validation/test")
     parser.add_argument("--sft-content-accuracy", action="store_true",

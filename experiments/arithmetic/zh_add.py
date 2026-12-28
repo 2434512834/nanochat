@@ -8,10 +8,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
-from nanochat.training_routes.mixed_optimizer import mixed_optimizer
-
-from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer
+from nanochat.gpt import GPTConfig
+from experiments.arithmetic.common.dataset import read_jsonl, write_json
+from experiments.arithmetic.common.generation import decode_until_eos, greedy_tokens
+from experiments.arithmetic.common.model import build_model, load_state, save_state
+from experiments.arithmetic.common.tokenizer import load_tokenizer, special_ids
+from experiments.arithmetic.common.training import optimizer, update
 
 ROOT = Path("dev-ignore/4060")
 SHA = "bb73d65f6746afdcce0f149c7d765e88e0c4b86bd9d0adab89bf781a32cf3955"
@@ -115,10 +117,8 @@ def main():
         p.error("Provide corpus sizes or --load")
     if args.ask and not all(0 <= i <= 100 for i in args.ask):
         p.error("Operands must be from 0 through 100")
-    tok = RustBPETokenizer.from_directory(
-        str(ROOT / "regular/tokenizer"), expected_sha256=SHA
-    )
-    bos, eos = tok.get_bos_token_id(), tok.encode_special("<|assistant_end|>")
+    tok = load_tokenizer(str(ROOT / "regular/tokenizer"), SHA)
+    bos, eos = special_ids(tok)
     cfg = GPTConfig(
         sequence_len=80,
         vocab_size=tok.get_vocab_size(),
@@ -150,19 +150,15 @@ def main():
         )
 
     if args.load:
-        state = torch.load(args.load, map_location="cpu", weights_only=True)
-        model = GPT(cfg).cuda()
-        model.init_weights()
-        model.load_state_dict(state["model"])
+        state = load_state(args.load)
+        model = build_model(cfg, weights=state["model"])
         model.eval()
         rows = [args.ask] if args.ask else (test if args.test else val)
         if args.dev or args.screen or args.seen:
             assert not args.test and not args.ask
             used = {
                 tuple(sorted((r["a"], r["b"])))
-                for r in map(
-                    json.loads, args.load.with_suffix(".jsonl").read_text().splitlines()
-                )
+                for r in read_jsonl(args.load.with_suffix(".jsonl"))
             }
             if args.seen:
                 rows = [r for r in train if tuple(sorted(r)) in used]
@@ -188,18 +184,16 @@ def main():
             for i in range(0, len(rows), 128):
                 chunk = rows[i : i + 128]
                 x = inputs(chunk)
-                start = x.size(1)
-                for _ in range(cfg.sequence_len - start):
-                    x = torch.cat((x, model(x, logits_mode="last").argmax(-1)), 1)
-                for (a, b), ids in zip(chunk, x[:, start:].tolist(), strict=True):
-                    text = tok.decode(ids[: ids.index(eos)] if eos in ids else ids)
+                ids_batch = greedy_tokens(model, x, cfg.sequence_len - x.size(1))
+                for (a, b), ids in zip(chunk, ids_batch.tolist(), strict=True):
+                    text, ended, _ = decode_until_eos(tok, ids, eos)
                     results.append(
                         {
                             "a": a,
                             "b": b,
                             "output": text,
-                            "ended": eos in ids,
-                            "exact": eos in ids and text == answer(a, b),
+                            "ended": ended,
+                            "exact": ended and text == answer(a, b),
                         }
                     )
         print(results[0], sum(r["exact"] for r in results), len(rows))
@@ -213,7 +207,7 @@ def main():
                 if args.dev
                 else ".val.json"
             )
-            path.write_text(json.dumps(results, ensure_ascii=False, indent=2))
+            write_json(path, results, ensure_ascii=False, indent=2)
             if args.test:
                 args.load.with_suffix(".test.jsonl").write_text(dataset(rows))
         return
@@ -229,12 +223,8 @@ def main():
     for n in args.sizes:
         assert 0 < n <= len(train)
         torch.manual_seed(args.seed)
-        model = GPT(cfg).cuda()
-        model.init_weights()
-        opt = mixed_optimizer(model, lr=0.001)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt, args.steps, eta_min=0.00008
-        )
+        model = build_model(cfg)
+        opt, sched = optimizer(model, lr=0.001, steps=args.steps, eta_min=0.00008)
         for step in range(1, args.steps + 1):
             model.train()
             ix = torch.randint(n, (48,), device="cuda")
@@ -244,12 +234,7 @@ def main():
             loss = torch.nn.functional.cross_entropy(
                 logits.flatten(0, 1), y[ix].flatten()
             )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 1.0, error_if_nonfinite=True
-            )
-            opt.step()
-            sched.step()
+            update(model, opt, loss, scheduler=sched)
             if step % 300 == 0 or step == args.steps:
                 model.eval()
                 with torch.no_grad():
@@ -285,14 +270,14 @@ def main():
                         ),
                         file=f,
                     )
-        torch.save(
+        save_state(
+            out / f"{n}.pt",
             {
                 "model": model.state_dict(),
                 "n": n,
                 "steps": args.steps,
                 "seed": args.seed,
             },
-            out / f"{n}.pt",
         )
         (out / f"{n}.jsonl").write_text(dataset(train[:n]))
 

@@ -15,7 +15,7 @@ class ActorCritic(torch.nn.Module):
         torch.nn.init.zeros_(self.critic.weight)
         torch.nn.init.zeros_(self.critic.bias)
 
-    def forward(self, inputs, targets, temperature, *, positions=None, chunk_size=0):
+    def forward(self, inputs, targets, temperature, *, positions=None):
         states = self.actor(inputs, logits_mode="hidden")[0]
         if positions is None:
             active = targets != -100
@@ -23,12 +23,8 @@ class ActorCritic(torch.nn.Module):
             targets = targets[active]
         else:
             states = states.index_select(0, positions)
-        if chunk_size:
-            from .chunked_loss import chunked_action_logps
-            logps = chunked_action_logps(self.actor._project_logits, states, targets, chunk_size, temperature)
-        else:
-            logits = self.actor._project_logits(states).float()
-            logps = -F.cross_entropy(logits / temperature, targets, reduction="none")
+        logits = self.actor._project_logits(states).float()
+        logps = -F.cross_entropy(logits / temperature, targets, reduction="none")
         return logps, self.critic(states.float()).squeeze(-1)
 
     def restore_critic(self, state):

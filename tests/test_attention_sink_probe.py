@@ -85,10 +85,8 @@ def test_install_preserves_projection_weights_rng_and_strict_state_dict(monkeypa
 
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-@pytest.mark.parametrize("packed_tuple", [False, True])
 @torch.inference_mode()
-def test_sinks_preserve_context_chunking_and_packed_boundaries(dtype, packed_tuple, monkeypatch):
-    monkeypatch.setattr("nanochat.flash_attention.DOCUMENT_QUERY_BLOCK", 4 if packed_tuple else 128)
+def test_sinks_preserve_cached_prefix_and_packed_boundaries(dtype, monkeypatch):
     model = install_sinks(_gpt(dtype).eval())
     ids = torch.arange(19).unsqueeze(0)
     full = model(ids)

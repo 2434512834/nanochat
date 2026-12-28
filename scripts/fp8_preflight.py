@@ -13,18 +13,15 @@ from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
 
 
-def inventory(model, batch, chunk=0):
+def inventory(model, batch):
     rows = batch * model.config.sequence_len
-    if rows <= 0 or chunk < 0:
-        raise ValueError("Invalid batch or loss chunk size")
+    if rows <= 0:
+        raise ValueError("Invalid batch size")
     shapes = {}
     for name, layer in model.named_modules():
         if not eligible_linear(layer, name):
             continue
-        sizes = {rows}
-        if name == "lm_head" and 0 < chunk < rows:
-            sizes = {chunk, rows % chunk} - {0}
-        for m in sorted(sizes):
+        for m in (rows,):
             if m % 16:
                 raise ValueError(f"{name}: dWeight reduction dimension M={m} must be divisible by 16")
             shapes.setdefault((m, layer.in_features, layer.out_features), []).append(name)
@@ -102,7 +99,7 @@ def probe(args, report):
         from nanochat.tokenizer import get_tokenizer
         vocab = get_tokenizer().get_vocab_size()
     model = preview_model(args, vocab, policy.dtype_name)
-    shapes = inventory(model, args.device_batch_size, args.loss_chunk_size)
+    shapes = inventory(model, args.device_batch_size)
     report.update(vocab=vocab, compute_dtype=str(policy.dtype), batch=args.device_batch_size,
                   sequence_length=model.config.sequence_len, depth=args.depth)
     torch.manual_seed(1729)

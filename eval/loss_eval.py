@@ -169,46 +169,25 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, co
     return bpb
 
 
-def _sft_scores(model, x, y, kwargs, positions, chunk_size, need_predictions, stop, stop_id):
+def _sft_scores(model, x, y, kwargs, need_predictions, stop, stop_id):
     """Return aligned losses, optional token hits and the number of correct stops."""
-    if not chunk_size:
-        logits = model(x, **kwargs)
-        if logits.dtype == torch.bfloat16:
-            logits = logits.float()
-        losses = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
-                                 ignore_index=-1, reduction="none").reshape_as(y)
-        if not need_predictions:
-            return losses, None, logits[stop].argmax(dim=-1).eq(stop_id).sum()
-        hits = logits.argmax(dim=-1).eq(y)
-        return losses, hits, (hits & stop).sum()
-
-    # The caller has established that at least one target is scored. Run the
-    # causal trunk once, including masked context and packed document boundaries.
-    states = model(x, logits_mode="hidden", **kwargs).flatten(0, 1)
-    labels = y.reshape(-1)
-    hits = torch.zeros_like(labels, dtype=torch.bool)
-    losses = None
-    for rows in positions.split(chunk_size):
-        targets = labels.index_select(0, rows)
-        logits = model._project_logits(states.index_select(0, rows))
-        if logits.dtype == torch.bfloat16:
-            logits = logits.float()
-        chunk = F.cross_entropy(logits, targets, reduction="none")
-        if losses is None:
-            losses = chunk.new_zeros(labels.shape)
-        losses.index_copy_(0, rows, chunk)
-        # Avoid a data-dependent CUDA selection of EOS rows in every chunk.
-        hits.index_copy_(0, rows, logits.argmax(dim=-1).eq(targets))
-        del logits
-    hits = hits.view_as(y)
-    return losses.view_as(y), hits, (hits & stop).sum()
+    logits = model(x, **kwargs)
+    if logits.dtype == torch.bfloat16:
+        logits = logits.float()
+    logits = logits.masked_fill(y.eq(-1).unsqueeze(-1), 0)
+    losses = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                             ignore_index=-1, reduction="none").reshape_as(y)
+    if not need_predictions:
+        return losses, None, logits[stop].argmax(dim=-1).eq(stop_id).sum()
+    hits = logits.argmax(dim=-1).eq(y)
+    return losses, hits, (hits & stop).sum()
 
 
 @torch.no_grad()
 def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *,
                          task_for_index=None, should_stop=None,
                          region_weights=None, content_accuracy=False, control_codes=None,
-                         task_diagnostics=False, short_answer_tokens=16, eval_chunk_size=0,
+                         task_diagnostics=False, short_answer_tokens=16,
                          isolate_conversations=False):
     """Evaluate byte-normalized text plus all supervised and stop-token targets.
 
@@ -222,10 +201,6 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     try:
         if steps <= 0:
             raise ValueError("SFT evaluation requires at least one batch.")
-        if type(eval_chunk_size) is not int or eval_chunk_size < 0:
-            raise ValueError("SFT evaluation chunk size must be a nonnegative integer")
-        if eval_chunk_size and not callable(getattr(model, "_project_logits", None)):
-            raise ValueError("Chunked SFT evaluation requires the native vocabulary projection")
         device = model.get_device()
         batch_iter = iter(batches)
     except Exception as error:
@@ -233,7 +208,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     expert_parallel = bool(getattr(model, "expert_parallel", False))
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed",
                             steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None,
-                                   eval_chunk_size, content_accuracy, region_weights is not None, expert_parallel,
+                                   content_accuracy, region_weights is not None, expert_parallel,
                                    isolate_conversations))
     task_stats = defaultdict(Counter) if task_diagnostics else None
     nats = torch.zeros(3, dtype=torch.float64, device=device)
@@ -298,8 +273,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 if bool((y < -1).any().item()):
                     raise ValueError("SFT targets may only use -1 as the ignore index")
                 valid = y >= 0
-                positions = valid.reshape(-1).nonzero(as_tuple=True)[0] if eval_chunk_size else None
-                target_count = positions.numel() if positions is not None else int(valid.sum().item())
+                target_count = int(valid.sum().item())
                 forward = target_count > 0
                 if exposures is not None:
                     declared_targets = sum(exposure[2] for exposure in exposures
@@ -328,7 +302,7 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
             if forward:
                 stop_targets = y == assistant_end_id
                 losses, correct, stop_hits = _sft_scores(
-                    model, x, y, kwargs, positions, eval_chunk_size,
+                    model, x, y, kwargs,
                     content_accuracy or task_diagnostics, stop_targets, assistant_end_id,
                 )
                 safe_targets = torch.where(valid, y, torch.zeros_like(y))

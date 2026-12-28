@@ -54,7 +54,6 @@ class BonusTests(unittest.TestCase):
             name: package, "torch": torch, "torch.nn": torch.nn,
             "torch.nn.functional": torch.nn.functional, "torch.distributed": torch.distributed,
             "nanochat.rewards": SimpleNamespace(NAMES=("process",)),
-            name + ".loss_chunk": SimpleNamespace(loss_chunk_options=None),
             name + ".episodes": SimpleNamespace(prompt=None, sample_group=None, stream_groups=None),
             name + ".advantages": SimpleNamespace(group_advantages=None),
         }

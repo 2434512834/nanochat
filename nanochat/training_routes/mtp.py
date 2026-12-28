@@ -1,7 +1,6 @@
 """Recurrent auxiliary predictions using a dedicated attention decoder."""
 import torch
 import torch.nn.functional as F
-from .chunked_loss import projected_loss
 
 
 class PredictionLayer(torch.nn.Module):
@@ -140,7 +139,5 @@ def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
         n = teacher.size(1)
         states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n],
                                  query_positions=None if positions is None else positions[:n])
-        size = model.loss_chunk_size or targets.numel()
-        total = total + projected_loss(model._project_logits, states, targets, size, "sum",
-                                       loss_fn=model._training_loss)
+        total = total + model._training_loss(states, targets, "sum")
     return total / depth

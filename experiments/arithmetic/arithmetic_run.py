@@ -19,6 +19,7 @@ from nanochat.reasoning.protocol import REGION_NAMES
 from nanochat.run_identity import _write_json_atomic
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat.training_config import head_layout
+from experiments.arithmetic.common.dataset import read_jsonl
 from scripts.reasoning_run import (
     MODEL_TAG, check_pretrain_overlap, read_config, require_finite, run_module, verify_completed,
 )
@@ -98,7 +99,7 @@ def load_state(arm, step, *, base=False):
 
 def updates(root, family):
     path = root / family / MODEL_TAG / "events.jsonl"
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = read_jsonl(path, encoding="utf-8")
     return [row for row in rows if row["event"] == "update"]
 
 

@@ -41,7 +41,7 @@ def test_parallel_cpt(tmp_path, cross_rank):
                     "--device", "cpu", "--steps", "2", "--train", str(train),
                     "--validation", str(val), "--source-dir", str(source), "--source-step", "0",
                     "--output-dir", str(output), *(["--expert-parallel", "--save-every=1"] if cross_rank == "sharded" else
-                    ["--cross-rank-experts"] if cross_rank else []), "--loss-chunk-size", "2",
+                    ["--cross-rank-experts"] if cross_rank else []),
                     "--sampler", "length", "--data-guard", "dedup", "--lr-decay", "cosine"]
     if cross_rank == "sharded":
         (tmp_path/"past").write_text('{"text":"old"}')

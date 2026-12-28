@@ -49,23 +49,14 @@ def test_cpu_bf16_sdpa_rounds_after_attention(packed):
 
 
 @pytest.mark.parametrize("left", [-1, 0, 4])
-def test_blocked_document_attention_matches_dense(monkeypatch, left):
+def test_document_attention_uses_full_sequence(left):
     ids = torch.tensor([[1, 1, 1, 2, 2, 1, 1, 1, 1, 1], [0] * 10])
     inputs = [torch.randn(2, 10, heads, 8, requires_grad=True) for heads in (4, 2, 2)]
     kwargs = dict(causal=True, window_size=(left, 0), document_ids=ids)
     expected = flash_attn.flash_attn_func(*inputs, **kwargs)
     grad = torch.randn_like(expected)
     reference = torch.autograd.grad(expected, inputs, grad)
-    monkeypatch.setattr(fa_module, "DOCUMENT_QUERY_BLOCK", 3)
-    saved = []
-
-    def pack(tensor):
-        saved.append(tensor.shape)
-        return tensor
-
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
-        actual = flash_attn.flash_attn_func(*inputs, **kwargs)
-    assert not any(shape[-2:] == (10, 10) for shape in saved)
+    actual = flash_attn.flash_attn_func(*inputs, **kwargs)
     torch.testing.assert_close(actual, expected)
     for result, target in zip(torch.autograd.grad(actual, inputs, grad), reference):
         torch.testing.assert_close(result, target)

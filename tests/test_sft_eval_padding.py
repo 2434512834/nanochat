@@ -60,7 +60,7 @@ class _Scorer:
         return states.roll(1, -1)
 
 
-def _metrics(packed, chunk_size):
+def _metrics(packed):
     tokens = torch.tensor(packed.rows)
     x = tokens[:, :-1].int()
     y = tokens[:, 1:].masked_fill(~torch.tensor(packed.masks).bool()[:, 1:], -1)
@@ -76,16 +76,15 @@ def _metrics(packed, chunk_size):
         model, [batch], 3, torch.tensor([0, 1, 1, 1, 0]), 4,
         task_for_index=str, task_diagnostics=True, content_accuracy=True,
         region_weights=resolve_region_weights("token_weighted", answer_weight=2.),
-        control_codes=[1, 2, 3], eval_chunk_size=chunk_size,
+        control_codes=[1, 2, 3],
     )
     return metrics, model.shape
 
 
-@pytest.mark.parametrize("chunk_size", [0, 2])
-def test_trim_matches_untrimmed_metrics_with_regions_and_control_codes(chunk_size):
+def test_trim_matches_untrimmed_metrics_with_regions_and_control_codes():
     packed = next(_packer(13, 4))
-    expected, full = _metrics(packed, chunk_size)
-    observed, trimmed = _metrics(packed.trim_eval_padding(), chunk_size)
+    expected, full = _metrics(packed)
+    observed, trimmed = _metrics(packed.trim_eval_padding())
     assert full == (4, 12) and trimmed == (2, 10)
     assert observed == expected
     assert observed["valid_targets"] == 6 and observed["evaluated_examples"] == 3

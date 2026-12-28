@@ -67,7 +67,6 @@ class Training:
     scheduler: str = "cosine"
     decay: float = 0.1
     clip: float = 1.0
-    loss_chunk: int = 1024
     save_every: int = 4
     world_size: int = 1
 
@@ -127,6 +126,8 @@ class Recipe:
 def _decode(cls, obj, path):
     if not isinstance(obj, dict):
         raise ValueError(f"{path} must be an object")
+    if cls is Training and "loss_chunk" in obj:
+        obj = {key: value for key, value in obj.items() if key != "loss_chunk"}
     allowed = {f.name: f.type for f in fields(cls)}
     if extra := obj.keys() - allowed.keys():
         raise ValueError(f"{path} unknown keys {sorted(extra)}")
@@ -210,7 +211,7 @@ def validate(recipe):
         and 0 < t.lr <= 1
         and 0 <= t.decay * t.lr < 1
         and t.clip > 0
-        and min(t.accumulation, t.micro_batch, t.loss_chunk, t.save_every) >= 1
+        and min(t.accumulation, t.micro_batch, t.save_every) >= 1
     ):
         raise ValueError("Invalid training schedule, batch or optimizer")
     if (d.dataset, d.tokenizer) != ("lccc_base", "rustbpe_train") or min(

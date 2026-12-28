@@ -91,3 +91,11 @@ def regional_metrics(counts, sums, weights):
         "region_target_counts": dict(zip(REGION_NAMES[1:], counts[1:])),
         "region_weight_sums": dict(zip(REGION_NAMES[1:], mass[1:])),
     }
+def supervised_mean(losses, labels):
+    """Keep the zero-target graph and divide before rounding to the loss dtype."""
+    import torch
+
+    count = labels.ne(-1).sum().clamp_min(1)
+    if losses.device.type == "mps":
+        return (losses / count).sum()
+    return (losses.sum(dtype=torch.float64) / count).to(losses.dtype)
