@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch.distributed as dist
 
-from nanochat.dataset_isolation import audit_split_isolation
+from nanochat.dataset_isolation import audit_split_isolation, dataset_identity, parquet_documents
 from nanochat.checkpoint_manager import CheckpointError, load_checkpoint_with_tokenizer
 from scripts.training_cli import base_parser
 import test_base_signal_resume as base
@@ -22,6 +22,48 @@ def write_shard(root, split, texts, name="part-001.parquet"):
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"text": texts}), path, row_group_size=2)
     return path
+
+
+@pytest.mark.parametrize("train_document", ["book-1", "book-2"])
+def test_split_audit_checks_lineage_across_distinct_texts(tmp_path, train_document):
+    for split, text, field, document in (
+        ("train", "first chapter", "source_document_id", train_document),
+        ("val", "held out chapter", "document_id", "book-1"),
+    ):
+        path = write_shard(tmp_path, split, [text])
+        pq.write_table(pa.table({"text": [text], field: [document]}), path)
+
+    report = audit_split_isolation(tmp_path)
+    assert report["complete"]
+    assert report["counts"]["cross_split_duplicates"] == 0
+    assert report["passed"] == (train_document == "book-2")
+    if not report["passed"]:
+        assert "Document identity crosses splits" in report["error"]
+    else:
+        legacy = audit_split_isolation(tmp_path, read_documents=lambda path: parquet_documents(path))
+        assert dataset_identity(report) == dataset_identity(legacy)
+
+
+def test_split_audit_shares_document_identity_with_continual_replay(tmp_path):
+    data = tmp_path / "dataset"
+    write_shard(data, "train", ["unrelated primary text"])
+    path = write_shard(data, "val", ["held out chapter"])
+    pq.write_table(pa.table({"text": ["held out chapter"], "document_id": ["book-1"]}), path)
+    (tmp_path / "replay-train.jsonl").write_text(
+        '{"text":"first chapter","source_document_id":"book-1"}\n', encoding="utf-8",
+    )
+    (tmp_path / "replay-val.jsonl").write_text('{"text":"unrelated replay text"}\n', encoding="utf-8")
+    config = tmp_path / "replay.json"
+    config.write_text(json.dumps({"domains": {"fixture": {
+        "train": "replay-train.jsonl", "validation": "replay-val.jsonl",
+        "max_drop": 1, "max_loss_increase": 10,
+    }}}), encoding="utf-8")
+
+    report = audit_split_isolation(data, continual_config=config)
+    assert report["complete"] and not report["passed"]
+    assert report["counts"]["cross_split_duplicates"] == 0
+    assert "Document identity crosses splits" in report["error"]
+    assert "replay-train.jsonl" in report["error"]
 
 
 def prepare(tmp_path, *, leaking=False):

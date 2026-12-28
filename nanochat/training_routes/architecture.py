@@ -8,7 +8,7 @@ from .rotary import parse_position, validate_rotary
 DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tpa_rank=2,
                 attention_output_gate=False,
                 qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", attention_layout="standard", attention_last_readout="periodic", attention_readout_stride=4, dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
-                qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None, qsa_rope_type="rope",
+                qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
                 attention_dropout=0.0, mx_qat=False, position=None,
                 first_dense_layers=0, expert_hidden_dim=None, shared_expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
@@ -60,8 +60,6 @@ def architecture_options(parser):
                         help="Stable preserves cache and packing parity; upstream uses backend topk tie ordering")
     parser.add_argument("--qsa-index-dim", type=int)
     parser.add_argument("--qsa-rope-dim", type=int)
-    parser.add_argument("--qsa-rope-type", choices=("rope", "mrope"), default="rope",
-                        help="Native QSA rotary layout. Explicit mRoPE positions are supplied to GPT.forward.")
     parser.add_argument("--qsa-kv-heads", type=int)
     parser.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS, default="legacy",
                         help="triton and triton-block fuse indexed QK/softmax/AV. flashinfer is inference only.")

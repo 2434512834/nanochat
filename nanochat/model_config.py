@@ -88,7 +88,6 @@ class GPTConfig:
     position: RoPEConfig | None = None
     depth_init: str = "legacy"
     attention_output_gate: bool = False
-    qsa_rope_type: str = "rope"
     dsa_backward: Literal["visible", "legacy"] = "visible"
     conditional_embedding: bool = False
     attention_block_size: int = 16

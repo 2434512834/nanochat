@@ -5,15 +5,12 @@
 `GPTConfig.rope_mode` and `rope_factor` accept the legacy native defaults for checkpoint compatibility.
 `GPTConfig.position` stores base, partial width and cache bounds. `RoPEConfig`
 also accepts the historical `hprope` preset, which supplies base 1,000,000
-and partial factor 0.5. `qsa_rope_type=mrope` selects three position axes and
-is restricted to native QSA. `qsa_dynamic_rope` is a separate legacy cache
-switch for QSA.
+and partial factor 0.5. QSA uses its existing dynamic RoPE cache option.
 
 `GPT._precompute_rotary_embeddings` builds the single cosine/sine table used
 by dense attention and QSA. Dense attention rotates the first
 `head_dim * partial_rotary_factor` dimensions of Q and K. QSA uses the same
-rotation helper. MRoPE selects
-time, height and width positions from the shared table by frequency pair.
+rotation helper.
 
 The tables are non-persistent buffers. Model configuration, including scaling
 and position geometry, is included in the checkpoint config digest. Old

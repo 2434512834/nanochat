@@ -29,7 +29,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
                      "qsa_tie_policy", "ngram_eos_id", "mtp_attention", "text_profile", "attention_layout",
                      "attention_last_readout", "attention_readout_stride", "qwen_gated_streams",
                      "dsa_mla", "dsa_index_heads", "dsa_index_dim", "dsa_index_pattern", "dsa_score_gap",
-                     "qsa_index_dim", "qsa_rope_dim", "qsa_rope_type", "qsa_reference_graph",
+                     "qsa_index_dim", "qsa_rope_dim", "qsa_reference_graph",
                      "qsa_kv_heads", "qsa_multiscale", "qsa_adaptive",
                      "index_refresh_threshold", "csa_learned_pool"):
             extensions[name] = DEFAULTS[name]

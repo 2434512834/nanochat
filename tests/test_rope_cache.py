@@ -41,26 +41,6 @@ def test_rotary_growth_preserves_prefix_and_cached_decode(device):
         model(torch.ones((1, 10), dtype=torch.long, device=device))
 
 
-def test_mrope_explicit_positions_use_configured_capacity():
-    cfg = replace(small_config(make_tokenizer()), sequence_len=8, compute_dtype="float32",
-                  n_layer=4, qsa_budget=4, qsa_rope_type="mrope",
-                  position=RoPEConfig(initial_max_position=2, max_position_embeddings=16))
-    model = GPT(cfg).eval()
-    model.init_weights()
-    model.configure_attention_backend("cpu", "sdpa")
-    positions = torch.tensor([[[0, 0, 0], [3, 5, 9]]])
-    tokens = torch.tensor([[1, 2]])
-    with torch.no_grad():
-        assert torch.isfinite(model(tokens, mrope_position_ids=positions)).all()
-        assert model.cos.size(1) == 10
-        positions[0, 1, 2] = 16
-        with pytest.raises(ValueError, match="configured limit 16"):
-            model(tokens, mrope_position_ids=positions)
-        positions[0, 1, 2] = -1
-        with pytest.raises(ValueError, match="nonnegative"):
-            model(tokens, mrope_position_ids=positions)
-
-
 def test_checkpoint_preserves_rope_config_and_recreates_initial_cache(tmp_path):
     tokenizer = make_tokenizer()
     position = RoPEConfig(base=87_000, initial_max_position=3, max_position_embeddings=12)

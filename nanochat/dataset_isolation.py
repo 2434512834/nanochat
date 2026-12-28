@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from socket import gethostname
 import tempfile
+from typing import NamedTuple
 import unicodedata
 from uuid import uuid4
 
@@ -62,8 +63,13 @@ def _audit_inventory(data_dir, inventory_builder, continual_config):
     return inventory, replay_paths
 
 
+class _DocumentRecord(NamedTuple):
+    text: object
+    lineage: tuple[str, ...]
+
+
 def _continual_documents(path):
-    from nanochat.training_routes.admission import distill_messages, parse_training_row
+    from nanochat.training_routes.admission import distill_messages, document_ids, parse_training_row
 
     with Path(path).open("rb") as stream:
         for line in stream:
@@ -71,9 +77,11 @@ def _continual_documents(path):
                 continue
             row = parse_training_row(line)
             if "text" in row:
-                yield row["text"]
+                text = row["text"]
             else:
-                yield "\n".join(turn["content"] for turn in distill_messages(dict(row, teacher="continual")))
+                messages = distill_messages(dict(row, teacher="continual"))
+                text = "\n".join(turn["content"] for turn in messages)
+            yield _DocumentRecord(text, tuple(document_ids(row)))
 
 
 def document_fingerprints(text):
@@ -104,11 +112,28 @@ def parquet_documents(path):
             yield from batch.column(0).to_pylist()
 
 
-def scan_split_rows(shards, read_documents=parquet_documents):
+def _parquet_document_records(path):
+    from nanochat.training_routes.admission import DOCUMENT_FIELDS, document_ids
+
+    with pq.ParquetFile(path) as parquet:
+        names = parquet.schema_arrow.names
+        fields = [field for field in ("text", *DOCUMENT_FIELDS) if field in names]
+        if "text" not in fields or any(names.count(field) != 1 for field in fields):
+            raise ValueError(f"Expected unambiguous Parquet document columns: {path}")
+        for batch in parquet.iter_batches(batch_size=4096, columns=fields, use_threads=False):
+            if fields == ["text"]:
+                yield from batch.column(0).to_pylist()
+            else:
+                for row in batch.to_pylist():
+                    yield _DocumentRecord(row["text"], tuple(document_ids(row)))
+
+
+def scan_split_rows(shards, read_documents=_parquet_document_records):
     """Count each matching row once at its strongest equality level.
 
     Index Val and Test, then stream Train without inserting it. Counts are
     directional by scanning order. Same-split repeats do not enter the counts.
+    Explicit document IDs use a separate index so text counts keep their meaning.
     """
     with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as directory:
         with closing(sqlite3.connect(Path(directory) / "texts.sqlite3")) as db:
@@ -123,6 +148,12 @@ def scan_split_rows(shards, read_documents=parquet_documents):
                     PRIMARY KEY (canonical, split, raw, source)
                 ) WITHOUT ROWID
             """)
+            db.execute("""
+                CREATE TABLE lineage (
+                    document_id TEXT, split TEXT, shard INTEGER, row_number INTEGER,
+                    PRIMARY KEY (document_id, split)
+                ) WITHOUT ROWID
+            """)
             with db:
                 order = sorted(enumerate(shards), key=lambda item: item[1]["split"] == "train")
                 for shard_index, shard in order:
@@ -130,6 +161,24 @@ def scan_split_rows(shards, read_documents=parquet_documents):
                     counts = shard["counts"] = _counts()
                     with closing(read_documents(path)) as documents:
                         for row, content in enumerate(documents):
+                            if isinstance(content, _DocumentRecord):
+                                content, lineage = content
+                                for document_id in dict.fromkeys(lineage):
+                                    prior = db.execute("""
+                                        SELECT split, shard, row_number FROM lineage
+                                        WHERE document_id = ? AND split != ?
+                                        ORDER BY shard LIMIT 1
+                                    """, (document_id, split)).fetchone()
+                                    if prior is not None:
+                                        other_split, other_shard, other_row = prior
+                                        shard.setdefault("first_lineage_conflict", {
+                                            "row": row, "other_row": other_row,
+                                            "other_path": shards[other_shard]["path"],
+                                            "other_split": other_split,
+                                        })
+                                    if split != "train":
+                                        db.execute("INSERT OR IGNORE INTO lineage VALUES (?, ?, ?, ?)",
+                                                   (document_id, split, shard_index, row))
                             counts["documents"] += 1
                             if isinstance(content, str):
                                 counts["characters"] += len(content)
@@ -165,6 +214,12 @@ def scan_split_rows(shards, read_documents=parquet_documents):
 
 
 def _check_isolation(report):
+    for shard in report["shards"]:
+        if match := shard.get("first_lineage_conflict"):
+            raise ValueError(
+                f"Document identity crosses splits ({shard['split']} and {match['other_split']}): "
+                f"{shard['path']} row {match['row']} and {match['other_path']} row {match['other_row']}."
+            )
     for shard in report["shards"]:
         if match := shard.get("first_duplicate"):
             dataset = "Combined dataset" if len({row["source"] for row in report["shards"]}) > 1 else "Dataset"
@@ -220,10 +275,15 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
                 report["shards"].append(row)
 
         def documents(path):
-            return _continual_documents(path) if path in replay_paths else read_documents(path)
+            if path in replay_paths:
+                return _continual_documents(path)
+            if read_documents is parquet_documents:
+                return _parquet_document_records(path)
+            return read_documents(path)
 
         if check_text:
             scan_split_rows(report["shards"], documents)
+            report["parquet_document_ids_checked"] = read_documents is parquet_documents
         else:
             report["text_scan_skipped"] = True
         # Keep the existing BPB evaluation fingerprint contract.

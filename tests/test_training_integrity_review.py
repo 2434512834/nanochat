@@ -1,17 +1,11 @@
 """Regressions for the training integrity review. Use the real training entry points where possible."""
 
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from test_checkpoint_manager import make_tokenizer, small_config
 
-from nanochat.checkpoint_manager import build_model, save_checkpoint
-from nanochat.engine import KVCache
-from nanochat.gpt import GPT
-from nanochat.model_config import RoPEConfig, bind_model_config, parse_model_config
 from nanochat.optim import MuonAdamW
 from nanochat.training_routes.admission import parse_training_row, read_jsonl_snapshot
 from nanochat.training_routes.decay import scaled_lr
@@ -28,97 +22,6 @@ DEVICES = [
         marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
     ),
 ]
-
-
-def config(tok):
-    return replace(
-        small_config(tok),
-        n_layer=4,
-        qsa_budget=4,
-        qsa_rope_type="mrope",
-        compute_dtype="float32",
-        position=RoPEConfig(initial_max_position=2, max_position_embeddings=16),
-    )
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_three_axis_lookup_forward_backward_and_cache(device):
-    model = GPT(config(make_tokenizer())).to(device).eval()
-    model.init_weights()
-    model.configure_attention_backend(device, "sdpa")
-    # Activate zero-initialized residual outputs so the rotation affects logits.
-    with torch.no_grad():
-        for layer in model.transformer.h:
-            if hasattr(layer.attn, "index_q"):
-                layer.attn.c_proj.weight.normal_(std=0.1)
-    tokens = torch.arange(1, 13, device=device).reshape(2, 6)
-    axes = torch.arange(6, device=device).expand(2, 3, -1).transpose(1, 2)
-    pos = axes.clone()
-    pos[0, 2, 1] = 9
-    pos[1, 4, 2] = 15
-    with torch.inference_mode():
-        tables = model._mrope_tables(pos, tokens, 6)
-        for actual, table in zip(tables, (model.cos, model.sin), strict=True):
-            for i in range(actual.size(-1)):
-                torch.testing.assert_close(
-                    actual[:, :, 0, i], table[0, pos[..., i % 3], 0, i], rtol=0, atol=0
-                )
-        ordinary = model(tokens)
-        torch.testing.assert_close(
-            model(tokens, mrope_position_ids=axes), ordinary, rtol=0, atol=0
-        )
-        full = model(tokens, mrope_position_ids=pos)
-        assert not torch.equal(full, ordinary)
-        cache = KVCache(
-            2, 1, 8, 32, 4, device, torch.float32, **model.kv_cache_options()
-        )
-        parts = [
-            model(tokens[:, i:j], kv_cache=cache, mrope_position_ids=pos[:, i:j])
-            for i, j in ((0, 2), (2, 5), (5, 6))
-        ]
-        torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-4, atol=2e-5)
-    model.train()
-    model(tokens, targets=tokens, mrope_position_ids=pos.int()).backward()
-    assert all(
-        p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()
-    )
-    assert any(
-        p.grad is not None and torch.count_nonzero(p.grad) for p in model.parameters()
-    )
-
-
-def test_mrope_checkpoint_compatibility_and_rejection(tmp_path):
-    tok = make_tokenizer()
-    base = small_config(tok)
-    old = bind_model_config(base)
-    assert "qsa_rope_type" not in old["model_config"]
-    assert bind_model_config(parse_model_config(old, require_digest=True)) == old
-    cfg = config(tok)
-    model = GPT(cfg)
-    model.init_weights()
-    save_checkpoint(
-        tmp_path, 0, model.state_dict(), None, bind_model_config(cfg), tokenizer=tok
-    )
-    restored, _, _ = build_model(tmp_path, 0, torch.device("cpu"), "eval")
-    assert restored.config.qsa_rope_type == "mrope"
-    idx = torch.tensor([[1, 2]])
-    pos = torch.tensor([[[0, 1, 2], [12, 13, 14]]])
-    torch.testing.assert_close(
-        restored(idx, mrope_position_ids=pos),
-        model.eval()(idx, mrope_position_ids=pos),
-        rtol=0,
-        atol=0,
-    )
-    with pytest.raises(ValueError, match="qsa_rope_type"):
-        GPT(base)(idx, mrope_position_ids=pos)
-    with pytest.raises(ValueError, match="mrope"):
-        GPT(replace(base, qsa_rope_type="mrope"))
-    with pytest.raises(TypeError, match="integer"):
-        restored(idx, mrope_position_ids=pos.float())
-    with pytest.raises(ValueError, match="shape"):
-        restored(idx, mrope_position_ids=pos[..., :2])
-    with pytest.raises(TypeError, match="reset_document_positions"):
-        restored(idx, mrope_position_ids=pos, document_ids=idx, reset_document_positions=True)
 
 
 @pytest.mark.parametrize("steps", [20, 21])

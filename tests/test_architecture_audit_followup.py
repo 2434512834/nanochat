@@ -153,21 +153,6 @@ def test_advanced_a3_cache_invalidated_at_replacement_parameter_leaf():
     torch.testing.assert_close(model(ids, kv_cache=model.new_cache()), model(ids), atol=1e-6, rtol=1e-4)
 
 
-@pytest.mark.parametrize("dimension", [2, 4, 6, 8])
-def test_mrope_requires_three_actual_query_and_index_pairs(dimension):
-    args = dict(n_layer=4, qsa_budget=4, qsa_rope_type="mrope",
-                qsa_rope_dim=dimension, qsa_index_dim=dimension)
-    if dimension < 6:
-        with pytest.raises(ValueError, match="three rotary"):
-            small_model(**args)
-        return
-    model = small_model(**args)
-    ids = torch.arange(24)[None]
-    axis = torch.arange(ids.numel()).view(1, -1, 1).expand(-1, -1, 3)
-    with torch.no_grad():
-        assert torch.isfinite(model(ids, mrope_position_ids=axis)).all()
-
-
 @torch.no_grad()
 def test_qsa_stable_ties_preserve_legal_prefixes():
     from nanochat.engine import KVCache

@@ -81,11 +81,10 @@ def test_qsa_unquantized_cache_and_model_scale():
         make_cache(model, 1, 16, "none", growth_budget=4096)
     args = base_parser().parse_args(["--attention=gdn+qsa", "--qsa-attention-backend=triton-block",
                                      "--qsa-index-backend=triton", "--qsa-paged-cache",
-                                     "--qsa-rope-type=mrope", "--ffn-activation=relu2",
+                                     "--ffn-activation=relu2",
                                      "--embedding-precision=A"])
     assert preview_model(args, 512, "bfloat16").config.qsa_attention_backend == "triton-block"
     ref = build_model_meta(args, 12, "mha", 512, "bfloat16", aspect_ratio=64)
-    assert ref.config.qsa_rope_type == "rope"
     assert all(getattr(ref.config, key) == default for key, default in QSA_DEFAULTS.items())
 
 

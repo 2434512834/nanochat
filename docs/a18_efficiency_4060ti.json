@@ -69,7 +69,6 @@
         "position": null,
         "depth_init": "legacy",
         "attention_output_gate": false,
-        "qsa_rope_type": "rope",
         "dsa_backward": "visible",
         "conditional_embedding": false
       },
@@ -374,7 +373,6 @@
         "position": null,
         "depth_init": "legacy",
         "attention_output_gate": false,
-        "qsa_rope_type": "rope",
         "dsa_backward": "visible",
         "conditional_embedding": false
       },
@@ -679,7 +677,6 @@
         "position": null,
         "depth_init": "legacy",
         "attention_output_gate": false,
-        "qsa_rope_type": "rope",
         "dsa_backward": "visible",
         "conditional_embedding": false
       },
@@ -984,7 +981,6 @@
         "position": null,
         "depth_init": "legacy",
         "attention_output_gate": false,
-        "qsa_rope_type": "rope",
         "dsa_backward": "visible",
         "conditional_embedding": false
       },

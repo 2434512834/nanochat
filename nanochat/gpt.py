@@ -546,22 +546,6 @@ class GPT(ModelStats, nn.Module):
         self.cos, self.sin = cos, sin
         self.rotary_seq_len = size
 
-    def _mrope_tables(self, positions, idx, required):
-        """Interleave time, height and width by frequency pair, shared by Q/K and the QSA index."""
-        if self.config.qsa_rope_type != "mrope":
-            raise ValueError("mrope_position_ids requires qsa_rope_type='mrope'")
-        if not isinstance(positions, torch.Tensor) or positions.dtype not in (torch.int32, torch.int64):
-            raise TypeError("mrope_position_ids must be an integer tensor")
-        if positions.shape != (*idx.shape, 3) or positions.device != idx.device or not positions.numel():
-            raise ValueError("mrope_position_ids must have shape (batch, length, 3) on the input device")
-        low, high = torch.aminmax(positions)
-        if low.item() < 0:
-            raise ValueError("mrope_position_ids must be nonnegative")
-        self.grow_rotary_cache(max(required, high.item() + 1))
-        pairs = torch.arange(self.cos.size(-1), device=idx.device)
-        offsets = positions.index_select(-1, pairs % 3)
-        return tuple(table[0, offsets, 0, pairs].unsqueeze(2) for table in (self.cos, self.sin))
-
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=ROPE_BASE, device=None, *, start=0):
         # autodetect the device from model embeddings
         if device is None:
@@ -780,7 +764,7 @@ class GPT(ModelStats, nn.Module):
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None,
-                mrope_position_ids=None, control_level=None, media_embeddings=None):
+                control_level=None, media_embeddings=None):
         B, T = idx.size()
         if self.control_embedding is None and control_level is not None:
             raise ValueError("control_level requires a conditional embedding checkpoint")
@@ -890,14 +874,11 @@ class GPT(ModelStats, nn.Module):
                 kv_cache.reserve_qsa(T0, T0 + T)
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
-        if mrope_position_ids is not None:
-            cos_sin = self._mrope_tables(mrope_position_ids, idx, T0 + T)
-        elif T0 + T > self.cos.size(1):
+        if T0 + T > self.cos.size(1):
             if self.config.position is None and not self.config.qsa_dynamic_rope:
                 raise ValueError(f"RoPE capacity exceeded: pos={T0}, new={T}, capacity={self.cos.size(1)}")
             self.grow_rotary_cache(T0 + T)
-        if mrope_position_ids is None:
-            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
+        cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
         document_masks = {}
         fla_offsets = None
         if document_ids is not None:
