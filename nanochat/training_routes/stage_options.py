@@ -33,7 +33,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
                             metavar=("SPLIT", "TOKENS", "OVERLAP"),
                             help="Set a token window and masked overlap per train, validation, replay or task split")
-        parser.add_argument("--extension-rope", choices=("auto", "linear", "ntk", "native", "yarn"), default="auto")
+        parser.add_argument("--extension-rope", choices=("auto", "native"), default="auto")
         fim_options(parser)
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
     if mode in ("distill", "cpt", "dpo", "rlvr"):

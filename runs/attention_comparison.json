@@ -53,7 +53,6 @@
     "msa": {"attention": "msa", "attention-block-size": 32, "sparse-budget": 4},
     "lightning-full": {"attention": "lightning+full"},
     "gemma-kv": {"attention": "gemma-kv", "short-window": 512},
-    "chunked-nope": {"attention": "chunked+nope", "attention-block-size": 256},
     "nsa": {"attention": "nsa", "attention-block-size": 32, "sparse-budget": 4, "short-window": 128},
     "moba": {"attention": "moba", "attention-block-size": 32, "sparse-budget": 4},
     "delta-product": {"attention": "delta-product"},

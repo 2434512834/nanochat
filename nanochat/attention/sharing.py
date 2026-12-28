@@ -1,32 +1,11 @@
-"""Chunk-local RoPE, global NoPE and same-forward KV sharing."""
+"""Same-forward KV sharing."""
 import torch
 from torch import nn
 import torch.nn.functional as F
 
 from .config import gemma_global
-from .dense import CausalSelfAttention, Linear, apply_rotary_emb
-from .reference import ReferenceAttention, append_kv, masked_attention
-
-
-class ChunkedAttention(ReferenceAttention):
-    def cached_context(self, x, k, v, offset):
-        # Start at the first query's block, including when the append crosses
-        # another block boundary. Rotary positions were applied before slicing.
-        first = offset - offset % self.block_size
-        return super().cached_context(x, k[:, first:], v[:, first:], offset - first)
-
-    def attend(self, x, q, k, v, positions, visible):
-        chunks = positions // self.block_size
-        same_chunk = chunks[:, -q.size(1):, None] == chunks[:, None, :]
-        return masked_attention(q, k, v, visible & same_chunk)
-
-
-class NoPEAttention(CausalSelfAttention):
-    def project(self, x, cos_sin):
-        shape = (*x.shape[:2], self.n_head, self.head_dim)
-        q = F.rms_norm(self.c_q(x).view(shape), (self.head_dim,))
-        k = F.rms_norm(self.c_k(x).view(shape), (self.head_dim,))
-        return q * 1.2, k * 1.2, self.c_v(x).view(shape)
+from .dense import Linear, apply_rotary_emb
+from .reference import append_kv, masked_attention
 
 
 def source_layer(config, layer_idx):

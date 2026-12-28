@@ -2,7 +2,7 @@
 
 ## Existing path
 
-`GPTConfig.rope_mode` and `rope_factor` select native, linear, NTK or YaRN.
+`GPTConfig.rope_mode` and `rope_factor` accept the legacy native defaults for checkpoint compatibility.
 `GPTConfig.position` stores base, partial width and cache bounds. `RoPEConfig`
 also accepts the historical `hprope` preset, which supplies base 1,000,000
 and partial factor 0.5. `qsa_rope_type=mrope` selects three position axes and
@@ -10,10 +10,9 @@ is restricted to native QSA. `qsa_dynamic_rope` is a separate legacy cache
 switch for QSA.
 
 `GPT._precompute_rotary_embeddings` builds the single cosine/sine table used
-by dense attention and QSA. `scale_frequencies` in `training_routes/rotary.py`
-applies linear, NTK or YaRN frequencies. Dense attention rotates the first
+by dense attention and QSA. Dense attention rotates the first
 `head_dim * partial_rotary_factor` dimensions of Q and K. QSA uses the same
-rotation helper. YaRN gain is applied after QK normalization. MRoPE selects
+rotation helper. MRoPE selects
 time, height and width positions from the shared table by frequency pair.
 
 The tables are non-persistent buffers. Model configuration, including scaling

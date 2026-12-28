@@ -95,7 +95,7 @@ def test_checkpoint_profiles_are_distinct(tmp_path):
 @pytest.mark.parametrize("extra", [
     dict(ngram_buckets=100), dict(attention_output_gate=True), dict(residual_mode="learned"),
     dict(residual_span=2), dict(dsa_top_k=4), dict(mtp_attention=True), dict(mx_qat=True),
-    dict(ffn_activation="geglu"), dict(vision_image_size=16), dict(experts=4),
+    dict(ffn_activation="geglu"), dict(experts=4),
 ])
 def test_plain_rejects_experiments(extra):
     with pytest.raises(ValueError):

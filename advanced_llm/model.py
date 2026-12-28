@@ -13,7 +13,7 @@ from nanochat.gpt import GPT, MLP
 from nanochat.training_routes.experts import SparseExperts
 
 from .config import validate
-from .position import LinearBiasAttention, TemperatureAttention, tables
+from .position import tables
 
 
 class CappedExpert(MLP):
@@ -65,11 +65,6 @@ class AdvancedGPT(GPT):
             elif kind == "qsa":
                 block.attn = QwenSparseAttention(replace(cfg, qsa_budget=m.sparse_k), i)
             elif kind == "dense":
-                if m.position.mode == "yarn":
-                    block.attn = TemperatureAttention(cfg, i)
-                    block.attn.gain = 1 + 0.1 * math.log(m.position.factor)
-                elif m.position.mode == "alibi":
-                    block.attn = LinearBiasAttention(cfg, i)
                 block.attn.rotary_dim = int(cfg.attention_head_dim * m.position.fraction)
             if cfg.experts:
                 block.mlp = Routed(cfg, m.experts)

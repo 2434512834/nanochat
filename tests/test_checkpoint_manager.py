@@ -29,6 +29,14 @@ def small_config(tokenizer):
                      n_kv_head=1, n_embd=32, window_pattern="L")
 
 
+def checkpoint_weights_fixture(tokenizer, value=1, *, dtype=torch.float32):
+    """A native model layout with a scalar marker for storage and fault tests."""
+    with torch.random.fork_rng(devices=[]):
+        weights = GPT(small_config(tokenizer)).state_dict()
+    weights["smear_lambda"] = torch.full((1,), value, dtype=dtype)
+    return weights
+
+
 def base_resume_metadata(world_size=1, *, total=8):
     """Small but resumable boundaries for storage and fault-injection tests."""
     return {
@@ -98,7 +106,7 @@ def optimizer_fixture(**markers):
 def save(directory, step, tokenizer, *, optimizer=None, weights=None):
     metadata = {"model_config": asdict(small_config(tokenizer))}
     if weights is None:
-        weights = {"test_weight": torch.tensor(step)}
+        weights = checkpoint_weights_fixture(tokenizer, step)
     checkpoint_manager.save_checkpoint(directory, step, weights, optimizer, metadata, tokenizer=tokenizer)
 
 
@@ -158,7 +166,7 @@ def test_base_best_label_rejects_validation_protocol_migration(tmp_path):
     protocols = (old_protocol, BASE_VALIDATION_PROTOCOL, BASE_VALIDATION_PROTOCOL)
     for step, validation_protocol in enumerate(protocols, start=1):
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"weight": torch.tensor(step)}, None,
+            tmp_path, step, checkpoint_weights_fixture(tokenizer, step), None,
             {"model_config": asdict(small_config(tokenizer)), "run_identity": run,
              "validation_protocol": validation_protocol}, tokenizer=tokenizer,
         )
@@ -182,7 +190,7 @@ def _interrupted_terminal_checkpoint(directory, *, terminal_step=2, status="sign
     resume = base_resume_metadata(total=terminal_step)
     rng = resume["loop_state"]["torch_rng_states"]
     checkpoint_manager.save_checkpoint(
-        directory, 2, {"weight": torch.ones(1)}, optimizer_fixture(),
+        directory, 2, checkpoint_weights_fixture(tokenizer), optimizer_fixture(),
         {**resume, **extra, "model_config": asdict(small_config(tokenizer)), "step": 2, "val_bpb": 2.0,
          "loop_state": {**resume["loop_state"], "min_val_bpb": 2.0, "smooth_train_loss": 3.0},
          "optimization_run": {"status": status, "final_evaluation_complete": False}},
@@ -425,10 +433,16 @@ def test_historical_pattern_rejected_before_publication(tmp_path):
 @pytest.mark.parametrize("phase", ["train", "eval"])
 def test_model_does_not_invent_missing_parameters(tmp_path, missing, phase):
     tokenizer = make_tokenizer()
-    weights = GPT(small_config(tokenizer)).state_dict()
-    del weights[missing]
-    save(tmp_path, 1, tokenizer, weights=weights)
-    with pytest.raises(RuntimeError, match=missing):
+    save(tmp_path, 1, tokenizer)
+    model_path = tmp_path / "model_000001.pt"
+    payload = torch.load(model_path, weights_only=True)
+    del payload["model_state_dict"][missing]
+    torch.save(payload, model_path)
+    meta_path = tmp_path / "meta_000001.json"
+    metadata = json.loads(meta_path.read_bytes())
+    metadata["checkpoint_manifest"]["files"] = [checkpoint_manager._file_record(model_path)]
+    meta_path.write_text(json.dumps(metadata))
+    with pytest.raises(checkpoint_manager.CheckpointError, match=missing):
         checkpoint_manager.build_model(tmp_path, 1, torch.device("cpu"), phase, attention_backend="sdpa")
 
 
@@ -541,7 +555,7 @@ def test_sft_packer_binding_covers_peer_ranks_and_normalizes_json_keys():
 def test_sft_legacy_v2_without_replay_binding_still_loads(tmp_path):
     tokenizer = make_tokenizer()
     meta = {"model_config": asdict(small_config(tokenizer)), **sft_resume_metadata(tokenizer, 1, "b" * 32)}
-    checkpoint_manager.save_checkpoint(tmp_path, 1, {"weight": torch.ones(1)}, optimizer_fixture(),
+    checkpoint_manager.save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(),
                                        meta, tokenizer=tokenizer)
     model_path = tmp_path / "model_000001.pt"
     payload = torch.load(model_path, map_location="cpu", weights_only=True)
@@ -560,7 +574,7 @@ def test_v2_selector_distinguishes_model_use_and_exact_resume(tmp_path):
     tokenizer = make_tokenizer()
     for step in (1, 2):
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"test_weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            tmp_path, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(step=step),
             {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
@@ -675,7 +689,7 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
     tokenizer = make_tokenizer()
     for step in (1, 2, 3, 4):
         checkpoint_manager.save_checkpoint(
-            directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            directory, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(step=step),
             {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
@@ -720,7 +734,7 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
 
         def save_step(directory, step, metadata):
             checkpoint_manager.save_checkpoint(
-                directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
+                directory, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(step=step),
                 {**common, **metadata}, tokenizer=tokenizer,
             )
             return json.loads((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))["checkpoint_id"]
@@ -757,7 +771,7 @@ def test_misassigned_rank_data_state_is_not_selected_for_resume(tmp_path):
     tokenizer = make_tokenizer()
     for step in (1, 2):
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"weight": torch.tensor(step)}, optimizer_fixture(step=step),
+            tmp_path, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(step=step),
             {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
             tokenizer=tokenizer,
         )
@@ -825,7 +839,7 @@ def test_unvalidated_base_uses_null_and_old_nonfinite_metadata_is_rejected(tmp_p
     other = tmp_path / "base_checkpoints" / "other"
     for directory in (base, other):
         checkpoint_manager.save_checkpoint(
-            directory, 1, {"weight": torch.ones(1)}, optimizer_fixture(),
+            directory, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(),
             {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()}, tokenizer=tokenizer,
         )
     path = base / "meta_000001.json"
@@ -865,7 +879,7 @@ def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_p
         if damage == "optimizer" and step == 2:
             del optimizer["state"]
         checkpoint_manager.save_checkpoint(
-            tmp_path, step, {"weight": torch.ones(1)}, optimizer,
+            tmp_path, step, checkpoint_weights_fixture(tokenizer), optimizer,
             {"model_config": asdict(small_config(tokenizer)), **state}, tokenizer=tokenizer,
         )
     path = tmp_path / "meta_000002.json"

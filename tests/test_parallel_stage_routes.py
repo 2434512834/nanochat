@@ -62,7 +62,10 @@ def test_parallel_cpt(tmp_path, cross_rank):
         trained, _, _ = build_model(output, 2, cpu, "eval")
         full = len(list(trained.parameters()))
         per_expert = len(list(trained.transformer.h[1].mlp.experts[0].parameters()))
-        assert all(len(state["param_groups"][0]["params"]) == full - 2*per_expert for state in states)
+        for state in states:
+            groups = state["param_groups"]
+            assert sum(len(group["params"]) for group in groups) == full - 2 * per_expert
+            assert sum(len(group["params"]) for group in groups if group.get("expert_local")) == 2 * per_expert
         assert torch.isfinite(trained(torch.tensor([[1,2,3]]))).all()
         import shutil
         completed = output.rename(tmp_path / "completed")

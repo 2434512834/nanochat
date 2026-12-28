@@ -20,9 +20,8 @@ def _model(**options):
     return model
 
 
-def test_frozen_vision_and_other_frozen_parameters_are_absent():
-    model = _model(vision_image_size=16, vision_patch_size=8)
-    model.vision.requires_grad_(False)
+def test_frozen_parameters_are_absent():
+    model = _model()
     model.transformer.h[0].requires_grad_(False)
     model.lm_head.requires_grad_(False)
     frozen = {p: p.detach().clone() for p in model.parameters() if not p.requires_grad}
@@ -42,15 +41,16 @@ def test_frozen_vision_and_other_frozen_parameters_are_absent():
         assert p not in optimizer.state
 
 
-def test_only_vision_trainable_and_fully_frozen_model():
-    model = _model(vision_image_size=16, vision_patch_size=8)
+def test_only_block_and_embedding_trainable_after_freeze():
+    model = _model()
     model.requires_grad_(False)
     with pytest.raises(ValueError, match="trainable"):
         model.setup_optimizer()
-    model.vision.requires_grad_(True)
+    model.transformer.h[0].mlp.requires_grad_(True)
+    model.transformer.wte.requires_grad_(True)
     groups = model.setup_optimizer().param_groups
-    assert {p for g in groups if g["kind"] == "adamw" for p in g["params"]} == {model.vision.positions.weight}
-    assert {p for g in groups if g["kind"] == "muon" for p in g["params"]} == set(model.vision.projection_parameters())
+    assert {p for g in groups if g["kind"] == "adamw" for p in g["params"]} == {model.transformer.wte.weight}
+    assert {p for g in groups if g["kind"] == "muon" for p in g["params"]} == set(model.transformer.h[0].mlp.parameters())
 
 
 @pytest.mark.parametrize("rank", [0, 1])

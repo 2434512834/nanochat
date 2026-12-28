@@ -1,1 +1,1 @@
-"""Optional media encoders. Text-only runs never need to import their readers."""
+"""Optional audio models and audio-conditioned text generation."""

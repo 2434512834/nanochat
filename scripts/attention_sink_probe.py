@@ -32,7 +32,7 @@ class SinkAttention(CausalSelfAttention):
     def __init__(self, original):
         nn.Module.__init__(self)
         for name in ("layer_idx", "attention_dropout", "n_head", "n_kv_head", "n_embd", "head_dim",
-                     "rotary_gain", "c_q", "c_k", "c_v", "c_proj"):
+                     "c_q", "c_k", "c_v", "c_proj"):
             setattr(self, name, getattr(original, name))
         if hasattr(original, "rotary_dim"):
             self.rotary_dim = original.rotary_dim

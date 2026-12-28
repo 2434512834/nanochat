@@ -174,26 +174,14 @@ def validate(recipe):
         raise ValueError("Invalid activation or vocab")
     validate_model_config(r.base())
     dim = m.width // m.heads
-    if p.mode not in {"native", "linear", "ntk", "yarn", "nope", "alibi"}:
+    if p.mode != "native":
         raise ValueError("Unknown position mode")
-    if p.mode in {"nope", "alibi"} and p != Position(mode=p.mode):
-        raise ValueError("Non-rotary modes reject rotary options")
     if p.base <= 1 or not 0 < p.fraction <= 1 or dim * p.fraction < 2 or dim * p.fraction % 2:
         raise ValueError("Rotary width must be an even integer and base > 1")
-    if p.mode in {"ntk", "linear", "yarn"}:
-        if p.factor <= 1 or dim * p.fraction <= 2:
-            raise ValueError("Scaling requires factor > 1 and rotary width > 2")
-    elif p.factor != 1:
-        raise ValueError("Unexpected scaling factor")
-    if p.mode == "yarn":
-        if not 0 < p.original_length < m.context or not p.beta_fast > p.beta_slow > 0:
-            raise ValueError("Invalid YaRN reference length or thresholds")
-    elif p.original_length or (p.beta_fast, p.beta_slow) != (32.0, 1.0):
-        raise ValueError("YaRN options require yarn mode")
-    if (p.mode in {"yarn", "alibi"} or p.fraction < 1) and kinds - {"dense", "gdn"}:
+    if p.factor != 1 or p.original_length or (p.beta_fast, p.beta_slow) != (32.0, 1.0):
+        raise ValueError("Only default rotary scaling settings are supported")
+    if p.fraction < 1 and kinds - {"dense", "gdn"}:
         raise ValueError("Sparse reference supports full rotation only")
-    if p.mode == "alibi" and (m.heads & (m.heads - 1) or m.context > 4096):
-        raise ValueError("Reference ALiBi needs power-of-two heads and context <= 4096")
     if t.stage not in {"base", "sft"} or (t.stage == "sft" and not (v.web or v.reasoning)):
         raise ValueError("Stage must be base or sft with supervision")
     if t.stage == "sft" and e.count:

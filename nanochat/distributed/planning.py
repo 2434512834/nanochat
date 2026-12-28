@@ -57,7 +57,6 @@ def _inputs(config):
         or m.use_mla
         or m.qsa_budget
         or m.mx_qat
-        or m.vision_image_size
         or m.ngram_buckets
         or m.mtp_attention
         or m.residual_mode != "standard"

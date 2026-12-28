@@ -40,9 +40,6 @@ class Record:
         value.encode("utf-8")
         return value
 
-    def optional(self, name, default):
-        return self.fields.pop(name, default)
-
     def media(self, name):
         relative = Path(self.field(name))
         path = (self.root / relative).resolve(strict=True)

@@ -27,7 +27,6 @@
     {"model":"MiniMax-01","case":"lightning-full","mechanism":"Lightning Attention（闪电线性注意力）+ Softmax Attention（全局注意力）","note":"本地 Lightning 与全局层 3:1，公开原型 7:1"},
     {"model":"Gemma 4 E2B / E4B","case":"gemma-kv","mechanism":"SWA（滑动窗口注意力）+ Full Attention（全局注意力）+ Cross-Layer KV Sharing（跨层 KV 共享）","note":"共用跨层 KV 参考，8 个 KV 头，后半层共享，非 E2B 与 E4B 的原生头数"},
     {"model":"Gemma 3","case":"gemma3","mechanism":"Sliding Window GQA（滑动窗口分组查询注意力）+ Full GQA（全局分组查询注意力）","note":"截取 5 局部 1 全局周期，末层强制全局，实际 SSSSSLSL"},
-    {"model":"Llama 4","case":"chunked-nope","mechanism":"Chunked Attention（分块注意力）+ NoPE Global Attention（无位置编码全局注意力）","note":"块长 256，3:1 局部 RoPE 与全局 NoPE"},
     {"model":"Mistral 7B","case":"swa-gqa","mechanism":"Sliding Window GQA（滑动窗口分组查询注意力）","note":"每层滑窗，窗口缩至 512 个历史位置"},
     {"model":"Falcon 7B","case":"mqa","mechanism":"MQA（多查询注意力）","note":"单 KV 头"},
     {"model":"DeepSeek NSA","case":"nsa","mechanism":"NSA（原生稀疏注意力）＝ 压缩注意力 + 选择注意力 + 滑动窗口注意力"},

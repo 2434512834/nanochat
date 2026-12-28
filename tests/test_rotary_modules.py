@@ -2,7 +2,6 @@
 from dataclasses import asdict, replace
 import hashlib
 import json
-import math
 
 import pytest
 import torch
@@ -55,7 +54,7 @@ def test_pre_position_binding_and_legacy_table_capacity():
     payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
     document["model_config_sha256"] = hashlib.sha256(payload).hexdigest()
     config = parse_model_config(document, require_digest=True)
-    assert config.position is None and bind_model_config(config) == document
+    assert config.position is None and bind_model_config(config, schema_version=1) == document
     model = _model(config)
     assert model.cos.shape == model.sin.shape == (1, 120, 1, 8)
     assert not {"cos", "sin"}.intersection(model.state_dict())
@@ -65,13 +64,11 @@ def test_position_cli_and_config_digest():
     args = base_parser().parse_args([
         "--depth=2", "--aspect-ratio=32", "--head-dim=16", "--attention=gqa-2",
         '--position={"base":1000000,"partial_rotary_factor":0.5}',
-        "--rope-mode=yarn", "--rope-factor=2",
     ])
     expected = RoPEConfig(base=1_000_000, partial_rotary_factor=.5)
     assert args.position == asdict(expected)
     config = preview_model(args, 64, "float32").config
     assert config.position == expected
-    assert (config.rope_mode, config.rope_factor) == ("yarn", 2)
     document = bind_model_config(config)
     assert parse_model_config(document, require_digest=True) == config
     document["model_config"]["position"]["base"] += 1
@@ -82,34 +79,17 @@ def test_position_cli_and_config_digest():
             base_parser().parse_args([f"--position={invalid}"])
 
 
-@pytest.mark.parametrize("mode", ["native", "linear", "ntk", "yarn"])
-def test_partial_rotation_matches_fp64_complex_reference(mode):
-    # These dimensions put both YaRN transition boundaries inside the rotated prefix.
-    factor = 1 if mode == "native" else 2
+def test_partial_rotation_matches_fp64_complex_reference():
     position = RoPEConfig(mode="hprope", initial_max_position=12)
     assert (position.base, position.partial_rotary_factor) == (1_000_000, .5)
     config = _config(n_embd=128, n_head=2, n_kv_head=1, sequence_len=4096,
-                     position=position, rope_mode=mode, rope_factor=factor)
+                     position=position)
     model = _model(config)
     attention = model.transformer.h[0].attn
     width = 32
     pairs = torch.arange(width // 2, dtype=torch.float64)
     frequencies = 1_000_000 ** (-2 * pairs / width)
     gain = 1.2
-    if mode == "linear":
-        frequencies /= factor
-    elif mode == "ntk":
-        adjusted_base = 1_000_000 * factor ** (width / (width - 2))
-        frequencies = adjusted_base ** (-2 * pairs / width)
-    elif mode == "yarn":
-        # Find the boundaries by counting complete rotations at the original
-        # length, independently of production's logarithmic inverse formula.
-        rotations = frequencies * 2048 / (2 * math.pi)
-        fast = pairs[rotations >= 32].max()
-        slow = pairs[rotations <= 1].min()
-        mix = ((pairs - fast) / (slow - fast)).clamp(0, 1)
-        frequencies *= 1 - mix + mix / factor
-        gain *= 1 + .1 * math.log(factor)
     angles = torch.outer(torch.arange(12, dtype=torch.float64), frequencies)
     phase = torch.polar(torch.ones_like(angles), -angles)[None, :, None, :]
     assert model.cos.shape == model.sin.shape == phase.shape
@@ -136,7 +116,7 @@ def test_dynamic_growth_chunked_decode_and_training(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     position = RoPEConfig(mode="hprope", initial_max_position=2, max_position_embeddings=12)
-    config = _config(position=position, rope_mode="yarn", rope_factor=2)
+    config = _config(position=position)
     model = _model(config, device)
     prefix = model.cos.clone(), model.sin.clone()
     policy = resolve_context_policy(config)
@@ -173,17 +153,17 @@ def test_dynamic_growth_chunked_decode_and_training(device):
     RoPEConfig(dynamic_cache=False, initial_max_position=8),
     RoPEConfig(initial_max_position=2, max_position_embeddings=8),
 ])
-def test_cpt_yarn_updates_existing_layers_and_reloads(tmp_path, position):
+def test_cpt_native_extension_updates_cache_and_reloads(tmp_path, position):
     tokenizer = make_tokenizer()
     source = _config(sequence_len=8, long_window=8, position=position,
                      n_kv_head=4, vocab_size=tokenizer.get_vocab_size())
     model = _model(source)
     original = bind_model_config(source)
-    intermediate = extension_config(source, 16, "yarn")
+    intermediate = extension_config(source, 16, "native")
     extended = extension_config(intermediate, 32, "auto")
-    assert extended.rope_mode == "yarn" and extended.rope_factor == 4
+    assert extended.rope_mode == "native" and extended.rope_factor == 1
     assert extended.long_window == 32 and bind_model_config(source) == original
-    with pytest.raises(ValueError, match="scaling family"):
+    with pytest.raises(ValueError, match="supports native RoPE only"):
         extension_config(intermediate, 32, "ntk")
     apply_extension(model, intermediate)
     apply_extension(model, extended)
@@ -214,11 +194,8 @@ def test_cpt_yarn_updates_existing_layers_and_reloads(tmp_path, position):
     {"position": {"max_position_embeddings": 11}},
     {"position": {"initial_max_position": 3, "dynamic_cache": False}},
     {"position": {"base": True}},
-    {"position": {"partial_rotary_factor": .125}, "rope_mode": "yarn", "rope_factor": 2},
-    {"rope_mode": "yarn", "rope_factor": 1},
-    {"rope_mode": "yarn", "rope_factor": float("inf")},
-    {"rope_mode": "yarn", "rope_factor": 13},
-    {"rope_mode": "yarn", "rope_factor": 2, "mtp_attention": True},
+    *({"rope_mode": mode} for mode in ("ntk", "yarn", "nope", "linear", "alibi")),
+    {"rope_factor": 2},
     {"position": {"mode": "hprope"}, "n_kv_head": 4, "use_mla": True},
 ])
 def test_invalid_position_combinations_rejected(options):

@@ -66,6 +66,31 @@ def model_config_from_checkpoint(meta_data):
     return parse_model_config(meta_data, require_digest=True, allow_legacy_float16=True)
 
 
+def _validate_model_state_layout(directory, step, config, weights):
+    """Compare the global, unpublished state to the native model without allocating weights."""
+    with torch.device("meta"):
+        expected = GPT(config).state_dict()
+    missing = expected.keys() - weights.keys()
+    unexpected = weights.keys() - expected.keys()
+    if missing or unexpected:
+        raise _checkpoint_error(
+            directory, step, f"model state does not match configuration: "
+            f"missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
+    for module, source in getattr(weights, "_metadata", {}).items():
+        if "nanochat_expert_top_k" not in source:
+            continue
+        expected_k = expected._metadata.get(module, {}).get("nanochat_expert_top_k")
+        if source["nanochat_expert_top_k"] != expected_k:
+            raise _checkpoint_error(directory, step, f"model state expert_top_k mismatch for {module}: "
+                                    f"expected {expected_k}, got {source['nanochat_expert_top_k']}")
+    for name, tensor in expected.items():
+        actual = weights[name]
+        if not isinstance(actual, torch.Tensor) or actual.shape != tensor.shape:
+            shape = tuple(actual.shape) if isinstance(actual, torch.Tensor) else type(actual).__name__
+            raise _checkpoint_error(directory, step, f"model state shape mismatch for {name}: "
+                                    f"expected {tuple(tensor.shape)}, got {shape}")
+
+
 def _validate_chat_state(metadata):
     from nanochat.chat_protocol import checkpoint_chat_protocol, SFT_RESUME_VERSION, RL_RESUME_VERSION
     checkpoint_chat_protocol(metadata)
@@ -480,9 +505,11 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
 
         shard_error = None
         try:
-            model_binding = bind_model_config(parse_model_config(
-                meta_data, require_digest=bool(MODEL_CONFIG_BINDING_FIELDS.intersection(meta_data)),
-            ))
+            config = parse_model_config(
+                meta_data, require_digest=bool(MODEL_CONFIG_BINDING_FIELDS.intersection(meta_data)))
+            model_binding = bind_model_config(config)
+            if actual_rank == 0:
+                _validate_model_state_layout(directory, step, config, model_data)
             _check_vocab_size(directory, step, meta_data, tokenizer)
             digest = tokenizer_sha256(tokenizer)
             if optimizer_data is not None:
@@ -631,6 +658,10 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
             and model_data["sft_packers_sha256"] != _sft_packers_sha256(metadata)):
         raise _checkpoint_error(directory, step, "SFT packer replay SHA-256 mismatch between weights and metadata")
     _check_loaded_state(directory, step, metadata, model=model_data["model_state_dict"])
+    config = model_config_from_checkpoint(metadata)
+    if config.compute_dtype == "float16":
+        config = replace(config, compute_dtype="float32")
+    _validate_model_state_layout(directory, step, config, model_data["model_state_dict"])
     return model_data["model_state_dict"]
 
 

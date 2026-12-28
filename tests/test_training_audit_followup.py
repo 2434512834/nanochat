@@ -414,7 +414,8 @@ def test_dpo_preflight_run_identity_and_exact_resume(tmp_path, monkeypatch):
     run("resumed", resume=boundary["run_identity"]["run_id"])
     left, right = [load_checkpoint(path, 4, torch.device("cpu"), load_optimizer=True)
                    for path in (full, resumed)]
-    torch.testing.assert_close(left[:2], right[:2], rtol=0, atol=0)
+    from test_base_four_step_resume import _exact
+    _exact(left[:2], right[:2])
     assert right[2]["run_identity"]["run_id"] == boundary["run_identity"]["run_id"]
     assert right[2]["run_identity"]["attempt_id"] != boundary["run_identity"]["attempt_id"]
 

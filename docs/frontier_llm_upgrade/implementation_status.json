@@ -139,11 +139,6 @@
       "limits": "Missing bwrap"
     },
     {
-      "name": "multimodal",
-      "status": "NOT VERIFIED",
-      "limits": "Text route prioritized"
-    },
-    {
       "name": "pilot_and_release",
       "status": "BLOCKED",
       "limits": "Data, durability, quality gates and authorization"
@@ -878,7 +873,6 @@
       "docs/frontier_llm_upgrade/14_REINFORCEMENT_LEARNING.md",
       "docs/frontier_llm_upgrade/15_AGENT_TRAINING.md",
       "docs/frontier_llm_upgrade/16_LONG_CONTEXT.md",
-      "docs/frontier_llm_upgrade/17_MULTIMODAL.md",
       "docs/frontier_llm_upgrade/18_ALIGNMENT.md",
       "docs/frontier_llm_upgrade/19_EVALUATION.md",
       "docs/frontier_llm_upgrade/20_CHECKPOINT_RECOVERY.md",

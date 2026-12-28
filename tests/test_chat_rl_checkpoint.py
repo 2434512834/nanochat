@@ -14,7 +14,7 @@ from nanochat.checkpoint_manager import (
     find_last_step, load_checkpoint_with_tokenizer, save_checkpoint,
 )
 from scripts.chat_rl_state import capture_training_rng, partition_view_fingerprint, validate_resume_state
-from test_checkpoint_manager import make_tokenizer, optimizer_fixture, small_config
+from test_checkpoint_manager import checkpoint_weights_fixture, make_tokenizer, optimizer_fixture, small_config
 
 
 PARTITION = {"version": 1, "shuffle_seed": 42, "holdout_fraction": 0.05,
@@ -74,7 +74,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
             },
         }
         save_checkpoint(
-            directory_name, 1, {"weight": torch.tensor([1.0])},
+            directory_name, 1, checkpoint_weights_fixture(tokenizer),
             optimizer_fixture(rank_marker=rank), metadata,
             rank=rank, tokenizer=tokenizer,
         )
@@ -83,7 +83,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         weights, optimizer, loaded, _ = load_checkpoint_with_tokenizer(
             directory_name, 1, "cpu", load_optimizer=True, rank=rank,
         )
-        assert weights["weight"].tolist() == [1.0]
+        assert weights["smear_lambda"].tolist() == [1.0]
         assert optimizer["rank_marker"] == rank
         validate_resume_state(
             loaded["rl_resume"], step=1, world_size=2,

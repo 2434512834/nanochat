@@ -7,7 +7,7 @@ from importlib import metadata
 
 PACKAGES = ("torch triton flash-attn fla-core flash-linear-attention cut-cross-entropy liger-kernel "
             "numpy psutil pyarrow rustbpe tiktoken pytest kernels wandb filelock jsonschema openpyxl "
-            "ijson xlrd xlwt pillow pyyaml nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 "
+            "ijson xlrd xlwt pyyaml nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 "
             "nvidia-nccl-cu12").split()
 
 

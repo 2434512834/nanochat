@@ -107,7 +107,6 @@ def test_original_parallel_contract(tmp_path, monkeypatch):
         ("model", "n_embd", 42),
         ("model", "n_layer", False),
         ("model", "n_kv_head", 3),
-        ("model", "vision_image_size", 64),
         ("model", "unknown", 1),
         ("training", "gpus_per_node", 8),
         ("training", "total_batch_size", 127),

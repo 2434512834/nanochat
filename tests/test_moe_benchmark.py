@@ -40,8 +40,10 @@ def test_each_mode_rewinds_model_adam_rng_and_batches(monkeypatch):
             # Make backend-specific warmup updates observable after an incorrect rewind.
             return self.weight.square() * (2 if self.fused_softcap_ce else 1)
 
-    def adam(parameters, **kwargs):
-        opt = torch.optim.AdamW(parameters, lr=kwargs["lr"])
+    original_optimizer = bench.mixed_optimizer
+
+    def observe_optimizer(model, **kwargs):
+        opt = original_optimizer(model, **kwargs)
         current["optimizer"] = opt
         return opt
 
@@ -55,7 +57,8 @@ def test_each_mode_rewinds_model_adam_rng_and_batches(monkeypatch):
     cpu = SimpleNamespace(cuda=cuda, device=lambda _: torch.device("cpu"),
                           manual_seed=torch.manual_seed, get_rng_state=torch.get_rng_state,
                           set_rng_state=torch.set_rng_state, randint=lambda *_a, **_k: data,
-                          optim=SimpleNamespace(AdamW=adam), isfinite=torch.isfinite)
+                          isfinite=torch.isfinite)
+    monkeypatch.setattr(bench, "mixed_optimizer", observe_optimizer)
     monkeypatch.setattr(bench, "GPT", Tiny)
     monkeypatch.setattr(bench, "torch", cpu)
     monkeypatch.setattr(loss, "configure", configure)

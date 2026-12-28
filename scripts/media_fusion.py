@@ -1,4 +1,4 @@
-"""Train or query a native GPT with one or more aligned modalities per example."""
+"""Train or query a native GPT conditioned on audio."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ from nanochat.multimodal.fusion import Fusion, modality
 from nanochat.multimodal.objectives import build_encoder
 from nanochat.multimodal.records import Record
 from nanochat.multimodal.runner import restore
+from nanochat.training_ops.health import require_finite_state
 from nanochat.training_routes.admission import (
     parse_training_row,
     read_jsonl_snapshot,
@@ -122,12 +123,12 @@ def run(args):
                 not opt.state
                 or any(g["lr"] != 1e-4 for g in opt.param_groups)
                 or any(
-                    not 0 < item["step"].item() <= completed
-                    or not all(t.isfinite().all() for t in item.values())
-                    for item in opt.state.values()
+                    not 0 < item["step"] <= completed
+                    for item in opt.state.values() if "step" in item
                 )
             ):
                 raise ValueError("Invalid optimizer state")
+            require_finite_state({}, opt.state_dict())
             torch.set_rng_state(state["rng"])
             if device.type == "cuda":
                 torch.cuda.set_rng_state(state["cuda_rng"], device)
@@ -182,14 +183,7 @@ def run(args):
                 {"loss": loss.item(), "grad": grad.item(), "head_delta": delta.item()}
             )
     if training:
-        if not all(
-            v.isfinite().all()
-            for v in (
-                *net.parameters(),
-                *(t for s in opt.state.values() for t in s.values()),
-            )
-        ):
-            raise ValueError("Non-finite joint state")
+        require_finite_state(net.state_dict(), opt.state_dict())
         with new_directory(args.out) as tmp:
             record = {
                 "version": 1,

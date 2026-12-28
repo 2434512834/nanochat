@@ -11,9 +11,9 @@ from nanochat.flash_attention import SDPA, flash_attn_func, resolve_attention_ba
 from nanochat.model_config import GPTConfig
 
 
-def test_folding_both_gains_matches_explicit_gqa_and_gradients():
-    # Exercise a non-power-of-two width and a nontrivial YaRN gain.
-    cfg = GPTConfig(n_embd=48, n_head=4, n_kv_head=2, rope_mode="yarn", rope_factor=2)
+def test_folded_scale_matches_explicit_gqa_and_gradients():
+    # Exercise a non-power-of-two width.
+    cfg = GPTConfig(n_embd=48, n_head=4, n_kv_head=2)
     layer = CausalSelfAttention(cfg, 0).double()
     x = torch.randn(2, 7, 48, dtype=torch.float64, requires_grad=True)
     phase = torch.randn(1, 7, 1, 6, dtype=x.dtype)

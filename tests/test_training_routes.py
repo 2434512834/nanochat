@@ -109,12 +109,12 @@ def test_policies():
         prepare_datasets({"train": data}, [[b]], args)
 
 
-@pytest.mark.parametrize("mode,k", [("ntk", 1), ("linear", 2)])
-def test_expert_training(mode, k):
+@pytest.mark.parametrize("k", [1, 2])
+def test_expert_training(k):
     from nanochat.model_config import bind_model_config, parse_model_config
     config = GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=4,
                        n_kv_head=2, n_embd=32, compute_dtype="float32",
-                       experts=3, expert_top_k=k, shared_expert=True, rope_mode=mode, rope_factor=2.)
+                       experts=3, expert_top_k=k, shared_expert=True)
     assert parse_model_config(bind_model_config(config), require_digest=True) == config
     with torch.device("meta"):
         model = GPT(config)
@@ -170,16 +170,16 @@ def test_base_joint_routes(tmp_path):
         "--eval-every=-1", "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1",
         "--save-every=1", "--model-tag=routes", f"--dataset-path={data}",
     ]
-    options = ["--experts=3", "--expert-top-k=2", "--shared-expert", "--rope-mode=linear",
+    options = ["--moe", "--experts=3", "--expert-top-k=2", "--shared-expert",
                "--router-balance=.01", "--router-z-loss=.001",
-               "--rope-factor=2", "--mtp-depth=1",
+               "--mtp-depth=1",
                "--warmdown-ratio=0.65"]
     first = _run_training(args + options, base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
     last = _run_training(args + ["--resume-from-step=1"], base_dir=base, send_signal=False)
     assert last.returncode == 0, last.stdout + last.stderr
     model, _, meta = build_model(base / "base_checkpoints" / "routes", 2, torch.device("cpu"), "eval")
-    assert model.config.experts == 3 and model.config.rope_factor == 2
+    assert model.config.experts == 3
     assert meta["user_config"]["mtp_depth"] == 1
     assert model.config.mtp_attention is True
 

@@ -45,7 +45,7 @@ class RefinedGPT(GPT):
             raise ValueError("Expected positive integer bottleneck width and step count")
         if ffn_refine_activation not in ("silu", "identity"):
             raise ValueError("Unknown refinement activation")
-        if (config.text_profile != "native" or config.experts or config.mx_qat or config.vision_image_size
+        if (config.text_profile != "native" or config.experts or config.mx_qat
                 or config.use_mla or config.dsa_top_k or config.qsa_budget or config.attention_variant):
             raise ValueError("Refinement requires native dense GQA/MHA")
         super().__init__(config)

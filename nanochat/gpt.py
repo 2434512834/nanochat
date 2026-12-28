@@ -49,10 +49,9 @@ from nanochat.model_config import (
 
 from nanochat.supervised_loss import supervised_mean
 from nanochat.training_routes.experts import SparseExperts, build_ffn
-from nanochat.training_routes.rotary import rotary_limits, scale_frequencies
+from nanochat.training_routes.rotary import rotary_limits
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
 from nanochat.mx_quant import MXLinear
-from nanochat.vision import VisionEncoder
 
 
 # Inductor may fuse the gather into the final RMSNorm, rounding the
@@ -268,7 +267,6 @@ class GPT(ModelStats, nn.Module):
             self.enable_conditional_embedding()
         self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.qwen_gated_streams else None
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
-        self.vision = VisionEncoder(config) if config.vision_image_size else None
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         self.lm_head.fp32_backward = True
         if config.text_profile == "plain":
@@ -477,8 +475,6 @@ class GPT(ModelStats, nn.Module):
                         nn.init.normal_(module.weight, mean=0.0, std=0.02)
                     else:
                         module.reset_parameters()
-        if self.vision is not None:
-            self.vision.reset_parameters()
 
         if self.config.text_profile != "plain":
             self._init_native_mixing()
@@ -580,7 +576,6 @@ class GPT(ModelStats, nn.Module):
         else:
             rotary_width = head_dim
         inv_freq = 1.0 / (base ** (channel_range / rotary_width))
-        inv_freq = scale_frequencies(inv_freq, channel_range, head_dim, self.config)
         # stride the time steps
         t = torch.arange(start, seq_len, dtype=torch.float32, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
@@ -613,9 +608,6 @@ class GPT(ModelStats, nn.Module):
         embedding_params = list(self.transformer.wte.parameters()) + layer_tables
         if self.control_embedding is not None:
             embedding_params.append(self.control_embedding)
-        if self.vision is not None:
-            matrix_params.extend(self.vision.projection_parameters())
-            embedding_params.append(self.vision.positions.weight)
         if self.ngram is not None:
             embedding_params.append(self.ngram.weight)
         lm_head_params = list(self.lm_head.parameters())
@@ -787,7 +779,7 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None, images=None,
+                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None,
                 mrope_position_ids=None, control_level=None, media_embeddings=None):
         B, T = idx.size()
         if self.control_embedding is None and control_level is not None:
@@ -941,7 +933,7 @@ class GPT(ModelStats, nn.Module):
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
         if media_embeddings is not None:
-            if (images is not None or T0 or document_ids is not None or self.ngram is not None
+            if (T0 or document_ids is not None or self.ngram is not None
                     or media_embeddings.ndim != 3 or media_embeddings.size(0) != B
                     or media_embeddings.size(2) != x.size(2) or media_embeddings.device != idx.device
                     or not media_embeddings.is_floating_point()
@@ -949,17 +941,6 @@ class GPT(ModelStats, nn.Module):
                 raise ValueError("Media slots require one unpacked prefill with matching floating features")
             end = 1 + media_embeddings.size(1)
             x = torch.cat((x[:, :1], media_embeddings.to(x.dtype), x[:, end:]), dim=1)
-        if images is not None:
-            if (self.vision is None or T0 or document_ids is not None
-                    or images.ndim not in (4, 5) or images.size(0) != B):
-                raise ValueError("Visual input requires a vision checkpoint and unpacked prompt at prefill")
-            frames = images.size(1) if images.ndim == 5 else 1
-            end = 1 + frames * self.vision.patch_count
-            if frames < 1 or T <= end or images.device != idx.device:
-                raise ValueError("Images and all visual token slots must be present on the prompt device")
-            batch = images.flatten(0, 1) if images.ndim == 5 else images
-            visual = self.vision(batch.to(self.compute_dtype)).reshape(B, end - 1, -1)
-            x = torch.cat((x[:, :1], visual, x[:, end:]), dim=1)
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
         if self.config.text_profile != "qwen4":
             x = normalize(x)

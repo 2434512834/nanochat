@@ -49,6 +49,13 @@ class SparseExperts(nn.Module):
                         and find_spec("triton") is not None and 1 < config.experts <= 16
                         and dim % 64 == 0 and self.experts[0].c_fc.out_features % 64 == 0)
 
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        # Top-K has no tensor representation. Keep the runtime value alongside
+        # PyTorch's own module metadata when a state dict carries provenance.
+        if hasattr(destination, "_metadata"):
+            destination._metadata[prefix[:-1]]["nanochat_expert_top_k"] = self.k
+
     def init_router(self, scale):
         nn.init.uniform_(self.router.weight, -scale, scale)
         if self.shared_gate is not None:
@@ -60,8 +67,15 @@ class SparseExperts(nn.Module):
                 nn.init.xavier_uniform_(proj.weight)
 
     def select(self, logits):
-        probabilities = logits.float().softmax(-1)
-        ranking = probabilities + self.route_bias if self.bias_rate else probabilities
+        logits = logits.float()
+        # CUDA checks on device so routing remains capturable and avoids a host sync.
+        finite = torch.isfinite(logits).all()
+        if logits.device.type in ("cpu", "cuda"):
+            torch._assert_async(finite, "MoE router logits must be finite")
+        elif not bool(finite):
+            raise RuntimeError("MoE router logits must be finite")
+        probabilities = logits.softmax(-1)
+        ranking = probabilities + self.route_bias if self.bias_rate else logits
         indices = ranking.topk(self.k, dim=-1).indices
         return probabilities, indices
 

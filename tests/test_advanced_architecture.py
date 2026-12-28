@@ -55,7 +55,7 @@ def data():
         {"model": {"experts": {"dtype": "bfloat16"}}},
         {"model": {"position": {"fraction": 0.333}}},
         {"model": {"position": {"factor": 2}}},
-        {"model": {"position": {"mode": "yarn", "factor": 2}}},
+        *({"model": {"position": {"mode": mode}}} for mode in ("ntk", "yarn", "nope", "linear", "alibi")),
         {"training": {"precision": "float16"}},
         {"training": {"lr": float("inf")}},
         {"training": {"world_size": 2}},
@@ -165,14 +165,8 @@ def test_native_matches_unchanged_dense_gradients_and_update():
         assert torch.equal(a.grad, b.grad) and torch.equal(a, b)
 
 
-@pytest.mark.parametrize("mode", ["native", "nope", "linear", "ntk", "yarn", "alibi"])
-def test_position_training_and_decode(mode):
-    spec = Position(
-        mode=mode,
-        factor=2 if mode in {"linear", "ntk", "yarn"} else 1,
-        original_length=32 if mode == "yarn" else 0,
-    )
-    r = small(position=spec)
+def test_position_training_and_decode():
+    r = small(position=Position())
     net = build(r, "cpu")
     step(net, make_optimizer(net), data(), 0)
     net.eval()
@@ -187,8 +181,6 @@ def test_partial_frequencies_and_no_rotation():
     c, s = tables(Position(base=10000, fraction=0.25), 3, 16, "cpu", torch.float32)
     assert c.shape == (1, 3, 1, 2)
     torch.testing.assert_close(s[0, 2, 0], torch.tensor([2.0, 0.02]).sin())
-    c, s = tables(Position(mode="nope"), 31, 8, "cpu", torch.float32)
-    assert (c == 1).all() and not s.any()
 
 
 def test_masked_accumulation_and_dropout_resume(tmp_path):

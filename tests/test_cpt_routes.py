@@ -15,12 +15,12 @@ from scripts import stage_train
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
-def test_scaling_is_cumulative():
+def test_native_context_extension_can_be_repeated():
     cfg = replace(small_config(make_tokenizer()), long_window=8, short_window=4)
-    first = extension_config(cfg, 16, "ntk")
+    first = extension_config(cfg, 16, "native")
     second = extension_config(first, 32, "auto")
     assert (cfg.sequence_len, second.long_window, second.short_window) == (8, 32, 4)
-    assert second.rope_factor == 4 and second.rope_mode == "ntk"
+    assert second.rope_factor == 1 and second.rope_mode == "native"
     with pytest.raises(ValueError):
         extension_config(first, 32, "linear")
     with pytest.raises(ValueError):
@@ -87,7 +87,8 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
     full, _, _ = build_model(tmp_path / "full", 3, cpu, "eval")
     resumed, _, meta = build_model(tmp_path / "resumed", 3, cpu, "eval")
     torch.testing.assert_close(full.state_dict(), resumed.state_dict(), rtol=0, atol=0)
-    assert resumed.config.rope_factor == 8 and resumed.context_policy.train_context_len == 64
+    assert (resumed.config.rope_mode, resumed.config.rope_factor) == ("native", 1)
+    assert resumed.context_policy.train_context_len == 64
     assert resumed.config.mx_qat
     assert meta["stage_training"]["reference"]["step"] == 0
     assert meta["stage_training"]["settings"]["extra_teachers"][0]["weight"] == .5

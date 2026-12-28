@@ -1,21 +1,22 @@
 """Build the actual training architecture on meta tensors before allocating weights."""
 import torch
-from nanochat.ffn import resolve_ffn_width
+from nanochat.ffn import DEFAULT_FFN_ACTIVATION, resolve_ffn_width
 
 from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, QSA_DEFAULTS, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
-from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_count
+from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_options
 
 
 def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
-    extensions["experts"] = resolve_expert_count(
+    extensions["experts"], extensions["expert_top_k"], extensions["shared_expert"] = resolve_expert_options(
         getattr(args, "moe", False) or getattr(args, "model_type", None) == "moe",
-        getattr(args, "experts", None))
+        getattr(args, "experts", None), getattr(args, "expert_top_k", None), getattr(args, "shared_expert", None))
+    activation = args.ffn_activation or DEFAULT_FFN_ACTIVATION
     extensions["mtp_attention"] = bool(getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0))
     if aspect_ratio is not None and attention == "mha":
         # Preserve the historical reference on every previously valid run.
@@ -45,12 +46,11 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         num_heads = num_kv_heads = latent // args.head_dim + 1
         model_dim = num_heads * args.head_dim
     align = 128 if args.ffn_align is None else args.ffn_align
-    ffn_hidden_dim = resolve_ffn_width(model_dim, args.ffn_activation, expansion=args.ffn_expansion,
+    ffn_hidden_dim = resolve_ffn_width(model_dim, activation, expansion=args.ffn_expansion,
                                       hidden=args.ffn_hidden_dim, align=align)
-    if (extensions["expert_latent_dim"] and extensions["expert_hidden_dim"] is None
-            and args.ffn_activation == "swiglu"):
+    if extensions["expert_latent_dim"] and extensions["expert_hidden_dim"] is None:
         extensions["expert_hidden_dim"] = resolve_ffn_width(
-            extensions["expert_latent_dim"], args.ffn_activation, expansion=args.ffn_expansion, align=align)
+            extensions["expert_latent_dim"], activation, expansion=args.ffn_expansion, align=align)
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         **extensions,
@@ -61,7 +61,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         attention_variant=attention if attention in VARIANTS else None,
         sparse_budget=args.sparse_budget if attention in BUDGETED else 128,
         window_pattern=args.window_pattern,
-        ffn_hidden_dim=ffn_hidden_dim, ffn_activation=args.ffn_activation, long_window=args.long_window,
+        ffn_hidden_dim=ffn_hidden_dim, ffn_activation=activation, long_window=args.long_window,
         short_window=args.short_window, embedding_precision=args.embedding_precision,
         compute_dtype=dtype,
     )
@@ -74,7 +74,6 @@ def preview_model(args, vocab_size, dtype):
     from copy import copy
     args = copy(args)
     attention = args.attention or DEFAULT_TRAIN_ATTENTION
-    args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(getattr(args, "text_profile", "native"), "relu2")
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
     for name in ("dsa_top_k", "qsa_budget", "sparse_budget"):

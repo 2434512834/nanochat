@@ -6,7 +6,6 @@ from torch import nn
 import torch.nn.functional as F
 
 from nanochat.flash_attention import flash_attn
-from nanochat.training_routes.rotary import yarn_gain
 
 from .fa2_train import packed_fa2
 
@@ -144,7 +143,6 @@ class CausalSelfAttention(AttentionBase):
         self.head_dim = config.attention_head_dim
         if config.position is not None:
             self.rotary_dim = int(self.head_dim * config.position.partial_rotary_factor)
-        self.rotary_gain = yarn_gain(config)
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
         self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
@@ -198,7 +196,7 @@ class CausalSelfAttention(AttentionBase):
             q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
             k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
         q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,)) # QK norm
-        gain = 1.2 * self.rotary_gain
+        gain = 1.2
         if _softmax_scale is not None:
             # (gain Q) (gain K)^T / sqrt(D) with just one BF16 rounding.
             q_gain = gain * gain * self.head_dim ** -0.5 / _softmax_scale

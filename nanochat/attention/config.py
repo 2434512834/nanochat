@@ -61,7 +61,6 @@ VENDORS = {
     "msa": "MiniMax block sparse attention",
     "lightning+full": "Lightning Attention with full attention",
     "gemma-kv": "Sliding and global attention sharing KV across layers",
-    "chunked+nope": "Chunked RoPE and full NoPE",
     "nsa": "Native sparse attention",
     "moba": "Mixture of block attention",
     "gla": "Gated linear attention",
@@ -104,10 +103,10 @@ BUDGETED = ("csa2", "gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa",
             "kda+mla+dsa", "moba", "msa", "nsa", "csa+hca+swa")
 LATENT = ("kda+mla",)
 LOCAL = ("swa-gqa", "gdn+swa", "mamba+swa", "rg-lru+swa")
-REFERENCE = (*LINEAR, *BLOCKS, *PATTERNS, *SHARED_KV, "chunked+nope", "differential", "tpa")
+REFERENCE = (*LINEAR, *BLOCKS, *PATTERNS, *SHARED_KV, "differential", "tpa")
 MIN_LAYERS = {
     **dict.fromkeys((*REFERENCE, "gdn", "kda", "gdp", "delta-product", "swa-gqa"), 1),
-    **dict.fromkeys((*LINEAR_HYBRIDS, "gemma-kv", "chunked+nope"), 4),
+    **dict.fromkeys((*LINEAR_HYBRIDS, "gemma-kv"), 4),
     "gated-dsa+indexcache": 2, "csa2": 3, "csa+hca+swa": 2, "yoco": 3,
 }
 

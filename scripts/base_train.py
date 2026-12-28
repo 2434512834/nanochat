@@ -38,6 +38,7 @@ import torch
 import torch.distributed as dist
 from torch._dynamo.callback import on_compile_end, on_compile_start
 
+from nanochat.ffn import DEFAULT_FFN_ACTIVATION
 from nanochat.gpt import GPT
 from nanochat.gpt_compile import compile_gpt
 from nanochat.base_rng import capture_base_rng, restore_base_rng
@@ -843,7 +844,7 @@ else:
             parser.error("--dsa-top-k must be at least 2")
     elif args.dsa_top_k is not None:
         parser.error("--dsa-top-k requires --attention dsa")
-    args.ffn_activation = args.ffn_activation or {"qwen4": "swiglu", "kimi-pro": "situ"}.get(args.text_profile, "relu2")
+    args.ffn_activation = args.ffn_activation or DEFAULT_FFN_ACTIVATION
     args.model_seed = 42 if args.model_seed is None else args.model_seed
     args.embedding_precision = args.embedding_precision or "A"
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align

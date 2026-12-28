@@ -111,7 +111,7 @@ def check_distinct(layouts):
     seen = {}
     for name, layout in layouts.items():
         # Preserve the real checkpoint digest in the report. Compare actual
-        # layer windows (including the forced full final layer) and scaling.
+        # layer windows (including the forced full final layer) only.
         config = layout["model_config"].copy()
         if config.get("depth_init") == "scaled" and config["n_layer"] <= 6:
             config.pop("depth_init")
@@ -120,8 +120,6 @@ def check_distinct(layouts):
         if not layout["dense_ffn_layers"] and (config.get("expert_hidden_dim") or
                 config.get("expert_latent_dim") and not config.get("shared_expert")):
             config.pop("ffn_hidden_dim", None)
-        if layout["rope_factor"] == 1 and layout["rope"] in ("linear", "ntk"):
-            config.pop("rope_mode")
         settings = (config, layout["window_sizes"], *(layout[k] for k in TRAINING_CONTROLS))
         key = json.dumps(settings, sort_keys=True, allow_nan=False)
         if key in seen:

@@ -14,13 +14,12 @@ def config(name, dtype="float32"):
                      attention_variant=name, attention_block_size=4, short_window=3, compute_dtype=dtype)
 
 
-@pytest.mark.parametrize("name", ["chunked+nope", "longformer"])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("offset,size", [(5, 1), (6, 4), (8, 1), (11, 12), (31, 1)])
 @torch.inference_mode()
-def test_irrelevant_old_cache_is_never_read(name, dtype, offset, size):
+def test_irrelevant_old_cache_is_never_read(dtype, offset, size):
     torch.manual_seed(33)
-    cfg = config(name, dtype)
+    cfg = config("longformer", dtype)
     model = GPT(cfg).eval()
     model.init_weights()
     for block in model.transformer.h:
@@ -29,12 +28,9 @@ def test_irrelevant_old_cache_is_never_read(name, dtype, offset, size):
     cache = KVCache(2, 4, 32, 16, 4, "cpu", model.compute_dtype, **model.kv_cache_options())
     model(ids[:, :offset], kv_cache=cache, logits_mode="none")
     positions = torch.arange(32)
-    if name == "longformer":
-        expired = (positions < offset - cfg.short_window) & (positions != 0) & (positions != cfg.attention_block_size)
-    else:
-        expired = positions < (offset // cfg.attention_block_size) * cfg.attention_block_size
+    expired = (positions < offset - cfg.short_window) & (positions != 0) & (positions != cfg.attention_block_size)
     assert expired.any()
-    for i in range(4 if name == "longformer" else 3):
+    for i in range(cfg.n_layer):
         keys, values = cache.get_layer_cache(i)
         keys[:, expired] = torch.nan
         values[:, expired] = torch.inf

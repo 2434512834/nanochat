@@ -12,7 +12,7 @@ from nanochat import campaign, checkpoint_manager as cm
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
 from test_checkpoint_manager import (
-    base_resume_metadata, make_tokenizer, optimizer_fixture, sft_resume_metadata, small_config,
+    base_resume_metadata, checkpoint_weights_fixture, make_tokenizer, optimizer_fixture, sft_resume_metadata, small_config,
 )
 
 
@@ -21,7 +21,7 @@ def _save_worker(rank, store, directory):
     try:
         tok = make_tokenizer()
         meta = {**bind_model_config(small_config(tok)), **base_resume_metadata(2)}
-        cm.save_checkpoint(directory, 1, {"table": torch.ones(2)}, optimizer_fixture(owner=rank),
+        cm.save_checkpoint(directory, 1, checkpoint_weights_fixture(tok), optimizer_fixture(owner=rank),
                            meta, rank=rank, tokenizer=tok)
     finally:
         dist.destroy_process_group()

@@ -27,7 +27,7 @@ CASES = {
     "mla+gated-dsa+indexcache": dict(attention_variant="gated-dsa+indexcache", dsa_mla=True, sparse_budget=8),
     "gdn+qsa": {"qsa_budget": 8},
     **{v: dict(attention_variant=v, sparse_budget=(2 if v in BLOCKS else 8) if v in BUDGETED else 128,
-               attention_block_size=4 if v in (*BLOCKS, *PATTERNS, "chunked+nope") else 16,
+               attention_block_size=4 if v in (*BLOCKS, *PATTERNS) else 16,
                n_kv_head=ATTENTION_KV_HEADS.get(v, 8)) for v in VARIANTS},
     "gated": {"attention_output_gate": True},
     "local": {"window_pattern": "SSSL", "short_window": 16},
@@ -37,7 +37,6 @@ CASES = {
     "bigram": {"ngram_buckets": 257},
     **{f"residual-{v}": {"residual_mode": v}
        for v in ("learned", "attention", "attention-gated", "streams")},
-    **{f"rope-{v}": {"rope_mode": v, "rope_factor": 2.} for v in ("linear", "ntk", "yarn")},
     **{f"gqa-rope-{v}": {"n_kv_head": 2, "position": {
         "mode": "native" if v == 1 else "hprope", "base": 1000000, "partial_rotary_factor": v}}
        for v in (1., .5, .25, .125)},

@@ -187,9 +187,6 @@ class ModelStats:
             transformer_matrices += sum(p.numel() for p in self.stream_readout.parameters())
         if self.mtp_layer is not None:
             transformer_matrices += sum(p.numel() for p in self.mtp_layer.parameters())
-        if self.vision is not None:
-            wte += self.vision.positions.weight.numel()
-            transformer_matrices += sum(p.numel() for p in self.vision.projection_parameters())
         scalars = 0 if self.config.text_profile == "plain" else (
             self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel()
             + self.smear_lambda.numel() + self.backout_lambda.numel())

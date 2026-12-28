@@ -11,6 +11,10 @@ import math
 from types import MappingProxyType
 
 
+DEFAULT_FFN_ACTIVATION = "swiglu"
+DEFAULT_FFN_EXPANSION = 2.76
+
+
 @dataclass(frozen=True)
 class FFNActivation:
     gated: bool
@@ -30,6 +34,11 @@ def situ(gate, value):
     return (4 * (gate / 4).tanh() * gate.sigmoid()) * (25 * (value / 25).tanh())
 
 
+def gelu(value):
+    from torch.nn.functional import gelu as functional_gelu
+    return functional_gelu(value)
+
+
 def geglu(gate, value):
     from torch.nn.functional import gelu
     return gelu(gate) * value
@@ -39,6 +48,7 @@ FFN_REGISTRY = MappingProxyType({
     "relu2": FFNActivation(gated=False, apply=relu2),
     "swiglu": FFNActivation(gated=True, apply=swiglu),
     "situ": FFNActivation(gated=True, apply=situ),
+    "gelu": FFNActivation(gated=False, apply=gelu),
     "geglu": FFNActivation(gated=True, apply=geglu),
 })
 FFN_ACTIVATIONS = tuple(FFN_REGISTRY)
@@ -69,7 +79,7 @@ def parse_expansion(value):
 
 
 def resolve_ffn_width(width, activation, *, expansion=None, hidden=None, align=128):
-    """Round exactly once. Three SwiGLU matrices share the budget of two 4d matrices."""
+    """Apply the configured expansion and round up to the alignment once."""
     get_ffn_activation(activation)
     if type(width) is not int or width < 1 or type(align) is not int or align < 1:
         raise ValueError("Model width and FFN alignment must be positive integers")
@@ -80,6 +90,6 @@ def resolve_ffn_width(width, activation, *, expansion=None, hidden=None, align=1
             raise ValueError("--ffn-hidden-dim must be a positive multiple of --ffn-align")
         return hidden
     if expansion is None:
-        expansion = "8/3" if activation == "swiglu" else 4
+        expansion = DEFAULT_FFN_EXPANSION
     ratio = Fraction(str(parse_expansion(expansion)))
     return math.ceil(width * ratio / align) * align

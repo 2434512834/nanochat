@@ -13,7 +13,6 @@
     "window_pattern": "L",
     "embedding_precision": "C",
     "ffn_activation": "swiglu",
-    "ffn_hidden_dim": 5504,
     "dsa_top_k": 128,
     "dsa_score_gap": 4
   },

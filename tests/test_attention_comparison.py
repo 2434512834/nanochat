@@ -176,7 +176,7 @@ def test_reference_preflight_distinguishes_policy_from_execution(name, backend, 
     assert report["attention_layers"] == [type(b.attn).__name__ for b in model.transformer.h]
 
 
-@pytest.mark.parametrize("name", ["gla", "retnet", "moba", "reformer", "chunked+nope"])
+@pytest.mark.parametrize("name", ["gla", "retnet", "moba", "reformer"])
 def test_reference_compiled_projection_only_used_in_training(name):
     model = GPT(_config(name))
     model.init_weights()
@@ -192,23 +192,6 @@ def test_reference_compiled_projection_only_used_in_training(name):
     model(ids, targets=ids)
     model.eval()(ids)
     assert calls == [layer]
-
-
-def test_chunked_attention_boundaries_and_nope_readout():
-    model = GPT(_config("chunked+nope", attention_block_size=4))
-    model.init_weights()
-    chunk = model.transformer.h[0].attn
-    global_layer = model.transformer.h[3].attn
-    x = torch.randn(1, 8, 32)
-    rope = model.cos[:, :8], model.sin[:, :8]
-    other_rope = tuple(t.flip(1) for t in rope)
-    torch.testing.assert_close(global_layer.project(x, rope), global_layer.project(x, other_rope))
-    assert not torch.equal(chunk.project(x, rope)[0], chunk.project(x, other_rope)[0])
-    q = torch.zeros(1, 8, 4, 8)
-    v = torch.arange(8.).view(1, 8, 1, 1).expand_as(q)
-    visible = torch.ones(1, 8, 8, dtype=torch.bool).tril()
-    y = chunk.attend(x, q, q, v, torch.arange(8)[None], visible)
-    torch.testing.assert_close(y[0, :, 0, 0], torch.tensor([0., .5, 1., 1.5, 4., 4.5, 5., 5.5]))
 
 
 def test_delta_product_has_multiple_updates_without_intertoken_decay():

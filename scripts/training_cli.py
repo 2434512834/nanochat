@@ -12,7 +12,7 @@ from nanochat.attention.config import (
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
-from nanochat.ffn import parse_expansion
+from nanochat.ffn import DEFAULT_FFN_EXPANSION, parse_expansion
 from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
@@ -66,10 +66,10 @@ def _add_common_options(parser):
 
 def add_ffn_options(parser):
     parser.add_argument("--ffn-activation", choices=FFN_ACTIVATIONS,
-                        help="Override the fresh training activation. Resumes use the saved architecture.")
+                        help="Fresh training activation (default: SwiGLU). Resumes use the saved architecture.")
     width = parser.add_mutually_exclusive_group()
     width.add_argument("--ffn-expansion", type=parse_expansion,
-                       help="Positive ratio or fraction. Default 8/3 for SwiGLU, 4 for other activations.")
+                       help=f"Positive ratio or fraction. Default {DEFAULT_FFN_EXPANSION} for all activations.")
     width.add_argument("--ffn-hidden-dim", type=int, help="Exact aligned hidden width")
     parser.add_argument("--ffn-align", type=int, help="FFN alignment multiple (default 128)")
 

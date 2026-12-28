@@ -38,9 +38,6 @@ def attention_class(config, layer_idx):
     if variant in SHARED_KV:
         from .sharing import SharedKVAttention
         return SharedKVAttention
-    if variant == "chunked+nope":
-        from .sharing import ChunkedAttention, NoPEAttention
-        return NoPEAttention if readout else ChunkedAttention
     if variant == "differential":
         from .projections import DifferentialAttention
         return DifferentialAttention

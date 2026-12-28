@@ -50,8 +50,7 @@
     "position": {
       "baseline": {"rope-mode": "native"},
       "high_base": {"position": {"base": 1000000}},
-      "partial": {"position": {"partial_rotary_factor": 0.5}},
-      "yarn": {"rope-mode": "yarn", "rope-factor": 2.0}
+      "partial": {"position": {"partial_rotary_factor": 0.5}}
     },
     "experts": {
       "baseline": {"moe": false},

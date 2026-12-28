@@ -156,7 +156,7 @@ def build_plan(options, gpu):
         depth = 6 if options.family == "3090" else 2
         base.update(steps=options.base_steps or 20, args=[
             "--dataset-path=data/base", f"--depth={depth}", "--aspect-ratio=128",
-            "--head-dim=64", "--attention=gqa-2", "--ffn-activation=relu2", "--max-seq-len=2048",
+            "--head-dim=64", "--attention=gqa-2", "--max-seq-len=2048",
             "--window-pattern=L", "--device-batch-size=1", "--total-batch-size=2048",
             "--compute-dtype=bfloat16",
             "--warmup-steps=2", "--weight-decay=0", "--eval-every=10", "--eval-tokens=4096",

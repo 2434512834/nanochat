@@ -306,7 +306,7 @@ def test_all_routed_fixed_width_rejects_ineffective_ffn_ablation():
 
     def layouts(prefix):
         flags = ["--depth=2", "--aspect-ratio=16", "--head-dim=8", "--moe",
-                 "--experts=4", "--expert-hidden-dim=128", f"--first-dense-layers={prefix}"]
+                 "--experts=4", "--expert-hidden-dim=128", "--no-shared-expert", f"--first-dense-layers={prefix}"]
         return {str(width): describe(base_parser().parse_args([*flags, f"--ffn-hidden-dim={width}"]), 128)
                 for width in (128, 256)}
     invalid = layouts(0)

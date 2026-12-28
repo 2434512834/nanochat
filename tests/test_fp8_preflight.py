@@ -14,8 +14,8 @@ def test_speedrun_shapes():
     shapes = inventory(model, args.device_batch_size)
     assert "lm_head" in shapes[32768, 1536, 32768]
     assert (32768, 1536, 256) in shapes
-    assert (32768, 1536, 6144) in shapes
-    assert (32768, 6144, 1536) in shapes
+    assert "transformer.h.0.mlp.c_gate" in shapes[32768, 1536, 4352]
+    assert "transformer.h.0.mlp.c_proj" in shapes[32768, 4352, 1536]
 
 
 def test_failure_report_without_gpu(tmp_path, monkeypatch):

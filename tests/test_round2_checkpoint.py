@@ -9,7 +9,9 @@ import torch
 from nanochat import checkpoint_manager as cm
 from nanochat.optim import MuonAdamW
 from test_base_four_step_resume import _exact
-from test_checkpoint_manager import base_resume_metadata, make_tokenizer, optimizer_fixture, small_config
+from test_checkpoint_manager import (
+    base_resume_metadata, checkpoint_weights_fixture, make_tokenizer, optimizer_fixture, small_config,
+)
 from test_optimizer_state_regressions import _adam, _muon, _param
 
 
@@ -20,7 +22,7 @@ def _save(path, step, bad=None):
         state["state"][0]["exp_avg"] = torch.tensor([1e39], dtype=torch.float64)
     if bad == "variance":
         state["state"][0]["exp_avg_sq"].neg_()
-    cm.save_checkpoint(path, step, {"w": torch.tensor([float("nan") if bad == "model" else 1.])},
+    cm.save_checkpoint(path, step, checkpoint_weights_fixture(tok, float("nan") if bad == "model" else 1.),
                        state, {"model_config": asdict(small_config(tok)), **base_resume_metadata()},
                        tokenizer=tok)
 
@@ -43,7 +45,7 @@ def _legacy_fault(path, step, model):
     name = f"model_{step:06d}.pt" if model else f"optim_{step:06d}_rank0.pt"
     data = torch.load(path / name, weights_only=True)
     if model:
-        data["model_state_dict"]["w"].fill_(float("inf"))
+        data["model_state_dict"]["smear_lambda"].fill_(float("inf"))
     else:
         slot = data["optimizer_state_dict"]["state"][0]
         slot["exp_avg"] = torch.tensor([1e39], dtype=torch.float64)
@@ -144,7 +146,7 @@ def test_master_corruption_blocks_publication(tmp_path, damage):
     else:
         slot["master_weight"].fill_(torch.finfo(torch.float32).max)
     with pytest.raises(cm.CheckpointError, match="master"):
-        cm.save_checkpoint(tmp_path, 1, {"w": torch.ones(1, dtype=torch.bfloat16)}, state,
+        cm.save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tok, dtype=torch.bfloat16), state,
                            {"model_config": asdict(small_config(tok)), **base_resume_metadata()},
                            tokenizer=tok)
     assert not (tmp_path / "meta_000001.json").exists()
@@ -187,7 +189,7 @@ def test_invalid_serialized_moments_cannot_publish(tmp_path, damage):
         group["params"].append(0)
     tok = make_tokenizer()
     with pytest.raises(cm.CheckpointError):
-        cm.save_checkpoint(tmp_path, 1, {"w": torch.ones(1)}, state,
+        cm.save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tok), state,
                            {"model_config": asdict(small_config(tok)), **base_resume_metadata()},
                            tokenizer=tok)
     assert not (tmp_path / "meta_000001.json").exists()
@@ -205,7 +207,7 @@ def test_master_dtype_sets_moment_range_at_publication(tmp_path, dtype, limit, b
 
     def publish(step, value):
         slot["exp_avg"].fill_(value)
-        cm.save_checkpoint(tmp_path, step, {"w": torch.ones(1, dtype=dtype)}, state,
+        cm.save_checkpoint(tmp_path, step, checkpoint_weights_fixture(tok, dtype=dtype), state,
                            deepcopy(meta), tokenizer=tok)
 
     publish(1, limit)

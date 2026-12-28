@@ -57,7 +57,7 @@ def test_archive_refuses_a_destination_created_after_staging(tmp_path, monkeypat
 def test_dcp_interrupted_before_commit_can_retry_same_destination(tmp_path, monkeypatch):
     from nanochat.checkpoint_manager import save_checkpoint
     from nanochat.distributed import archive
-    from test_checkpoint_manager import base_resume_metadata, make_tokenizer, optimizer_fixture, small_config
+    from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, make_tokenizer, optimizer_fixture, small_config
 
     source = tmp_path / "native"
     packed = tmp_path / "archive"
@@ -65,7 +65,7 @@ def test_dcp_interrupted_before_commit_can_retry_same_destination(tmp_path, monk
     tokenizer = make_tokenizer()
     metadata = {**base_resume_metadata(), "model_config": asdict(small_config(tokenizer)),
                 "training_policy": {"target_weighting": "global_valid_token"}}
-    save_checkpoint(source, 1, {"weight": torch.ones(1)}, optimizer_fixture(), metadata, tokenizer=tokenizer)
+    save_checkpoint(source, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(), metadata, tokenizer=tokenizer)
     port = (tmp_path / "gloo-store").as_uri()
     dist.init_process_group("gloo", init_method=port, rank=0, world_size=1, timeout=timedelta(seconds=30))
     try:

@@ -20,9 +20,9 @@ def recipe():
 def test_one_module_at_a_time(tmp_path, capsys):
     spec = recipe()
     variants = components(spec)
-    assert len(variants) == 16
+    assert len(variants) == 15
     jobs = dict(plan(spec, True))
-    assert len(jobs) == 48
+    assert len(jobs) == 45
     for name, args in jobs.items():
         choice, seed = name.rsplit("-seed", 1)
         resolved = base_parser().parse_args(args)
@@ -119,8 +119,6 @@ def test_invalid_or_identical_layouts_fail_before_output(tmp_path):
 @pytest.mark.parametrize("axis,change", [
     ("attention", {"attention": "gqa-2", "short-window": 64}),
     ("attention", {"attention": "gqa-2", "window-pattern": "LLLS", "short-window": 64}),
-    ("position", {"rope-mode": "linear"}),
-    ("position", {"rope-mode": "ntk", "rope-factor": 1.0}),
 ])
 def test_inactive_settings_do_not_create_new_trials(axis, change, tmp_path):
     spec = dict(recipe(), seeds=[42])
@@ -137,14 +135,14 @@ def test_effective_windows_scaling_and_optimizer_are_distinct(tmp_path, capsys):
     spec["modules"]["attention"] = {"baseline": {"attention": "gqa-2"},
                                     "short": {"attention": "gqa-2", "window-pattern": "S", "short-window": 64}}
     spec["modules"]["position"] = {"baseline": {"rope-mode": "native"},
-                                   "linear": {"rope-mode": "linear", "rope-factor": 2.0}}
+                                   "high_base": {"position": {"base": 1000000}}}
     path = tmp_path / "recipe.json"
     path.write_text(json.dumps(spec))
     launch_text.main(["a100", "ablation", str(path), "--output", str(tmp_path / "unused"),
                       "--only", "attention", "--only", "position", "--estimate"])
     rows = json.loads(capsys.readouterr().out)
     assert rows["attention__short-seed42"]["layout"]["window_sizes"] == [[64, 0]] * 3 + [[512, 0]]
-    assert rows["position__linear-seed42"]["layout"]["rope_factor"] == 2.0
+    assert rows["position__high_base-seed42"]["layout"]["position"]["base"] == 1000000
 
 
 @pytest.mark.parametrize("length", [12288, 131072, 1048576])

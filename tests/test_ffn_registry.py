@@ -31,20 +31,20 @@ def test_invalid_ffn_rejected_by_all_entrypoints():
     with pytest.raises(SystemExit):
         base_parser().parse_args(["--ffn-activation=unregistered"])
     for name in ("unregistered", None, ["relu2"]):
-        config = GPTConfig(ffn_activation=name)
+        config = GPTConfig(ffn_activation=name, ffn_hidden_dim=64)
         with pytest.raises(ValueError, match="Unsupported FFN activation"):
             bind_model_config(config)
         with pytest.raises(ValueError, match="Unsupported FFN activation"):
             MLP(config)
 
 
-@pytest.mark.parametrize("activation", ["relu2", "swiglu", "situ", "geglu"])
+@pytest.mark.parametrize("activation", ["relu2", "swiglu", "situ", "gelu", "geglu"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_ffn_layout_math_and_all_gradients(activation, dtype):
     torch.manual_seed(42)
     layer = MLP(GPTConfig(n_embd=32, ffn_hidden_dim=64, ffn_activation=activation))
     keys = ["c_fc.weight", "c_proj.weight"]
-    if activation != "relu2":
+    if activation not in ("relu2", "gelu"):
         keys.insert(1, "c_gate.weight")
     assert list(layer.state_dict()) == keys
     x = torch.randn(2, 3, 64, dtype=dtype)[..., ::2].requires_grad_()
@@ -52,6 +52,8 @@ def test_ffn_layout_math_and_all_gradients(activation, dtype):
     value = F.linear(x, layer.c_fc.weight.to(dtype))
     if activation == "relu2":
         hidden = F.relu(value).square()
+    elif activation == "gelu":
+        hidden = F.gelu(value)
     else:
         gate = F.linear(x, layer.c_gate.weight.to(dtype))
         if activation == "swiglu":

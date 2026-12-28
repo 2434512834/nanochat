@@ -52,6 +52,18 @@ def test_legacy_float16_checkpoint_config_is_read_only():
     assert bind_model_config(loaded, allow_legacy_float16=True) == binding
 
 
+def test_text_config_accepts_legacy_inactive_visual_defaults():
+    config = _config(make_tokenizer())
+    binding = bind_model_config(config)
+    legacy = binding | {
+        "model_config": binding["model_config"] | {"vision_image_size": 0, "vision_patch_size": 16},
+    }
+    assert parse_model_config(legacy, require_digest=True) == config
+    legacy["model_config"]["vision_image_size"] = 32
+    with pytest.raises(ValueError, match="removed visual model"):
+        parse_model_config(legacy, require_digest=True)
+
+
 def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
 
     tokenizer = make_tokenizer()

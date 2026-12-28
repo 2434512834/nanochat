@@ -43,7 +43,7 @@ def test_preview_and_direct_scale_reference_agree(flags, count):
 def test_deep_latent_does_not_break_d12_reference(latent, expected):
     args = training_cli.base_parser().parse_args([
         "--depth=32", "--aspect-ratio=64", "--head-dim=128", "--attention=mha",
-        "--experts=4", "--ffn-activation=swiglu", "--embedding-precision=C",
+        "--moe", "--experts=4", "--ffn-activation=swiglu", "--embedding-precision=C",
         f"--expert-latent-dim={latent}"])
     target = preview_model(args, 128, "float32")
     ref = build_model_meta(args, 12, "mha", 128, "float32", aspect_ratio=64)
@@ -97,7 +97,7 @@ def test_expert_parallel_base_reports_global_parameters(tmp_path):
                NANOCHAT_TRIAL_RESULT=str(result_file), TORCH_COMPILE_DISABLE="1")
     flags = ["--device-type=cpu", "--compute-dtype=float32", "--attention-backend=sdpa",
              "--depth=1", "--aspect-ratio=32", "--head-dim=32", "--attention=mha",
-             "--window-pattern=L", "--max-seq-len=8", "--ffn-align=32", "--experts=4",
+             "--window-pattern=L", "--max-seq-len=8", "--ffn-align=32", "--moe", "--experts=4",
              "--expert-parallel", "--device-batch-size=1", "--total-batch-size=16",
              "--num-iterations=1", "--packing-buffer-size=4", "--eval-every=1",
              "--eval-tokens=16", "--core-metric-every=-1", "--sample-every=-1",

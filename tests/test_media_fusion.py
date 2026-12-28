@@ -29,11 +29,7 @@ def build():
     net = Fusion(decoder, {k: modality(k).encoder(width=16) for k in MODALITIES}).to(
         device
     )
-    images = torch.randn(1, 3, 32, 32, device=device)
     data = {
-        "image": images,
-        "vision": (images, torch.tensor([[3, 5]], device=device)),
-        "video": torch.randn(1, 2, 3, 32, 32, device=device),
         "audio": torch.randn(1, 3, 64, device=device),
     }
     return net, torch.tensor([[1, 2, 3, 4]], device=device), data
@@ -45,7 +41,7 @@ def test_prefix_targets_gradients_and_kv():
     y = x.roll(-1, dims=1)
     y[0, 0] = -1
     loss = net(x, media, y)
-    scores = net(x, dict(reversed(list(media.items()))))
+    scores = net(x, media)
     torch.testing.assert_close(
         loss, F.cross_entropy(scores[0, -x.size(1) :], y[0], ignore_index=-1)
     )

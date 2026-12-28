@@ -17,7 +17,7 @@ def build_encoder(spec, config):
 
 
 def vocabulary(task, samples):
-    if task in ("asr", "ocr"):
+    if task == "asr":
         return ["", *sorted({c for item in samples for c in item.label})]
     return sorted({item.label for item in samples})
 
@@ -25,7 +25,7 @@ def vocabulary(task, samples):
 class Recognizer(nn.Module):
     def __init__(self, encoder, task, labels):
         super().__init__()
-        self.transcribe = task in ("asr", "ocr")
+        self.transcribe = task == "asr"
         self.encoder = encoder
         if (
             len(labels) < 2

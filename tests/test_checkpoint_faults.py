@@ -19,7 +19,7 @@ import torch.multiprocessing as mp
 from nanochat import checkpoint_manager
 from nanochat.gpt import GPTConfig
 from tokenizer_test_helpers import make_tokenizer
-from test_checkpoint_manager import base_resume_metadata, optimizer_fixture
+from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, optimizer_fixture
 
 
 def _tokenizer():
@@ -38,7 +38,7 @@ def _metadata(tokenizer, world_size):
 
 def _save(directory, step, tokenizer, *, rank=0, world_size=1):
     checkpoint_manager.save_checkpoint(
-        directory, step, {"weight": torch.tensor(step)}, optimizer_fixture(rank=rank, step=step),
+        directory, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(rank=rank, step=step),
         _metadata(tokenizer, world_size), rank=rank, tokenizer=tokenizer,
     )
 
@@ -123,7 +123,7 @@ def test_enospc_after_preflight_preserves_previous_step_and_allows_retry(
     assert not (tmp_path / "meta_000002.json").exists()
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
     after = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
-    assert after[0]["weight"].item() == before[0]["weight"].item() == 1
+    assert after[0]["smear_lambda"].item() == before[0]["smear_lambda"].item() == 1
     assert after[1] == before[1] == optimizer_fixture(rank=0, step=1)
     with pytest.raises(checkpoint_manager.CheckpointError, match="cannot read checkpoint metadata"):
         checkpoint_manager.load_checkpoint(tmp_path, 2, "cpu", load_optimizer=True)
@@ -146,7 +146,7 @@ def test_concurrent_saves_publish_only_one_verified_step(tmp_path):
         assert sorted(pool.map(lambda _: save(), range(2))) == [False, True]
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
     model, optimizer, _ = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
-    assert model["weight"].item() == 1 and optimizer == optimizer_fixture(rank=0, step=1)
+    assert model["smear_lambda"].item() == 1 and optimizer == optimizer_fixture(rank=0, step=1)
 
 
 def test_missing_rank_shard_falls_back_only_for_automatic_resume(tmp_path):
@@ -332,7 +332,7 @@ def test_base_rng_corruption_is_rejected_before_optimizer_restore(tmp_path, dama
     _save(tmp_path, 1, tok)
     metadata = _metadata(tok, 1)
     metadata["loop_state"].update(rng_version=2, torch_rng_states=[capture_base_rng("cpu", 0)])
-    checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, optimizer_fixture(), metadata, tokenizer=tok)
+    checkpoint_manager.save_checkpoint(tmp_path, 2, checkpoint_weights_fixture(tok), optimizer_fixture(), metadata, tokenizer=tok)
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 2
     path = tmp_path / "meta_000002.json"
     data = json.loads(path.read_bytes())
@@ -364,7 +364,7 @@ def _rank_faults(rank, directory, store_uri):
                                ("tokenizer", "unverified tokenizer"), ("shard", "optimizer state")):
             with pytest.raises(checkpoint_manager.CheckpointError, match=message):
                 checkpoint_manager.save_checkpoint(
-                    root, 2 if rank and fault == "step" else 1, {"weight": torch.ones(1)},
+                    root, 2 if rank and fault == "step" else 1, checkpoint_weights_fixture(tok),
                     [] if rank and fault == "shard" else {}, _metadata(tok, 2),
                     rank=0 if fault == "rank" else rank, tokenizer=tok,
                     tokenizer_verified=not (rank and fault == "tokenizer"))
@@ -391,9 +391,9 @@ def test_rank_preflight_and_abrupt_exit_do_not_publish(tmp_path):
 def test_default_publication_rejects_nonfinite_state(tmp_path, bad):
     tokenizer = _tokenizer()
     _save(tmp_path, 1, tokenizer)
-    weights = {"weight": torch.ones(1)}
+    weights = checkpoint_weights_fixture(tokenizer)
     optimizer = optimizer_fixture()
-    (weights["weight"] if bad == "model" else optimizer["state"][0]["exp_avg"]).fill_(torch.inf)
+    (weights["smear_lambda"] if bad == "model" else optimizer["state"][0]["exp_avg"]).fill_(torch.inf)
     with pytest.raises(checkpoint_manager.CheckpointError, match="Nonfinite"):
         checkpoint_manager.save_checkpoint(tmp_path, 2, weights, optimizer,
                                            _metadata(tokenizer, 1), tokenizer=tokenizer)
@@ -409,9 +409,9 @@ def test_invalid_numeric_candidate_falls_back(tmp_path, monkeypatch, damage):
     tokenizer = _tokenizer()
     _save(tmp_path, 1, tokenizer)
     optimizer = optimizer_fixture()
-    weights = {"weight": torch.ones(1)}
+    weights = checkpoint_weights_fixture(tokenizer)
     if damage == "model":
-        weights["weight"].fill_(torch.nan)
+        weights["smear_lambda"].fill_(torch.nan)
     elif damage == "variance":
         optimizer["state"][0]["exp_avg_sq"].fill_(-1)
     elif damage == "overflow":
@@ -436,7 +436,7 @@ def test_unrepresentable_moment_never_publishes_metadata(tmp_path):
     optimizer = optimizer_fixture()
     optimizer["state"][0]["exp_avg"] = torch.tensor([1e39], dtype=torch.float64)
     with pytest.raises(checkpoint_manager.CheckpointError, match="exp_avg"):
-        checkpoint_manager.save_checkpoint(tmp_path, 2, {"weight": torch.ones(1)}, optimizer,
+        checkpoint_manager.save_checkpoint(tmp_path, 2, checkpoint_weights_fixture(tokenizer), optimizer,
                                            _metadata(tokenizer, 1), tokenizer=tokenizer)
     assert not (tmp_path / "meta_000002.json").exists()
     assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1

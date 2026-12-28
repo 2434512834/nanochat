@@ -11,7 +11,7 @@
     "vocab_size": 13000,
     "window_pattern": "L",
     "embedding_precision": "C",
-    "ffn_activation": "relu2"
+    "ffn_activation": "swiglu"
   },
   "micro_batch": 2,
   "sequence_len": 128,

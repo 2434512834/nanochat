@@ -13,7 +13,7 @@ import torch
 
 from nanochat import checkpoint_manager as cm, dataloader
 from nanochat.checkpoint_retention import plan_checkpoint_retention
-from test_checkpoint_manager import base_resume_metadata, optimizer_fixture, small_config
+from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, optimizer_fixture, small_config
 from tokenizer_test_helpers import make_tokenizer
 
 
@@ -38,7 +38,7 @@ def _save(root, step, tokenizer, row=None):
                 checkpoint_policy={"persistent": False})
     if row is not None:
         meta["dataloader"]["states"] = [row]
-    cm.save_checkpoint(root, step, {"weight": torch.tensor(step)}, optimizer_fixture(), meta,
+    cm.save_checkpoint(root, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(), meta,
                        tokenizer=tokenizer)
 
 

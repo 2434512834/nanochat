@@ -19,7 +19,7 @@ def smoke_config(args):
     # Eight query heads keep GQA-4 distinct from MHA at reduced width.
     args.depth, args.aspect_ratio, args.head_dim, args.max_seq_len = 4, 16, 8, 48
     args.dsa_top_k, args.qsa_budget, args.sparse_budget = 8, 8, 4
-    if args.attention in (*BLOCKS, *PATTERNS, "chunked+nope"):
+    if args.attention in (*BLOCKS, *PATTERNS):
         args.attention_block_size = 4
     if args.short_window is not None or "S" in args.window_pattern.upper():
         args.short_window = 16

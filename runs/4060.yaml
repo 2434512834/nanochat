@@ -11,8 +11,8 @@ model:
   attention: gqa-2
   attention_backend: fa2
   ffn_activation: swiglu
-  # Optional ffn_align (128), and either ffn_expansion (e.g. "8/3")
-  # or ffn_hidden_dim. Omit both for the activation's default.
+  # Optional ffn_align (128), and either ffn_expansion (default 2.76)
+  # or ffn_hidden_dim. Omit both to use the common expansion.
   context: 1024
 sft:
   sparse_lm_head_capacity: 0

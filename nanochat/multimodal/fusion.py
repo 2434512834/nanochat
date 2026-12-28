@@ -1,20 +1,20 @@
 """Opt-in media prefixes for a native GPT. Text targets are already next-token shifted."""
 
-from importlib import import_module
-
 import torch
 from torch import nn
 
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import KVCache
 
-MODALITIES = ("image", "vision", "audio", "video")
+MODALITIES = ("audio",)
 
 
 def modality(name):
     if name not in MODALITIES:
         raise ValueError(f"Unknown modality {name}")
-    return import_module(f"nanochat.multimodal.{name}.data").SPEC
+    from .audio.data import SPEC
+
+    return SPEC
 
 
 class Fusion(nn.Module):

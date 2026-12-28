@@ -10,7 +10,9 @@ from typing import Literal
 from nanochat.attention.config import (
     BLOCKS, BUDGETED, LATENT, MIN_LAYERS, PATTERNS, VARIANTS, attention_window_lengths as attention_window_lengths,
 )
-from nanochat.ffn import FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width
+from nanochat.ffn import (
+    DEFAULT_FFN_ACTIVATION, FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width,
+)
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
 from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
@@ -33,7 +35,7 @@ class GPTConfig:
     window_pattern: str = "L"
     # "auto" is constructor-only. Historical null widths mean exactly 4d.
     ffn_hidden_dim: int | None | Literal["auto"] = "auto"
-    ffn_activation: str = "relu2"
+    ffn_activation: str = DEFAULT_FFN_ACTIVATION
     long_window: int | None = None
     short_window: int | None = None
     embedding_precision: str = "A"
@@ -83,8 +85,6 @@ class GPTConfig:
     gated_residual: bool = False
     attention_dropout: float = 0.0
     mx_qat: bool = False
-    vision_image_size: int = 0
-    vision_patch_size: int = 16
     position: RoPEConfig | None = None
     depth_init: str = "legacy"
     attention_output_gate: bool = False
@@ -109,11 +109,10 @@ class GPTConfig:
 
     def __post_init__(self):
         if self.ffn_hidden_dim == "auto":
-            self.ffn_hidden_dim = (resolve_ffn_width(self.n_embd, "swiglu")
-                                   if self.ffn_activation == "swiglu" else None)
+            self.ffn_hidden_dim = resolve_ffn_width(self.n_embd, self.ffn_activation)
         if self.expert_hidden_dim == "auto":
-            self.expert_hidden_dim = (resolve_ffn_width(self.expert_latent_dim, "swiglu")
-                                      if self.expert_latent_dim and self.ffn_activation == "swiglu" else None)
+            self.expert_hidden_dim = (resolve_ffn_width(self.expert_latent_dim, self.ffn_activation)
+                                      if self.expert_latent_dim else None)
         if isinstance(self.position, dict):
             self.position = RoPEConfig.from_dict(self.position)
 
@@ -172,7 +171,7 @@ def validate_model_config(config, *, allow_legacy_float16=False):
             raise ValueError("MLA needs head_dim >= 4")
     if type(config.attention_block_size) is not int or not 1 <= config.attention_block_size <= max(16, config.sequence_len):
         raise ValueError("attention_block_size must be positive and fit the context or the default block size")
-    if config.attention_block_size != 16 and variant not in (*BLOCKS, *PATTERNS, "chunked+nope"):
+    if config.attention_block_size != 16 and variant not in (*BLOCKS, *PATTERNS):
         raise ValueError("attention_block_size requires a block or pattern attention variant")
     if type(config.tpa_rank) is not int or config.tpa_rank < 1 or (variant != "tpa" and config.tpa_rank != 2):
         raise ValueError("tpa_rank must be positive and requires TPA")
@@ -261,6 +260,11 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
+    # Historical text metadata sometimes serialized every dataclass default.
+    for field, default in (("vision_image_size", 0), ("vision_patch_size", 16)):
+        value = values.pop(field, default)
+        if type(value) is not int or value != default:
+            raise ValueError("This checkpoint requires the removed visual model")
     if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= values.keys():
         if document.get("model_config_schema_version") == 1:
             values.setdefault("attention_layout", "auto")

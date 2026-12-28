@@ -17,7 +17,7 @@ from nanochat.disk_preflight import checkpoint_policy, require_persistent_storag
 from nanochat.training_ops import resource_budget, resources
 from nanochat.training_ops.resources import TrainingBudget, read_budget, resource_preflight
 from scripts.training_resources import main
-from test_checkpoint_manager import base_resume_metadata, make_tokenizer, optimizer_fixture, small_config
+from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, make_tokenizer, optimizer_fixture, small_config
 
 
 def test_reservation_is_not_an_update_and_retries_consume_work(tmp_path):
@@ -192,11 +192,11 @@ def _save(path, step, *, kind="latest", bad=None):
     tok = make_tokenizer()
     metadata = {"checkpoint_policy": {"kind": kind, "persistent": False},
                 **base_resume_metadata(), "model_config": asdict(small_config(tok))}
-    weights = {"weight": torch.tensor(float("nan") if bad == "model" else 1.)}
+    weights = checkpoint_weights_fixture(tok, float("nan") if bad == "model" else 1.)
     state = optimizer_fixture()
     state["state"][0]["exp_avg"] = torch.tensor(float("inf") if bad == "optimizer" else 1.)
     # Match both AdamW moments to the scalar parameter in this fixture.
-    state["state"][0]["exp_avg_sq"] = torch.ones_like(weights["weight"])
+    state["state"][0]["exp_avg_sq"] = torch.ones_like(weights["smear_lambda"])
     save_checkpoint(path, step, weights, state, metadata, tokenizer=tok)
 
 
@@ -217,7 +217,7 @@ def _bad_shard_worker(rank, path, uri):
                     dataloader={"states": [{"rank": 0}, {"rank": 1}]})
         shard = {"exp_avg": torch.tensor(float("inf") if rank else 1.)}
         with pytest.raises(CheckpointError, match="rank 1.*Nonfinite"):
-            save_checkpoint(path, 2, {"weight": torch.ones(1)}, shard, meta, rank=rank, tokenizer=tok)
+            save_checkpoint(path, 2, checkpoint_weights_fixture(tok), shard, meta, rank=rank, tokenizer=tok)
     finally:
         dist.destroy_process_group()
 

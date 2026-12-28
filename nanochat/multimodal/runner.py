@@ -1,4 +1,4 @@
-"""Small single-device training and evaluation shared by the four media CLIs."""
+"""Small single-device training and evaluation shared by the audio CLIs."""
 
 import argparse
 import io
@@ -13,6 +13,7 @@ import torch
 from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.training_routes.admission import parse_training_row
+from nanochat.training_ops.health import require_finite_state
 
 from .objectives import Recognizer, build_encoder, edit_distance, vocabulary
 from .records import load_dataset
@@ -85,7 +86,10 @@ def _step(model, optimizer, sample, device):
         delta = torch.linalg.vector_norm(
             torch.stack([torch.linalg.vector_norm(p - q) for p, q in zip(params, before, strict=True)])
         )
-        moments = [v for p in params for key, v in optimizer.state[p].items() if key != "step"]
+        moments = [
+            value for param in params
+            for value in optimizer.state.get(param, {}).values() if torch.is_tensor(value)
+        ]
         if not delta.isfinite() or delta == 0 or not torch.stack([t.isfinite().all() for t in moments]).all():
             raise ValueError("Invalid parameter update or optimizer state")
     return {"loss": loss.item(), "grad_norm": norm.item(), "update_norm": delta.item()}
@@ -93,23 +97,15 @@ def _step(model, optimizer, sample, device):
 
 def _resume_optimizer(model, optimizer, previous):
     optimizer.load_state_dict(previous["optimizer"])
-    group = optimizer.param_groups[0]
-    if any(group[k] != v for k, v in optimizer.defaults.items()):
+    if any(group["lr"] != previous["lr"] or group["weight_decay"] != 0.0
+           for group in optimizer.param_groups):
         raise ValueError("Optimizer configuration mismatch")
     active = [name for name, p in model.named_parameters() if p in optimizer.state]
     if not active or active != previous["updated_parameters"]:
         raise ValueError("Missing or mismatched optimizer state")
-    for p, state in optimizer.state.items():
-        if (
-            state.get("step") is None
-            or state["step"].item() != previous["step"]
-            or any(
-                k not in state or state[k].shape != p.shape or not state[k].isfinite().all()
-                for k in ("exp_avg", "exp_avg_sq")
-            )
-            or (state["exp_avg_sq"] < 0).any()
-        ):
-            raise ValueError("Corrupt optimizer state")
+    if any(slot["step"] != previous["step"] for slot in optimizer.state.values() if "step" in slot):
+        raise ValueError("Corrupt optimizer step count")
+    require_finite_state({}, optimizer.state_dict())
 
 
 def train(spec, *, config, data, out, device="cpu", epochs=1, lr=0.001, resume=None):
