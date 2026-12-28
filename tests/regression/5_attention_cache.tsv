@@ -1,0 +1,13 @@
+id	risk	related_tests
+4.5.1	滑窗 KV Cache 读取无效历史页面。	attention_fallback.test_gpu_cached_read_only_sliding_window attention_fallback.test_cached_attention_read_only_uses_valid_prefix_and_left_window
+4.5.2	混合注意力 KV Cache 页池无法独立回收。	-
+4.5.3	Paged KV Copy-on-Write 提前释放页面。	-
+4.5.4	未写入 KV Cache 位置的 NaN/Inf 污染。	attention_fallback.test_cached_attention_read_only_uses_valid_prefix_and_left_window
+4.5.5	Continuous Batching 等待请求时空转。	-
+4.5.6	GQA/QKV 性能基准头数假设错误。	-
+4.5.7	注意力后端选择错误与静默回退。	attention_fallback.test_auto_selects_once_and_never_retries attention_fallback.test_explicit_unavailable_backend_raises attention_fallback.test_auto_does_not_retry_after_cuda_fault
+4.5.8	FA2、FA3、SDPA 选择不符合配置。	attention_fallback.test_unsupported_dtype_rejects_explicit_fa2 attention_fallback.test_fa3_rejects_unsupported_inputs_before_loading attention_fallback.test_sdpa_and_cpu_paths_skip_flash_loaders
+4.5.9	全局 Token 注意力使用不适合的后端。	-
+4.5.10	不同注意力后端的数值结果异常。	attention_fallback.test_backward_gradients_match attention_fallback.test_gqa
+4.5.11	Prefill 和 Decode 使用不同的错误 Mask。	kv_cache_gpt.test_chunked_and_single_token_cached_logits_match_full_sequence attention_fallback.test_kvcache_single_token_sliding_window
+4.5.12	KV Cache 页所有权和请求生命周期错误。	-

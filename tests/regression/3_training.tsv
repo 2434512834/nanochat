@@ -1,0 +1,23 @@
+id	risk	related_tests
+4.3.1	BASE 零监督权重仍执行更新。	-
+4.3.2	BASE Token 训练预算超额。	-
+4.3.3	MID 续训优化器加载参数契约错误。	-
+4.3.4	MID 旧 Checkpoint 损失归一化契约缺失。	-
+4.3.5	RLVR 非有限目标绕过梯度检查。	-
+4.3.6	MID 梯度累积有效 Token 权重错误。	-
+4.3.7	MID 全空监督窗口仍推进训练。	-
+4.3.8	学习率调度与训练停止策略错误。	training_integrity_review.test_warmup_decay_accumulation_and_resume
+4.3.9	SFT 非法记录导致整批清洗中断。	-
+4.3.10	SFT 最后一次验证错误增加早停计数。	sft_early_stopping.test_final_evaluation_never_consumes_patience_but_can_improve sft_early_stopping.test_final_validation_cannot_turn_a_completed_schedule_into_early_stop
+4.3.11	Step 开关意外关闭 Structured CoT。	-
+4.3.12	离线推理采样误用直答模板。	-
+4.3.13	CoT 组合字段被 SFT 数据校验拒绝。	-
+4.3.14	过程数据审计遗漏 Unverifiable 步骤。	-
+4.3.15	CoT 评测缺少逐步评分机制。	-
+4.3.16	CoT 生成预算不足导致推理轨迹截断。	-
+4.3.17	BASE FP16 精确续训缺少 GradScaler 状态。	-
+4.3.18	训练 RNG 状态完整保存与恢复缺失。	-
+4.3.19	分布式 AdamW 梯度缺失导致 Collective 死锁。	-
+4.3.20	AdamW Weight Decay 参数分组策略缺失。	-
+4.3.21	Muon 正交化算法缺少独立数值参考验证。	optim.test_muon_update_is_orthogonalized
+4.3.22	Muon ZeRO-2 多卡 NCCL 优化器验收不足。	-

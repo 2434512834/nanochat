@@ -1,0 +1,16 @@
+id	risk	related_tests
+4.7.1	数据发布路径校验错误。	-
+4.7.2	LCCC 失败后残留正式目录。	-
+4.7.3	数据集合泄漏检查顺序错误。	document_boundaries.test_strict_loader_detects_duplicates_between_dataset_directories
+4.7.4	HTTP JSON 重复键解析漏洞。	-
+4.7.5	HTTP JSON 非有限数解析漏洞。	-
+4.7.6	HTTP 非法结构化输出处理不完善。	-
+4.7.7	Tokenizer 非法 Unicode 孤立代理项被静默替换。	tokenizer.test_encoder_preserves_unicode_and_literal_control_markers
+4.7.8	Hugging Face 分片下载中断恢复不完整。	-
+4.7.9	LCCC 去重代表选择错误导致 Train 样本被误删。	-
+4.7.10	普通画像与清洗模拟读取不一致。	-
+4.7.11	模拟模式改变原始记录指纹。	-
+4.7.12	不同 JSON 模式解析记录数不一致。	-
+4.7.13	不合法角色导致整批扫描崩溃。	-
+4.7.14	数据指纹在输入变化后仍然有效。	document_boundaries.test_legacy_full_shard_hash_detects_same_size_same_mtime_change
+4.7.15	数据源之间存在训练集和验证集泄漏。	document_boundaries.test_strict_loader_detects_duplicates_between_dataset_directories

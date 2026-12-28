@@ -1,0 +1,11 @@
+id	risk	related_tests
+4.8.1	分布式 AdamW 梯度缺失导致 Collective 死锁。	optimization_audit_regressions.test_stage_gradient_preflight_is_collective
+4.8.2	Muon ZeRO-2 NCCL 优化器验收不足。	-
+4.8.3	Rank 间梯度归约溢出。	-
+4.8.4	不同 Rank 执行不同 Collective 顺序。	-
+4.8.5	单卡 Launcher 错误启动多个进程。	-
+4.8.6	模型副本参数与梯度错配。	-
+4.8.7	参数分片和梯度分片不一致。	-
+4.8.8	Optimizer 状态保存与恢复不一致。	checkpoint_manager.test_model_and_optimizer_reject_files_from_another_step
+4.8.9	单 Rank 失败导致其他 Rank 无限等待。	checkpoint_faults.test_one_rank_write_failure_is_reported_to_all_ranks_without_publication checkpoint_faults.test_rank_preflight_and_abrupt_exit_do_not_publish
+4.8.10	不同 Rank 的 RNG 状态不一致。	-
