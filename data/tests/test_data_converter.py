@@ -28,6 +28,45 @@ def _read_split(root, name, split):
     return [text for file in files for text in pq.read_table(file)["text"].to_pylist()]
 
 
+def test_document_identity_survives_conversion_and_keeps_chapters_together(tmp_path):
+    rows = [{"book": f"book-{i}", "text": f"book {i} chapter {j}"}
+            for i in range(30) for j in range(3)]
+    (tmp_path / "books.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+    config = {
+        "datasets": [{"name": "books", "path": "books.jsonl", "document_id_field": "book"}],
+        "split_ratios": {"train": 0.5, "val": 0.25, "test": 0.25},
+    }
+    output = tmp_path / "out"
+    convert_datasets(config, tmp_path, output)
+    splits_by_book = {}
+    actual = []
+    for split in SPLITS:
+        for path in (output / "books" / split).glob("*.parquet"):
+            for row in pq.read_table(path, columns=["text", "source_document_id"]).to_pylist():
+                book = row["source_document_id"]
+                assert splits_by_book.setdefault(book, split) == split
+                actual.append((book, row["text"]))
+    assert sorted(actual) == sorted((row["book"], row["text"]) for row in rows)
+
+
+def test_document_identity_rejects_preassigned_split_conflict(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    files = {split: f"{split}.jsonl" for split in SPLITS}
+    for split, name in files.items():
+        row = {"book": "different" if split == "test" else "shared", "text": f"{split} chapter"}
+        (raw / name).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    config = {"datasets": [{
+        "name": "books", "path": "raw", "split_files": files, "document_id_field": "book",
+    }]}
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="Document identity crosses splits"):
+        convert_datasets(config, tmp_path, output)
+    assert not (output / "books" / "manifest.json").exists()
+
+
 def test_unterminated_csv_blocks_publication_and_allows_corrected_retry(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

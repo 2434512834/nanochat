@@ -291,10 +291,13 @@ def _plan_datasets(config, dataset_path):
         for key in ("name", "path", "split_files", "split_ratios", "seed", "rows_per_shard", "row_group_size",
                     "domain", "quality_rules", "duplicate_policy", "same_split_identity"):
             reader_options.pop(key, None)
-        group_field = reader_options.get("group_field")
-        if group_field is not None and (not isinstance(group_field, str) or not group_field.strip()
-                                        or group_field != group_field.strip()):
-            raise ValueError(f"{name}: group_field must be a nonempty source field name")
+        for field in ("group_field", "document_id_field"):
+            value = reader_options.get(field)
+            if value is not None and (not isinstance(value, str) or not value.strip()
+                                      or value != value.strip()):
+                raise ValueError(f"{name}: {field} must be a nonempty source field name")
+        if reader_options.get("document_id_field") and (reader_options.get("group_field") or session_isolation):
+            raise ValueError(f"{name}: document_id_field cannot be combined with group_field or session_isolation")
         yield _DatasetPlan(
             name, path, reader_options, files, seed, boundaries, rows_per_shard,
             row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint, session_isolation,
@@ -424,6 +427,9 @@ def _convert_file(job):
     rejection_counts = Counter()
     rejection_splits = Counter()
     schema = DIALOGUE_SCHEMA if job.preserve_turns else TEXT_SCHEMA
+    document_field = job.options.get("document_id_field")
+    if document_field:
+        schema = schema.append(pa.field("source_document_id", pa.string(), nullable=False))
     job.directory.mkdir(parents=True, exist_ok=True)
     rejection_path = job.directory / "rejections.jsonl"
     with ExitStack() as stack:
@@ -463,8 +469,15 @@ def _convert_file(job):
                 group_id = _complete_pairs_hash(record.turns)
             else:
                 group_id = None
+            document_id = None
+            if document_field and record.text and not record.error:
+                value = record.raw.get(document_field) if isinstance(record.raw, Mapping) else None
+                if type(value) not in (str, int) or not has_visible_text(str(value)):
+                    raise ValueError(f"{job.path}:{record.position}: invalid document ID in {document_field!r}")
+                document_id = str(value).strip()
             assigned_split = job.split or (
-                _choose_split(group_id or record.text, seed_key, job.boundaries) if record.text else None
+                _choose_split(document_id or group_id or record.text, seed_key, job.boundaries)
+                if record.text else None
             )
             reasons = []
             if record.error:
@@ -490,6 +503,7 @@ def _convert_file(job):
                 continue
             split = assigned_split
             writers[split].add(record, {
+                **({"source_document_id": document_id} if document_field else {}),
                 "source_id": job.source_id, "sample_id": sample_id, "group_id": group_id,
                 "source_file": job.source_file, "source_position": record.position,
                 "domain": job.domain, "raw_sha256": raw_sha256,
@@ -668,6 +682,7 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
         if same_split_identity == "raw":
             connection.execute("CREATE TABLE raw_train (key TEXT PRIMARY KEY, sample_id TEXT, raw_digest TEXT)")
         connection.execute("CREATE TABLE drops (sample_id TEXT PRIMARY KEY, shard TEXT)")
+        connection.execute("CREATE TABLE documents (id TEXT PRIMARY KEY, split TEXT, sample_id TEXT)")
         order = HOLDOUT_FIRST if policy == "drop" else SPLITS
         find_duplicate = _session_duplicate if session_isolation else _normalized_duplicate
         with duplicates_path.open("w", encoding="utf-8") as stream, (directory / "rejections.jsonl").open("a", encoding="utf-8") as rejected, connection:
@@ -675,6 +690,8 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                 for shard in split_info[split]["shards"]:
                     with pq.ParquetFile(directory / shard) as parquet:
                         fields = ["sample_id", "source_id", "source_file", "source_position", "domain", "raw_sha256", "normalized_sha256"]
+                        if "source_document_id" in parquet.schema_arrow.names:
+                            fields.append("source_document_id")
                         if session_isolation:
                             fields += ["text", "turns", "group_id"]
                         raw_training = same_split_identity == "raw" and split == "train"
@@ -684,6 +701,17 @@ def _audit_exact_duplicates(directory, split_info, shard_integrity, policy, row_
                                 fields.append("turns")
                         for batch in parquet.iter_batches(batch_size=4096, columns=fields):
                             for row in batch.to_pylist():
+                                if document_id := row.get("source_document_id"):
+                                    connection.execute("INSERT OR IGNORE INTO documents VALUES (?, ?, ?)",
+                                                       (document_id, split, row["sample_id"]))
+                                    first_split, first_sample = connection.execute(
+                                        "SELECT split, sample_id FROM documents WHERE id = ?", (document_id,),
+                                    ).fetchone()
+                                    if first_split != split:
+                                        raise ValueError(
+                                            f"Document identity crosses splits ({first_split} and {split}): "
+                                            f"samples {first_sample} and {row['sample_id']}."
+                                        )
                                 first = find_duplicate(connection, row, split, raw_training=raw_training)
                                 if first is None:
                                     continue
