@@ -90,7 +90,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         ids = stable_indices(scores, self.top_k)
         # Gather and scatter save their indices for backward. A sliced argsort
         # would keep the entire B x T x T permutation alive at every layer.
-        # Leave small, recomputed query chunks alone, including the square first chunk.
+        # Leave small query chunks alone, including the square first chunk.
         if (self.training and scores.requires_grad and getattr(self, "full_sequence_backend", None)
                 and _MAX_QUERY_CHUNK < iq.size(1) == ik.size(1)):
             ids = ids.contiguous()
@@ -216,7 +216,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                            and not getattr(self, "dense_warmup", False))
         cols = None if reuse_selection else torch.arange(k.size(1), device=x.device)
         outputs = []
-        # Bound gathered K/V temporaries and recompute them during backward.
+        # Bound gathered K/V temporaries during attention.
         kv_width = max(k.size(2) * k.size(3), v.size(2) * v.size(3))
         gather_chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * kv_width * min(self.top_k, k.size(1)))))
         full = kv_cache is None and self.use_full_sequence(b, t)

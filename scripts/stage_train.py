@@ -744,6 +744,12 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             if isinstance(saved_contract, dict) and saved_contract.get("version") == 1:
                 saved_contract = dict(saved_contract, version=2,
                                       precision=portable_precision(saved_contract["precision"]))
+            if isinstance(saved_contract, dict):
+                training = saved_contract.get("training")
+                if isinstance(training, dict) and isinstance(training.get("settings"), dict):
+                    saved_contract = dict(saved_contract, training=dict(training))
+                    saved_contract["training"]["settings"] = dict(training["settings"])
+                    saved_contract["training"]["settings"].pop("recompute", None)
             if saved_contract != expected or resume.get("completed") != completed:
                 raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
             state = load_optimizer_checkpoint(

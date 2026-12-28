@@ -387,7 +387,7 @@ if resuming:
             checkpoint_load_error = f"{type(error).__name__}: {error}"
         raise_if_distributed_loader_error(checkpoint_load_error, "BASE checkpoint load failed")
     saved_parallel = meta_data.get("parallel")
-    if isinstance(saved_parallel, dict) and saved_parallel.get("recompute") == "off":
+    if isinstance(saved_parallel, dict) and "recompute" in saved_parallel:
         saved_parallel = {key: value for key, value in saved_parallel.items() if key != "recompute"}
     if saved_parallel != (parallel_config.contract() if parallel_config is not None else None):
         parser.error("checkpoint requires its original parallel contract and world size")

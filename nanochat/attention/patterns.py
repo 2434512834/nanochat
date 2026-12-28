@@ -99,7 +99,7 @@ class BigBirdAttention(_LocalGlobalAttention):
         blocks = positions // self.block_size
         query_blocks = blocks[:, -query_length:, None]
         key_blocks = blocks[:, None, :]
-        # Keep the sampled graph fixed across forward, recompute and cache chunks.
+        # Keep the sampled graph fixed across forward and cache chunks.
         salt = self.layer_idx + 1
         hashed = ((query_blocks + 1) * 747796405 + salt * 2891336453) & 0xFFFFFFFF
         hashed = (hashed ^ (hashed >> 16)) * 1597334677 & 0xFFFFFFFF
@@ -199,8 +199,7 @@ class ReformerAttention(ReferenceAttention):
         keys, values = (k.double(), v.double()) if not self.training and q.device.type in ("cpu", "cuda") else (k, v)
         if query_length <= rows:
             return self._read_block(q, keys, values, buckets, positions, visible, 0, query_length, offset)
-        # Rebuild each collision mask on backward to avoid retaining all
-        # query/key tiles. Candidate rules and cache behavior remain intact.
+        # Candidate rules and cache behavior remain intact across query tiles.
         parts = []
         for start in range(0, query_length, rows):
             stop = min(start + rows, query_length)

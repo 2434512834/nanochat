@@ -14,7 +14,7 @@ from scripts.bench_attention import build_case, measure
 def cases(name, length):
     yield "default"
     if name in RECURRENT or name == "gdn+qsa":
-        yield from ("outer64", "whole", "whole_no_recompute")
+        yield from ("outer64", "whole")
         if name == "gdn+qsa" and length == 512:
             yield from ("serial64", "serial_whole")
 
