@@ -222,7 +222,12 @@ def test_compiled_bf16_head_updates_match_fp32_accumulation(bf16_device):
         expected = F.linear(inputs.detach(), reference.detach().bfloat16())
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
         dx = torch.mm(upstream, reference.detach().bfloat16(), out_dtype=torch.float32)
-        reference.grad = torch.mm(upstream.T, inputs.detach(), out_dtype=torch.float32)
+        previous = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("highest")
+            reference.grad = upstream.float().T @ inputs.detach().float()
+        finally:
+            torch.set_float32_matmul_precision(previous)
         torch.testing.assert_close(inputs.grad, dx.bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(head.weight.grad, reference.grad, rtol=0, atol=0)
         actual_opt.step()
@@ -230,6 +235,22 @@ def test_compiled_bf16_head_updates_match_fp32_accumulation(bf16_device):
         torch.testing.assert_close(head.weight, reference, rtol=0, atol=0)
         for key, value in expected_opt.state[reference].items():
             torch.testing.assert_close(actual_opt.state[head.weight][key], value, rtol=0, atol=0)
+
+
+def test_head_weight_gradient_tiles_match_same_input_fp32(monkeypatch):
+    from nanochat.attention import dense
+
+    # Small integer products sum exactly in FP32 across both GEMM shapes.
+    x = torch.arange(7 * 12).reshape(7, 12).remainder(9).bfloat16()[:, ::2]
+    dy = torch.arange(7 * 9).reshape(7, 9).remainder(5).bfloat16()
+    w = torch.empty(dy.size(1), x.size(1), dtype=torch.bfloat16)
+    expected = dy.float().T @ x.float()
+    for budget in (14, 128):
+        monkeypatch.setattr(dense, "_HEAD_WEIGHT_FP32_TILE_ELEMENTS", budget)
+        dx, dw = dense._bf16_head_backward(dy, x, w, False, True)
+        assert dx.shape == (0,) and dx.dtype == x.dtype
+        assert dw.dtype == torch.float32
+        torch.testing.assert_close(dw, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])

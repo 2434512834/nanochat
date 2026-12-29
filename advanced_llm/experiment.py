@@ -17,14 +17,20 @@ from nanochat.training_routes.decay import experimental_lr_multiplier
 from scripts.bench_dense_zh import gpu_samples
 
 from .checkpoint import publish, read, record, restore, save, source_id
-from .config import load
+from .config import ArchivedTraining, load
 from .data import prepare, supervised, supervised_dev
 from .evaluation import cache_probe, evaluate
 from .model import Routed, build
 
 
+def _current_training(recipe):
+    if isinstance(recipe.training, ArchivedTraining):
+        raise ValueError("Archived optimizer settings are read-only")
+    return recipe.training
+
+
 def make_optimizer(net):
-    t = net.recipe.training
+    t = _current_training(net.recipe)
     return net.setup_optimizer(
         unembedding_lr=t.lr, embedding_lr=t.lr, matrix_lr=t.lr,
         scalar_lr=t.lr, weight_decay=t.decay, adamw_weight_decay=t.decay,
@@ -194,7 +200,7 @@ def environment(device):
 def run(recipe, root, out, device, *, resume=None, stop_after=None, parent=None, data=None):
     if int(os.getenv("WORLD_SIZE", "1")) != 1 or int(os.getenv("RANK", "0")) != 0:
         raise ValueError("Single rank only")
-    t = recipe.training
+    t = _current_training(recipe)
     if (t.stage == "sft") != (parent is not None):
         raise ValueError("Supply --sft-from exactly for SFT recipes")
     end = t.steps if stop_after is None else stop_after

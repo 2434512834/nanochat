@@ -4,6 +4,7 @@ import json
 
 import pytest
 import torch
+from torch.profiler import ProfilerActivity, profile
 
 from nanochat.flash_attention import SDPA, flash_attn_func
 from scripts.bench_bf16_gradient_reference import metrics
@@ -59,22 +60,28 @@ def test_cuda_sdpa_bf16_against_independent_reference(kv_heads, packed, record_p
         full = _forward_and_backward(oracle, inputs, upstream)
         quantized = _forward_and_backward(oracle, tuple(t.float() for t in bf16), seed.float())
         precise = _forward_and_backward(oracle, tuple(t.double() for t in bf16), seed.double())
-        actual = _forward_and_backward(sdpa, bf16, seed)
+        with profile(activities=[ProfilerActivity.CPU]) as trace:
+            actual = _forward_and_backward(sdpa, bf16, seed)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = original_tf32
 
     comparisons = {}
+    operators = sorted(event.key for event in trace.key_averages() if "scaled_dot_product" in event.key)
+    record_property("sdpa_operators", json.dumps(operators))
     for name, value, expected, unquantized, precise_result in zip(
             ("output", "q_gradient", "k_gradient", "v_gradient"), actual, quantized, full, precise, strict=True):
         rounded = expected.bfloat16()
         comparisons[name] = {
             "implementation_vs_rounded_fp32": metrics(value, rounded),
             "bf16_vs_quantized_fp32": metrics(value, expected),
+            "bf16_vs_original_fp32": metrics(value, unquantized),
             "input_quantization": metrics(expected, unquantized),
             "output_rounding": metrics(rounded, expected),
             "fp32_vs_fp64": metrics(expected, precise_result),
+            "dtypes": {"actual": str(value.dtype), "reference": str(expected.dtype)},
         }
     record_property("precision_diagnostics", json.dumps(comparisons, allow_nan=False))
+    assert "aten::_scaled_dot_product_attention_math" in operators
     for value, expected in zip(actual, quantized, strict=True):
         assert value.dtype == torch.bfloat16 and value.isfinite().all()
         # Existing CUDA attention error budget in audit_attention_consistency.

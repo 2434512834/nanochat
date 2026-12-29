@@ -72,6 +72,25 @@ class Training:
 
 
 @dataclass(frozen=True)
+class ArchivedTraining(Training):
+    """Retired settings retained for verification of published research reports."""
+
+    beta1: float = 0.9
+    beta2: float = 0.95
+    eps: float = 1e-8
+    optimizer: str = "adamw"
+    recompute: str = "none"
+
+
+@dataclass(frozen=True)
+class ArchivedChunkedTraining(ArchivedTraining):
+    loss_chunk: int = 1024
+
+
+_ARCHIVED_FIELDS = {field.name for field in fields(ArchivedTraining)} - {field.name for field in fields(Training)}
+
+
+@dataclass(frozen=True)
 class Data:
     dataset: str = "lccc_base"
     tokenizer: str = "rustbpe_train"
@@ -126,8 +145,13 @@ class Recipe:
 def _decode(cls, obj, path):
     if not isinstance(obj, dict):
         raise ValueError(f"{path} must be an object")
-    if cls is Training and "loss_chunk" in obj:
-        obj = {key: value for key, value in obj.items() if key != "loss_chunk"}
+    if cls is Training:
+        if _ARCHIVED_FIELDS.intersection(obj):
+            if not _ARCHIVED_FIELDS <= obj.keys():
+                raise ValueError(f"{path} has incomplete archived optimizer settings")
+            cls = ArchivedChunkedTraining if "loss_chunk" in obj else ArchivedTraining
+        elif "loss_chunk" in obj:
+            obj = {key: value for key, value in obj.items() if key != "loss_chunk"}
     allowed = {f.name: f.type for f in fields(cls)}
     if extra := obj.keys() - allowed.keys():
         raise ValueError(f"{path} unknown keys {sorted(extra)}")
@@ -191,6 +215,12 @@ def validate(recipe):
         or (t.scheduler, t.world_size) != ("cosine", 1)
     ):
         raise ValueError("Unsupported training backend, precision or world size")
+    if isinstance(t, ArchivedTraining) and (
+        t.optimizer != "adamw" or t.recompute not in {"none", "block", "alternate"}
+        or not 0 <= t.beta1 < 1 or not 0 <= t.beta2 < 1 or t.eps <= 0
+        or (isinstance(t, ArchivedChunkedTraining) and t.loss_chunk < 1)
+    ):
+        raise ValueError("Invalid archived optimizer settings")
     if not (
         0 <= t.seed < 2**32
         and 0 <= v.seed < 2**32

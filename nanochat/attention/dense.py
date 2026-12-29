@@ -10,13 +10,40 @@ from nanochat.flash_attention import flash_attn
 from .fa2_train import packed_fa2
 
 
-# PyTorch 2.9's mm meta kernel lacks out_dtype. A single custom op also
-# keeps Inductor from materializing a second full copy of the CE gradient.
+_HEAD_WEIGHT_FP32_TILE_ELEMENTS = 1 << 24
+
+
+def _fp32_head_weight_gradient(dy, x):
+    # The BF16-input GEMM's FP32 storage does not guarantee the tested FP32
+    # reduction. Convert quantized operands explicitly and bound dy's temporary
+    # along vocabulary rows, keeping each token reduction intact.
+    previous = torch.get_float32_matmul_precision()
+    strict_cuda = x.is_cuda and previous != "highest"
+    if strict_cuda:
+        torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x32 = x.float()
+            if dy.numel() <= _HEAD_WEIGHT_FP32_TILE_ELEMENTS:
+                return dy.float().T @ x32
+            rows = max(1, _HEAD_WEIGHT_FP32_TILE_ELEMENTS // max(1, dy.size(0)))
+            dw = x32.new_empty((dy.size(1), x.size(1)))
+            for start in range(0, dy.size(1), rows):
+                end = min(start + rows, dy.size(1))
+                torch.mm(dy[:, start:end].float().T, x32, out=dw[start:end])
+            return dw
+    finally:
+        if strict_cuda:
+            torch.set_float32_matmul_precision(previous)
+
+
+# Keep the two backward matmuls opaque to Inductor so the input-gradient
+# path does not materialize a second full copy of the CE gradient.
 @torch.library.custom_op("nanochat::bf16_head_backward", mutates_args=())
 def _bf16_head_backward(dy: torch.Tensor, x: torch.Tensor, w: torch.Tensor,
                         need_x: bool, need_w: bool) -> tuple[torch.Tensor, torch.Tensor]:
     dx = torch.mm(dy, w, out_dtype=torch.float32).to(x.dtype) if need_x else x.new_empty(0)
-    dw = (torch.mm(dy.T, x, out_dtype=torch.float32) if need_w
+    dw = (_fp32_head_weight_gradient(dy, x) if need_w
           else x.new_empty(0, dtype=torch.float32))
     return dx, dw
 

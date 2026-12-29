@@ -1,6 +1,8 @@
 """Checks on archived answers use raw generated IDs and include adversarial negatives."""
 
+from dataclasses import asdict
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -98,6 +100,25 @@ def test_real_archive_and_no_text_substitution():
     rows[1]["ids"] = [111] * 4
     scores = pc.score(rows, "chat")["copy"]
     assert (scores["first_four"], scores["strict"], scores["both"]) == (31, 30, 15)
+
+
+def test_archived_optimizer_metadata_roundtrips_without_enabling_training(tmp_path):
+    from advanced_llm.config import validate
+    from advanced_llm.experiment import make_optimizer, run
+
+    recipe = archive()["recipe"]
+    decoded = validate(recipe)
+    assert json.loads(json.dumps(asdict(decoded))) == recipe
+    assert json.loads(json.dumps(asdict(validate(decoded)))) == recipe
+    with pytest.raises(ValueError, match="read-only"):
+        make_optimizer(SimpleNamespace(recipe=decoded))
+    output = tmp_path / "experiment"
+    with pytest.raises(ValueError, match="read-only"):
+        run(decoded, tmp_path, output, torch.device("cpu"))
+    assert not output.exists()
+    recipe["training"]["optimizer"] = "muon"
+    with pytest.raises(ValueError, match="archived optimizer settings"):
+        validate(recipe)
 
 
 @pytest.mark.parametrize(

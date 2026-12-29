@@ -302,7 +302,17 @@ def _enable_gqa(q, k):
     return True if q.size(1) != k.size(1) else False
 
 
-def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
+def _training_sdpa(q, k, v, **kwargs):
+    if (q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)):
+        # The math kernel accumulates BF16 probabilities and gradients in
+        # FP32. Fused Flash and Efficient SDPA round intermediates differently.
+        with sdpa_kernel(SDPBackend.MATH):
+            return F.scaled_dot_product_attention(q, k, v, **kwargs)
+    return F.scaled_dot_product_attention(q, k, v, **kwargs)
+
+
+def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0, *, training=False):
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
@@ -310,14 +320,15 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
     Tq = q.size(2)
     Tk = k.size(2)
     left, right = window_size
+    attention = _training_sdpa if training else F.scaled_dot_product_attention
 
     # Full bidirectional cross-attention never needs a quadratic mask.
     if not causal and left < 0 and right < 0:
-        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
+        return attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     # Full context with equal lengths can also use SDPA without a mask.
     if Tq == Tk and (left < 0 or left >= Tk - 1) and (causal or right < 0 or right >= Tk - 1):
-        return F.scaled_dot_product_attention(q, k, v, is_causal=causal, enable_gqa=enable_gqa, dropout_p=dropout_p)
+        return attention(q, k, v, is_causal=causal, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     # A single query is aligned to the last key, so no future key exists.
     if Tq == 1:
@@ -325,7 +336,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
             start = Tk - (left + 1)
             k = k[:, :, start:, :]
             v = v[:, :, start:, :]
-        return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
+        return attention(q, k, v, is_causal=False, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
     if (causal and Tq < Tk and (left < 0 or left >= Tk - 1)
             and enable_gqa and k.size(1) == 1 and q.is_cuda and q.dtype == torch.bfloat16
@@ -334,7 +345,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
         # causal kernel. A dense bool mask sends this MQA cache append through
         # a different reduction path from the full-prefix and single-token calls.
         bias = causal_lower_right(Tq, Tk)
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, enable_gqa=True)
+        return attention(q, k, v, attn_mask=bias, enable_gqa=True)
 
     # Unequal query/key lengths align to the lower right, as in FlashAttention.
     device = q.device
@@ -349,7 +360,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0):
         if 0 <= left < Tk - 1:
             mask &= col_idx >= row_idx - left
 
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa, dropout_p=dropout_p)
+    return attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa, dropout_p=dropout_p)
 
 
 def _document_attention_mask(positions, same_document, left):
@@ -391,7 +402,7 @@ def _document_block(q, k, v, positions, segments, start, end, left, dropout_p):
     if left >= 0:
         visible &= columns >= rows - left
     same_document = segments[:, start:end, None] == segments[:, None, first:end]
-    return F.scaled_dot_product_attention(
+    return _training_sdpa(
         q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
         attn_mask=(visible & same_document).unsqueeze(1), enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
     )
@@ -422,7 +433,7 @@ def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0):
             blocks.append(block)
         output = torch.cat(blocks, dim=2)
     else:
-        output = F.scaled_dot_product_attention(
+        output = _training_sdpa(
             q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
         )
     return (output.bfloat16() if promote else output).transpose(1, 2)
@@ -479,7 +490,7 @@ def _causal_gqa_inference(q, k, v, window_size):
         return _gqa_inference_block(q, k, v, window_size, tf32)
 
 
-def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
+def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0, *, training=False):
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     enable_gqa = _enable_gqa(q, k)
     if backend == TORCH_FA2:
@@ -494,7 +505,7 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0):
           and torch.is_inference_mode_enabled()):
         output = _causal_gqa_inference(q, k, v, window_size)
     else:
-        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
+        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p, training=training)
     return output.transpose(1, 2)
 
 
@@ -628,12 +639,12 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
         if (backend != SDPA or not causal or q.size(1) != k.size(1)
                 or 0 <= window_size[0] < k.size(1) - 1):
             raise ValueError("Custom SDPA scaling requires full causal self-attention")
-        return F.scaled_dot_product_attention(
+        return _training_sdpa(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
             is_causal=True, enable_gqa=q.size(2) != k.size(2), dropout_p=dropout_p, scale=_softmax_scale,
         ).transpose(1, 2)
 
-    return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p)
+    return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p, training=True)
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,

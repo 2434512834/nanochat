@@ -1,6 +1,7 @@
 """Compare continuous and genuinely interrupted 43M BASE training on admitted LCCC."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import torch
 
@@ -23,19 +25,47 @@ from scripts.cloud_torch24_compat import probe_runtime
 
 
 TAG = "lccc-43m-resume"
-PROTOCOL = 2
+PROTOCOL = 3
 EXPECTED_VOCAB = 16_384
 EXPECTED_PARAMETERS = 43_253_760
 WALL_TIME = frozenset({"cumulative_update_seconds", "total_training_time"})
 UPDATE_KEYS = ("step", "nominal_tokens", "valid_targets", "loss_nats_sum", "loss_per_target",
                "lr_multiplier", "learning_rates")
+MODEL_SHAPE = {
+    "n_layer": 8, "n_head": 8, "n_kv_head": 8, "n_embd": 512, "ffn_hidden_dim": 1472,
+    "sequence_len": 1024, "vocab_size": EXPECTED_VOCAB, "text_profile": "plain",
+}
 REPO = Path(__file__).resolve().parents[1]
 
 
 def _write_json(path, value):
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    fd, filename = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    temporary = Path(filename)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _runtime(compat, device):
+    result = probe_runtime(compat)
+    result["device"] = device
+    if device == "cuda":
+        if torch.cuda.device_count() != 1 or not torch.cuda.is_bf16_supported():
+            raise RuntimeError("GPU replay requires a single visible CUDA device with BF16 support")
+        properties = torch.cuda.get_device_properties(0)
+        result["gpu"] = {"name": properties.name, "capability": list(torch.cuda.get_device_capability(0)),
+                         "memory_bytes": properties.total_memory}
+    return result
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _file_hash(path):
@@ -64,14 +94,27 @@ def _worker():
     from nanochat.gpt import GPT
     from nanochat.run_identity import RunRecorder
 
-    runtime = probe_runtime(os.environ["NANOCHAT_ACCEPT_COMPAT_MODE"])
+    runtime = _runtime(os.environ["NANOCHAT_ACCEPT_COMPAT_MODE"], os.environ["NANOCHAT_ACCEPT_DEVICE"])
     init, forward, log, publish, record = (GPT.init_weights, GPT.forward, RunRecorder.log,
         checkpoint_manager.publish_checkpoint_labels, ExposureAudit.record_step)
     inputs = []
     references = []
+    optimizer_updates = []
+    setup_optimizer = GPT.setup_optimizer
     stream = Path(os.environ["NANOCHAT_ACCEPT_TRACE"]).open("x", encoding="utf-8")
     with stream:
-        _append_trace(stream, "runtime", **runtime)
+        _append_trace(stream, "runtime", **runtime, pid=os.getpid())
+
+        def track_optimizer(model, *args, **kwargs):
+            optimizer = setup_optimizer(model, *args, **kwargs)
+
+            def record_update(actual, _args, _kwargs):
+                groups = [{key: group[key] for key in ("kind", "lr", "momentum", "betas", "weight_decay")
+                           if key in group} for group in actual.param_groups]
+                optimizer_updates.append({"statistics": actual.last_step_stats, "groups": groups})
+
+            optimizer.register_step_post_hook(record_update)
+            return optimizer
 
         def observe_init(model, *args, **kwargs):
             result = init(model, *args, **kwargs)
@@ -86,7 +129,11 @@ def _worker():
                 documents = kwargs.get("document_ids")
                 if documents is None:
                     raise RuntimeError("43M acceptance requires actual packed document IDs")
-                inputs.append(tensor_digest((tokens, targets, documents)))
+                inputs.append({
+                    "input_sha256": tensor_digest((tokens,)), "target_sha256": tensor_digest((targets,)),
+                    "document_id_sha256": tensor_digest((documents,)),
+                    "target_mask_sha256": tensor_digest((targets.ne(-1),)),
+                })
             return forward(model, tokens, targets, *args, **kwargs)
 
         def observe_exposure(audit, step, packed_refs, **kwargs):
@@ -103,12 +150,14 @@ def _worker():
                 _append_trace(stream, "source", source_fingerprint=recorded["source_fingerprint"],
                               manifest_path=str(manifest), manifest_sha256=_file_hash(manifest))
             if event == "update":
-                if not inputs or len(references) != 1:
+                if len(inputs) != 1 or len(references) != 1 or len(optimizer_updates) != 1:
                     raise RuntimeError("43M acceptance missed an update's inputs or packed document references")
                 _append_trace(stream, "update", **{key: step if key == "step" else fields[key] for key in UPDATE_KEYS},
-                              input_target_document_sha256=inputs, packed_references_sha256=references[0])
+                              batch=inputs[0], packed_references_sha256=references[0],
+                              optimizer=optimizer_updates[0])
                 inputs.clear()
                 references.clear()
+                optimizer_updates.clear()
             return result
 
         def interrupt(directory, step, *args, **kwargs):
@@ -119,6 +168,7 @@ def _worker():
             return result
 
         GPT.init_weights, GPT.forward, RunRecorder.log = observe_init, observe_forward, observe_update
+        GPT.setup_optimizer = track_optimizer
         ExposureAudit.record_step = observe_exposure
         checkpoint_manager.publish_checkpoint_labels = interrupt
         sys.argv = ["scripts.base_train", *sys.argv[1:]]
@@ -134,14 +184,24 @@ def _read_trace(path, expected_steps):
     if not rows or rows[0]["event"] != "runtime":
         raise ValueError(f"Interpreter verification is missing in {path}")
     for row in updates:
-        inputs = row.get("input_target_document_sha256")
+        batch = row.get("batch")
+        opt = row.get("optimizer") or {}
+        stats = opt.get("statistics") or {}
+        groups = opt.get("groups") or []
         packed = row.get("packed_references_sha256")
         if (not set(UPDATE_KEYS) <= row.keys() or row["nominal_tokens"] != 4096
                 or type(row["valid_targets"]) is not int or not 0 < row["valid_targets"] <= 4096
-                or not isinstance(inputs, list) or len(inputs) != 1 or not all(map(_is_hash, [*inputs, packed]))
+                or not isinstance(batch, dict)
+                or set(batch) != {"input_sha256", "target_sha256", "document_id_sha256", "target_mask_sha256"}
+                or not all(map(_is_hash, [*batch.values(), packed]))
                 or not isinstance(row["learning_rates"], list) or not row["learning_rates"]
+                or not isinstance(groups, list) or not all(isinstance(group, dict) for group in groups)
+                or [group.get("lr") for group in groups] != row["learning_rates"]
+                or set(group.get("kind") for group in groups) != {"adamw", "muon"}
+                or type(stats.get("clipped")) is not bool
                 or not all(type(value) in (int, float) and math.isfinite(value)
                            for value in [row["lr_multiplier"], row["loss_nats_sum"], row["loss_per_target"],
+                                         stats.get("global_grad_norm"), stats.get("clip_coefficient"),
                                          *row["learning_rates"]])):
             raise ValueError(f"Malformed committed update at step {row['step']} in {path}")
     return rows[0], init, updates

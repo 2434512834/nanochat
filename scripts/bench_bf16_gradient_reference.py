@@ -93,6 +93,7 @@ def main(argv=None):
         "torch_version": torch.__version__, "gpu": torch.cuda.get_device_name(),
         "element_relative_denominator_floor": 1e-6,
         "shape": {"rows": rows, "width": width, "vocab": vocab},
+        "gradient_dtypes": {"dx": str(dx.dtype), "dw": str(dw.dtype)},
         "matmul": {"float32_precision": torch.get_float32_matmul_precision(),
                    "allow_tf32": matmul.allow_tf32, "allow_bf16_reduced_precision_reduction": reduced},
         **comparisons,
