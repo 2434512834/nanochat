@@ -42,26 +42,26 @@ def _forward_stop(child, signum, deadline_ns):
 def _start_charged_attempt(campaign, args, command):
     with campaign.locked():
         campaign.load()
+        spent_hours = None
         if args.stage == "base":
             attempt_id, time_limit, spent_hours = campaign.start_base_training(
                 args.gpus, worker_pid=os.getpid(),
                 minimum_gpu_seconds=(args.reserve_seconds + args.expected_step_seconds) * args.gpus,
             )
-            if spent_hours is not None:
-                command.append(f"--budget-spent-gpu-hours={spent_hours!r}")
+            attempt_group = "base_training_attempts"
         elif args.stage == "sft":
             attempt_id, time_limit, spent_hours = campaign.start_sft_training(
                 args.gpus, worker_pid=os.getpid(),
             )
-            if spent_hours is not None:
-                command.append(f"--budget-spent-gpu-hours={spent_hours!r}")
+            attempt_group = "sft_training_attempts"
         else:
             attempt_id, time_limit = campaign.start_external_evaluation(
                 args.stage, args.gpus, worker_pid=os.getpid(),
             )
-        attempts = (campaign.manifest["base_training_attempts"] if args.stage == "base" else
-                    campaign.manifest["sft_training_attempts"] if args.stage == "sft" else
-                    campaign.manifest["external_evaluations"])
+            attempt_group = "external_evaluations"
+        if spent_hours is not None:
+            command.append(f"--budget-spent-gpu-hours={spent_hours!r}")
+        attempts = campaign.manifest[attempt_group]
         deadline_ns = (attempts[-1]["started_monotonic_ns"] + int(time_limit * 1e9)
                        if time_limit is not None else None)
         return attempt_id, deadline_ns

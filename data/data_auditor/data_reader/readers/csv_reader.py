@@ -4,6 +4,8 @@ import csv
 from threading import Lock
 from typing import Any, Iterator, Mapping, TextIO
 
+from data.text_fields import valid_names
+
 from . import ReaderItem, has_undecoded_bytes
 
 
@@ -31,7 +33,7 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
         raise ValueError('CSV delimiter and quotechar must differ')
 
     names = source.get('column_names')
-    if names is not None and (not isinstance(names, (list, tuple)) or not _valid_names(names)):
+    if names is not None and not valid_names(names):
         raise ValueError('column_names must contain distinct, non-empty strings')
     has_header = source.get('has_header', names is None)
     if not isinstance(has_header, bool):
@@ -63,7 +65,7 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
             yield ReaderItem(None, error='Invalid text encoding in CSV header')
             return
         if names is None:
-            if not _valid_names(header):
+            if not valid_names(header):
                 yield ReaderItem(None, error='CSV header contains an empty or duplicate column name')
                 return
             names = header
@@ -91,10 +93,6 @@ def read_csv(stream: TextIO, source: Mapping[str, Any]) -> Iterator[ReaderItem]:
             yield ReaderItem(line_number, row, 'CSV row column count does not match the header')
         else:
             yield ReaderItem(line_number, dict(zip(names, row)))
-
-
-def _valid_names(names) -> bool:
-    return bool(names) and all(isinstance(name, str) and name.strip() for name in names) and len(set(names)) == len(names)
 
 
 def _character_option(source: Mapping[str, Any], key: str, default: str) -> str:

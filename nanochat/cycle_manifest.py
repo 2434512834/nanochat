@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from eval.fixed_scoring import sha256_file
@@ -15,6 +14,15 @@ from nanochat.training_routes.admission import parse_training_row
 def digest(value):
     data = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def _mark_running_stages(stages, status):
+    """Apply an attempt's terminal status to unfinished stage work."""
+    for stage in stages.values():
+        if stage["status"] == "running":
+            stage["status"] = status
+        if stage.get("evaluation", {}).get("status") == "running":
+            stage["evaluation"]["status"] = status
 
 
 class CycleManifest:
@@ -44,11 +52,7 @@ class CycleManifest:
     @contextmanager
     def attempt(self, *, existing_plan):
         stages = self.state["stages"]
-        for stage in stages.values():
-            if stage["status"] == "running":
-                stage["status"] = "interrupted"
-            if stage.get("evaluation", {}).get("status") == "running":
-                stage["evaluation"]["status"] = "interrupted"
+        _mark_running_stages(stages, "interrupted")
         attempts = self.state["attempts"]
         if attempts and attempts[-1]["status"] == "running":
             attempts[-1]["status"] = "interrupted"
@@ -65,11 +69,7 @@ class CycleManifest:
         except BaseException as error:
             code = getattr(error, "returncode", getattr(error, "code", None))
             status = "interrupted" if isinstance(error, KeyboardInterrupt) or code in (-15, -2, 130, 143) else "failed"
-            for stage in stages.values():
-                if stage["status"] == "running":
-                    stage["status"] = status
-                if stage.get("evaluation", {}).get("status") == "running":
-                    stage["evaluation"]["status"] = status
+            _mark_running_stages(stages, status)
             attempt.update(status=status, error=f"{type(error).__name__}: {str(error)[:1024]}")
             self.state["status"] = status
             self.save()
@@ -97,12 +97,13 @@ class CycleManifest:
         fingerprint = digest(inputs)
         if row.get("inputs_sha256", fingerprint) != fingerprint:
             raise ValueError(f"Cycle stage {key} inputs changed")
-        self.state["stages"][key] = dict(mode=mode, status="running", inputs_sha256=fingerprint,
-                                         attempt_id=self.state["attempt_id"], **(
-                                             {"parent": inputs["parent"]} if "parent" in inputs else {}
-                                         ))
+        stage = dict(mode=mode, status="running", inputs_sha256=fingerprint,
+                     attempt_id=self.state["attempt_id"])
+        if "parent" in inputs:
+            stage["parent"] = inputs["parent"]
         if key.isdecimal() and key != "0":
-            self.state["stages"][key]["evaluation"] = {"status": "pending"}
+            stage["evaluation"] = {"status": "pending"}
+        self.state["stages"][key] = stage
         self.save()
 
     def evaluating(self, key, checkpoint):

@@ -13,60 +13,78 @@ def _read(path):
     return parse_training_row(path.read_bytes())
 
 
+def _prepare_supplement(spec, args):
+    if not getattr(args, "prepare_supplement", None):
+        return
+    from scripts.zh_specialists import publish as publish_specialists
+
+    source_id, config_path = args.prepare_supplement
+    sources = [s for s in spec["sources"] if s["id"] == source_id]
+    if len(sources) != 1 or source_id not in spec.get("allocation", {}).get("supplements", []):
+        raise ValueError("Declare a unique approved supplement ID")
+    source = sources[0]
+    target = Path(source["path"])
+    if (source["kind"] != "jsonl" or source.get("origin") != "SYNTHETIC" or target.name != "sft"
+            or target.parent.exists() or args.output.exists()):
+        raise ValueError("Expected a new synthetic bundle directory ending in /sft and a new recipe")
+    publish_specialists(_read(Path(config_path)), target.parent)
+
+
+def _coverage(frozen, checkpoint, compare_committed):
+    result = dict(expected=frozen["distribution"], source_audit=frozen.get("source_audit"),
+                  committed="NOT VERIFIED", recipe_sha256=frozen["recipe_sha256"])
+    has_allocation = "allocation" in frozen
+    if has_allocation:
+        from nanochat.training_ops.allocation import exposure_report
+        result.update(allocation=frozen["allocation"], exposure=exposure_report(frozen))
+
+    if not checkpoint:
+        return result
+
+    from nanochat.checkpoint_manager import _verify_candidate_checkpoint
+    if not checkpoint.stem.startswith("meta_") or not checkpoint.stem[5:].isdigit():
+        raise ValueError("Supply meta_NNNNNN.json")
+    meta = _verify_candidate_checkpoint(checkpoint.parent, int(checkpoint.stem[5:]), purpose="resume")
+    if meta["sft_resume"]["data_fingerprint"] != frozen["recipe_sha256"]:
+        raise ValueError("Checkpoint belongs to another recipe")
+    actual = meta["sft_exposures"]["local_distribution"]
+    result.update(committed=actual, tokens=meta["sft_tokens"], coverage=meta["sft_coverage"])
+    if has_allocation:
+        result["exposure"] = exposure_report(frozen, actual)
+    if meta["sft_coverage"]["committed_examples"] == len(frozen["indices"]):
+        result["realized_shares"] = compare_committed(frozen, actual)
+    return result
+
+
 def recipe(args):
     from nanochat.training_ops.mixture import adapt, compare_committed
     from nanochat.tokenizer import RustBPETokenizer
     from scripts.sft_cycle import _load
+
     if args.command == "freeze":
         spec = _read(args.file)
         capacity = args.max_seq_len + 1
-        if getattr(args, "prepare_supplement", None):
-            from scripts.zh_specialists import publish as publish_specialists
-            source_id, config_path = args.prepare_supplement
-            sources = [s for s in spec["sources"] if s["id"] == source_id]
-            if len(sources) != 1 or source_id not in spec.get("allocation", {}).get("supplements", []):
-                raise ValueError("Declare a unique approved supplement ID")
-            source = sources[0]
-            target = Path(source["path"])
-            if (source["kind"] != "jsonl" or source.get("origin") != "SYNTHETIC" or target.name != "sft"
-                    or target.parent.exists() or args.output.exists()):
-                raise ValueError("Expected a new synthetic bundle directory ending in /sft and a new recipe")
-            publish_specialists(_read(Path(config_path)), target.parent)
+        _prepare_supplement(spec, args)
     else:
         frozen, _ = _load(args.file)
         capacity = frozen["capacity"]
+
     tok = RustBPETokenizer.from_directory(args.tokenizer_dir)
     if args.command != "freeze":
         local_recipe.replay(frozen, tok, capacity)
         if args.command == "coverage":
-            result = dict(expected=frozen["distribution"], source_audit=frozen.get("source_audit"),
-                          committed="NOT VERIFIED", recipe_sha256=frozen["recipe_sha256"])
-            if "allocation" in frozen:
-                from nanochat.training_ops.allocation import exposure_report
-                result.update(allocation=frozen["allocation"], exposure=exposure_report(frozen))
-            if args.checkpoint:
-                from nanochat.checkpoint_manager import _verify_candidate_checkpoint
-                path = args.checkpoint
-                if not path.stem.startswith("meta_") or not path.stem[5:].isdigit():
-                    raise ValueError("Supply meta_NNNNNN.json")
-                meta = _verify_candidate_checkpoint(path.parent, int(path.stem[5:]), purpose="resume")
-                if meta["sft_resume"]["data_fingerprint"] != frozen["recipe_sha256"]:
-                    raise ValueError("Checkpoint belongs to another recipe")
-                actual = meta["sft_exposures"]["local_distribution"]
-                result.update(committed=actual, tokens=meta["sft_tokens"], coverage=meta["sft_coverage"])
-                if "allocation" in frozen:
-                    result["exposure"] = exposure_report(frozen, actual)
-                if meta["sft_coverage"]["committed_examples"] == len(frozen["indices"]):
-                    result["realized_shares"] = compare_committed(frozen, actual)
-            return result
+            return _coverage(frozen, args.checkpoint, compare_committed)
         spec = adapt(frozen, _read(args.observation), _read(args.policy))
+
     if "phases" not in spec:
         spec["freeze_sources"] = True
     plan, _, _ = local_recipe.build(spec, tok, capacity)
     publish(args.output, plan)
-    return dict(output=str(args.output), sha256=plan["recipe_sha256"], distribution=plan["distribution"],
-                **({"allocation": plan["allocation"]} if "allocation" in plan else {}),
-                source_audit=plan.get("source_audit"))
+    result = dict(output=str(args.output), sha256=plan["recipe_sha256"], distribution=plan["distribution"])
+    if "allocation" in plan:
+        result["allocation"] = plan["allocation"]
+    result["source_audit"] = plan.get("source_audit")
+    return result
 
 
 def publish(path, value):

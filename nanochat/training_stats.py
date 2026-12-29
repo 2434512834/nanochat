@@ -45,11 +45,10 @@ class TrainingStepWindow:
         if self.warmup_remaining:
             self.warmup_remaining -= 1
             return False
-        else:
-            # A compilation on any rank invalidates the step for throughput measurement.
-            self.samples.append(math.inf if compiled else seconds)
-            self.tokens.append((input_tokens, supervised_tokens))
-            return not compiled
+        # A compilation on any rank invalidates the step for throughput measurement.
+        self.samples.append(math.inf if compiled else seconds)
+        self.tokens.append((input_tokens, supervised_tokens))
+        return not compiled
 
     def summarize(self, max_across_ranks):
         if not self.all_samples:

@@ -21,6 +21,15 @@ def _json_identity(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _changed_fields(baseline, candidate):
+    """Compare JSON identities, including fields absent from either arm."""
+    return {
+        name for name in baseline.keys() | candidate.keys()
+        if name not in baseline or name not in candidate
+        or _json_identity(baseline[name]) != _json_identity(candidate[name])
+    }
+
+
 def _validated_conditions(record):
     version = record.get("schema_version", 1)
     if type(version) is not int or version not in (1, 2):
@@ -91,9 +100,7 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
         if base_schema != candidate_schema:
             raise ValueError(f"seed {seed}: paired-run schema versions differ")
         if _json_identity(base_controls) != _json_identity(candidate_controls):
-            mismatch = [name for name in sorted(base_controls.keys() | candidate_controls.keys())
-                        if name not in base_controls or name not in candidate_controls
-                        or _json_identity(base_controls[name]) != _json_identity(candidate_controls[name])]
+            mismatch = sorted(_changed_fields(base_controls, candidate_controls))
             raise ValueError(f"seed {seed}: controlled fields differ or are missing: {mismatch}")
         configs = (_json_identity(base_config), _json_identity(candidate_config))
         if reference_controls is None:
@@ -105,9 +112,7 @@ def compare_paired_runs(records: list[dict], *, changed_factor: str,
             raise ValueError(f"seed {seed}: conditions differ across paired repetitions")
         if changed_factor not in base_config or changed_factor not in candidate_config:
             raise ValueError(f"seed {seed}: both arms must declare {changed_factor}")
-        changed = {name for name in base_config.keys() | candidate_config.keys()
-                   if name not in base_config or name not in candidate_config
-                   or _json_identity(base_config[name]) != _json_identity(candidate_config[name])}
+        changed = _changed_fields(base_config, candidate_config)
         if changed != {changed_factor}:
             raise ValueError(
                 f"seed {seed}: expected only {changed_factor} to change; observed {sorted(changed)}"
@@ -173,7 +178,11 @@ def promotion_decision(records, *, changed_factor, metric, seeds, direction, min
     comparison = compare_paired_runs(records, changed_factor=changed_factor, metric=metric)
     low, high = comparison["bootstrap_95pct_mean_interval"]
     lower_gain = low if direction == "higher" else -high
-    reason = ("cost_ceiling_exceeded" if cost > max_candidate_seconds
-              else "quality_threshold_not_met" if lower_gain <= min_gain else "passed")
+    if cost > max_candidate_seconds:
+        reason = "cost_ceiling_exceeded"
+    elif lower_gain <= min_gain:
+        reason = "quality_threshold_not_met"
+    else:
+        reason = "passed"
     return {**result, "comparison": comparison, "lower_gain": lower_gain,
             "promote": reason == "passed", "reason": reason}

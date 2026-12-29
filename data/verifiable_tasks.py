@@ -68,12 +68,13 @@ def generate_split(split: str, task: str, count: int, seed: int) -> list[dict]:
     templates = TEMPLATES[task][split]
     rows = []
     seen_operands = set()
+    if task == "add_3digit":
+        lower, upper = NUMBER_RANGES[split]
+        capacity = (upper - lower + 1) ** 2
+        if count > capacity:
+            raise ValueError(f"{split} {task} count exceeds unique operand pairs")
     for index in range(count):
         if task == "add_3digit":
-            lower, upper = NUMBER_RANGES[split]
-            capacity = (upper - lower + 1) ** 2
-            if count > capacity:
-                raise ValueError(f"{split} {task} count exceeds unique operand pairs")
             while True:
                 operands = [rng.randint(lower, upper), rng.randint(lower, upper)]
                 key = tuple(operands)

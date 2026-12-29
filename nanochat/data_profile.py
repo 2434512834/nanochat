@@ -12,7 +12,6 @@ _OPTIONS = {
     "base": _COMMON | {
         "--dataset-path", "--data-shuffle-seed", "--shuffle-buffer-size", "--shuffle-active-groups",
         "--shuffle-buffer-bytes", "--packing-buffer-size", "--packing-policy", "--row-group-cache-mib",
-        "--tokenized-cache-dir",
         "--independent-documents", "--no-independent-documents", "--context-overlap",
     },
     "cpt": _COMMON | {
@@ -34,6 +33,36 @@ def _unique_object(pairs):
     return result
 
 
+def _profile_options(config, stage, preset):
+    """Validate one preset and return its data-only CLI overrides."""
+    if config["version"] != 1:
+        raise ValueError("Unsupported data profile version")
+    if set(config) - {"version", "defaults", "presets"}:
+        raise ValueError("Unknown data profile top-level field")
+    defaults = config.get("defaults", {})
+    if not isinstance(defaults, dict) or set(defaults) - set(_OPTIONS):
+        raise ValueError("Unknown data profile defaults stage")
+    selected = config["presets"][preset]
+    if not isinstance(selected, dict) or set(selected) - {"context_tokens", *_OPTIONS}:
+        raise ValueError("Unknown data profile preset field")
+
+    default_options = defaults.get(stage, [])
+    preset_options = selected.get(stage, [])
+    for group in (default_options, preset_options):
+        if not isinstance(group, list) or any(not isinstance(option, str) for option in group):
+            raise ValueError("Stage data options must be arrays of CLI arguments")
+    length = selected["context_tokens"]
+    if type(length) is not int or length < 1:
+        raise ValueError("context_tokens must be a positive integer")
+
+    options = ["--max-seq-len", str(length), *default_options, *preset_options]
+    for option in options:
+        if option.startswith("--") or option == "-h":
+            if option.split("=", 1)[0] not in _OPTIONS[stage]:
+                raise ValueError(f"Option {option!r} is outside the {stage} data profile")
+    return options
+
+
 def expand_data_profile(parser, stage, argv=None, *, identity=None):
     """Resolve one data profile for both audits and the training entry point."""
     parser.add_argument("--data-profile", nargs=2, metavar=("JSON", "PRESET"),
@@ -47,27 +76,7 @@ def expand_data_profile(parser, stage, argv=None, *, identity=None):
     try:
         payload = Path(path).read_bytes()
         config = json.loads(payload, object_pairs_hook=_unique_object)
-        if config["version"] != 1:
-            raise ValueError("Unsupported data profile version")
-        if set(config) - {"version", "defaults", "presets"}:
-            raise ValueError("Unknown data profile top-level field")
-        defaults = config.get("defaults", {})
-        if not isinstance(defaults, dict) or set(defaults) - set(_OPTIONS):
-            raise ValueError("Unknown data profile defaults stage")
-        selected = config["presets"][preset]
-        if not isinstance(selected, dict) or set(selected) - {"context_tokens", *_OPTIONS}:
-            raise ValueError("Unknown data profile preset field")
-        groups = (defaults.get(stage, []), selected.get(stage, []))
-        if any(not isinstance(group, list) or any(not isinstance(option, str) for option in group)
-               for group in groups):
-            raise ValueError("Stage data options must be arrays of CLI arguments")
-        length = selected["context_tokens"]
-        if type(length) is not int or length < 1:
-            raise ValueError("context_tokens must be a positive integer")
-        options = ["--max-seq-len", str(length), *groups[0], *groups[1]]
-        for option in options:
-            if (option.startswith("--") or option == "-h") and option.split("=", 1)[0] not in _OPTIONS[stage]:
-                raise ValueError(f"Option {option!r} is outside the {stage} data profile")
+        options = _profile_options(config, stage, preset)
         if identity is not None:
             identity.update(path=str(Path(path).resolve()), preset=preset,
                             sha256=hashlib.sha256(payload).hexdigest())

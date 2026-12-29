@@ -13,6 +13,41 @@ from .fixed_scoring import load_suite, sha256_file
 CHOICE = {"ceval", "cmmlu", "mmlu_pro", "gpqa_diamond"}
 
 
+def _multiple_choice(name, row, question, answer, index, seed):
+    """Normalize option order and render a labeled multiple-choice prompt."""
+    if name == "gpqa_diamond" and "Correct Answer" in row:
+        options = [row["Correct Answer"], *(row[f"Incorrect Answer {i}"] for i in range(1, 4))]
+        order = list(range(4))
+        random.Random(f"{seed}:{index}").shuffle(order)
+        options = [options[i] for i in order]
+        answer = string.ascii_uppercase[order.index(0)]
+    elif "options" in row:
+        options = row["options"]
+        if (
+            answer is None
+            and type(row.get("answer_index")) is int
+            and 0 <= row["answer_index"] < len(options)
+        ):
+            answer = string.ascii_uppercase[row["answer_index"]]
+    else:
+        options = [row[k] for k in "ABCD"]
+    if (
+        not isinstance(options, list)
+        or not 2 <= len(options) <= 26
+        or not all(isinstance(o, str) and o.strip() for o in options)
+        or not isinstance(answer, str)
+        or answer not in list(string.ascii_uppercase[: len(options)])
+    ):
+        raise ValueError("Expected a labeled multiple choice item")
+    question = question + "\n" + "\n".join(f"{c}. {o}" for c, o in zip(string.ascii_uppercase, options))
+    question += (
+        "\n只输出正确选项的大写字母。"
+        if name in ("ceval", "cmmlu")
+        else "\nReply with the option letter only."
+    )
+    return question, answer
+
+
 def convert(name, row, index, seed=42):
     domain = next(k for k, v in CATALOG.items() if name in v)
     case = dict(id=f"{name}-{index}", domain=domain, slice="fixed", origin=f"local-{name}", metric="exact")
@@ -33,36 +68,7 @@ def convert(name, row, index, seed=42):
     question = row.get("question", row.get("Question", row.get("input", row.get("prompt"))))
     answer = row.get("answer", row.get("Answer", row.get("target")))
     if name in CHOICE:
-        if name == "gpqa_diamond" and "Correct Answer" in row:
-            options = [row["Correct Answer"], *(row[f"Incorrect Answer {i}"] for i in range(1, 4))]
-            order = list(range(4))
-            random.Random(f"{seed}:{index}").shuffle(order)
-            options = [options[i] for i in order]
-            answer = string.ascii_uppercase[order.index(0)]
-        elif "options" in row:
-            options = row["options"]
-            if (
-                answer is None
-                and type(row.get("answer_index")) is int
-                and 0 <= row["answer_index"] < len(options)
-            ):
-                answer = string.ascii_uppercase[row["answer_index"]]
-        else:
-            options = [row[k] for k in "ABCD"]
-        if (
-            not isinstance(options, list)
-            or not 2 <= len(options) <= 26
-            or not all(isinstance(o, str) and o.strip() for o in options)
-            or not isinstance(answer, str)
-            or answer not in list(string.ascii_uppercase[: len(options)])
-        ):
-            raise ValueError("Expected a labeled multiple choice item")
-        question = question + "\n" + "\n".join(f"{c}. {o}" for c, o in zip(string.ascii_uppercase, options))
-        question += (
-            "\n只输出正确选项的大写字母。"
-            if name in ("ceval", "cmmlu")
-            else "\nReply with the option letter only."
-        )
+        question, answer = _multiple_choice(name, row, question, answer, index, seed)
     elif name in ("gsm8k", "aime"):
         question = row.get("problem", question)
         if answer is None:

@@ -134,7 +134,8 @@ if __name__ == "__main__":
         model, tok, meta = load_model(stage, torch.device(args.device), "eval", model_tag=tag, step=int(step),
                                       attention_backend=args.attention_backend)
         protocol["checkpoints"].append(dict(stage=stage, tag=tag, step=int(step), id=meta.get("checkpoint_id")))
-        if protocol.setdefault("tokenizer", tokenizer_sha256(tok)) != tokenizer_sha256(tok):
+        tokenizer_hash = tokenizer_sha256(tok)
+        if protocol.setdefault("tokenizer", tokenizer_hash) != tokenizer_hash:
             raise ValueError("tokenizer mismatch")
         if suite is None:
             suite = select(rows, args.split, tokenizer=tok)

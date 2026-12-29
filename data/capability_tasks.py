@@ -252,6 +252,41 @@ def _diverse_groups(split, rng):
     return [("memory", turns)], order, rows
 
 
+def _format_group(split, task_family, group_id, transcripts, turn_names):
+    """Build training transcripts and per-turn evaluation cases for one group."""
+    rows, cases = [], []
+    for transcript_index, (task, turns) in enumerate(transcripts):
+        messages = []
+        for turn_index, (prompt, answer) in enumerate(turns):
+            messages.append({"role": "user", "content": prompt})
+            case = {
+                "id": f"{group_id}-{task}-{turn_index}",
+                "family_id": group_id, "origin": VERSION,
+                "domain": task, "slice": "unseen",
+                "metric": "exact", "scoring_rule": "literal_v2",
+                "messages": messages.copy(), "answer": answer,
+                "source_hashes": [digest(messages)],
+            }
+            if task == "json_order":
+                case["scoring_rule"] = "json_object_v1"
+            if task_family == "memory":
+                case.update(episode_id=group_id, turn_index=turn_index)
+                case["domain"] = f"memory_{turn_names[turn_index]}"
+            if task_family == "grounding":
+                case["contrast_id"] = group_id
+            if task_family in ("binding_direct", "binding_two_hop"):
+                case.update(id=f"{group_id}-{task}-{transcript_index}",
+                            contrast_id=f"{group_id}-{task}", contrast_kind="binding")
+            cases.append(case)
+            messages.append({"role": "assistant", "content": answer})
+        rows.append({
+            "generator_version": VERSION, "split": split, "task": task,
+            "group_id": group_id, "sample_id": digest(messages), "messages": messages,
+            "answer": turns[-1][1],
+        })
+    return rows, cases
+
+
 def generate_split(split, count, seed, *, everyday=False, binding=False, varied_queries=False,
                    diverse_facts=False):
     if split not in SPLITS or type(count) is not int or count < 1 or type(seed) is not int:
@@ -294,35 +329,9 @@ def generate_split(split, count, seed, *, everyday=False, binding=False, varied_
             if diverse_facts and task_family in ("memory", "grounding"):
                 identity.append(FACT_PROTOCOL)
             group_id = digest(identity)
-            for transcript_index, (task, turns) in enumerate(transcripts):
-                messages = []
-                for turn_index, (prompt, answer) in enumerate(turns):
-                    messages.append({"role": "user", "content": prompt})
-                    case = {
-                        "id": f"{group_id}-{task}-{turn_index}",
-                        "family_id": group_id, "origin": VERSION,
-                        "domain": task, "slice": "unseen",
-                        "metric": "exact", "scoring_rule": "literal_v2",
-                        "messages": messages.copy(), "answer": answer,
-                        "source_hashes": [digest(messages)],
-                    }
-                    if task == "json_order":
-                        case["scoring_rule"] = "json_object_v1"
-                    if task_family == "memory":
-                        case.update(episode_id=group_id, turn_index=turn_index)
-                        case["domain"] = f"memory_{turn_names[turn_index]}"
-                    if task_family == "grounding":
-                        case["contrast_id"] = group_id
-                    if task_family in ("binding_direct", "binding_two_hop"):
-                        case.update(id=f"{group_id}-{task}-{transcript_index}",
-                                    contrast_id=f"{group_id}-{task}", contrast_kind="binding")
-                    cases.append(case)
-                    messages.append({"role": "assistant", "content": answer})
-                rows.append({
-                    "generator_version": VERSION, "split": split, "task": task,
-                    "group_id": group_id, "sample_id": digest(messages), "messages": messages,
-                    "answer": turns[-1][1],
-                })
+            group_rows, group_cases = _format_group(split, task_family, group_id, transcripts, turn_names)
+            rows.extend(group_rows)
+            cases.extend(group_cases)
     return rows, cases
 
 

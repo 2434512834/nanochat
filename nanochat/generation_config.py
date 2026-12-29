@@ -79,10 +79,17 @@ class GenerationConfig:
         return {"generation_config_version": GENERATION_CONFIG_VERSION, **settings}
 
     def engine_kwargs(self):
-        return {"num_samples": self.num_samples, "max_tokens": self.max_new_tokens,
-                "temperature": self.temperature, "top_k": self.top_k,
-                "seed": self.seed, "enable_tools": self.enable_tools,
-                **({"pure_llm_mode": True} if self.pure_llm_mode else {})}
+        kwargs = {
+            "num_samples": self.num_samples,
+            "max_tokens": self.max_new_tokens,
+            "temperature": self.temperature,
+            "top_k": self.top_k,
+            "seed": self.seed,
+            "enable_tools": self.enable_tools,
+        }
+        if self.pure_llm_mode:
+            kwargs["pure_llm_mode"] = True
+        return kwargs
 
 
 CLI_GENERATION_DEFAULTS = GenerationConfig(0.6, 50, 256, enable_tools=True)

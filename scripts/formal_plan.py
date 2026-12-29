@@ -10,6 +10,32 @@ from scripts.training_cli import base_parser
 from scripts.training_cycle import NATIVE, validate
 
 
+def _configure_expert_parallel(recipe, base, flags, depth, ep):
+    """Propagate expert sharding to each stage that supports it."""
+    base["processes"] = ep
+    flags.extend([
+        "--expert-parallel", "--cuda-graph=off", "--compile-rmsnorm=off",
+        "--compile-projection=off", "--grouped-gemm=off", "--moe-fusion=off",
+        "--tune-gemm=off", "--moe", "--experts=64", "--expert-top-k=4",
+        "--shared-expert", "--first-dense-layers=2", f"--expert-hidden-dim={depth*32}",
+        f"--expert-latent-dim={depth*32}", "--router-bias-rate=0.001", "--router-z-loss=0.001",
+    ])
+    mid = recipe["mid_training"]
+    parallel_args = ["--parallel=data", "--expert-parallel"]
+    mid.update(processes=ep, runtime_args=[*mid.get("runtime_args", []), *parallel_args])
+    recipe["self_improve"]["expert_processes"] = ep
+
+    native_parallel_stages = {"cold_start", "joint", "agent"}
+    for stage in recipe["stages"]:
+        mode = stage["mode"]
+        if mode in native_parallel_stages or mode in {"sft", "indexer"}:
+            stage["processes"] = ep
+        if mode == "sft":
+            stage["args"].append("--expert-parallel")
+        elif mode in native_parallel_stages:
+            stage["args"].extend(parallel_args)
+
+
 def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, specialist_mid=False,
                    residual_mode=DEFAULTS["residual_mode"], residual_streams=DEFAULTS["residual_streams"],
                    residual_span=0, gated_residual=False, compute_dtype=None):
@@ -49,26 +75,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
     elif attention != "dsa":
         raise ValueError("Use dsa, gqa-4 or csa2")
     if ep:
-        base["processes"] = ep
-        flags.extend(["--expert-parallel", "--cuda-graph=off", "--compile-rmsnorm=off",
-                      "--compile-projection=off", "--grouped-gemm=off", "--moe-fusion=off",
-                      "--tune-gemm=off", "--moe","--experts=64","--expert-top-k=4","--shared-expert",
-                      "--first-dense-layers=2",f"--expert-hidden-dim={depth*32}",
-                      f"--expert-latent-dim={depth*32}","--router-bias-rate=0.001","--router-z-loss=0.001"])
-        mid = recipe["mid_training"]
-        parallel_args = ["--parallel=data", "--expert-parallel"]
-        mid.update(processes=ep, runtime_args=[*mid.get("runtime_args", []), *parallel_args])
-        recipe["mid_training"] = mid
-        recipe["self_improve"]["expert_processes"] = ep
-        for stage in recipe["stages"]:
-            if stage["mode"] == "sft":
-                stage["processes"] = ep
-                stage["args"].append("--expert-parallel")
-            if stage["mode"] == "indexer":
-                stage["processes"] = ep
-            if stage["mode"] in {"cold_start", "joint", "agent"}:
-                stage["processes"] = ep
-                stage["args"].extend(parallel_args)
+        _configure_expert_parallel(recipe, base, flags, depth, ep)
     base["args"] = flags
     base["steps"] = steps if steps is not None else {16:20480,24:61440,32:131072,40:256000}[depth]
     recipe["run_dir"] = f"outputs/formal-d{depth}-{attention}-ep{ep}"

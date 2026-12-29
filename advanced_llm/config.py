@@ -176,7 +176,14 @@ def _decode(cls, obj, path):
 
 def validate(recipe):
     r = _decode(Recipe, asdict(recipe) if isinstance(recipe, Recipe) else recipe, "recipe")
-    m, t, d, v = r.model, r.training, r.data, r.evaluation
+    _validate_model(r)
+    _validate_training(r)
+    _validate_data_and_evaluation(r)
+    return r
+
+
+def _validate_model(r):
+    m = r.model
     p, e, kinds = m.position, m.experts, set(m.layers)
     if not kinds or kinds - {"dense", "gdn", "qsa", "dsa"} or m.backend != "sdpa":
         raise ValueError("Unknown attention or backend")
@@ -206,6 +213,10 @@ def validate(recipe):
         raise ValueError("Only default rotary scaling settings are supported")
     if p.fraction < 1 and kinds - {"dense", "gdn"}:
         raise ValueError("Sparse reference supports full rotation only")
+
+
+def _validate_training(r):
+    t, v, e = r.training, r.evaluation, r.model.experts
     if t.stage not in {"base", "sft"} or (t.stage == "sft" and not (v.web or v.reasoning)):
         raise ValueError("Stage must be base or sft with supervision")
     if t.stage == "sft" and e.count:
@@ -232,6 +243,10 @@ def validate(recipe):
         and min(t.accumulation, t.micro_batch, t.save_every) >= 1
     ):
         raise ValueError("Invalid training schedule, batch or optimizer")
+
+
+def _validate_data_and_evaluation(r):
+    d, v, m = r.data, r.evaluation, r.model
     if (d.dataset, d.tokenizer) != ("lccc_base", "rustbpe_train") or min(
         d.train_rows, d.val_rows, d.val_batches
     ) < 1:
@@ -240,7 +255,6 @@ def validate(recipe):
         raise ValueError("Invalid evaluation budget")
     if v.long_tasks and m.context - v.max_new_tokens < 2048:
         raise ValueError("Long tasks require space for at least 2048 prompt tokens")
-    return r
 
 
 def unique(pairs):

@@ -86,9 +86,8 @@ def supervised_dev(tok, recipe):
     x = torch.full((len(pairs), 1, recipe.model.context), tok.get_bos_token_id(), dtype=torch.long)
     y = torch.full_like(x, -1)
     for j, (question, answer) in enumerate(pairs):
-        ids, n = _encode(tok, question, answer, x.size(-1))
-        x[j, 0, : len(ids) - 1] = torch.tensor(ids[:-1])
-        y[j, 0, n - 1 : len(ids) - 1] = torch.tensor(ids[n:])
+        ids, prefix_length = _encode(tok, question, answer, x.size(-1))
+        _write_completion(x[j, 0], y[j, 0], ids, prefix_length)
     return x, y
 
 
@@ -100,27 +99,33 @@ def _encode(tok, question, answer, context):
     return ids, len(prefix)
 
 
+def _write_completion(inputs, targets, ids, prefix_length):
+    """Shift by one token and keep prompt and padding targets masked."""
+    last = len(ids) - 1
+    inputs[:last] = torch.tensor(ids[:-1])
+    targets[prefix_length - 1 : last] = torch.tensor(ids[prefix_length:])
+
+
 def supervised(tok, recipe):
     """Mask every prompt and pad. Each optimizer window is normalized by real labels."""
     v, t, m = recipe.evaluation, recipe.training, recipe.model
     examples, excluded = [], set()
     if v.web:
-        from .web_eval import training_rows, prompts
-        from .web_eval import score
+        from .web_eval import training_rows, prompts, score
 
         for row in training_rows():
             if not score(row["id"], row["answer"])["passed"]:
                 raise ValueError("Rejected ungrounded web training row")
             examples.append((row["prompt"], row["answer"]))
-        excluded.update(normalize(r["prompt"]) for r in prompts("test"))
-        excluded.update(normalize(r["prompt"]) for r in prompts("dev"))
+        for split in ("test", "dev"):
+            excluded.update(normalize(r["prompt"]) for r in prompts(split))
     if v.reasoning:
         from .reasoning import MODES, audit, cases, prompt, target
 
         audit({s: cases(s) for s in ("train", "dev", "test")})
         examples.extend((prompt(r, mode), target(r, mode)) for r in cases("train") for mode in MODES)
-        excluded.update(normalize(prompt(r, mode)) for r in cases("test") for mode in MODES)
-        excluded.update(normalize(prompt(r, mode)) for r in cases("dev") for mode in MODES)
+        for split in ("test", "dev"):
+            excluded.update(normalize(prompt(r, mode)) for r in cases(split) for mode in MODES)
     if not examples:
         raise ValueError("Supervised stage needs web or reasoning tasks")
     rows = []
@@ -136,7 +141,6 @@ def supervised(tok, recipe):
     while len(order) < x.size(0) * t.micro_batch:
         order.extend(torch.randperm(len(rows), generator=generator).tolist())
     for j, (inputs, targets) in enumerate(zip(x.flatten(0, 1), y.flatten(0, 1))):
-        ids, n = rows[order[j]]
-        inputs[: len(ids) - 1] = torch.tensor(ids[:-1])
-        targets[n - 1 : len(ids) - 1] = torch.tensor(ids[n:])
+        ids, prefix_length = rows[order[j]]
+        _write_completion(inputs, targets, ids, prefix_length)
     return (x, y), dict(tokens=fingerprint((x, y)), targets=int(y.ne(-1).sum()), available=len(rows))

@@ -31,24 +31,45 @@ def engine_draw(model, tokenizer):
     return draw
 
 
+def _validate_generation_policy(question, budget, seed, correct):
+    if (
+        type(budget) is not int
+        or type(correct) is not bool
+        or not isinstance(question, str)
+        or not question.strip()
+        or type(seed) is not int
+    ):
+        raise ValueError("Invalid generation policy")
+    attempt_count = 2 if correct else 1
+    if budget < 2 * attempt_count:
+        raise ValueError("Invalid generation policy")
+    return attempt_count
+
+
+def _check_accounting(text, spent, stop, cap):
+    valid_count = type(spent) is int and 0 <= spent <= cap
+    if not valid_count or not isinstance(text, str) or stop not in ("context", "length", "eos", "invalid"):
+        raise ValueError("Invalid generation accounting")
+    if (spent == 0) != (stop == "context") or (stop == "length" and spent != cap):
+        raise ValueError("Invalid generation accounting")
+
+
 def generate(draw, question, budget, seed, correct=False):
     """Spend at most budget, including draft and EOS, without a gold answer."""
-    if (type(budget) is not int or type(correct) is not bool or not isinstance(question, str)
-            or not question.strip() or budget < 2 * (1 + int(correct)) or type(seed) is not int):
-        raise ValueError("Invalid generation policy")
+    attempt_count = _validate_generation_policy(question, budget, seed, correct)
     attempts = []
     remaining = budget
-    for i in range(1 + int(correct)):
-        cap = budget // 2 if correct and not i else remaining
+    for i in range(attempt_count):
         request = question
-        if i:
+        cap = remaining
+        if i == 0 and correct:
+            cap = budget // 2
+        elif i == 1:
             request += "\n待核对草稿\n" + attempts[0]["text"] + "\n请核对条件，修正错误后按原要求重新回答。"
-        text, spent, stop = draw(request, cap, seed + i)
-        if (type(spent) is not int or not 0 <= spent <= cap or not isinstance(text, str)
-                or stop not in ("context", "length", "eos", "invalid")
-                or (spent == 0) != (stop == "context") or (stop == "length" and spent != cap)):
-            raise ValueError("Invalid generation accounting")
-        attempts.append(dict(text=text, used=spent, stop=stop, seed=seed + i, cap=cap))
+        attempt_seed = seed + i
+        text, spent, stop = draw(request, cap, attempt_seed)
+        _check_accounting(text, spent, stop, cap)
+        attempts.append(dict(text=text, used=spent, stop=stop, seed=attempt_seed, cap=cap))
         remaining -= spent
         if stop == "context":
             break
