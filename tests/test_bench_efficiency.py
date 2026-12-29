@@ -78,6 +78,7 @@ def test_dense_ffn_preserves_fp32_update_and_rng():
     assert metrics["loss"]["reference"] > 0
     assert metrics["update"]["candidate_norm"] > 0
     assert metrics["exp_avg_sq"]["max_abs"] == 0
+    assert metrics["momentum_buffer"]["max_abs"] == metrics["second_momentum_buffer"]["max_abs"] == 0
 
 
 def test_packing_keeps_logits_and_reduces_storage():

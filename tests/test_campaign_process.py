@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
@@ -99,7 +98,7 @@ def test_campaign_fresh_resume_and_evaluation_retry(tmp_path):
                  "--window-pattern=L", "--max-seq-len=128", "--ffn-align=64",
                  "--embedding-precision=C", "--device-batch-size=1",
                  "--total-batch-size=128", "--num-iterations=2",
-                 "--packing-buffer-size=4", "--eval-every=-1", "--eval-tokens=0",
+                 "--packing-buffer-size=4", "--eval-every=1", "--eval-final-only", "--eval-tokens=128",
                  "--core-metric-every=-1", "--sample-every=-1", "--save-every=1",
                  "--model-tag=smoke", f"--dataset-path={dataset}"]
     first = _run("scripts.base_train", base_args, root=root, run_id=run_id,
@@ -164,14 +163,12 @@ def test_campaign_fresh_resume_and_evaluation_retry(tmp_path):
     # generated JSONL adapter; all three task templates fit this 128-token model.
     generated = tmp_path / "generated"
     write_dataset(generated, train_per_task=2, dev_per_task=1, test_per_task=1)
-    shutil.copytree(root / "base_checkpoints" / "smoke",
-                    root / "base_checkpoints" / "synthetic")
     synthetic = _run("scripts.chat_sft", [
         "--device-type=cpu", "--attention-backend=sdpa", "--model-tag=synthetic",
-        "--model-step=2", f"--verifiable-task-dir={generated}",
+        "--init-model-tag=smoke", "--model-step=2", f"--verifiable-task-dir={generated}",
         "--max-seq-len=128", "--device-batch-size=1", "--total-batch-size=128",
-        "--num-iterations=1", "--eval-every=-1", "--eval-tokens=128",
-        "--sft-test-tokens=128", "--chatcore-every=-1", "--save-every=1",
+        "--num-iterations=1", "--eval-every=-1", "--eval-tokens=512",
+        "--sft-test-tokens=512", "--chatcore-every=-1", "--save-every=1",
         "--load-optimizer=0", "--min-val-examples=1", "--min-val-targets=1",
         "--min-val-task-examples=1",
     ], root=root, run_id=run_id, dataset_sha=dataset_sha)

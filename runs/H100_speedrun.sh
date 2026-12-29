@@ -54,7 +54,7 @@ echo "Checking FP8 forward, dInput and dWeight on all eight H100s"
 # d24 model (slightly undertrained to beat GPT-2 => decrease data:params ratio from compute optimal 10.5 (default) to 8)
 "${torchrun[@]}" -m scripts.base_train "${base_args[@]}" --run="$WANDB_RUN" --model-tag="$model_tag" \
     --eval-final-only --eval-tokens=$((80 * 524288))
-base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
+base_step=$(nanochat_final_step "$model_tag" base)
 # evaluate the model: CORE metric, BPB on train/val, and draw samples
 "${torchrun[@]}" -m eval.base_eval --device-batch-size=16 --model-tag="$model_tag" --step="$base_step"
 
@@ -63,7 +63,7 @@ base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR"
 
 # run SFT and eval the model
 "${torchrun[@]}" -m scripts.chat_sft --run="$WANDB_RUN" --model-tag="$model_tag" --model-step="$base_step"
-sft_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" sft)
+sft_step=$(nanochat_final_step "$model_tag" sft)
 "${torchrun[@]}" -m eval.chat_eval -i sft --model-tag="$model_tag" --step="$sft_step"
 
 # chat with the model over CLI! Leave out the -p to chat interactively

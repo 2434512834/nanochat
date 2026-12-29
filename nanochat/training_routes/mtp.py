@@ -37,12 +37,12 @@ class PredictionLayer(torch.nn.Module):
             causal = (segments[:, :, None] == segments[:, None, :]).tril()
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal[:, None])
         else:
-            # Reuse the trunk's bounded packed SDPA with an unlimited left
-            # window. The query mask is rebuilt per block during backward.
-            from nanochat.flash_attention import flash_attn_func
+            # The auxiliary decoder uses SDPA independently of the trunk backend.
+            # The query mask is rebuilt per block during backward.
+            from nanochat.flash_attention import SDPA, flash_attn_func
             out = flash_attn_func(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True,
-                _document_mask=(query_positions, segments, -1),
+                backend=SDPA, _document_mask=(query_positions, segments, -1),
             ).transpose(1, 2)
         return self.finish(x, out)
 

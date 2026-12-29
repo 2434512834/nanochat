@@ -53,13 +53,19 @@ def test_offline_fa3_load_failure_then_local_repair(monkeypatch, requested, miss
     monkeypatch.setenv("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
-    monkeypatch.setattr(flash_attention, "_load_flash_attention_2", lambda: pytest.fail("FA2 retry"))
     loader = cache(flash_attention._load_flash_attention_3.__wrapped__)
     monkeypatch.setattr(flash_attention, "_load_flash_attention_3", loader)
     repo = "kernels-community/flash-attn3"
     interface = SimpleNamespace(flash_attn_func=object, flash_attn_with_kvcache=object)
-    calls = []
+    fallback = SimpleNamespace(flash_attn_func=object, flash_attn_with_kvcache=object)
+    calls, fallback_calls = [], []
     repaired = False
+
+    def load_fa2():
+        fallback_calls.append(True)
+        return fallback
+
+    monkeypatch.setattr(flash_attention, "_load_flash_attention_2", load_fa2)
 
     def get_kernel(name, *, revision):
         calls.append((name, revision))
@@ -75,11 +81,20 @@ def test_offline_fa3_load_failure_then_local_repair(monkeypatch, requested, miss
     monkeypatch.setitem(sys.modules, "kernels", None if missing == "client" else client)
     report = {}
     resolve = flash_attention.resolve_attention_backend
-    with pytest.raises(RuntimeError, match="fa3") as error:
-        resolve("cuda:0", torch.bfloat16, 128, requested, report=report)
-    cause = ModuleNotFoundError if missing == "client" else FileNotFoundError
-    assert isinstance(error.value.__cause__, cause)
-    assert report["candidate"] == "fa3" and "kernel_repo" not in report
+    if requested == "fa3":
+        with pytest.raises(RuntimeError, match="fa3") as error:
+            resolve("cuda:0", torch.bfloat16, 128, requested, report=report)
+        cause = ModuleNotFoundError if missing == "client" else FileNotFoundError
+        assert isinstance(error.value.__cause__, cause)
+        assert report["candidate"] == "fa3" and report["fallback_count"] == 0
+        assert not fallback_calls
+    else:
+        backend = resolve("cuda:0", torch.bfloat16, 128, requested, report=report)
+        assert backend.name == "fa2" and backend.implementation is fallback
+        assert report["candidate"] == "fa2" and report["fallback_count"] == 1
+        assert report["fallbacks"][0]["candidate"] == "fa3"
+        assert len(fallback_calls) == 1
+    assert "kernel_repo" not in report
     assert loader.cache_info().currsize == 0
     assert calls == ([] if missing == "client" else [(repo, "main")])
 
@@ -87,7 +102,8 @@ def test_offline_fa3_load_failure_then_local_repair(monkeypatch, requested, miss
     monkeypatch.setitem(sys.modules, "kernels", client)
     backend = resolve("cuda:0", torch.bfloat16, 128, requested, report=report)
     assert backend.name == "fa3" and backend.implementation is interface
-    assert report["kernel_repo"] == repo
+    assert report["kernel_repo"] == repo and report["fallback_count"] == 0
+    assert len(fallback_calls) == int(requested == "auto")
     assert calls == [(repo, "main")] * (1 if missing == "client" else 2)
 
 

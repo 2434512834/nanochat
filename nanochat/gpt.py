@@ -12,6 +12,7 @@ Notable features:
 - FlashAttention and SDPA backends
 """
 
+import logging
 import os
 from importlib.util import find_spec
 
@@ -255,8 +256,9 @@ class GPT(ModelStats, nn.Module):
         # https://huggingface.co/docs/transformers/main_classes/model#transformers.PreTrainedModel.resize_token_embeddings
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         self._has_vocab_padding = padded_vocab_size != config.vocab_size
-        if self._has_vocab_padding:
-            print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
+        if self._has_vocab_padding and int(os.environ.get("RANK", 0)) == 0:
+            logging.getLogger(__name__).info("Padding vocab_size from %d to %d for efficiency",
+                                             config.vocab_size, padded_vocab_size)
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(
                 padded_vocab_size, config.n_embd),
@@ -337,7 +339,7 @@ class GPT(ModelStats, nn.Module):
         return self._attention_backend.name if self._attention_backend is not None else None
 
     def configure_attention_backend(self, device, requested=None, *, preflight_batch_size=None, report=None,
-                                    fa2_single_split=False):
+                                    fa2_single_split=False, packed=False):
         """Bind the runtime backend after model initialization and before compilation."""
         if type(fa2_single_split) is not bool or (fa2_single_split and requested != "fa2"):
             raise ValueError("Single-split KV requires explicit fa2")
@@ -346,7 +348,7 @@ class GPT(ModelStats, nn.Module):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
             requested = "sdpa"
-        backend = resolve_attention_backend(device, self.cos.dtype, head_dim, requested, report=report)
+        backend = resolve_attention_backend(device, self.cos.dtype, head_dim, requested, report=report, packed=packed)
         if fa2_single_split:
             from dataclasses import replace
             backend = replace(backend, fa2_single_split=True)
@@ -396,14 +398,15 @@ class GPT(ModelStats, nn.Module):
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
+            if isinstance(block.attn, GatedDeltaNet) and block.attn.grouped_values:
+                block.attn.decay_log_scale.uniform_(0.01, 16).log_()
+                block.attn.decay_bias.fill_(1)
+                block.attn.output_scale.fill_(1)
             if self.config.text_profile == "qwen4":
                 # Match the Qwen4 reference initializer: ordinary projections
                 # use N(0, initializer_range), including the attention and MoE
                 # output projections that nanochat otherwise zero-initializes.
                 if isinstance(block.attn, GatedDeltaNet):
-                    block.attn.decay_log_scale.uniform_(0.01, 16).log_()
-                    block.attn.decay_bias.fill_(1)
-                    block.attn.output_scale.fill_(1)
                     nn.init.normal_(block.attn.taps, mean=0.0, std=0.02)
                 if getattr(block.attn, "reference_selection", False):
                     for scale in (block.attn.attention_q_scale, block.attn.attention_k_scale,
@@ -431,10 +434,6 @@ class GPT(ModelStats, nn.Module):
                         nn.init.normal_(module.weight, mean=0.0, std=0.02)
                 continue
             if isinstance(block.attn, GatedDeltaNet):
-                if block.attn.grouped_values:
-                    block.attn.decay_log_scale.uniform_(0.01, 16).log_()
-                    block.attn.decay_bias.fill_(1)
-                    block.attn.output_scale.fill_(1)
                 torch.nn.init.uniform_(block.attn.taps, -0.5, 0.5)
             if getattr(block.attn, "reference_selection", False):
                 torch.nn.init.ones_(block.attn.attention_q_scale)
@@ -822,7 +821,8 @@ class GPT(ModelStats, nn.Module):
             head_dim = self.config.attention_head_dim
             sparse = self.config.dsa_top_k is not None or self.config.qsa_budget is not None
             requested = "sdpa" if sparse or self.config.attention_variant else None
-            attention_backend = resolve_attention_backend(idx.device, self.cos.dtype, head_dim, requested)
+            attention_backend = resolve_attention_backend(idx.device, self.cos.dtype, head_dim, requested,
+                                                          packed=document_ids is not None)
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
         T0 = 0
         if kv_cache is not None:

@@ -35,7 +35,7 @@ def test_sft_lr_cannot_be_silently_abbreviated():
 
 
 @pytest.mark.parametrize("flags", [
-    ["--experts=4", "--first-dense-layers=12"],
+    ["--moe", "--experts=4", "--first-dense-layers=12"],
     ["--residual-span=13", "--gated-residual"],
 ])
 def test_deep_config_does_not_invalidate_scaling_reference(flags):

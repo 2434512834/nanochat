@@ -75,12 +75,14 @@ def test_stage_resume_and_fault(tmp_path, monkeypatch):
     run("split", stop=True)
     run("split", resume=True)
     assert len(traces["split"]) == len(traces["full"]) == 4
-    torch.testing.assert_close(traces["full"], traces["split"], rtol=0, atol=0)
+    from scripts.accept_lccc_resume import compare_state
+
+    assert compare_state(traces["full"], traces["split"])["mismatches"] == []
     for step in (2, 4):
         def checkpoint(name):
             model, state, meta = load_checkpoint(tmp_path / name, step, torch.device("cpu"), load_optimizer=True)
             return model, state, meta["stage_training"]["after"]
-        torch.testing.assert_close(checkpoint("split"), checkpoint("full"), rtol=0, atol=0)
+        assert compare_state(checkpoint("split"), checkpoint("full"))["mismatches"] == []
     print("EXACT_CPT", "muon+adamw")
     run("fault", stop=True)
     with pytest.raises(ValueError, match="exp_avg"):

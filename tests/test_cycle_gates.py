@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import torch
 import pytest
@@ -29,18 +30,23 @@ def test_verified_teacher(tmp_path, monkeypatch):
     assert json.loads(targets.read_bytes())["response"] == "1+2=3"
 
 
-@pytest.mark.parametrize("status", ["signal_stopped", "budget_stopped"])
+@pytest.mark.parametrize("status", ["signal_stopped", "budget_stopped", "evaluation_pending", "evaluation_failed"])
 def test_base_terminal_evaluation_resumes_at_final_step(tmp_path, monkeypatch, status):
     (tmp_path / "meta_000004.json").touch()
-    run = dict(status=status, terminal_work_complete=False)
+    run = {"status": status}
     calls = []
     monkeypatch.setattr(cycle, "find_last_step", lambda *a, **kw: 4)
-    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint", lambda *a, **kw: dict(optimization_run=run))
-    monkeypatch.setattr(cycle, "execute", lambda module, args: calls.append((module, args[-2:])))
+    monkeypatch.setattr(cycle, "direct_final_checkpoint", lambda *a, **kw:
+                        SimpleNamespace(step=4) if run["status"] == "complete" else None)
+
+    def execute(module, args):
+        calls.append((module, args[-2:]))
+        run["status"] = "complete"
+
+    monkeypatch.setattr(cycle, "execute", execute)
     stage = dict(mode="base", steps=4)
-    cycle.train_direct(stage, tmp_path, None)
-    run.update(status="complete", terminal_work_complete=True)
-    cycle.train_direct(stage, tmp_path, None)
+    assert cycle.train_direct(stage, tmp_path, None) == 4
+    assert cycle.train_direct(stage, tmp_path, None) == 4
     assert calls == [("base_train", ["--resume-from-step", "4"])]
 
 

@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch.utils._pytree import tree_map_only
 
-from .prefetch import Ring, low_watermark, memory_limits
+from .prefetch import Ring, create_memfd, low_watermark, memory_limits
 from .prefetch_budget import Budget
 
 
@@ -75,7 +75,7 @@ def decode(data):
 
 def ordered(source, slots):
     with Budget() as budget:
-        fd = os.memfd_create("nanochat-stage")
+        fd = create_memfd("nanochat-stage")
         try:
             capacity = budget.rank_limit - budget.rank_limit % mmap.PAGESIZE
             os.ftruncate(fd, capacity or budget.rank_limit)

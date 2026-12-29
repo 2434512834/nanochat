@@ -38,8 +38,19 @@ def test_workbook_input_rejects_shift_and_formulas(tmp_path):
 def test_offline_index_preserves_review_and_checks_evidence(tmp_path):
     for name in ("catalog.json", "sources.json"):
         shutil.copyfile(ROOT / name, tmp_path / name)
-    shutil.copytree(ROOT / "projects", tmp_path / "projects")
-    path = tmp_path / "projects" / "001.md"
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    catalog = json.loads((tmp_path / "catalog.json").read_bytes())
+    for row in catalog["records"]:
+        number = row["id"]
+        stage = "深审" if number == 1 else "初筛"
+        (projects / f"{number:03}.md").write_text(
+            f"# {number:03} · {row['fields'][1]}\n\n"
+            f"阶段 {stage} · 处置 A · {row['category']} · 原表第 {row['row']} 行\n\n"
+            "## 测试夹具\n\n离线索引测试。\n\n合成记录。\n\n## 验收证据\n\n测试夹具。\n",
+            encoding="utf8",
+        )
+    path = projects / "001.md"
     source = path.read_bytes()
     main(["--root", str(tmp_path)])
     main(["--root", str(tmp_path), "--check"])

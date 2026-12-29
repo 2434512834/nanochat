@@ -95,21 +95,24 @@ def test_base_expert_validation_entered_forward_on_matching_ranks(tmp_path):
 
 def test_sft_report_requires_data_counts_qualification_and_configured_suites():
     from scripts.chat_sft_core import validate_sft_final_eval_report
+    from test_campaign import sft_quality_fixture
 
     metrics = {"bpb": 1.3, "valid_targets": 2, "valid_bytes": 3}
-    val = dict(metrics, qualification={"accepted": True})
-    metadata = {"sft_eval_protocol": {"version": 2, "test_steps": 1, "chatcore_required": True},
-                "sft_resume": {"data_fingerprint": "synthetic"}}
-    report = {"step": 4, "checkpoint_id": "checkpoint", "validation": val, "test": metrics,
-              "chatcore": {"overall": .4, "categorical": .4, "tasks": {"fixture": .4}},
-              "evaluation_data_fingerprint": "synthetic"}
+    metadata, report = sft_quality_fixture(4, "checkpoint", "synthetic")
+    metadata["sft_eval_protocol"].update(test_steps=1, chatcore_required=True)
+    report.update(test=metrics, chatcore={"overall": .4, "categorical": .4, "tasks": {"fixture": .4}})
+    val = report["validation"]
     validate_sft_final_eval_report(report, 4, "checkpoint", metadata=metadata, require_qualified=True)
     for key, bad in (("validation", None), ("validation", dict(val, valid_bytes=0)),
+                     ("validation", dict(val, valid_targets=1)),
                      ("validation", dict(val, qualification={"accepted": False})), ("test", None),
                      ("chatcore", {"anything": True}), ("evaluation_data_fingerprint", "other")):
         with pytest.raises(ValueError):
             validate_sft_final_eval_report(dict(report, **{key: bad}), 4, "checkpoint",
                                            metadata=metadata, require_qualified=True)
+    metadata["sft_eval_protocol"]["version"] = 2
+    with pytest.raises(ValueError, match="Unsupported SFT final evaluation protocol"):
+        validate_sft_final_eval_report(report, 4, "checkpoint", metadata=metadata)
 
 
 @pytest.mark.parametrize("kind,content,answer,verifiable", [

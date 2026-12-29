@@ -12,7 +12,8 @@ def test_fa2_uses_full_sequence_only():
     assert not hasattr(args, "fa2_mode")
     assert not hasattr(args, "fa2_chunk_size")
     cfg = GPTConfig()
-    assert training_backend(cfg, "cuda", torch.bfloat16, None) == "fa2"
+    assert training_backend(cfg, "cuda", torch.bfloat16, None) == "auto"
+    assert training_backend(cfg, "cuda", torch.bfloat16, "auto") == "auto"
     assert training_backend(cfg, "cpu", torch.float32, None) == "sdpa"
     with pytest.raises(SystemExit):
         parser.parse_args(["--fa2-mode=chunked"])

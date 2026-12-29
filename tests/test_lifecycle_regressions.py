@@ -105,18 +105,12 @@ def test_resumed_replay_cannot_fill_primary_document_or_token_budget():
         supervision_report(resumed.counts, windows, sampler, args, 2)
 
 
-def test_sft_parent_must_be_reachable_not_merely_present(tmp_path, monkeypatch):
-    chain = {1: ("a", "base"), 2: ("b", "a"), 3: ("c", "b")}
-    for step in chain:
-        (tmp_path/f"meta_{step:06d}.json").touch()
-
-    def verify(folder, step, *, purpose):
-        assert folder == tmp_path and purpose == "model"
-        uid, parent = chain[step]
-        return dict(checkpoint_id=uid, source_checkpoint_id=parent)
-
-    monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint", verify)
-    training_cycle.verify_sft_parent(tmp_path, 3, "base")
-    chain[2] = ("b", "unrelated")
+def test_sft_parent_requires_the_bound_origin(tmp_path, monkeypatch):
+    metadata = {"checkpoint_id": "c", "source_checkpoint_id": "base"}
+    monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint", lambda *a, **kw: metadata)
     with pytest.raises(ValueError, match="promoted input"):
         training_cycle.verify_sft_parent(tmp_path, 3, "base")
+    metadata.update(source_checkpoint_id="resumed-step", sft_parent_id="base")
+    training_cycle.verify_sft_parent(tmp_path, 3, "base")
+    with pytest.raises(ValueError, match="promoted input"):
+        training_cycle.verify_sft_parent(tmp_path, 3, "resumed-step")

@@ -796,6 +796,8 @@ if __name__ == "__main__":
     from itertools import zip_longest
     from nanochat.inference import add_inference_weight_arguments, load_inference_model
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
+    parser.add_argument("--model-tag", help="Select a Base checkpoint tag")
+    parser.add_argument("--step", type=int, help="Select a Base checkpoint step")
     add_inference_weight_arguments(parser)
     args = parser.parse_args()
     # init compute
@@ -804,6 +806,8 @@ if __name__ == "__main__":
     # load the model and tokenizer
     model, tokenizer, meta = load_inference_model(
         "base", device, resident_weights=args.resident_weights,
+        model_tag=args.model_tag, step=args.step, diagnostic_checkpoint=args.diagnostic_checkpoint,
+        checkpoint_id=args.checkpoint_id,
         prepack_qkv=args.prepack_qkv,
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,

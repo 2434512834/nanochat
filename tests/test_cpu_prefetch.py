@@ -1,4 +1,7 @@
 """Bounded prefetch, replay from consumer state, and worker error propagation."""
+from contextlib import ExitStack
+import os
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -19,10 +22,31 @@ def test_ring_wraparound_and_rank_budget():
         assert reader.read(size) == data
 
 
+@pytest.mark.skipif(not prefetch.SUPPORTED, reason="requires Linux memfd and eventfd")
+def test_kernel_descriptors_without_python_bindings(monkeypatch):
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    monkeypatch.delattr(os, "eventfd", raising=False)
+    with ExitStack() as stack:
+        data = prefetch.create_memfd("nanochat-test")
+        stack.callback(os.close, data)
+        ready = prefetch._eventfd(semaphore=True)
+        stack.callback(os.close, ready)
+        ack = prefetch._eventfd()
+        stack.callback(os.close, ack)
+        assert not any(os.get_inheritable(fd) for fd in (data, ready, ack))
+        os.ftruncate(data, 4096)
+        assert os.fstat(data).st_size == 4096
+        for _ in range(2):
+            prefetch._notify_event(ready)
+            prefetch._notify_event(ack)
+        assert [prefetch._read_events(ready) for _ in range(2)] == [1, 1]
+        assert prefetch._read_events(ack) == 2
+
+
 @pytest.fixture
 def inputs(tmp_path):
     if not prefetch.SUPPORTED:
-        pytest.skip("Linux Python with memfd_create and eventfd required")
+        pytest.skip("requires Linux memfd and eventfd")
     tokenizer = make_tokenizer(merges=False)
     (tmp_path / "train").mkdir()
     texts = [f"第{i}条" * (1 + i % 5) for i in range(35)]

@@ -1,4 +1,5 @@
 """Short renderer-only fixtures for the long-context evaluation protocol."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +63,18 @@ def test_wrong_answers_preserve_separate_inference_result(tmp_path):
     assert set(item["by_position"]) == {"head", "middle", "tail"}
 
 
-def test_synthetic_sweep_cannot_claim_model_comprehension():
-    ctx = SimpleNamespace(dtype="bf16", device="cuda")
-    assert context.native(ctx)["status"] == "BLOCKED"
+def test_synthetic_sweep_cannot_claim_model_comprehension(tmp_path, monkeypatch):
+    from scripts import probe_native_context
+
+    assert context.native(SimpleNamespace(dtype="fp32", device="cuda"))["status"] == "BLOCKED"
+    ctx = SimpleNamespace(dtype="fp32", device="cpu", output=tmp_path, contexts=[16], seed=21)
+
+    def synthetic_update(length, device, seed):
+        assert (length, device, seed) == (16, "cpu", 21)
+        return {"validated_update": True}
+
+    monkeypatch.setattr(probe_native_context, "probe", synthetic_update)
+    result = context.native(ctx)
+    assert result == {"status": "PASS", "metrics": {"synthetic_updates": 1},
+                      "reason": "Synthetic native updates only"}
+    assert json.loads((tmp_path / "native.jsonl").read_bytes()) == {"validated_update": True}

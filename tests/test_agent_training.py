@@ -28,6 +28,7 @@ from nanochat.training_routes.disk_examples import DiskExamples
 from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.policy import choose_difficulty
 from nanochat.training_routes.sampling import prepare_datasets
+from scripts.accept_lccc_resume import compare_state
 from test_checkpoint_manager import small_config, make_tokenizer
 
 
@@ -223,7 +224,7 @@ def compare_resume(root, mode, name, initial):
     torch.testing.assert_close(result.state_dict(), reference.state_dict(), atol=0, rtol=0)
     opt_a, opt_b = (load_optimizer_checkpoint(folder, 4, CPU) for folder in (full, resumed))
     assert opt_a.pop("agent_audit") == opt_b.pop("agent_audit")
-    torch.testing.assert_close(opt_a, opt_b, atol=0, rtol=0)
+    assert compare_state(opt_a, opt_b)["mismatches"] == []
     assert meta["stage_training"]["agent_audit"]["updates"] == 4
     # Interrupt twice, independently of the periodic step-2 checkpoint.
     twice = root/"twice"
@@ -248,7 +249,7 @@ def compare_resume(root, mode, name, initial):
     torch.testing.assert_close(final.state_dict(), reference.state_dict(), atol=0, rtol=0)
     opt_c = load_optimizer_checkpoint(twice, 4, CPU)
     assert opt_c.pop("agent_audit") == load_optimizer_checkpoint(full, 4, CPU)["agent_audit"]
-    torch.testing.assert_close(opt_c, opt_a, atol=0, rtol=0)
+    assert compare_state(opt_c, opt_a)["mismatches"] == []
     return expected
 
 

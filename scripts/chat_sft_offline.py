@@ -4,11 +4,8 @@ from pathlib import Path
 
 import torch.distributed as dist
 
-from nanochat.checkpoint_manager import (
-    CHECKPOINT_FAMILIES,
-    _read_metadata, _verify_bound_tokenizer_snapshot, _verify_candidate_checkpoint,
-    find_largest_model, find_last_step,
-)
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
+from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.offline import offline_enabled, preflight_offline
 from nanochat.chat_protocol import require_training_chat_binding
 
@@ -18,7 +15,7 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
                        gsm8k_epochs, chatcore_enabled, attention_backend,
                        inspect_shared=True, verifiable_task_dir=None, reasoning_corpus=None,
                        verify_rl_holdout=False, sampling_recipe=None, fresh_sft=False,
-                       expert_parallel=False, recipe_snapshot=None):
+                       expert_parallel=False, recipe_snapshot=None, purpose=None, checkpoint_id=None):
     """Collect local resources the chosen SFT run will actually read."""
     if not offline_enabled():
         return []
@@ -32,56 +29,37 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
 
     if inspect_shared:
         checkpoint_root = base / CHECKPOINT_FAMILIES[source]
+        if model_tag is not None and step is not None:
+            explicit_dir = checkpoint_root / model_tag
+            model_paths.extend((explicit_dir / f"meta_{step:06d}.json", explicit_dir / f"model_{step:06d}.pt"))
         try:
-            chosen_tag = model_tag if model_tag is not None else find_largest_model(checkpoint_root)
-            checkpoint_dir = checkpoint_root / chosen_tag
-            chosen_step = step if step is not None else find_last_step(checkpoint_dir, purpose="model")
+            selection_purpose = purpose or ("resume" if source == "sft" and not fresh_sft else "initialize")
+            selected = resolve_checkpoint(
+                checkpoint_root, source=source, purpose=selection_purpose, model_tag=model_tag, step=step,
+                checkpoint_id=checkpoint_id,
+                optimizer_world_size=world_size if load_optimizer and source == "base" else None,
+            )
         except (OSError, ValueError) as error:
             issues.append(f"source checkpoint: {error}")
         else:
-            model_paths.extend((checkpoint_dir / f"meta_{chosen_step:06d}.json",
-                                checkpoint_dir / f"model_{chosen_step:06d}.pt"))
-            metadata = None
-            if model_paths[0].is_file():
+            metadata = selected.metadata
+            if selection_purpose == "resume":
+                config = metadata["sft_resume"]["config"]
+                dataset_path = dataset_path or config.get("sft_dataset_path")
+                verifiable_task_dir = verifiable_task_dir or config.get("verifiable_task_dir")
+                reasoning_corpus = reasoning_corpus or config.get("reasoning_corpus")
+                sampling_recipe = sampling_recipe or config.get("sft_sampling_recipe")
+                if "chatcore_every" in config:
+                    chatcore_enabled = config["chatcore_every"] > 0
+                if (config.get("validation_partition") or {}).get("local_overlap_check"):
+                    verify_rl_holdout = True
+                ranks = metadata["optimizer_ranks"]
+                if len(ranks) != world_size:
+                    issues.append(f"SFT resume optimizer rank count {len(ranks)} differs from world size {world_size}")
                 try:
-                    metadata = _read_metadata(checkpoint_dir, chosen_step)
-                except (OSError, ValueError) as error:
-                    issues.append(f"source checkpoint metadata: {error}")
-            if metadata is not None:
-                try:
-                    _verify_bound_tokenizer_snapshot(checkpoint_dir, chosen_step,
-                                                     metadata.get("tokenizer"))
-                except (OSError, ValueError) as error:
-                    issues.append(f"tokenizer binding: {error}")
-
-                if source == "sft" and not fresh_sft:
-                    state = metadata.get("sft_resume") or {}
-                    config = state.get("config", {})
-                    dataset_path = dataset_path or config.get("sft_dataset_path")
-                    verifiable_task_dir = verifiable_task_dir or config.get("verifiable_task_dir")
-                    reasoning_corpus = reasoning_corpus or config.get("reasoning_corpus")
-                    sampling_recipe = sampling_recipe or config.get("sft_sampling_recipe")
-                    if "chatcore_every" in config:
-                        chatcore_enabled = config["chatcore_every"] > 0
-                    if (config.get("validation_partition") or {}).get("local_overlap_check"):
-                        verify_rl_holdout = True
-                    # An explicit SFT resume needs every rank's optimizer and
-                    # data state, even though the initial model load is model-only.
-                    try:
-                        require_training_chat_binding(metadata, "sft_resume", metadata.get("tokenizer", {}).get("sha256"))
-                        _verify_candidate_checkpoint(checkpoint_dir, chosen_step, purpose="resume")
-                    except (OSError, ValueError) as error:
-                        issues.append(f"SFT resume checkpoint: {error}")
-                    model_paths.extend(checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
-                                       for rank in range(world_size))
-                    ranks = metadata.get("optimizer_ranks")
-                    if isinstance(ranks, list) and len(ranks) != world_size:
-                        issues.append(f"SFT resume optimizer rank count {len(ranks)} differs from world size {world_size}")
-                elif (load_optimizer and metadata.get("optimizer_ranks") == list(range(world_size))
-                      and metadata.get("user_config", {}).get("expert_parallel", expert_parallel) == expert_parallel):
-                    # BASE optimizer shards require matching world size and expert ownership.
-                    model_paths.extend(checkpoint_dir / f"optim_{chosen_step:06d}_rank{rank}.pt"
-                                       for rank in range(world_size))
+                    require_training_chat_binding(metadata, "sft_resume", metadata["tokenizer"]["sha256"])
+                except ValueError as error:
+                    issues.append(f"SFT resume checkpoint: {error}")
 
         if reasoning_corpus:
             from data.reasoning_corpus import load_split
@@ -101,8 +79,11 @@ def sft_offline_issues(*, base_dir, source, model_tag, step, load_optimizer,
         elif _local_recipe(sampling_recipe, issues, recipe_snapshot) is False:
             task_caches.update({
                 ("HuggingFaceTB/smol-smoltalk", "default", "train"),
+                ("HuggingFaceTB/smol-smoltalk", "default", "test"),
                 ("cais/mmlu", "all", "validation"),
+                ("cais/mmlu", "all", "test"),
                 ("openai/gsm8k", "main", "train"),
+                ("openai/gsm8k", "main", "test"),
             })
             if mmlu_epochs:
                 task_caches.add(("cais/mmlu", "all", "auxiliary_train"))

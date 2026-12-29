@@ -12,7 +12,8 @@ from scripts.bench_model_attention import (
 def test_profiles_cover_supplied_mechanisms_and_do_not_guess_unavailable_models():
     profiles = json.loads(PROFILE.read_bytes())
     jobs = catalog()
-    assert len(jobs) == 47
+    configured = set(profiles["controls"]) | {row["case"] for row in profiles["models"] if row["case"] is not None}
+    assert set(jobs) == configured and len(jobs) == 46
     assert len([row for row in profiles["models"] if row["case"] is None]) == 8
     assert resolve_models(jobs, ["Qwen4", "Kimi Linear", "OpenAI GPT-OSS 20B", "OpenAI GPT-OSS 120B"]) == [
         "gdn-qsa", "kda-mla", "gpt-oss"]

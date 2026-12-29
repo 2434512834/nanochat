@@ -121,7 +121,14 @@ def test_local_completion_refuses_inconsistent_resume_counters(frozen_epoch, sec
 
 
 def test_finite_epoch_waits_for_evaluation_at_committed_step(frozen_epoch, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from test_campaign import sft_quality_fixture
+
     stage, meta = frozen_epoch
+    quality_meta, report = sft_quality_fixture(2, "final", meta["sft_resume"]["data_fingerprint"])
+    meta["sft_eval_protocol"] = quality_meta["sft_eval_protocol"]
+    meta["sft_resume"]["lr_total_steps"] = 2
+    meta["sft_resume"]["config"].update(quality_meta["sft_resume"]["config"])
     output = tmp_path / "local"
     output.mkdir()
     (output / "meta_000002.json").touch()
@@ -136,14 +143,14 @@ def test_finite_epoch_waits_for_evaluation_at_committed_step(frozen_epoch, tmp_p
         calls.append((parsed.num_iterations, parsed.resume_step, parsed.model_step))
 
     monkeypatch.setattr(training_cycle, "execute", record)
-    with pytest.raises(ValueError, match="final evaluation before promotion"):
+    with pytest.raises(ValueError, match="final evaluation and publication before promotion"):
         training_cycle.train_direct(stage, output, parent)
     assert calls == [(-1, 2, None)]
-    report = dict(step=2, checkpoint_id="final", validation={}, test=None, chatcore={})
-    training_cycle.publish(output / "sft_eval_000002.json", report)
+    training_cycle.publish(output / "sft_eval_000002.json", dict(report, validation={}))
     with pytest.raises(ValueError, match="positive counts and qualification"):
         training_cycle.train_direct(stage, output, parent)
-    report["validation"] = dict(bpb=1.8, valid_targets=2, valid_bytes=8, qualification={"accepted": True})
     training_cycle.publish(output / "sft_eval_000002.json", report)
+    training_cycle.publish(output / "labels.json", {"final": {"step": 2, "checkpoint_id": "final"}})
+    monkeypatch.setattr(training_cycle, "resolve_checkpoint", lambda *a, **kw: SimpleNamespace(step=2, metadata=meta))
     assert training_cycle.train_direct(stage, output, parent) == 2
     assert calls == [(-1, 2, None)]

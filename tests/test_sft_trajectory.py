@@ -27,6 +27,11 @@ import sys
 import torch
 
 torch.compile = lambda model=None, **kwargs: (lambda fn: fn) if model is None else model
+if os.environ.get("SFT_FAIL_EVAL") == "1":
+    from eval import loss_eval
+    def fail_validation(*args, **kwargs):
+        raise RuntimeError("injected final SFT validation failure")
+    loss_eval.evaluate_sft_metrics = fail_validation
 if os.environ.get("SFT_TERM_AFTER_STEP_ONE") == "1":
     import signal
     from nanochat.run_identity import RunRecorder
@@ -49,7 +54,10 @@ runpy.run_module('scripts.chat_sft', run_name='__main__')
 """
 
 
-def _run(args, root, *, crash=False, terminate=False):
+def _run(args, root, *, crash=False, terminate=False, fail_evaluation=False):
+    # These tests deliberately seed tiny synthetic models at step zero.
+    if "--model-step=0" in args:
+        args = [*args, "--diagnostic-init"]
     environment = os.environ.copy()
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
         environment.pop(key, None)
@@ -59,6 +67,7 @@ def _run(args, root, *, crash=False, terminate=False):
         OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", WANDB_MODE="disabled",
         SFT_CRASH_AFTER_STEP_ONE="1" if crash else "0",
         SFT_TERM_AFTER_STEP_ONE="1" if terminate else "0",
+        SFT_FAIL_EVAL="1" if fail_evaluation else "0",
     )
     return subprocess.run(
         [sys.executable, "-c", _RUN_SFT, *args],
@@ -141,6 +150,30 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.
     return args, reference_root, resumed_root
 
 
+def train_verified_base_parent(root, tag, tokenizer, monkeypatch):
+    from test_base_signal_resume import _run_training, _write_shard
+
+    tokenizer.save(root / "tokenizer")
+    data = root / "base-data"
+    for split, offset in (("train", 0), ("val", 100), ("test", 200)):
+        _write_shard(data / split / "tiny.parquet", offset=offset)
+    args = [
+        "--device-type=cpu", "--attention-backend=sdpa", "--depth=2", "--aspect-ratio=64", "--head-dim=32",
+        "--attention=gqa-2", "--window-pattern=L", "--embedding-precision=C", "--max-seq-len=128",
+        "--device-batch-size=1", "--total-batch-size=128", "--num-iterations=1", "--model-seed=42",
+        "--eval-every=1", "--eval-final-only", "--eval-tokens=128", "--core-metric-every=-1", "--sample-every=-1",
+        f"--model-tag={tag}", f"--dataset-path={data}",
+    ]
+    with monkeypatch.context() as environment:
+        for name in ("NANOCHAT_TRAINING_OPS", "NANOCHAT_OPS_PLAN"):
+            environment.delenv(name, raising=False)
+        result = _run_training(args, base_dir=root, send_signal=False, offline=True, profile=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    directory = root / "base_checkpoints" / tag
+    weights, _, meta, _ = load_checkpoint_with_tokenizer(directory, 1, "cpu")
+    return {"family": "base", "dir": str(directory), "step": 1, "checkpoint_id": meta["checkpoint_id"]}, weights
+
+
 @pytest.mark.parametrize("tail", [["why?"], ["why?", "long answer " * 10]],
                          ids=["unanswered-user", "cropped-complete-pair"])
 def test_rendered_tail_cannot_leak_into_validation(tmp_path, tail):
@@ -211,6 +244,7 @@ def test_sft_changed_pending_token_rejects_resume_before_next_update(tmp_path, c
 def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_path, trim):
     args, continuous, resumed = _prepare_run(tmp_path, False, attention_dropout=0.2)
     args = [arg for arg in args if not arg.startswith(("--model-tag=", "--eval-every="))]
+    args.append("--init-model-tag=trajectory")
     args.append("--eval-every=1")  # First eligible validation publishes step zero.
     if trim:
         args.append("--sft-eval-trim-padding")
@@ -230,7 +264,8 @@ def test_sft_step_zero_resume_keeps_auto_selected_tag_and_dropout_stream(tmp_pat
     shutil.copytree(source / "tokenizers", target / "tokenizers")
     for path in source.glob("*_000000*"):
         shutil.copy2(path, target / path.name)
-    resume_args = [arg for arg in args if not arg.startswith("--model-step=") and arg != "--sft-eval-trim-padding"]
+    resume_args = [arg for arg in args if not arg.startswith(("--model-step=", "--init-model-tag="))
+                   and arg != "--sft-eval-trim-padding"]
     if trim:
         conflict = _run([*resume_args, "--resume-step=0", "--no-sft-eval-trim-padding"], resumed)
         assert conflict.returncode != 0
@@ -349,7 +384,8 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
         assert report["checkpoint_id"] == metadata["checkpoint_id"]
         assert report["validation"]["valid_targets"] > 0
         groups = metadata["sft_resume"]["optimizer_groups"]
-        assert groups[0]["initial_lr"] == pytest.approx(0.004 * (64 / 768) ** -0.5 * 0.03125 * 0.8)
+        # Inherit the configured Base peak after model-width and batch scaling.
+        assert groups[0]["initial_lr"] == pytest.approx(0.004 * (64 / 768) ** -0.5 * 0.03125)
         assert all(group["weight_decay"] == 0.0 for group in groups)
     for step in (1, 2):
         actual_model, actual_optimizer, actual_meta, _ = load_checkpoint_with_tokenizer(
@@ -369,21 +405,25 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
 
     if termination == "sigterm":
         return
-    # Each of these two examples occupies its own row. The regular step-2 save
-    # lands before the following fetch discovers that the full epoch is finished.
+    # Each example fills its own row. The final fetch must account for the
+    # rejected tail before the regular step-2 save.
     epoch_root = tmp_path / "full-epoch"
     shutil.copytree(base_dir, epoch_root / "base_checkpoints" / "trajectory")
     pq.write_table(pa.Table.from_pylist([
         {"text": f"row {index}", "turns": ["q" * 27, f"answer number {index}"]}
         for index in range(2)
+    ] + [
+        {"text": "invalid rejected tail", "turns": ["unanswered question"]},
     ]), dataset / "train" / "tiny.parquet")
     epoch_args = [arg for arg in args if not arg.startswith("--num-iterations=")] + ["--num-iterations=-1"]
     epoch = _run(epoch_args, epoch_root)
     assert epoch.returncode == 0, epoch.stdout + epoch.stderr
     saved = epoch_root / checkpoint
     final_meta = json.loads((saved / "meta_000002.json").read_text())
-    assert final_meta["sft_final_eval_pending"] is False
+    assert final_meta["sft_final_eval_pending"] is True
     assert final_meta["sft_final_eval_required"] is True
+    assert final_meta["sft_resume"]["epoch_exhausted"] is True
+    assert final_meta["sft_coverage"]["rejected_examples"] == 1
     final_report = saved / "sft_eval_000002.json"
     assert json.loads(final_report.read_text())["checkpoint_id"] == final_meta["checkpoint_id"]
     final_report.unlink()
@@ -391,3 +431,88 @@ def test_sft_uninterrupted_and_process_resumed_two_updates_are_identical(tmp_pat
     recovered = _run([*recover_args, "--resume-step=2"], epoch_root)
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     assert json.loads(final_report.read_text())["checkpoint_id"] == final_meta["checkpoint_id"]
+
+
+@pytest.mark.parametrize("fail_evaluation", [False, True])
+def test_sft_terminal_qualification_controls_exit_and_retains_weights(tmp_path, fail_evaluation):
+    args, root, _ = _prepare_run(tmp_path, False)
+    if not fail_evaluation:
+        args = [arg for arg in args if not arg.startswith("--min-val-targets=")]
+        args.append("--min-val-targets=50")
+    result = _run(args, root, fail_evaluation=fail_evaluation)
+    expected_status = "evaluation_failed" if fail_evaluation else "evaluation_unqualified"
+    assert result.returncode == (1 if fail_evaluation else 2), result.stdout + result.stderr
+    if not fail_evaluation:
+        assert "Minimum validation bpb: unavailable" in result.stdout
+
+    directory = root / "chatsft_checkpoints" / "trajectory"
+    report = directory / "sft_eval_000002.json"
+    latest = json.loads((directory / "labels.json").read_bytes())
+    assert latest["latest"]["step"] == 2
+    assert "final" not in latest
+    assert json.loads(report.read_bytes())["status"] == expected_status
+    assert find_last_step(directory, purpose="resume") == 2
+    before = load_checkpoint_with_tokenizer(directory, 2, "cpu", load_optimizer=True)
+    updates = _updates(root)
+
+    resume = [arg for arg in args if not arg.startswith("--model-step=")]
+    retried = _run([*resume, "--resume-step=2"], root)
+    assert retried.returncode == (0 if fail_evaluation else 2), retried.stdout + retried.stderr
+    assert json.loads(report.read_bytes())["status"] == ("complete" if fail_evaluation else expected_status)
+    assert _updates(root) == updates
+    after = load_checkpoint_with_tokenizer(directory, 2, "cpu", load_optimizer=True)
+    for index in (0, 1, 2):
+        _assert_identical(before[index], after[index])
+
+
+def test_public_mixture_admission_removes_only_held_out_duplicates(tmp_path):
+    from nanochat.task_cache_integrity import file_sha256
+    import numpy as np
+
+    def cache(repo, subset, split, rows):
+        directory = tmp_path / "task_data" / repo.replace("/", "--") / subset / split
+        directory.mkdir(parents=True)
+        path = directory / "00000.parquet"
+        pq.write_table(pa.Table.from_pylist(rows), path)
+        (directory / "manifest.json").write_text(json.dumps({
+            "cache_version": 1, "repo_id": repo, "subset": subset, "split": split, "files": [path.name],
+            "integrity": {path.name: {"size": path.stat().st_size, "sha256": file_sha256(path)}},
+        }))
+
+    def dialogue(prompt, reply):
+        return {"messages": [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}]}
+
+    smol = [dialogue(f"SmolTalk prompt {index}", f"SmolTalk response {index}") for index in range(24)]
+    duplicate = int(np.random.default_rng(42).permutation(len(smol))[0])
+    cache("HuggingFaceTB/smol-smoltalk", "default", "train", smol)
+    cache("HuggingFaceTB/smol-smoltalk", "default", "test", [smol[duplicate]])
+    for split in ("auxiliary_train", "validation", "test"):
+        cache("cais/mmlu", "all", split, [{"question": f"MMLU {split} question", "choices": list("pqrs"),
+                                         "answer": 0, "subject": "abstract_algebra"}])
+    cache("openai/gsm8k", "main", "train", [{"question": f"GSM train problem {i}", "answer": f"Work\n#### {i}"}
+                                         for i in range(24)])
+    cache("openai/gsm8k", "main", "test", [{"question": "GSM test problem", "answer": "Work\n#### 2"}])
+    tokenizer = make_tokenizer(merges=False)
+    config = GPTConfig(sequence_len=256, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+                       n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
+                       window_pattern="L", embedding_precision="C", compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    save_checkpoint(tmp_path / "base_checkpoints" / "mixed", 0, model.state_dict(), None,
+                    {"model_config": asdict(config)}, tokenizer=tokenizer)
+    result = _run([
+        "--device-type=cpu", "--attention-backend=sdpa", "--model-tag=mixed", "--model-step=0",
+        "--device-batch-size=1", "--num-iterations=1", "--eval-every=-1", "--eval-tokens=4096",
+        "--chatcore-every=-1", "--load-optimizer=0", "--mmlu-epochs=2", "--gsm8k-epochs=2",
+        "--min-val-examples=1", "--min-val-targets=1", "--min-val-task-examples=1",
+    ], tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    directory = tmp_path / "chatsft_checkpoints" / "mixed"
+    meta = json.loads((directory / "meta_000001.json").read_bytes())
+    train = meta["sft_data_audit"]["train"]
+    assert train["counts"]["duplicates"] == 1
+    # The 5% tail holdout rounds up to two rows from each 24-row source.
+    assert train["task_examples"] == {"SmolTalk": 21, "MMLU": 2, "GSM8K": 44}
+    report = json.loads((directory / "sft_eval_000001.json").read_bytes())
+    assert report["validation"]["task_counts"] == {"SmolTalk": 2, "MMLU": 1, "GSM8K": 2}
+    assert report["test"] is None

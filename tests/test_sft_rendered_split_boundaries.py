@@ -63,3 +63,63 @@ def test_lccc_overlap_cache_only_reuses_matching_success(pack, tmp_path):
 def test_session_normalization_preserves_dialogue_boundaries():
     assert session_hash([" Ｑ uestion ", "ＡＮＳＷＥＲ"]) == session_hash(["question", "answer"])
     assert session_hash(["question ans", "wer"]) != session_hash(["question", "answer"])
+
+
+def test_mixed_split_audit_distinguishes_normalized_duplicate_and_answer_variant():
+    tokenizer = make_tokenizer()
+    end = tokenizer.encode_special("<|assistant_end|>")
+
+    def row(prompt, answer):
+        return {"messages": [{"role": "user", "content": prompt},
+                             {"role": "assistant", "content": answer}]}
+
+    duplicate = row("Ｑuestion\u3000here", "First answer")
+    variant = row("Question here", "Second answer")
+    repeated_train = row("Different question", "First answer")
+
+    def build(rows):
+        return ConversationPacker(
+            rows, lambda item: render_lccc_conversation(tokenizer, item, 64, end),
+            tokenizer.get_bos_token_id(), 64, 1,
+        )
+
+    audit = reject_rendered_overlap(
+        build([duplicate, variant, repeated_train, repeated_train]),
+        build([row("Question here", "First  answer")]),
+        test=build([row("Held out question", "Held out answer")]),
+        exclude_train=True,
+    )
+    train = audit["splits"]["train"]
+    assert audit["excluded_train"] == [0]
+    assert train["counts"]["overlap_prompt"] == 2
+    assert train["counts"]["overlap_conversation"] == 1
+    assert train["counts"]["effective_examples"] == 3
+    assert train["rejection_reasons"] == {"heldout_overlap": 1}
+
+
+def test_shared_base_source_rejects_heldout_copy_and_dialogue_prefix(tmp_path):
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from nanochat.dataset_isolation import checked_sha256
+    from scripts.sft_admission import audit_shared_base_source
+
+    train = tmp_path / "train.parquet"
+    pq.write_table(pa.table({"text": ["Question here\nFirst answer"]}), train)
+    saved = {"shards": [{"split": "train", "source": "lccc", "path": str(train),
+                          "sha256": checked_sha256(train)[0]}]}
+    val = tmp_path / "val.parquet"
+    shutil.copyfile(train, val)
+    with pytest.raises(ValueError, match="held-out shard was in Base Train"):
+        audit_shared_base_source(saved, tmp_path, {"val": [val]})
+
+    pq.write_table(pa.table({"turns": [["Ｑuestion here", "First  answer", "More?"]]}), val)
+    with pytest.raises(ValueError, match="held-out text matches Base Train"):
+        audit_shared_base_source(saved, tmp_path, {"val": [val]})
+
+    pq.write_table(pa.table({"turns": [["Question here", "Another answer"]]}), val)
+    result = audit_shared_base_source(saved, tmp_path, {"val": [val]})
+    assert result == {"status": "passed", "base_train_shards": 1, "base_train_documents": 1,
+                      "sft_heldout_shards": 1}

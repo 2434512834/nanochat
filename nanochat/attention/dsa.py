@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 from .dense import CausalSelfAttention, Linear
@@ -9,6 +10,7 @@ from .mla import MultiHeadLatentAttention
 from .selection import stable_indices
 
 _MAX_QUERY_CHUNK = 64
+_MAX_FULL_SEQUENCE_LENGTH = 4096
 
 
 class DeepSeekSparseAttention(CausalSelfAttention):
@@ -122,7 +124,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def use_full_sequence(self, batch, length):
         """Bound score/mask allocations for uncached DSA, including wider index layouts."""
-        return (bool(getattr(self, "full_sequence_backend", None)) and length <= 4096
+        return (bool(getattr(self, "full_sequence_backend", None)) and length <= _MAX_FULL_SEQUENCE_LENGTH
                 and batch * length * length * self.selector_heads <= 64 * 1024 * 1024)
 
     @staticmethod
@@ -200,7 +202,13 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             # Decide before chunking so longer sequences retain the original STE.
             if (getattr(self, "exact_short_backward", False) and self.score_gap is None
                     and k.size(1) <= self.top_k):
-                iq, ik, weights = iq.detach(), ik.detach(), weights.detach()
+                if getattr(self, "exact_short_optimizer", False):
+                    # Keep the mathematical zero gradient visible to the optimizer.
+                    inactive = torch.zeros((), dtype=torch.bool, device=iq.device)
+                    iq, ik, weights = (torch.where(inactive, value, value.detach())
+                                       for value in (iq, ik, weights))
+                else:
+                    iq, ik, weights = iq.detach(), ik.detach(), weights.detach()
             if shared is not None:
                 shared.clear()
                 if self.refresh_threshold is not None:
@@ -226,6 +234,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         # A shared dynamic selector can remain whole under its score workspace
         # cap, but it cannot use the dense-mask attention implementation.
         full_attention = full and (shared is None or self.refresh_threshold is None)
+        recompute_chunks = (kv_cache is None and t > _MAX_FULL_SEQUENCE_LENGTH
+                            and self.training and torch.is_grad_enabled())
         attend = self._attend
         gather = self._gather
         for start in range(0, t, chunk):
@@ -296,7 +306,13 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                     out = SelectedBiasGradient.apply(out, q.contiguous(), k.contiguous(), v.contiguous(),
                                                      ids.contiguous(), bias.contiguous())
             elif shared is None:
-                out = attend(q[:, start:stop], k[:, :end], v[:, :end], iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)
+                args = (q[:, start:stop], k[:, :end], v[:, :end], iq[:, start:stop], ik[:, :end],
+                        weights[:, start:stop], visible)
+                if recompute_chunks:
+                    # Do not retain all gathered K/V and selector intermediates for long training.
+                    out = checkpoint(attend, *args, use_reentrant=False, preserve_rng_state=False)
+                else:
+                    out = attend(*args)
             else:
                 if not self.reuse:
                     shared[start] = self._select(iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)

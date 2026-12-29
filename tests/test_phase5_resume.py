@@ -85,6 +85,8 @@ def test_legacy_checkpoint_with_invalid_reference_cannot_hide_valid_step(tmp_pat
     tok = make_tokenizer()
     for step in (1, 2):
         _save(tmp_path, step, tok)
+        if step == 1:
+            continue
         model = tmp_path / f"model_{step:06d}.pt"
         saved = torch.load(model, weights_only=True)
         saved.pop("dataloader_sha256", None)
@@ -92,8 +94,7 @@ def test_legacy_checkpoint_with_invalid_reference_cannot_hide_valid_step(tmp_pat
         path = tmp_path / f"meta_{step:06d}.json"
         meta = json.loads(path.read_bytes())
         meta["checkpoint_manifest"]["files"][0] = cm._file_record(model)
-        if step == 2:
-            meta["dataloader"]["states"][0].update(buffer=[[1, 0, 0, -1]], buffer_offsets=[1])
+        meta["dataloader"]["states"][0].update(buffer=[[1, 0, 0, -1]], buffer_offsets=[1])
         path.write_text(json.dumps(meta))
     assert cm.find_last_step(tmp_path, purpose="model") == 2
     assert cm.find_last_step(tmp_path, purpose="resume") == 1
@@ -207,16 +208,9 @@ def test_legacy_epoch_progress_rejected_before_resume_selection(corpus, missing)
     with closing(_feed(corpus, tok)) as loader:
         for step in (1, 2):
             _save(corpus, step, tok, next(loader)[2])
-            # Recreate v2 archives written before the optional replay digest.
-            model = corpus / f"model_{step:06d}.pt"
-            saved = torch.load(model, weights_only=True)
-            saved.pop("dataloader_sha256", None)
-            torch.save(saved, model)
-            path = corpus / f"meta_{step:06d}.json"
-            meta = json.loads(path.read_bytes())
-            meta["checkpoint_manifest"]["files"][0] = cm._file_record(model)
-            path.write_text(json.dumps(meta))
     assert cm.find_last_step(corpus, purpose="resume") == 2
+    path = corpus / "meta_000002.json"
+    meta = json.loads(path.read_bytes())
     damaged = meta["dataloader"]["states"][0]
     del damaged["read_epoch_progress"][missing]
     path.write_text(json.dumps(meta))

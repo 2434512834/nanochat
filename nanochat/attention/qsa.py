@@ -401,6 +401,14 @@ class QwenSparseAttention(CausalSelfAttention):
                 y = self._fused_attention(q, k, v, parts)
                 self.last_qsa_backend = self.qsa_backend
                 return self.c_proj(y.reshape(b, t, -1) * self.gate(x).sigmoid())
+            output_dtype = q.dtype
+            grouped_cpu_bf16 = (self.qsa_backend == "compact" and q.device.type == "cpu"
+                                and q.dtype == torch.bfloat16 and self.n_head != self.n_kv_head)
+            if grouped_cpu_bf16:
+                # The grouped SDPA math path reduces K/V gradients in FP32.
+                # Keep the selected gather outside SDPA in the same precision,
+                # so repeated keys do not round before the backward scatter.
+                q, k, v = q.float(), k.float(), v.float()
             output = []
             # Aggregate four independent query tiles per SDPA dispatch.
             # Cap the workspace and retain the original path for strict replay.
@@ -411,9 +419,12 @@ class QwenSparseAttention(CausalSelfAttention):
                 parts = self._merge_tiles(parts)
                 chunk *= 4
             for query, (ids, bias) in zip(q.split(chunk, 1), parts):
+                if grouped_cpu_bf16:
+                    bias = bias.to(output_dtype)
                 output.append(self._attend_selected(query, k, v, ids, bias, tile))
             self.last_qsa_backend = "compact"
-            return self.c_proj(torch.cat(output, 1).reshape(b, t, -1) * self.gate(x).sigmoid())
+            y = torch.cat(output, 1).to(output_dtype)
+            return self.c_proj(y.reshape(b, t, -1) * self.gate(x).sigmoid())
         mask = (self._mask(iq, ik, cos, sin, document_mask) if kv_cache is None
                 else self._cached_mask(iq, keys, start)).to(q.dtype)
         if self.qsa_backend == "reference" and q.device.type == "cpu" and self.n_head != self.n_kv_head:

@@ -276,7 +276,7 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
         assert metadata["sft_resume"]["lr_total_steps"] == 4
         assert metadata["sft_resume"]["admission_plan"]["accepted_examples"] == 4
         multipliers.append(optimizer["param_groups"][0]["lr"] / optimizer["param_groups"][0]["initial_lr"])
-    assert multipliers == [1., 1., 1., .5]
+    assert multipliers == [1., 1., 1., 0.]
 
     # A checkpoint without the current data budget must be rejected.
     # Reconstruct one from the same committed step without rewriting its

@@ -196,7 +196,8 @@ def test_paired_deltas_expose_unequal_cost_and_reject_data_drift():
     baseline = dict(steps=10, supervised_tokens=1250, tokens=1280, params=20, active_matmul_params=12,
                     estimated_flops=10000, bpb=1.25, train_dataset_signature="a", tokenizer_sha256="b",
                     validation_data_fingerprint="c", validation_scored_bytes=500, effective_matrix_decay=0.0)
-    rows = {"baseline-seed42": baseline, "ffn__geglu-seed42": dict(baseline, bpb=1., params=21)}
+    rows = {f"{name}-seed42": baseline.copy() for name in components(spec)}
+    rows["ffn__geglu-seed42"].update(bpb=1., params=21)
     result = module_results(rows, spec)["ffn__geglu"]
     assert result["by_seed"]["42"]["bpb"] == -.25
     assert not result["equal_parameter_count"]

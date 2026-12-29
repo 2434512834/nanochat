@@ -1,4 +1,5 @@
 """Linux Base training prefetch. Only the consumer's replay state is durable."""
+import ctypes
 import mmap
 import os
 import pickle
@@ -14,9 +15,43 @@ from pathlib import Path
 DEFAULT_BATCHES = 16
 HEADER = struct.Struct("<Q")
 DIRECT = b"ncdirect"
-SUPPORTED = sys.platform == "linux" and all(
-    hasattr(os, name) for name in ("memfd_create", "eventfd", "eventfd_read", "eventfd_write", "EFD_SEMAPHORE")
+EVENT_COUNT = struct.Struct("@Q")
+_libc = ctypes.CDLL(None, use_errno=True) if sys.platform == "linux" else None
+SUPPORTED = _libc is not None and all(
+    hasattr(os, name) or hasattr(_libc, name) for name in ("memfd_create", "eventfd")
 )
+
+
+def _descriptor(name, argtypes, *args):
+    create = getattr(_libc, name)
+    create.argtypes = argtypes
+    create.restype = ctypes.c_int
+    fd = create(*args)
+    if fd == -1:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return fd
+
+
+def create_memfd(name):
+    """Open a close-on-exec Linux memfd even if Python omits the binding."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name)
+    return _descriptor("memfd_create", (ctypes.c_char_p, ctypes.c_uint), os.fsencode(name), 1)
+
+
+def _eventfd(*, semaphore=False):
+    if hasattr(os, "eventfd"):
+        return os.eventfd(0, os.EFD_CLOEXEC | (os.EFD_SEMAPHORE if semaphore else 0))
+    return _descriptor("eventfd", (ctypes.c_uint, ctypes.c_int), 0, os.O_CLOEXEC | int(semaphore))
+
+
+def _read_events(fd):
+    return EVENT_COUNT.unpack(os.read(fd, EVENT_COUNT.size))[0]
+
+
+def _notify_event(fd):
+    os.write(fd, EVENT_COUNT.pack(1))
 
 
 def low_watermark(high):
@@ -136,7 +171,7 @@ def _produce(fd, ready, released, count, slots):
 
         def reclaim():
             nonlocal free
-            for _ in range(os.eventfd_read(released)):
+            for _ in range(_read_events(released)):
                 free += pending.popleft()
             budget.resize(size-free)
 
@@ -175,7 +210,7 @@ def _produce(fd, ready, released, count, slots):
                     output.flush()
                     if 0 in select.select([released, 0], [], [])[0]:
                         return
-                    os.eventfd_read(released)
+                    _read_events(released)
                     break
                 readable, _, _ = select.select([released, 0], [], [], 0.05)
                 if 0 in readable:
@@ -184,7 +219,7 @@ def _produce(fd, ready, released, count, slots):
                 ring.put(data)
                 free -= needed
                 pending.append(needed)
-                os.eventfd_write(ready, 1)
+                _notify_event(ready)
         # Keep the lease alive until the last buffered record has been copied out.
         while free < size:
             readable, _, _ = select.select([released, 0], [], [])
@@ -210,11 +245,11 @@ def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
         from nanochat.prefetch_budget import Budget
         # The consumer owns the lease even if the producer is killed mid-batch.
         budget = stack.enter_context(Budget())
-        fd = own(os.memfd_create("nanochat-batches"))
+        fd = own(create_memfd("nanochat-batches"))
         os.ftruncate(fd, capacity)
         ring = Ring(stack.enter_context(mmap.mmap(fd, capacity)))
-        ready = own(os.eventfd(0, os.EFD_SEMAPHORE))
-        released = own(os.eventfd(0))
+        ready = own(_eventfd(semaphore=True))
+        released = own(_eventfd())
         cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, batches, slots))]
         proc = subprocess.Popen(cmd, pass_fds=(fd, ready, released, budget.fd, budget.lock), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, start_new_session=True,
@@ -225,9 +260,9 @@ def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
             for _ in range(batches):
                 readable, _, _ = select.select([ready, proc.stdout], [], [])
                 if ready in readable or select.select([ready], [], [], 0)[0]:
-                    os.eventfd_read(ready)
+                    _read_events(ready)
                     data, _ = ring.pop()
-                    os.eventfd_write(released, 1)
+                    _notify_event(released)
                 else:
                     marker = proc.stdout.read(len(DIRECT))
                     if marker != DIRECT:
@@ -237,7 +272,7 @@ def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
                     data = proc.stdout.read(length)
                     if len(data) != length:
                         raise RuntimeError("Incomplete prefetch handoff")
-                    os.eventfd_write(released, 1)
+                    _notify_event(released)
                 x, y, state, docs = pickle.loads(data)
                 x, y = torch.from_numpy(x), torch.from_numpy(y)
                 docs = [torch.from_numpy(d) for d in docs]

@@ -100,13 +100,16 @@ def _verify_context(model, length, device, evidence):
 
 @torch.no_grad()
 def _verify_adamw_step(optimizer, initial):
-    """Check the entire first AdamW step against the closed-form, bias-corrected update."""
-    if not initial or set(optimizer.state) != set(initial):
+    """Check AdamW's part of the first update against the bias-corrected formula."""
+    groups = optimizer.param_groups
+    adamw = [group for group in groups if group["kind"] == "adamw"]
+    parameters = {param for group in groups for param in group["params"]}
+    owners = {param for group in adamw for param in group["params"]}
+    owners.update(group["params"][0] for group in groups if group["kind"] == "muon")
+    if not adamw or set(initial) != parameters or set(optimizer.state) != owners:
         raise ValueError("Optimizer state does not cover all trainable parameters")
     differences = []
-    for group in optimizer.param_groups:
-        if group["kind"] != "adamw":
-            raise ValueError("Native probe expects only AdamW groups")
+    for group in adamw:
         beta1, beta2, lr, decay, eps = torch.tensor(
             [*group["betas"], group["lr"], group["weight_decay"], group["eps"]],
             dtype=torch.float32, device="cpu",
@@ -128,7 +131,35 @@ def _verify_adamw_step(optimizer, initial):
             expected = torch.add(initial[param] * (1 - lr * decay), normalized, alpha=-(lr / (1 - beta1)).item())
             torch.testing.assert_close(param, expected, rtol=1e-5, atol=1e-7)
             differences.append((param - expected).abs().amax())
-    return {"state_count": len(initial), "step": 1, "max_update_error": torch.stack(differences).amax().item()}
+    return {"state_count": len(differences), "step": 1, "max_update_error": torch.stack(differences).amax().item()}
+
+
+@torch.no_grad()
+def _verify_muon_step(optimizer, initial):
+    groups = [group for group in optimizer.param_groups if group["kind"] == "muon"]
+    parameter_count = updated_count = 0
+    for group in groups:
+        params = group["params"]
+        first = params[0]
+        rows, columns = first.shape
+        state = optimizer.state[first]
+        momentum = state.get("momentum_buffer")
+        variance = state.get("second_momentum_buffer")
+        variance_shape = (len(params), rows, 1) if rows >= columns else (len(params), 1, columns)
+        if (not isinstance(momentum, torch.Tensor) or not isinstance(variance, torch.Tensor)
+                or variance.shape != variance_shape or variance.dtype != first.dtype
+                or not torch.isfinite(variance).all() or torch.any(variance < 0)):
+            raise ValueError("Missing or invalid Muon first-step state")
+        if any(param.grad is None or not torch.isfinite(param).all() for param in params):
+            raise ValueError("Muon parameters must remain finite and receive gradients")
+        contribution = 1 - torch.tensor(group["momentum"], dtype=torch.float32, device="cpu")
+        expected = torch.stack([param.grad for param in params]) * contribution.to(first.dtype)
+        torch.testing.assert_close(momentum, expected, rtol=1e-5, atol=0)
+        parameter_count += len(params)
+        updated_count += sum(not torch.equal(param, initial[param]) for param in params)
+    if not updated_count:
+        raise ValueError("The first step did not update any Muon parameter")
+    return {"group_count": len(groups), "parameter_count": parameter_count, "updated_parameters": updated_count}
 
 
 def probe(length, device, seed=42, *, verify_update=False, fa2_single_split=False):
@@ -202,6 +233,7 @@ def probe(length, device, seed=42, *, verify_update=False, fa2_single_split=Fals
         result["post_update"] = evidence
         try:
             result["adamw"] = _verify_adamw_step(optimizer, initial)
+            result["muon"] = _verify_muon_step(optimizer, initial)
             optimizer.zero_grad(set_to_none=True)
             model.eval()
             evidence["phase"] = "full"
@@ -225,7 +257,7 @@ def main():
     parser.add_argument("--fa2-single-split", action="store_true",
                         help="Use external FA2 for full and cached attention, with num_splits=1 for KV")
     parser.add_argument("--verify-update", action="store_true",
-                        help="Check first-step AdamW state, post-update full vs cached logits and CUDA event time")
+                        help="Check first-step AdamW and Muon state, full vs cached logits and CUDA event time")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file with one record per update")
     args = parser.parse_args()
     with args.output.open("x", encoding="utf-8") as report:

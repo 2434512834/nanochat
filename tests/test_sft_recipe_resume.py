@@ -49,13 +49,20 @@ def test_capped_recipe_survives_process_restart(tmp_path):
           [dict(question=q, answer="#### 1") for q in ("one?", "two?")])
     _task(root, "cais/mmlu", "all", "validation",
           [dict(subject="anatomy", question="third?", choices=list("abcd"), answer=2)])
+    _task(root, "HuggingFaceTB/smol-smoltalk", "default", "test",
+          [dict(messages=[dict(role="user", content="Test user"),
+                          dict(role="assistant", content="Test assistant")])])
+    _task(root, "openai/gsm8k", "main", "test",
+          [dict(question="Test math?", answer="#### 2")])
+    _task(root, "cais/mmlu", "all", "test",
+          [dict(subject="anatomy", question="Test knowledge?", choices=list("abcd"), answer=3)])
     full, part = tmp_path / "continuous", tmp_path / "interrupted"
     for destination in (full, part):
         shutil.copytree(root, destination)
     args = [
         "--device-type=cpu", "--attention-backend=sdpa", "--model-tag=trajectory",
         "--max-seq-len=128", "--device-batch-size=1", "--total-batch-size=128",
-        "--num-iterations=2", "--eval-every=-1", "--eval-tokens=128", "--timing-warmup-steps=0",
+        "--num-iterations=2", "--eval-every=-1", "--eval-tokens=512", "--timing-warmup-steps=0",
         "--chatcore-every=-1", "--save-every=1", "--load-optimizer=0",
         "--min-val-examples=1", "--min-val-targets=1", "--min-val-task-examples=1",
         "--sft-shuffle-seed=23", "--mmlu-epochs=0", "--gsm8k-epochs=0",

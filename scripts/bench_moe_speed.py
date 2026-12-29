@@ -49,11 +49,16 @@ def _measure(model, mode, data, initial, rng, steps, rounds):
     optimizer = mixed_optimizer(model, lr=1e-4)
 
     def rewind():
-        # Preserve captured addresses, including AdamW step counters and both moments.
+        # Preserve live optimizer buffers during rewinds.
         model.load_state_dict(initial)
-        for state in optimizer.state.values():
-            for tensor in state.values():
-                tensor.zero_()
+        for parameter, state in optimizer.state.items():
+            if "step" in state:
+                state["step"] = 0
+            for name in ("exp_avg", "exp_avg_sq", "momentum_buffer", "second_momentum_buffer"):
+                if name in state:
+                    state[name].zero_()
+            if "master_weight" in state:
+                state["master_weight"].copy_(parameter.detach())
         torch.set_rng_state(rng[0])
         torch.cuda.set_rng_state(rng[1])
 

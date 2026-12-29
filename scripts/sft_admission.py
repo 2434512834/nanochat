@@ -12,34 +12,113 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 
+from data.session_identity import SESSION_FIELDS
 from filelock import FileLock
 from nanochat.reasoning.protocol import REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import valid_region_ids
 
 
-def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None):
-    """Index held-out token sequences, then stream this rank's training rows."""
-    def signatures(packer, start, stride):
+def _normalized_messages(messages, *, collapse_whitespace=True):
+    """Compare text without erasing role, turn or tool boundaries."""
+    def normalize(value):
+        value = unicodedata.normalize("NFKC", value)
+        return " ".join(value.split()) if collapse_whitespace else value
+
+    result = []
+    for message in messages:
+        role, content = message["role"], message["content"]
+        if isinstance(content, list):
+            content = [[part["type"], normalize(part["text"])] for part in content]
+        else:
+            content = normalize(content)
+        result.append([role, content])
+    return result
+
+
+def _overlap_signatures(row, record, source):
+    ids, mask, _, _ = record
+    signatures = {"rendered": ids}
+    diagnostics = {"supervised_targets": [token for token, target in zip(ids, mask) if target]}
+    if isinstance(row, dict) and row.get("messages"):
+        messages = _normalized_messages(row["messages"])
+        signatures["conversation"] = messages
+        signatures["raw_conversation"] = row["messages"]
+        signatures["unicode_conversation"] = _normalized_messages(row["messages"], collapse_whitespace=False)
+        diagnostics["prompt"] = [message for message in messages if message[0] != "assistant"]
+        for key in (*SESSION_FIELDS, "group_id", "parent_id", "sample_id"):
+            if key == "sample_id" and source.get("sample_id_is_ordinal"):
+                continue
+            if row.get(key) is not None:
+                signatures[key] = [row.get("source_id"), row[key]]
+        if row.get("source_file") is not None and row.get("source_position") is not None:
+            signatures["source_location"] = [row["source_file"], row["source_position"]]
+    if "source_identity" in source:
+        signatures["source_identity"] = source["source_identity"]
+    return signatures, diagnostics
+
+
+def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None, *, exclude_train=False):
+    """Index held-out signatures and stream training inputs, including truncated targets."""
+    held_out = {}
+    excluded = []
+    report = {}
+    for split, packer in (("val", validation), ("test", test), ("train", train)):
+        if packer is None:
+            continue
+        counts = Counter(dict.fromkeys(("raw_examples", "effective_examples", "invalid_examples", "duplicates",
+                                        "truncated_examples", "input_tokens", "supervised_targets"), 0))
+        reasons, tasks, task_targets, sources = Counter(), Counter(), Counter(), Counter()
+        start, stride = (rank, world_size) if split == "train" else (0, 1)
         for index in range(start, len(packer.dataset), stride):
-            record, _ = packer.prepare_example(index)
-            if record is not None:
-                payload = json.dumps(record[0], separators=(",", ":")).encode()
-                yield index, hashlib.sha256(payload).digest()
+            counts["raw_examples"] += 1
+            record, reason = packer.prepare_example(index)
+            if record is None:
+                reasons[reason] += 1
+                counts["invalid_examples"] += 1
+                continue
+            row = packer.dataset[index]
+            source = packer.source_info(index)
+            signatures, diagnostics = _overlap_signatures(row, record, source)
+            duplicate = False
+            for key, payload in (signatures | diagnostics).items():
+                signature = (key, hashlib.sha256(_json(payload).encode()).digest())
+                peer = held_out.get(signature)
+                if peer is not None and peer[0] != split:
+                    counts[f"overlap_{key}"] += 1
+                    if key in signatures:
+                        if split != "train" or not exclude_train:
+                            raise ValueError(f"rendered SFT overlap ({key}): {split}[{index}] "
+                                             f"and {peer[0]}[{peer[1]}]")
+                        duplicate = True
+                if split != "train" and peer is None:
+                    held_out[signature] = (split, index)
+            if duplicate:
+                excluded.append(index)
+                counts["duplicates"] += 1
+                reasons["heldout_overlap"] += 1
+                continue
+            ids, mask, _, cropped = record
+            targets = sum(mask)
+            task = source.get("task", type(packer.dataset).__name__)
+            counts["effective_examples"] += 1
+            counts["input_tokens"] += len(ids) - 1
+            counts["supervised_targets"] += targets
+            counts["truncated_examples"] += bool(cropped)
+            tasks[task] += 1
+            task_targets[task] += targets
+            sources[row.get("source_id", task) if isinstance(row, dict) else task] += 1
+        report[split] = {"counts": dict(counts), "rejection_reasons": dict(reasons),
+                         "task_examples": dict(tasks), "task_targets": dict(task_targets),
+                         "task_shares": {task: count / counts["effective_examples"] for task, count in tasks.items()},
+                         "source_shares": {source: count / counts["effective_examples"]
+                                           for source, count in sources.items()},
+                         "coverage": counts["effective_examples"] / max(1, counts["raw_examples"])}
+    return {"splits": report, "excluded_train": excluded}
 
-    held_out = {digest: ("val", i) for i, digest in signatures(validation, 0, 1)}
-    if test is not None:
-        for index, digest in signatures(test, 0, 1):
-            split, other = held_out.setdefault(digest, ("test", index))
-            if split == "val":
-                raise ValueError(f"rendered SFT overlap: test[{index}] and val[{other}]")
-    for index, digest in signatures(train, rank, world_size):
-        if digest in held_out:
-            split, other = held_out[digest]
-            raise ValueError(f"rendered SFT overlap: train[{index}] and {split}[{other}]")
 
-
-def verify_lccc_rendered_overlap(train, validation, test, root, binding):
+def audit_sft_splits(train, validation, test, root, binding, *, exclude_train=False):
     """Reuse a completed audit of the same byte-verified data and renderer."""
     from importlib.metadata import version
     import sys
@@ -49,7 +128,8 @@ def verify_lccc_rendered_overlap(train, validation, test, root, binding):
     repo = Path(__file__).resolve().parents[1]
     identity = {
         **binding,
-        "version": 1,
+        "version": 3,
+        "exclude_train": exclude_train,
         "source": source_fingerprint(repo)["sha256"],
         "data_helpers": {name: _sha256_file(repo / "data" / name)
                          for name in ("session_identity.py", "text_signals.py")},
@@ -66,11 +146,73 @@ def verify_lccc_rendered_overlap(train, validation, test, root, binding):
             cached = json.loads(path.read_bytes())
         except (FileNotFoundError, ValueError):
             cached = None
-        if cached == identity:
-            return True
-        reject_rendered_overlap(train, validation, test=test)
-        _write_json_atomic(path, identity)
-    return False
+        if (isinstance(cached, dict) and cached.get("identity") == identity
+                and isinstance(cached.get("report"), dict)):
+            report = cached["report"]
+            if cached.get("report_sha256") == hashlib.sha256(_json(report).encode()).hexdigest():
+                return report, True
+        report = reject_rendered_overlap(train, validation, test=test, exclude_train=exclude_train)
+        _write_json_atomic(path, {"identity": identity, "report": report,
+                                  "report_sha256": hashlib.sha256(_json(report).encode()).hexdigest()})
+    return report, False
+
+
+def verify_lccc_rendered_overlap(train, validation, test, root, binding):
+    _, reused = audit_sft_splits(train, validation, test, root, binding)
+    return reused
+
+
+def audit_shared_base_source(base_identity, dataset_root, heldout):
+    """Audit held-out LCCC text against byte-bound Base Train from the same source."""
+    from nanochat.dataset_isolation import checked_sha256, parquet_documents, scan_split_rows
+    import pyarrow.parquet as pq
+
+    if not isinstance(base_identity, dict) or not base_identity.get("shards"):
+        return {"status": "base_source_unavailable"}
+    dataset_root = Path(dataset_root).resolve()
+    train = [row for row in base_identity["shards"] if row["split"] == "train"]
+    train_digests = {row["sha256"] for row in train}
+    heldout = {str(Path(path).resolve()): split for split, paths in heldout.items() for path in paths}
+    for path in heldout:
+        digest, _ = checked_sha256(path)
+        if digest in train_digests:
+            raise ValueError(f"SFT held-out shard was in Base Train: {path}")
+    shared_train = [row.copy() for row in train if Path(row["path"]).resolve().is_relative_to(dataset_root)]
+    if not shared_train:
+        return {"status": "no_shared_local_source_detected"}
+
+    def documents(path):
+        if path not in heldout:
+            yield from parquet_documents(path)
+            return
+        with pq.ParquetFile(path) as parquet:
+            columns = ["turns"] + (["text"] if "text" in parquet.schema_arrow.names else [])
+            for batch in parquet.iter_batches(columns=columns, batch_size=1024):
+                for row in batch.to_pylist():
+                    turns = row["turns"]
+                    if isinstance(turns, list) and all(isinstance(turn, str) for turn in turns):
+                        # Also compare complete prefixes so a dangling user turn
+                        # cannot conceal a previously seen prompt/reply sample.
+                        for stop in range(2, len(turns) + 1, 2):
+                            yield "\n".join(turns[:stop])
+                    if isinstance(row.get("text"), str):
+                        yield row["text"]
+
+    inventory = [*shared_train, *({"path": path, "split": split, "source": "sft"}
+                                   for path, split in heldout.items())]
+    before = {row["path"]: checked_sha256(row["path"]) for row in shared_train}
+    if any(before[row["path"]][0] != row["sha256"] for row in shared_train):
+        raise ValueError("Shared Base Train data differs from the parent checkpoint")
+    scan_split_rows(inventory, documents)
+    for row in shared_train:
+        if checked_sha256(row["path"]) != before[row["path"]]:
+            raise ValueError("Shared Base Train data changed during SFT admission")
+        if duplicate := row.get("first_duplicate"):
+            raise ValueError(f"SFT held-out text matches Base Train: {row['path']} row {duplicate['row']} "
+                             f"and {duplicate['other_path']}")
+    return {"status": "passed", "base_train_shards": len(shared_train),
+            "base_train_documents": sum(row["counts"]["documents"] for row in shared_train),
+            "sft_heldout_shards": len(heldout)}
 
 
 ADMISSION_VERSION = 2

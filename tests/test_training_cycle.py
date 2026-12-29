@@ -53,8 +53,8 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
                     "--attention-backend=sdpa", "--depth=1", "--aspect-ratio=64", "--head-dim=64",
                     "--attention=mha", "--window-pattern=L", "--max-seq-len=64", "--ffn-align=64",
                     "--embedding-precision=C", "--device-batch-size=1",
-                    "--total-batch-size=64", "--packing-buffer-size=4", "--eval-every=-1", "--fim-rate=1",
-                    "--eval-tokens=0", "--core-metric-every=-1", "--sample-every=-1", "--mtp"])])
+                    "--total-batch-size=64", "--packing-buffer-size=4", "--eval-every=1", "--fim-rate=1",
+                    "--eval-final-only", "--eval-tokens=64", "--core-metric-every=-1", "--sample-every=-1", "--mtp"])])
     if indexer:
         base = spec["stages"][1]["args"]
         base.remove("--attention=mha")
@@ -68,8 +68,6 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
         spec["evaluations"][0]["min_accuracy"] = 1.
         spec["stage_promotion"] = dict(base=dict(metric="val_bpb", op="max", value=100.),
                                        indexer=dict(metric="attention_mass", op="min", value=.01))
-        base[base.index("--eval-every=-1")] = "--eval-every=1"
-        base[base.index("--eval-tokens=0")] = "--eval-tokens=64"
     path = tmp_path / "cycle.json"
     path.write_text(json.dumps(spec))
     best = run_pipeline(path)

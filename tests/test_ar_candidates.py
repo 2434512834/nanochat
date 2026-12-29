@@ -1,4 +1,5 @@
 """Candidate scoring never appends tokens to a live chat."""
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -38,7 +39,8 @@ def test_mixed_lengths_and_sparse_projection(device):
     with patch.object(net, "_project_logits", wraps=net._project_logits) as project:
         actual = e.rank_replies("选一个", replies, batch_size=8, length_power=.5)
     sizes = [call.args[0].size(0) for call in project.call_args_list]
-    assert max(sizes) <= 3 and sum(sizes) == sum(map(len, ids[:-1]))
+    answer_lengths = Counter(map(len, ids[:-1]))
+    assert sorted(sizes) == sorted(length * count for length, count in answer_lengths.items())
     assert not e.prefix_cache.entries
     assert len(actual["candidates"]) == len(expected) == 4
     for a, b in zip(actual["candidates"], expected, strict=True):
@@ -95,8 +97,8 @@ def test_invalid_candidates_cannot_advance_cache():
     e = engine()
     e.rank_replies("状态", ["开", "关"])
     assert not e.prefix_cache.entries
-    with pytest.raises(ValueError):
-        e.rank_replies("状态", ["开", "关"])
+    with pytest.raises(ValueError, match="Batch size"):
+        e.rank_replies("状态", ["开", "关"], batch_size=0)
     assert not e.prefix_cache.entries
 
 

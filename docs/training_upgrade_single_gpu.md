@@ -32,11 +32,12 @@ BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserv
 
 ## 复现命令
 
-以下步骤也已通过 `bash runs/training_upgrade_small_single.sh /hy-tmp/lccc-derived-v1/lccc_base /hy-tmp/lccc-run1/tokenizer /hy-tmp/training-upgrade/full-recipe` 在新工作目录完整重跑，退出码为 0；[完整配方 JSON](training_upgrade_full_recipe_actual.json) 记录 OBFD、BFD 和逐项一致的续训结果。
+当前入口为 `bash runs/training_upgrade_small_single.sh /hy-tmp/lccc-derived-v1/lccc_base /hy-tmp/lccc-run1/tokenizer /hy-tmp/training-upgrade/full-recipe`。运行目录必须不存在。此前的云端工程验证记录了 OBFD、BFD 和逐项一致的续训结果。[历史验证 JSON](training_upgrade_full_recipe_actual.json)
 
 在云端仓库 `/hy-tmp/nanochat`、已准入数据 `/hy-tmp/lccc-derived-v1/lccc_base` 与 tokenizer `/hy-tmp/lccc-run1/tokenizer` 存在时：
 
 ```bash
+set -euo pipefail
 export PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1
 python -m scripts.prepare_modelscope_lccc_acceptance \
   --accepted-dataset /hy-tmp/lccc-derived-v1/lccc_base \
@@ -55,17 +56,21 @@ python -m scripts.base_train \
   --attention=mha --text-profile=plain --max-seq-len=128 --ffn-align=64 \
   --device-batch-size=1 --total-batch-size=128 --num-iterations=2 \
   --model-tag=defaults-smoke --model-seed=42 --data-shuffle-seed=42 \
-  --eval-every=-1 --eval-tokens=0 --core-metric-every=-1 --sample-every=-1 \
+  --eval-every=1 --eval-final-only --eval-tokens=4096 --core-metric-every=-1 --sample-every=-1 \
   --save-every=1 --cuda-graph=off --compile-projection=off --compile-rmsnorm=off \
   --tune-gemm=off --grouped-gemm=off --moe-fusion=off --fused-ce=off
+base_step=$(python -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" defaults-smoke base)
+[[ $base_step =~ ^[1-9][0-9]*$ ]]
 python -m scripts.chat_sft \
   --device-type=cuda --training-mode=single --compute-dtype=bfloat16 \
-  --attention-backend=sdpa --model-step=2 --init-model-tag=defaults-smoke \
+  --attention-backend=sdpa --model-step="$base_step" --init-model-tag=defaults-smoke \
   --model-tag=defaults-sft --load-optimizer=0 \
   --sft-dataset-path=/hy-tmp/training-upgrade/lccc-small-v1 \
   --mmlu-epochs=0 --gsm8k-epochs=0 --num-iterations=1 \
   --max-seq-len=128 --device-batch-size=1 --total-batch-size=128 \
-  --eval-every=-1 --eval-tokens=128 --save-every=1 --cuda-graph=off
+  --eval-every=-1 --eval-tokens=4096 --save-every=1 --cuda-graph=off \
+  --min-val-examples=1 --min-val-targets=1 --min-val-task-examples=1
+python -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" defaults-sft sft
 python -m scripts.accept_lccc_resume \
   --dataset-path /hy-tmp/training-upgrade/lccc-small-v1 \
   --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \

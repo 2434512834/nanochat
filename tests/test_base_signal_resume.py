@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
@@ -29,6 +30,47 @@ import torch
 def no_compile(model=None, **kwargs):
     return (lambda function: function) if model is None else model
 torch.compile = no_compile
+if os.getenv("NANOCHAT_TEST_NO_TRAIN_READ") == "1":
+    from nanochat import dataloader
+    original_loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit
+    def reject_train_read(*args, **kwargs):
+        if kwargs.get("split") == "train":
+            raise AssertionError("Evaluation-only restart tried to read Train data")
+        return original_loader(*args, **kwargs)
+    dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit = reject_train_read
+failure = os.getenv("NANOCHAT_TEST_FINAL_FAILURE")
+if failure in ("validation", "exit"):
+    import eval.loss_eval as loss_eval
+    def fail_validation(*args, **kwargs):
+        if failure == "exit":
+            os._exit(75)
+        raise RuntimeError("injected validation failure")
+    loss_eval.evaluate_bpb = fail_validation
+if failure in ("core", "missing", "core-recovered"):
+    import eval.base_eval as base_eval
+    def fail_core(*args, **kwargs):
+        if failure == "core-recovered":
+            return {"core_metric": 0.0, "centered_results": {}}
+        if failure == "missing":
+            raise FileNotFoundError("injected missing CORE resources")
+        raise RuntimeError("injected CORE failure")
+    base_eval.evaluate_core = fail_core
+if failure == "preview":
+    from nanochat.engine import Engine
+    def fail_preview(*args, **kwargs):
+        raise RuntimeError("injected preview failure")
+    Engine.generate_batch = fail_preview
+if failure in ("checkpoint", "finalize", "labels"):
+    import nanochat.checkpoint_manager as manager
+    import json
+    save_bytes = manager._save_bytes
+    def fail_save(path, payload, *args, **kwargs):
+        if (failure == "checkpoint" and path.name == "meta_000002.json"
+                or failure == "finalize" and path.name.startswith(".meta-finalize-")
+                or failure == "labels" and path.name.startswith(".labels-") and "final" in json.loads(payload)):
+            raise OSError("injected metadata write failure")
+        return save_bytes(path, payload, *args, **kwargs)
+    manager._save_bytes = fail_save
 if os.getenv("NANOCHAT_TEST_BPB"):
     import eval.loss_eval as loss_eval
     original_eval = loss_eval.evaluate_bpb
@@ -127,6 +169,7 @@ def _replay_prefetched_batch(meta, tokenizer, dataset_dir):
         buffer_size=config["buffer_size"],
         row_group_cache_bytes=config.get("row_group_cache_bytes", 0),
         tokenizer_batch_size=config["tokenizer_batch_size"],
+        packing_policy="obfd" if config["packing_algorithm"] == "obfd_window_v1" else "fifo_bestfit",
         independent_documents=config["independent_documents"],
         bad_sample_policy=config["bad_sample_policy"],
         max_document_chars=config["max_document_chars"],
@@ -165,6 +208,7 @@ def test_base_overlap_training(tmp_path):
         "--embedding-precision=C", "--device-batch-size=1",
         "--total-batch-size=16", "--num-iterations=2", "--context-overlap=2",
         "--long-doc-fraction=0.6", "--track-packed-refs", "--packing-buffer-size=4",
+        "--packing-policy=fifo_bestfit",
         "--eval-every=1", "--eval-tokens=16", "--core-metric-every=-1",
         "--sample-every=-1", "--save-every=1", "--model-tag=overlap",
         f"--dataset-path={tmp_path / 'dataset'}",
@@ -344,7 +388,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
             ]
 
 
-def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_weights(tmp_path):
+def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_weights(tmp_path, monkeypatch):
     base_dir = tmp_path / "base"
     dataset_dir = tmp_path / "dataset"
     _make_tokenizer(base_dir / "tokenizer")
@@ -375,6 +419,8 @@ def test_terminal_signal_resume_finishes_evaluation_offline_without_rewriting_we
     # Dataset path and disabled CORE must be inherited before offline preflight.
     resume_args = ["--device-type=cpu", "--attention-backend=sdpa",
                    "--model-tag=terminal-test", "--resume-from-step=1"]
+    # Evaluation-only recovery must not read even the next unconsumed Train batch.
+    monkeypatch.setenv("NANOCHAT_TEST_NO_TRAIN_READ", "1")
     resumed = _run_training(resume_args, base_dir=base_dir, send_signal=False, offline=True)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert resumed.stdout.count("Validation bpb:") == 1
@@ -420,6 +466,77 @@ def _periodic_args(data, *, validate, steps, save_every):
         "--core-metric-every=-1", "--sample-every=-1", f"--save-every={save_every}",
         "--model-tag=periodic", f"--dataset-path={data}",
     ]
+
+
+@pytest.mark.parametrize("failure", ["validation", "core", "missing", "preview", "exit", "checkpoint", "finalize", "labels"])
+def test_base_final_quality_failure_keeps_recoverable_weights(tmp_path, monkeypatch, failure):
+    root = tmp_path / "base"
+    _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=True, steps=2, save_every=1)
+    args.extend(["--eval-final-only", "--max-seq-len=64", "--total-batch-size=64", "--eval-tokens=64"])
+    if failure in ("core", "missing"):
+        args.extend(["--core-metric-every=2", "--core-metric-max-per-task=1"])
+    if failure == "preview":
+        args.append("--sample-every=2")
+    monkeypatch.setenv("NANOCHAT_TEST_FINAL_FAILURE", failure)
+    failed = _run_training(args, base_dir=root, send_signal=False, profile=False)
+    assert failed.returncode != 0, failed.stdout + failed.stderr
+    assert "injected" in failed.stderr or failed.returncode == 75, failed.stdout + failed.stderr
+    directory = root / "base_checkpoints" / "periodic"
+    saved_step = 1 if failure == "checkpoint" else 2
+    _, _, saved, _ = load_checkpoint_with_tokenizer(directory, saved_step, "cpu", load_optimizer=True)
+    assert saved["step"] == saved_step
+    labels = json.loads((directory / "labels.json").read_text())
+    assert labels["latest"]["step"] == saved_step and "final" not in labels
+    if failure == "checkpoint":
+        assert not (directory / "meta_000002.json").exists()
+        return
+    expected = ("complete" if failure == "labels" else "evaluation_pending" if failure in ("exit", "finalize")
+                else "evaluation_failed")
+    assert saved["optimization_run"]["status"] == expected
+    assert saved["optimization_run"]["updates_complete"] is True
+    if failure in ("core", "missing"):
+        # Keep the same lightweight CORE callback on retry, returning only a
+        # valid result. A real CORE run requires the external benchmark bundle.
+        monkeypatch.setenv("NANOCHAT_TEST_FINAL_FAILURE", "core-recovered")
+    else:
+        monkeypatch.delenv("NANOCHAT_TEST_FINAL_FAILURE")
+    prior_artifacts = {path: path.read_bytes() for path in directory.glob("*000002*.pt")}
+    monkeypatch.setenv("NANOCHAT_TEST_NO_TRAIN_READ", "1")
+    recovered = _run_training([*args, "--resume"], base_dir=root, send_signal=False, profile=False)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert "[BASE] Update " not in recovered.stdout
+    assert ("Validation bpb:" in recovered.stdout) == (failure in ("validation", "exit"))
+    assert json.loads((directory / "labels.json").read_text())["final"]["checkpoint_id"] == saved["checkpoint_id"]
+    assert all(path.read_bytes() == data for path, data in prior_artifacts.items())
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo CPU process group")
+def test_base_two_rank_terminal_checkpoint_and_clean_shutdown(tmp_path):
+    root = tmp_path / "base"
+    _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=True, steps=2, save_every=1)
+    args.extend(["--eval-final-only", "--max-seq-len=64", "--total-batch-size=128", "--eval-tokens=256"])
+    parallel = tmp_path / "parallel.json"
+    parallel.write_text(json.dumps({"parallel": {"data_parallel": 2, "reducer": "ddp"}}), encoding="utf-8")
+    args.append(f"--parallel-config={parallel}")
+    env = os.environ | {
+        "NANOCHAT_BASE_DIR": str(root), "NANOCHAT_DTYPE": "float32", "NANOCHAT_STRICT_REPLAY": "1",
+        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "WANDB_MODE": "disabled", "NANOCHAT_OFFLINE": "0",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+         "-m", "scripts.base_train", *args], env=env, cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    from nanochat.checkpoint_selection import resolve_checkpoint
+    checkpoint = resolve_checkpoint(root / "base_checkpoints", source="base", purpose="initialize",
+                                    model_tag="periodic", step=2, optimizer_world_size=2)
+    metadata = checkpoint.metadata
+    assert metadata["optimizer_ranks"] == [0, 1]
+    assert len(metadata["dataloader"]["states"]) == len(metadata["loop_state"]["torch_rng_states"]) == 2
+    assert metadata["loop_state"]["cumulative_data_metrics"]["supervised_tokens"] > 0
 
 
 def test_base_auto_lr_survives_exit_immediately_after_replayed_validation(tmp_path, monkeypatch):
@@ -494,9 +611,11 @@ def test_periodic_resume_best_and_budget(tmp_path, monkeypatch, validate):
         assert record["eligible_for_full_schedule_ranking"] is validate
         assert record["final_evaluation_complete"] is validate
     labels = json.loads((directory / "labels.json").read_text())
-    assert labels["final"]["step"] == 2
+    assert labels["latest"]["step"] == 2
+    assert ("final" in labels) is validate
     assert ("best" in labels) is validate
     if validate:
+        assert labels["final"]["step"] == 2
         after = json.loads(path.read_text())
         assert after["checkpoint_id"] == before["checkpoint_id"] == labels["best"]["checkpoint_id"]
         assert after["best_validation_metric"]["value"] == labels["best"]["value"] == 1

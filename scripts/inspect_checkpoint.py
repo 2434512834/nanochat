@@ -12,17 +12,22 @@ import torch
 from nanochat.checkpoint_manager import (
     CHECKPOINT_FAMILIES, model_config_from_checkpoint, read_checkpoint_summary_data,
 )
+from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.gpt import GPT
 from nanochat.training_config import accumulation_plan
 from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report
 
 
-def summarize_checkpoint(run_dir, stage, model_tag, step):
+def summarize_checkpoint(run_dir, stage, model_tag, step, *, checkpoint_id=None):
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", model_tag) or step < 0:
         raise ValueError("Choose a valid model tag and a nonnegative checkpoint step")
-    directory = run_dir / CHECKPOINT_FAMILIES[stage] / model_tag
+    selected = resolve_checkpoint(run_dir / CHECKPOINT_FAMILIES[stage], source=stage, purpose="diagnostic",
+                                  model_tag=model_tag, step=step, checkpoint_id=checkpoint_id)
+    directory = selected.directory
     meta, saved_groups = read_checkpoint_summary_data(directory, step)
+    if meta != selected.metadata:
+        raise ValueError("Checkpoint changed during inspection")
     config = model_config_from_checkpoint(meta)
     dtype = meta.get("precision_policy", {}).get("compute_dtype", config.compute_dtype)
     with torch.device("meta"), redirect_stdout(sys.stderr):
@@ -53,8 +58,9 @@ def summarize_checkpoint(run_dir, stage, model_tag, step):
     states = meta.get("dataloader", {}).get("states") or []
     train_signature = states[0].get("config", {}).get("dataset_signature") if states else None
     dataset_sha = sft.get("data_fingerprint") or rl.get("data_fingerprint") or meta.get("campaign_dataset_sha256")
-    validation_step = sft.get("early_stop_state", {}).get("last_evaluation_step") if stage == "sft" else step
+    validation_step = (sft.get("early_stop_state") or {}).get("last_evaluation_step") if stage == "sft" else step
     metrics = None
+    status = (meta.get("optimization_run") or {}).get("status", meta.get("run_status"))
     if meta.get("val_bpb") is not None:
         metrics = {"step": validation_step, "bpb": meta["val_bpb"],
                    "details": meta.get("val_sft_metrics") or meta.get("validation_details")}
@@ -63,12 +69,15 @@ def summarize_checkpoint(run_dir, stage, model_tag, step):
         if report_path.is_file():
             report = parse_training_row(report_path.read_text(encoding="utf-8"))
             validate_sft_final_eval_report(report, step, meta.get("checkpoint_id"), metadata=meta)
-            metrics = {"step": step, "bpb": (report["validation"] or {}).get("bpb"),
-                       "details": report["validation"], "chatcore": report["chatcore"], "test": report["test"]}
+            status = report.get("status")
+            metrics = {"step": step, "bpb": (report.get("validation") or {}).get("bpb"),
+                       "details": report.get("validation"), "chatcore": report.get("chatcore"),
+                       "test": report.get("test")}
 
     return {
         "checkpoint_id": meta.get("checkpoint_id"), "checkpoint_dir": str(directory.resolve()),
         "source_checkpoint_id": meta.get("source_checkpoint_id"), "model_tag": model_tag,
+        "status": status, "sft_parent": meta.get("sft_parent"),
         "stage": stage, "global_step": step, "model_parameters": model.num_scaling_params()["total"],
         "vocab_size": config.vocab_size, "context_length": config.sequence_len,
         "train_context_length": sft_config.get("max_seq_len", meta.get("context_policy", {}).get("train_context_len")),
@@ -94,9 +103,11 @@ def main(argv=None):
     parser.add_argument("--stage", choices=CHECKPOINT_FAMILIES, required=True)
     parser.add_argument("--model-tag", required=True)
     parser.add_argument("--step", type=int, required=True)
+    parser.add_argument("--checkpoint-id", help="Require the inspected checkpoint to have this ID")
     args = parser.parse_args(argv)
     try:
-        summary = summarize_checkpoint(args.run_dir, args.stage, args.model_tag, args.step)
+        summary = summarize_checkpoint(args.run_dir, args.stage, args.model_tag, args.step,
+                                       checkpoint_id=args.checkpoint_id)
         print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
     except (OSError, ValueError) as error:
         parser.error(str(error))

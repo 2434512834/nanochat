@@ -5,13 +5,11 @@ from nanochat.gpu_profiles.graph import GraphedTrainStep as GraphedTrainStep, gr
 
 
 def training_backend(config, device, dtype, requested):
-    if requested:
+    if requested not in (None, "auto"):
         return requested
     if config.dsa_top_k is not None or config.qsa_budget is not None or config.attention_variant:
         return "sdpa"
-    if torch.device(device).type == "cuda" and dtype == torch.bfloat16:
-        return "fa2"
-    return "sdpa"
+    return "auto" if torch.device(device).type == "cuda" else "sdpa"
 
 
 def configure_training_layers(model, args):

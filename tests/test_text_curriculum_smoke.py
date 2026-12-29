@@ -70,17 +70,18 @@ def test_from_raw_text_to_preferences(tmp_path, monkeypatch):
     native("cpt", "base", 2, [dict(text="hello world"), dict(text="a different document")])
     # With the real B=64 Base correction (1/sqrt(8192)), the old 16-step
     # fixture has no successful rollout. Keep the strict RLVR variation gate.
-    # Short validation prompts and four packed rows satisfy the default SFT evidence floors.
+    # Use an explicit smoke qualification policy for four packed validation rows.
     sft = dict(mode="sft", steps=256, args=[*common, "--eval-tokens=256",
         f"--sft-dataset-path={chat}", "--chatcore-every=-1",
-        "--eval-every=128", "--save-every=128", "--mmlu-epochs=0", "--gsm8k-epochs=0"])
+        "--eval-every=128", "--save-every=128", "--mmlu-epochs=0", "--gsm8k-epochs=0",
+        "--min-val-examples=1", "--min-val-targets=1", "--min-val-task-examples=1"])
     train_direct(sft, folders["sft"], dict(family="cpt", step=1))
     _, base = load("base", 2)
     a, cpt = load("cpt", 1)
     b, tuned = load("sft", sft["steps"])
     assert cpt["base_optimizer"]["checkpoint_id"] == base["checkpoint_id"]
     assert [g["initial_lr"] for g in tuned["sft_resume"]["optimizer_groups"]] == pytest.approx(
-        [rate * 0.8 for rate in base["optimizer_group_initial_lrs"]])
+        base["optimizer_group_initial_lrs"])
     assert any(not torch.equal(p, q) for p, q in zip(a.parameters(), b.parameters(), strict=True))
     native("distill", "sft", sft["steps"], [dict(prompt=q, response="2", teacher="fixture")
                                   for q in ("say two", "echo two")])

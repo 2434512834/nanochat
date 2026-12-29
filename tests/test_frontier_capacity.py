@@ -12,6 +12,7 @@ def test_d32_matches_existing_contract(capsys):
     report = json.loads(capsys.readouterr().out)
     row, = report["rows"]
     assert row["total_params"] == spec["parameters"] and row["width"] == spec["width"]
+    assert row["ffn_width"] == spec["ffn"]
     assert row["total_params"] == row["active_params_per_token"]
     assert row["estimated_seconds"] is None and not report["training_executed"]
     assert report["accumulation_steps"] == 128

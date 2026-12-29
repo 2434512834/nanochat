@@ -22,15 +22,11 @@ from nanochat.training_routes.decay import lr_number
 def validate_base_lr(args, steps, rates):
     """Validate the discrete updates, including peaks between two optimizer steps."""
     import math
-    from nanochat.training_routes.lr_schedule import get_lr_multiplier
+    from nanochat.training_routes.lr_schedule import optimizer_lr_multiplier
     start = steps - round(args.warmdown_ratio * steps)
     indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
-    terminal_update = steps > 1 and round(args.warmdown_ratio * steps) > 0
-    if terminal_update:
-        indices.add(steps)  # The final BASE optimizer update uses this endpoint.
-    scales = [get_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
-                                args.final_lr_frac) for i in indices
-              if 0 <= i < steps or (terminal_update and i == steps)]
+    scales = [optimizer_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
+                                      args.final_lr_frac) for i in indices if 0 <= i < steps]
     from nanochat.training_routes.decay import check_stage_lr
     active = [x for x in scales if x != 0]
     rates = [r for r in rates if r != 0]
@@ -176,7 +172,8 @@ def base_parser():
     parser.add_argument("--scalar-lr", type=lr_number, default=0.5, help="learning rate for scalars and smear/backout parameters")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
-    parser.add_argument("--final-lr-frac", type=lr_number, default=0.05, help="final LR as fraction of initial LR")
+    parser.add_argument("--final-lr-frac", type=lr_number, default=0.05,
+                        help="last update LR as fraction of peak when a multi-update warmdown is active")
     parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
@@ -192,8 +189,9 @@ def base_parser():
     parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
     parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
     add_training_generation(parser, "sample", 16, None)
-    parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
-    parser.add_argument("--save-every-seconds", type=float, default=0.0,
+    parser.add_argument("--save-every", type=int, default=-1,
+                        help="save checkpoints every N steps (-1 disables step-based saves)")
+    parser.add_argument("--save-every-seconds", type=float, default=900.0,
                         help="also save after this many wall seconds since the last published checkpoint (0=off)")
     # Output
     parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
@@ -232,10 +230,14 @@ def sft_parser():
     parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
     parser.add_argument("--resume-step", type=int, default=None, help="resume an SFT checkpoint at this committed step")
     parser.add_argument("--init-model-tag", help="Parent checkpoint tag when a new SFT stage has its own --model-tag")
+    parser.add_argument("--init-checkpoint-id", help="Require the parent checkpoint to have this ID")
+    parser.add_argument("--diagnostic-init", action="store_true",
+                        help="Use an unpublished parent at an explicit tag and step for diagnostics")
     parser.add_argument("--init-source", choices=("base", "cpt", "distill", "dpo", "rlvr", "sft"), default="base",
                         help="checkpoint family for a fresh SFT run")
-    parser.add_argument("--save-every", type=int, default=0, help="save a resumable SFT checkpoint every N updates (0=end only)")
-    parser.add_argument("--save-every-seconds", type=float, default=0.0,
+    parser.add_argument("--save-every", type=int, default=0,
+                        help="save a resumable SFT checkpoint every N updates (0 disables the update interval)")
+    parser.add_argument("--save-every-seconds", type=float, default=900.0,
                         help="also save after this many wall seconds since the last published checkpoint (0=off)")
     parser.add_argument("--gpu-budget-hours", type=float, default=None,
                         help="total Base and SFT campaign device-hours (inherits a Base checkpoint cap)")
@@ -245,7 +247,8 @@ def sft_parser():
                         help="wall seconds reserved for a final resumable checkpoint")
     parser.add_argument("--budget-expected-step-seconds", type=float, default=60.0,
                         help="conservative initial wall-time bound for one SFT update")
-    parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
+    parser.add_argument("--load-optimizer", type=int, choices=(0, 1), default=1,
+                        help="Require compatible Base optimizer buffers for a fresh warm start (0=weights only)")
     # Training horizon
     parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
     parser.add_argument("--max-empty-windows-per-update", type=int, default=64,
@@ -277,20 +280,24 @@ def sft_parser():
                         help="override one supervised region in token_weighted mode; may be repeated")
     parser.add_argument("--warmup-steps", type=int, default=0, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
-    parser.add_argument("--final-lr-frac", type=lr_number, default=0.0, help="final LR as fraction of peak LR")
+    parser.add_argument("--final-lr-frac", type=lr_number, default=0.0,
+                        help="last update LR as fraction of peak when a multi-update warmdown is active")
+    parser.add_argument("--sft-lr-multiplier", type=lr_number, default=1.0,
+                        help="scale all fresh SFT group peak learning rates")
     # Evaluation
-    parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
+    parser.add_argument("--eval-every", type=int, default=200,
+                        help="evaluate val BPB every N updates (-1 disables periodic validation)")
     parser.add_argument("--eval-tokens", type=int, default=40*524288, help="number of tokens to evaluate val loss on")
     parser.add_argument("--early-stop-patience", type=int, default=0,
                         help="stop after this many valid non-improving validations (0=disabled)")
     parser.add_argument("--early-stop-min-delta", type=float, default=0.0,
                         help="minimum validation BPB improvement")
     parser.add_argument("--min-val-examples", type=int, default=None,
-                        help="minimum distinct validation examples eligible for early stopping")
+                        help="minimum distinct examples for qualified validation (default: 128)")
     parser.add_argument("--min-val-targets", type=int, default=None,
-                        help="minimum supervised validation targets eligible for early stopping")
+                        help="minimum supervised targets for qualified validation (default: 4096)")
     parser.add_argument("--min-val-task-examples", type=int, default=None,
-                        help="minimum distinct examples of each validation task")
+                        help="minimum distinct examples per validation task (default: 8)")
     parser.add_argument("--sft-test-tokens", type=int, default=0, help="evaluate final assistant BPB on local LCCC test tokens (0 = disable)")
     parser.add_argument("--sft-eval-trim-padding", action=argparse.BooleanOptionalAction, default=None,
                         help="Trim empty rows and common trailing padding before eager dense validation/test")

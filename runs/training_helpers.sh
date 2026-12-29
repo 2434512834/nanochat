@@ -1,4 +1,4 @@
-# Shared setup and completion checks for the legacy training launchers.
+# Shared setup and completion checks for training launchers.
 
 nanochat_training_environment() {
     local extra=$1
@@ -21,11 +21,7 @@ nanochat_training_environment() {
             if ! command -v uv >/dev/null; then
                 export PATH="$HOME/.local/bin:$PATH"
             fi
-            local extras=(--extra "$extra")
-            if [[ "$extra" == gpu ]]; then
-                extras+=(--extra fa2)
-            fi
-            uv sync "${extras[@]}"
+            uv sync --extra "$extra"
         fi
         python="$PWD/${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
         if [[ ${UV_PROJECT_ENVIRONMENT:-} = /* ]]; then
@@ -44,6 +40,16 @@ nanochat_new_training_run() {
     mkdir -p -- "$NANOCHAT_BASE_DIR/runs"
     NANOCHAT_BASE_DIR=$(mktemp -d -- "$NANOCHAT_BASE_DIR/runs/$prefix-XXXXXXXX")
     printf 'nanochat run directory: %s\n' "$NANOCHAT_BASE_DIR"
+}
+
+nanochat_final_step() {
+    local tag=$1 stage=$2 step
+    step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$tag" "$stage") || return "$?"
+    if [[ ! $step =~ ^[1-9][0-9]*$ ]]; then
+        printf 'Invalid %s final checkpoint step: %q\n' "$stage" "$step" >&2
+        return 2
+    fi
+    printf '%s\n' "$step"
 }
 
 nanochat_sweep_workers() {

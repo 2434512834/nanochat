@@ -45,7 +45,10 @@ CHECKPOINT_FAMILIES = {
     "distill": "distill_checkpoints", "dpo": "chatdpo_checkpoints", "rl": "chatrl_checkpoints",
     "rlvr": "rlvr_checkpoints",
 }
-_CHECKPOINT_FAMILIES = set(CHECKPOINT_FAMILIES.values())
+
+
+def _checkpoint_family(root):
+    return next((name for name, directory in CHECKPOINT_FAMILIES.items() if directory == Path(root).name), None)
 
 
 class CheckpointError(ValueError):
@@ -543,6 +546,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
             dist.broadcast_object_list(publication, src=0)
         if publication[0] is not None:
             raise _checkpoint_error(directory, step, publication[0]) from publication_error
+        return checkpoint_id
 
 
 def _check_vocab_size(directory, step, meta_data, tokenizer):
@@ -646,13 +650,13 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
         raise _checkpoint_error(directory, step, str(error)) from error
     if model_data.get("training_data_identity_sha256") != data_identity_sha256:
         raise _checkpoint_error(directory, step, "training data identity SHA-256 mismatch between weights and metadata")
-    # Older v2 archives lack this field. Model-only consumers do not use the cursor.
-    if (verify_replay and "dataloader_sha256" in model_data
-            and model_data["dataloader_sha256"] != _state_sha256(metadata.get("dataloader"))):
-        raise _checkpoint_error(directory, step, "dataloader replay SHA-256 mismatch between weights and metadata")
-    if (verify_replay and "sft_packers_sha256" in model_data
-            and model_data["sft_packers_sha256"] != _sft_packers_sha256(metadata)):
-        raise _checkpoint_error(directory, step, "SFT packer replay SHA-256 mismatch between weights and metadata")
+    if verify_replay and metadata["optimizer_ranks"]:
+        replay = metadata.get("dataloader")
+        expected = _state_sha256(replay) if replay is not None else None
+        if model_data.get("dataloader_sha256") != expected:
+            raise _checkpoint_error(directory, step, "dataloader replay SHA-256 missing or mismatched")
+        if model_data.get("sft_packers_sha256") != _sft_packers_sha256(metadata):
+            raise _checkpoint_error(directory, step, "SFT packer replay SHA-256 missing or mismatched")
     _check_loaded_state(directory, step, metadata, model=model_data["model_state_dict"])
     config = model_config_from_checkpoint(metadata)
     if config.compute_dtype == "float16":
@@ -815,7 +819,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                 precision_policy=None, qsa_overrides=None,
                 allow_precision_change=False, expert_group=None, attention_selector=None,
-                preserve_sft_backend=False):
+                preserve_sft_backend=False, packed_attention=False):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -890,12 +894,13 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     model.init_rotary_embeddings()
     if phase == "train" and attention_backend is None:
         attention_backend = os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
-    if preserve_sft_backend and attention_backend is None:
+    if preserve_sft_backend and attention_backend in (None, "auto"):
         saved_config = (meta_data.get("sft_resume") or {}).get("config") or {}
         attention_backend = saved_config.get("actual_attention_backend")
+        packed_attention = bool(saved_config.get("isolate_conversations", packed_attention))
     if attention_selector is not None and attention_backend in (None, "auto"):
         attention_backend = attention_selector(model.config, model.compute_dtype)
-    backend = model.configure_attention_backend(device, attention_backend)
+    backend = model.configure_attention_backend(device, attention_backend, packed=packed_attention)
     from nanochat.context_policy import resolve_context_policy
     # Serving limits and validation records must never constrain a training load.
     model.context_policy = resolve_context_policy(model.config, meta_data if phase == "eval" else None)
@@ -919,26 +924,6 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     else:
         model.train()
     return model, tokenizer, meta_data
-
-
-def find_largest_model(checkpoints_dir):
-    # attempt to guess the model tag: take the biggest model available
-    model_tags = [f for f in os.listdir(checkpoints_dir) if os.path.isdir(os.path.join(checkpoints_dir, f))]
-    if not model_tags:
-        raise FileNotFoundError(f"No checkpoints found in {checkpoints_dir}")
-    # 1) normally all model tags are of the form d<number>, try that first:
-    candidates = []
-    for model_tag in model_tags:
-        match = re.match(r"d(\d+)", model_tag)
-        if match:
-            model_depth = int(match.group(1))
-            candidates.append((model_depth, model_tag))
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        return candidates[0][1]
-    # 2) if that failed, take the most recently updated model:
-    model_tags.sort(key=lambda x: os.path.getmtime(os.path.join(checkpoints_dir, x)), reverse=True)
-    return model_tags[0]
 
 
 def _verify_resume_metadata(directory, step, metadata):
@@ -1016,9 +1001,10 @@ def _inspect_resume_shards(directory, step, metadata, *, loaded_rank=None, loade
         del shard
 
 
-def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=False, verify_all_shards=False):
+def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=False, verify_all_shards=False,
+                                 verify_tokenizer=False):
     metadata = _read_metadata(directory, step)
-    if metadata.get("checkpoint_kind") == "diagnostic":
+    if metadata.get("checkpoint_kind") == "diagnostic" and purpose != "diagnostic":
         raise _checkpoint_error(directory, step, "diagnostic checkpoint excluded from automatic selection")
     resume = purpose == "resume"
     if resume:
@@ -1028,7 +1014,10 @@ def _verify_candidate_checkpoint(directory, step, *, purpose, inspect_optimizer=
         ranks = [0] if inspect_optimizer and 0 in ranks else []
     _verify_manifest_files(directory, step, metadata, optimizer_ranks=ranks)
     _read_model_state(directory, step, metadata, verify_replay=resume)
-    _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
+    snapshot, versions = _verify_bound_tokenizer_snapshot(directory, step, metadata.get("tokenizer"))
+    if verify_tokenizer:
+        _load_bound_tokenizer(directory, step, snapshot, versions,
+                              expected_vocab_size=metadata["model_config"]["vocab_size"])
     if resume:
         _inspect_resume_shards(directory, step, metadata)
     return metadata
@@ -1146,12 +1135,68 @@ def export_checkpoint_model_config(checkpoint_dir, step):
 def read_checkpoint_summary_data(checkpoint_dir, step):
     """Verify one model checkpoint and read its saved rank-zero rates when available."""
     directory = Path(checkpoint_dir).resolve()
-    metadata = _verify_candidate_checkpoint(directory, step, purpose="model", inspect_optimizer=True)
+    metadata = _verify_candidate_checkpoint(directory, step, purpose="diagnostic", inspect_optimizer=True)
     groups = None
     if 0 in metadata["optimizer_ranks"]:
         state = _load_optimizer_checkpoint(directory, step, "cpu", 0, True, metadata, mmap=True)
         groups = state.get("param_groups")
     return metadata, groups
+
+
+def _replace_base_metadata(directory, step, metadata, *, operation):
+    temporary = directory / f".meta-{operation}-{step:06d}-{uuid4().hex}.tmp"
+    try:
+        _save_bytes(temporary, json.dumps(metadata, indent=2, allow_nan=False).encode("utf-8"))
+        os.replace(temporary, directory / f"meta_{step:06d}.json")
+        _sync_directory(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _base_terminal_tasks(metadata):
+    config = metadata["user_config"]
+    return {stage for stage, field in (("validation", "eval_every"), ("core", "core_metric_every"),
+                                      ("preview", "sample_every")) if config.get(field, -1) > 0}
+
+
+def record_base_evaluation(checkpoint_dir, step, *, checkpoint_id, stage, result=None, error=None,
+                           rng_states=None):
+    """Persist terminal quality progress against the committed training boundary."""
+    directory = Path(checkpoint_dir).resolve()
+    distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    problem = [None]
+    if not distributed or dist.get_rank() == 0:
+        try:
+            with FileLock(str(directory / f".step_{step:06d}.lock")):
+                metadata = _read_metadata(directory, step)
+                optimization = metadata["optimization_run"]
+                if (metadata["checkpoint_id"] != checkpoint_id
+                        or step != metadata["training_schedule"]["num_iterations"]
+                        or optimization.get("terminal_work_complete")
+                        or stage not in _base_terminal_tasks(metadata)):
+                    raise ValueError("evaluation progress does not match the pending Base checkpoint")
+                progress = metadata.setdefault("terminal_evaluation", {"results": {}})
+                if stage in progress["results"]:
+                    raise ValueError(f"Base evaluation stage {stage!r} already committed")
+                if error is None:
+                    validate_base_rng({**metadata["loop_state"], "torch_rng_states": rng_states},
+                                      metadata["optimizer_ranks"], requires_cuda=str(
+                                          metadata.get("precision_policy", {}).get("device", "cpu")
+                                      ).startswith("cuda"))
+                    progress["results"][stage] = result
+                    progress["torch_rng_states"] = rng_states
+                    progress.pop("failure", None)
+                    optimization["status"] = "evaluation_pending"
+                else:
+                    progress["failure"] = {"stage": stage, "error": error}
+                    optimization["status"] = "evaluation_failed"
+                _replace_base_metadata(directory, step, metadata, operation="quality")
+        except Exception as exc:
+            problem[0] = f"{type(exc).__name__}: {exc}"
+    if distributed:
+        dist.broadcast_object_list(problem, src=0)
+    if problem[0]:
+        raise CheckpointError(f"Base evaluation progress could not be saved: {problem[0]}")
 
 
 def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
@@ -1238,26 +1283,33 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                 completed = (optimization.get("status") == ("complete" if terminal else "in_progress")
                              and optimization.get("terminal_work_complete" if terminal else "quality_work_complete"))
                 if not completed:
-                    if optimization.get("status") not in ("signal_stopped", "budget_stopped"):
-                        raise ValueError("terminal completion requires an interrupted checkpoint")
+                    pending = {"signal_stopped", "budget_stopped"}
+                    if terminal:
+                        pending.update(("evaluation_pending", "evaluation_failed"))
+                    if optimization.get("status") not in pending:
+                        raise ValueError("completion requires an interrupted or evaluation-pending checkpoint")
+                    if terminal and optimization.get("updates_complete") is True:
+                        required = _base_terminal_tasks(metadata)
+                        results = metadata.get("terminal_evaluation", {}).get("results", {})
+                        if (set(results) != required or final_evaluation_complete != ("validation" in required)
+                                or (final_evaluation_complete and results["validation"] != evaluation["validation_details"])):
+                            raise ValueError("terminal evaluation evidence does not match the Base evaluation plan")
                     metadata = {**metadata, **evaluation, "best_validation_metric": best_validation_metric}
+                    if "terminal_evaluation" in metadata:
+                        metadata["terminal_evaluation"].pop("torch_rng_states", None)
+                        metadata["terminal_evaluation"].pop("failure", None)
                     metadata["loop_state"] = {**metadata["loop_state"], **loop_updates}
                     if monitor_state is not None:
                         metadata["monitor_state"] = monitor_state
                     metadata["optimization_run"] = {
                         **optimization, "status": "complete" if terminal else "in_progress",
+                        "updates_complete": terminal,
                         "quality_work_complete": True, "terminal_work_complete": terminal,
                         "final_evaluation_complete": final_evaluation_complete,
                         "eligible_for_full_schedule_ranking": final_evaluation_complete,
                         "budget": budget, "finalized_by": finalized_by,
                     }
-                    temporary = directory / f".meta-finalize-{step:06d}-{uuid4().hex}.tmp"
-                    try:
-                        _save_bytes(temporary, json.dumps(metadata, indent=2, allow_nan=False).encode("utf-8"))
-                        os.replace(temporary, directory / f"meta_{step:06d}.json")
-                        _sync_directory(directory)
-                    finally:
-                        temporary.unlink(missing_ok=True)
+                    _replace_base_metadata(directory, step, metadata, operation="finalize")
         except Exception as error:
             problem[0] = f"{type(error).__name__}: {error}"
     if distributed:
@@ -1278,10 +1330,13 @@ def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=F
     if rank == 0:
         try:
             with FileLock(str(directory / ".labels.lock")):
-                _verify_candidate_checkpoint(
+                metadata = _verify_candidate_checkpoint(
                     directory, step, purpose="resume" if require_optimizer else "model",
                 )
-                metadata = _read_metadata(directory, step)
+                if final and (source := _checkpoint_family(directory.parent)) is not None:
+                    from nanochat.checkpoint_selection import require_completed_checkpoint
+
+                    require_completed_checkpoint(directory, source, step, metadata, require_label=False)
                 if best_metric is not None:
                     from nanochat.model_eligibility import require_eligible
                     require_eligible(metadata)
@@ -1299,7 +1354,7 @@ def publish_checkpoint_labels(checkpoint_dir, step, *, best_metric=None, final=F
                                             or not isinstance(old.get("checkpoint_id"), str)):
                         raise ValueError(f"invalid {role} checkpoint label")
                 old_latest = labels.get("latest")
-                if old_latest is None or step >= old_latest["step"]:
+                if require_optimizer and (old_latest is None or step >= old_latest["step"]):
                     labels["latest"] = reference
                 if best_metric is not None:
                     if (not isinstance(best_metric, dict)
@@ -1386,47 +1441,35 @@ def find_last_step(checkpoint_dir, *, purpose="model", return_details=False):
 
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, *, attention_backend=None,
                         precision_policy=None, qsa_overrides=None,
-                        allow_precision_change=False, attention_selector=None, preserve_sft_backend=False):
-    if model_tag is None:
-        # guess the model tag by defaulting to the largest model
-        model_tag = find_largest_model(checkpoints_dir)
-        log0(f"No model tag provided, guessing model tag: {model_tag}")
-    checkpoint_dir = os.path.join(checkpoints_dir, model_tag)
-    automatic = step is None
-    rejected = []
-    if step is None:
-        # guess the step by defaulting to the last step
-        step, rejected = find_last_step(checkpoint_dir, purpose="model", return_details=True)
-    assert step is not None, f"No checkpoints found in {checkpoint_dir}"
-    # build the model
+                        allow_precision_change=False, attention_selector=None, preserve_sft_backend=False,
+                        source=None, purpose="evaluate", checkpoint_id=None, optimizer_world_size=None,
+                        packed_attention=False):
+    from nanochat.checkpoint_selection import resolve_checkpoint
+
+    if source is None:
+        source = _checkpoint_family(checkpoints_dir)
+    selected = resolve_checkpoint(
+        checkpoints_dir, source=source, purpose=purpose, model_tag=model_tag, step=step,
+        checkpoint_id=checkpoint_id, optimizer_world_size=optimizer_world_size,
+    )
+    checkpoint_dir, step = selected.directory, selected.step
     log0(f"Loading model from {checkpoint_dir} with step {step}")
     model, tokenizer, meta_data = build_model(
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
         precision_policy=precision_policy, allow_precision_change=allow_precision_change,
+        **({"packed_attention": True} if packed_attention else {}),
         **({"attention_selector": attention_selector} if attention_selector is not None else {}),
         **({"preserve_sft_backend": True} if preserve_sft_backend else {}),
         **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )
-    if automatic:
-        meta_data["checkpoint_selection"] = {
-            "mode": "latest_valid_model", "selected_step": step, "rejected_newer_steps": rejected,
-        }
+    if any(meta_data.get(key) != value for key, value in selected.metadata.items()):
+        raise _checkpoint_error(checkpoint_dir, step, "checkpoint changed between selection and load")
+    meta_data["checkpoint_selection"] = {"purpose": purpose, "selected_step": step,
+                                         "checkpoint_id": selected.checkpoint_id}
     return model, tokenizer, meta_data
 
 def load_model(source, *args, **kwargs):
     model_dir = CHECKPOINT_FAMILIES[source]
     base_dir = get_base_dir()
     checkpoints_dir = os.path.join(base_dir, model_dir)
-    return load_model_from_dir(checkpoints_dir, *args, **kwargs)
-
-def load_optimizer_state(source, device, rank, model_tag=None, step=None):
-    """Load just the optimizer shard for a given rank, without re-loading the model."""
-    model_dir = CHECKPOINT_FAMILIES[source]
-    base_dir = get_base_dir()
-    checkpoints_dir = os.path.join(base_dir, model_dir)
-    if model_tag is None:
-        model_tag = find_largest_model(checkpoints_dir)
-    checkpoint_dir = os.path.join(checkpoints_dir, model_tag)
-    if step is None:
-        step = find_last_step(checkpoint_dir, purpose="resume")
-    return load_optimizer_checkpoint(checkpoint_dir, step, device, rank, required=False)
+    return load_model_from_dir(checkpoints_dir, *args, source=source, **kwargs)

@@ -27,7 +27,7 @@ def test_prepack_load_project_and_cache(tmp_path, monkeypatch, kv):
     directory.mkdir(parents=True)
     checkpoints.save_checkpoint(directory, 1, m.state_dict(), None, {"model_config": asdict(config)},
                                 tokenizer=tok)
-    args = dict(model_tag="tiny", step=1, attention_backend="sdpa")
+    args = dict(model_tag="tiny", step=1, attention_backend="sdpa", diagnostic_checkpoint=True)
     device = torch.device("cpu")
     ref, _, _ = load_inference_model("base", device, **args)
     fused, _, meta = load_inference_model("base", device, prepack_qkv=True, **args)

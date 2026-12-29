@@ -48,24 +48,20 @@ def test_capture_stream_outlives_graph_without_retaining_model():
     ("NVIDIA A800 80GB PCIe", "a800", (8, 0), 16, "fa2", False),
     ("NVIDIA H100 80GB HBM3", "h100", (9, 0), 16, "fa3", True),
 ])
-def test_hardware_policy(monkeypatch, name, key, sm, batch, backend, fp8):
+def test_hardware_policy(name, key, sm, batch, backend, fp8):
     profile = detect.resolve("auto", name, sm)
-    assert profile.name == key and profile.fp8 is fp8
+    assert profile.name == key and profile.fp8 is fp8 and profile.attention == backend
     assert detect.resolve(key, name, sm) == profile
     assert base_parser().parse_args(["--gpu-model", key.upper()]).gpu_model == key
     assert memory.select_microbatch(profile, 32768, 1024, 1, 32) == batch
     assert memory.select_microbatch(profile, 3072, 1024, 1, 32) == 1
-    monkeypatch.setattr(attention, "find_spec", lambda _: True)
     cfg = GPTConfig()
-    def pick(independent=False, requested=None):
-        return attention.choose(profile, requested, cfg, torch.bfloat16, independent, "full")
-    assert pick() == ("sdpa" if key == "5090" else "fa2")
-    assert pick(True) == ("sdpa" if key == "5090" else "fa2")
-    assert pick(requested="auto") == backend
-    assert pick(requested="sdpa") == "sdpa"
-    monkeypatch.setattr(attention, "find_spec", lambda _: None)
-    assert pick() == ("sdpa" if key == "5090" else "fa2")
-    assert pick(requested="auto") == "sdpa"
+    advisory = "sdpa" if backend == "sdpa" else "auto"
+    assert attention.choose(profile, None, cfg, torch.bfloat16) == advisory
+    assert attention.choose(profile, "auto", cfg, torch.bfloat16) == advisory
+    assert attention.choose(profile, "sdpa", cfg, torch.bfloat16) == "sdpa"
+    assert attention.choose(profile, "fa2", cfg, torch.bfloat16) == "fa2"
+    assert attention.choose(profile, "auto", cfg, torch.float32) == "sdpa"
 
 
 def test_selection_guards():

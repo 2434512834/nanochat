@@ -165,7 +165,7 @@ def test_sft_parent_verified_before_resume_or_reuse(tmp_path, monkeypatch):
     for step in (1, 2):
         (tmp_path / f"meta_{step:06d}.json").touch()
     history = {1: dict(checkpoint_id="one", source_checkpoint_id="base"),
-               2: dict(checkpoint_id="two", source_checkpoint_id="one")}
+               2: dict(checkpoint_id="two", source_checkpoint_id="one", sft_parent_id="base")}
     monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint",
                         lambda directory, step, purpose: history[step])
     monkeypatch.setattr(training_cycle, "find_last_step", lambda *a, **kw: 2)

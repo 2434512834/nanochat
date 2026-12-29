@@ -22,7 +22,7 @@ def test_stage(tmp_path, kind, monkeypatch, device):
     model = GPT(config)
     model.init_weights()
     src = tmp_path / "base" / "source"
-    out = tmp_path / ("base_checkpoints" if kind == "cpt" else "chatsft_checkpoints") / kind
+    out = tmp_path / {"cpt": "cpt_checkpoints", "kd": "distill_checkpoints", "dpo": "chatdpo_checkpoints"}[kind] / kind
     save_checkpoint(src, 1, model.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tok)
     args = ["--source", str(src), "--source-step", "1", "--output", str(out),
             "--steps", "2", "--save-every", "1", "--device", device, "--max-bpb-increase", "1"]
@@ -37,10 +37,11 @@ def test_stage(tmp_path, kind, monkeypatch, device):
     assert meta["provenance"]["stage"] == kind
     assert meta["provenance"]["config"]["attention_backend"] == first.attention_backend
     assert meta["after"]["loss"] < meta["baseline"]["loss"]
+    _, _, loaded = load_model_from_dir(out.parent, torch.device(device), "train", model_tag=kind,
+                                       purpose="initialize")
+    assert loaded["checkpoint_id"] == meta["checkpoint_id"]
     if kind == "cpt":
-        _, _, loaded = load_model_from_dir(out.parent, torch.device(device), "train", model_tag=kind)
         assert loaded["optimizer_ranks"] == []
-        assert loaded["checkpoint_id"] == meta["checkpoint_id"]
     if kind == "dpo":
         assert meta["baseline"]["reward_margin"] == 0.
         assert meta["after"]["reward_accuracy"] == 1.

@@ -1,6 +1,7 @@
 """Regression coverage for the text curriculum at stage boundaries."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,6 +17,7 @@ from scripts import stage_train, training_cycle
 from scripts.post_train import read_rows
 from scripts.training_cli import sft_parser
 from test_checkpoint_manager import make_tokenizer, small_config
+from test_campaign import sft_quality_fixture
 
 
 def test_cycle_sft_fresh_resume_and_pending_report(tmp_path, monkeypatch):
@@ -26,8 +28,9 @@ def test_cycle_sft_fresh_resume_and_pending_report(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(training_cycle, "execute",
                         lambda module, args: calls.append(sft_parser().parse_args(args)))
+    metadata, report = sft_quality_fixture(3, "A")
     monkeypatch.setattr(training_cycle, "_verify_candidate_checkpoint",
-                        lambda *a, **kw: dict(sft_final_eval_required=True, checkpoint_id="A"))
+                        lambda *a, **kw: dict(metadata, checkpoint_id="A"))
     with pytest.raises(ValueError, match="needs final evaluation"):
         training_cycle.train_direct(stage, out, parent)
     assert (calls[-1].init_source, calls[-1].model_step, calls[-1].resume_step) == ("cpt", 7, None)
@@ -44,14 +47,13 @@ def test_cycle_sft_fresh_resume_and_pending_report(tmp_path, monkeypatch):
         assert calls[-1].model_tag == "stage1"
         assert (calls[-1].resume_step, calls[-1].model_step) == (step, None)
     path = out / "sft_eval_000003.json"
-    report = dict(step=3, checkpoint_id="A", test=None, chatcore={},
-                  validation=dict(bpb=1.0, valid_targets=2, valid_bytes=10,
-                                  qualification=dict(accepted=True)))
     training_cycle.publish(path, dict(report, checkpoint_id="B"))
     with pytest.raises(ValueError, match="different checkpoint"):
         training_cycle.train_direct(stage, out, parent)
     training_cycle.publish(path, report)
-    training_cycle.train_direct(stage, out, parent)
+    training_cycle.publish(out / "labels.json", {"final": {"step": 3, "checkpoint_id": "A"}})
+    monkeypatch.setattr(training_cycle, "resolve_checkpoint", lambda *a, **kw: SimpleNamespace(step=3))
+    assert training_cycle.train_direct(stage, out, parent) == 3
     assert len(calls) == 4
 
 
@@ -121,7 +123,7 @@ def test_inference_loads_rl_and_rlvr_from_separate_families(tmp_path, monkeypatc
         checkpoint_manager.save_checkpoint(path, 100, model.state_dict(), None,
                                            bind_model_config(cfg), tokenizer=tokenizer)
         loaded, _, meta = load_inference_model(source, torch.device("cpu"), model_tag="stage6",
-                                               step=100, attention_backend="sdpa")
+                                               step=100, attention_backend="sdpa", diagnostic_checkpoint=True)
         uid = json.loads((path / "meta_000100.json").read_bytes())["checkpoint_id"]
         assert meta["checkpoint_id"] == uid
         assert torch.equal(loaded.transformer.wte.weight, model.transformer.wte.weight)

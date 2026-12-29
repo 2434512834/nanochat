@@ -24,6 +24,7 @@ from nanochat.checkpoint_manager import (
     CHECKPOINT_FORMAT_VERSION, CheckpointError, build_model, find_last_step, load_checkpoint_with_tokenizer,
     _read_metadata, quarantine_rejected_checkpoint,
 )
+from nanochat.checkpoint_selection import require_completed_checkpoint
 from nanochat.common import resolve_precision_policy
 from nanochat.training_routes.admission import parse_training_row
 from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
@@ -629,7 +630,7 @@ class Campaign:
         base, sft = self._idle_checkpoints()
         if (base is None or self.manifest["stages"]["base"]["status"] != "completed"
                 or self.manifest["stages"]["base_eval"]["status"] != "completed"
-                or self.manifest["stages"]["sft"]["status"] == "completed"):
+                or self.manifest["stages"]["sft"]["status"] not in ("pending", "resumable")):
             raise CampaignError("SFT training needs completed Base/evaluation and an unfinished SFT")
         budget = self._sft_used_gpu_seconds(base, sft)
         used = None
@@ -719,11 +720,16 @@ class Campaign:
         if base is None:
             base_stage["status"] = "pending"
         else:
-            complete = (base["step"] == self.manifest["target_steps"]["base"]
-                        and base["metadata"].get("optimization_run", {}).get("status") == "complete")
-            base_stage.update(status="completed" if complete else "resumable",
+            status, reason = "resumable", None
+            if base["step"] == self.manifest["target_steps"]["base"]:
+                try:
+                    require_completed_checkpoint(base["directory"], "base", base["step"], base["metadata"])
+                    status = "completed"
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    reason = str(error)
+            base_stage.update(status=status,
                               step=base["step"], checkpoint_id=base["checkpoint_id"],
-                              rejected_newer_steps=base["rejected_newer_steps"])
+                              rejected_newer_steps=base["rejected_newer_steps"], release_error=reason)
         sft = self._checkpoint("sft")
         self._verify_sft_source(base, sft)
         sft_stage = self.manifest["stages"]["sft"]
@@ -734,19 +740,27 @@ class Campaign:
             state = sft["metadata"].get("sft_resume") or {}
             early_stopped = (state.get("early_stop_state") or {}).get("stopped") is True
             budget_stopped = (sft["metadata"].get("sft_budget") or {}).get("budget_stopped") is True
-            complete = not budget_stopped and (early_stopped or sft["step"] == self.manifest["target_steps"]["sft"])
-            if complete and (sft["metadata"].get("sft_final_eval_required") is True
-                             or sft["metadata"].get("sft_final_eval_pending") is True):
+            updates_complete = early_stopped or sft["step"] == self.manifest["target_steps"]["sft"]
+            status, reason = "resumable", None
+            if updates_complete and not budget_stopped:
                 try:
                     report_path = sft["directory"] / f"sft_eval_{sft['step']:06d}.json"
                     report = parse_training_row(report_path.read_text(encoding="utf-8"))
                     validate_sft_final_eval_report(report, sft["step"], sft["checkpoint_id"],
                                                    metadata=sft["metadata"])
-                except (OSError, ValueError):
-                    complete = False
-            sft_stage.update(status="completed" if complete else "resumable",
+                    if report["status"] == "evaluation_unqualified":
+                        status = "evaluation_unqualified"
+                        reason = report["validation"]["qualification"].get("reason")
+                    elif report["status"] == "evaluation_failed":
+                        reason = report["error"]
+                    else:
+                        require_completed_checkpoint(sft["directory"], "sft", sft["step"], sft["metadata"])
+                        status = "completed"
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    reason = str(error)
+            sft_stage.update(status=status,
                              step=sft["step"], checkpoint_id=sft["checkpoint_id"],
-                             rejected_newer_steps=sft["rejected_newer_steps"])
+                             rejected_newer_steps=sft["rejected_newer_steps"], release_error=reason)
         for stage, source in (("base_eval", base), ("sft_eval", sft)):
             current = self.manifest["stages"][stage]
             if current.get("status") == "completed" and "report" in current and source is not None:
@@ -761,6 +775,9 @@ class Campaign:
         base, sft = self.reconcile()
         stages = self.manifest["stages"]
         if stages["base"]["status"] != "completed":
+            base_state = (base["metadata"].get("optimization_run") or {}) if base else {}
+            if base_state.get("terminal_work_complete") and not base_state.get("final_evaluation_complete"):
+                raise CampaignError("Base finished without required validation; release is unavailable")
             return ("base_train", base["step"] if base else None)
         if stages["base_eval"]["status"] != "completed":
             return ("base_eval", base["step"])
@@ -769,6 +786,8 @@ class Campaign:
                 require_training_chat_binding(sft["metadata"], "sft_resume", self.manifest["tokenizer_sha256"])
             except ValueError as error:
                 raise CampaignError(f"SFT step {sft['step']} has an invalid chat binding: {error}") from error
+        if stages["sft"]["status"] == "evaluation_unqualified":
+            raise CampaignError(f"SFT final validation did not qualify: {stages['sft']['release_error']}")
         if stages["sft"]["status"] != "completed":
             return ("chat_sft", sft["step"] if sft else None)
         if stages["sft_eval"]["status"] != "completed":

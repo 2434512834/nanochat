@@ -16,10 +16,12 @@ cd "$repo"
 # The cloud run used torch 2.4.0+cu121 with this opt-in API shim. The pinned
 # project torch 2.9.1 does not need it. Record the actual version on replay.
 if python -c 'import torch; assert torch.__version__.startswith("2.4.")' 2>/dev/null; then
+  export NANOCHAT_TORCH24_COMPAT=1
   export PYTHONPATH="$repo/scripts/cloud_torch24_compat:$repo${PYTHONPATH:+:$PYTHONPATH}"
 else
   export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 fi
+python -c 'from scripts.cloud_torch24_compat import probe_runtime; probe_runtime()'
 export NANOCHAT_OFFLINE=1
 export NANOCHAT_BASE_DIR="$work/base"
 

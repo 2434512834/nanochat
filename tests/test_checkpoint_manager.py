@@ -59,7 +59,8 @@ def base_resume_metadata(world_size=1, *, total=8):
         },
         "dataloader": {"states": [
             {"version": 2, "config": {"rank": r, "world_size": world_size, "shuffle_seed": 42,
-                                      "split": "train", "dataset_signature": "a" * 64},
+                                      "split": "train", "dataset_signature": "a" * 64,
+                                      "packing_algorithm": "fifo_bestfit_v1"},
              "cursor": {"epoch": 1, "group_pos": r, "row_pos": 0},
              "epoch": 1, "pq_idx": 0, "rg_idx": r, "buffer": [], "buffer_offsets": [],
              "empty_rank": False, "bad_sample_stats": {},
@@ -84,7 +85,7 @@ def sft_resume_metadata(tokenizer, step, parent_id):
             "data_fingerprint": binding["data_fingerprint"], "rng_lineage_verified": True,
             "config": {"world_size": 1, "device_type": "cpu", "compute_dtype": "torch.float32",
                        "data_budget_policy": STEP_DATA_POLICY, "num_iterations": 4,
-                       "lr_policy": "nanochat-linear-v1", "warmup_steps": 0,
+                       "lr_policy": "nanochat-linear-update-v2", "sft_lr_multiplier": 1., "warmup_steps": 0,
                        "warmdown_ratio": 0.5, "final_lr_frac": 0.0},
             "lr_total_steps": 4,
             "optimizer_groups": [{"kind": "adamw", "initial_lr": 0.01}],
@@ -136,16 +137,19 @@ def test_checkpoint_labels_share_verified_steps_without_removing_history(tmp_pat
     tokenizer = make_tokenizer()
     metric = {"name": "val_bpb", "value": 1.0, "direction": "min",
               "protocol": {"split": "dev", "version": 1}}
-    save(tmp_path, 1, tokenizer)
+    checkpoint_manager.save_checkpoint(
+        tmp_path, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(step=1),
+        base_resume_metadata() | {"model_config": asdict(small_config(tokenizer))}, tokenizer=tokenizer,
+    )
     labels = checkpoint_manager.publish_checkpoint_labels(
-        tmp_path, 1, best_metric=metric, require_optimizer=False,
+        tmp_path, 1, best_metric=metric,
     )
     assert labels["latest"]["step"] == labels["best"]["step"] == 1
     save(tmp_path, 2, tokenizer)
     labels = checkpoint_manager.publish_checkpoint_labels(
         tmp_path, 2, final=True, require_optimizer=False,
     )
-    assert labels["latest"]["step"] == labels["final"]["step"] == 2
+    assert labels["latest"]["step"] == 1 and labels["final"]["step"] == 2
     assert labels["best"]["step"] == 1
     assert (tmp_path / "model_000001.pt").exists()
     with pytest.raises(checkpoint_manager.CheckpointError, match="protocol differs"):
@@ -552,7 +556,7 @@ def test_sft_packer_binding_covers_peer_ranks_and_normalizes_json_keys():
     assert digest != checkpoint_manager._sft_packers_sha256(metadata)
 
 
-def test_sft_legacy_v2_without_replay_binding_still_loads(tmp_path):
+def test_sft_legacy_v2_without_replay_binding_cannot_resume(tmp_path):
     tokenizer = make_tokenizer()
     meta = {"model_config": asdict(small_config(tokenizer)), **sft_resume_metadata(tokenizer, 1, "b" * 32)}
     checkpoint_manager.save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(),
@@ -566,8 +570,10 @@ def test_sft_legacy_v2_without_replay_binding_still_loads(tmp_path):
     entry = next(row for row in saved["checkpoint_manifest"]["files"] if row["path"] == model_path.name)
     entry.update(checkpoint_manager._file_record(model_path))
     path.write_text(json.dumps(saved))
-    assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
-    checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="SFT packer replay SHA-256"):
+        checkpoint_manager.find_last_step(tmp_path, purpose="resume")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="SFT packer replay SHA-256"):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu")
 
 
 def test_v2_selector_distinguishes_model_use_and_exact_resume(tmp_path):
@@ -617,7 +623,7 @@ def test_v2_manifest_failure_cannot_be_downgraded_to_v1(tmp_path):
         checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
 
 
-def test_automatic_model_load_records_fallback_source(tmp_path):
+def test_evaluation_loads_only_the_requested_checkpoint(tmp_path):
     tokenizer = make_tokenizer()
     checkpoint_dir = tmp_path / "d1"
     weights = GPT(small_config(tokenizer)).state_dict()
@@ -625,12 +631,14 @@ def test_automatic_model_load_records_fallback_source(tmp_path):
     save(checkpoint_dir, 2, tokenizer, weights=weights)
     (checkpoint_dir / "model_000002.pt").write_bytes(b"broken")
 
-    _, _, metadata = checkpoint_manager.load_model_from_dir(
-        tmp_path, torch.device("cpu"), "eval", model_tag="d1",
-    )
+    with pytest.raises(checkpoint_manager.CheckpointError, match="0 evaluate checkpoints"):
+        checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="d1 step 2"):
+        checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1", step=2)
+    _, _, metadata = checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1", step=1)
     selection = metadata["checkpoint_selection"]
     assert metadata["step"] == selection["selected_step"] == 1
-    assert [entry["step"] for entry in selection["rejected_newer_steps"]] == [2]
+    assert selection["purpose"] == "evaluate"
 
 
 def test_automatic_selection_does_not_hide_configuration_incompatibility(tmp_path):
@@ -644,8 +652,8 @@ def test_automatic_selection_does_not_hide_configuration_incompatibility(tmp_pat
     meta_path.write_text(json.dumps(metadata), encoding="utf-8")
     with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="model config SHA-256 mismatch"):
         checkpoint_manager.find_last_step(checkpoint_dir)
-    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="model config SHA-256 mismatch"):
-        checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1")
+    with pytest.raises(checkpoint_manager.CheckpointError, match="model config SHA-256 mismatch"):
+        checkpoint_manager.load_model_from_dir(tmp_path, torch.device("cpu"), "eval", model_tag="d1", step=2)
 
 
 @pytest.mark.parametrize("link_target", ["directory", "snapshot"])
@@ -684,10 +692,12 @@ def test_checkpoint_disk_preflight_rejects_before_writing_step_files(tmp_path, m
 
 
 def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_path):
+    from test_checkpoint_selection import publish_base
+
     run_root = tmp_path / "run"
     directory = run_root / "base_checkpoints" / "small"
     tokenizer = make_tokenizer()
-    for step in (1, 2, 3, 4):
+    for step in (1, 2, 3):
         checkpoint_manager.save_checkpoint(
             directory, step, checkpoint_weights_fixture(tokenizer, step), optimizer_fixture(step=step),
             {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()},
@@ -696,7 +706,7 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
     metric = {"name": "val_bpb", "value": 1.0, "direction": "min",
               "protocol": {"split": "dev", "version": 1}}
     checkpoint_manager.publish_checkpoint_labels(directory, 1, best_metric=metric)
-    checkpoint_manager.publish_checkpoint_labels(directory, 4, final=True)
+    publish_base(directory, 4, tokenizer, optimizer=optimizer_fixture(step=4))
     first = json.loads((directory / "meta_000002.json").read_text(encoding="utf-8"))
     downstream = run_root / "chatsft_checkpoints" / "small"
     downstream.mkdir(parents=True)
@@ -716,6 +726,7 @@ def test_retention_plan_keeps_labels_downstream_sources_and_recent_steps(tmp_pat
 
 def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
     from nanochat.campaign import Campaign
+    from test_checkpoint_selection import write_manifest
 
     tokenizer = make_tokenizer()
     digest = "a" * 64
@@ -728,7 +739,7 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
         )
         common = {
             "model_config": asdict(small_config(tokenizer)),
-            "run_identity": {"run_id": manifest["run_id"]},
+            "run_identity": {"run_id": manifest["run_id"], "attempt_id": "b" * 32},
             "campaign_dataset_sha256": digest,
         }
 
@@ -741,10 +752,21 @@ def test_campaign_sft_retention_keeps_base_provenance(tmp_path):
 
         base_dir = campaign.root / "base_checkpoints" / "small"
         sft_dir = campaign.root / "chatsft_checkpoints" / "small"
+        base = base_resume_metadata(total=1)
+        base["user_config"]["eval_every"] = 1
+        validation = {"bpb": 1.1, "scored_bytes": 30}
+        base["loop_state"]["min_val_bpb"] = validation["bpb"]
         base_id = save_step(base_dir, 1, {
-            **base_resume_metadata(),
-            "optimization_run": {"status": "complete"},
+            **base,
+            "optimization_run": {"status": "complete", "updates_complete": True, "terminal_work_complete": True,
+                                 "final_evaluation_complete": True},
+            "val_bpb": validation["bpb"], "validation_details": validation,
+            "terminal_evaluation": {"results": {"validation": validation}},
+            "training_data_identity": {"isolation": {"complete": True, "passed": True}},
         })
+        saved = json.loads((base_dir / "meta_000001.json").read_text(encoding="utf-8"))
+        write_manifest(base_dir, "base", saved, steps=1, data={"validation": saved["validation_data_fingerprint"]})
+        checkpoint_manager.publish_checkpoint_labels(base_dir, 1, final=True, require_optimizer=True)
         source_id = base_id
         for step in (1, 2, 3, 4):
             sft_id = save_step(sft_dir, step, {

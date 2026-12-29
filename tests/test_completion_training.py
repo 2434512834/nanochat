@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
+from scripts.accept_lccc_resume import compare_state
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
 from nanochat.stage_objectives import completion_logps
@@ -242,8 +243,9 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
     expected, _, _ = build_model(full, 2, cpu, "eval")
     torch.testing.assert_close(restored.state_dict(), expected.state_dict(), atol=0, rtol=0)
     assert not torch.equal(restored.lm_head.weight, model.lm_head.weight)
-    torch.testing.assert_close(load_optimizer_checkpoint(out, 2, cpu),
-                               load_optimizer_checkpoint(full, 2, cpu), atol=0, rtol=0)
+    actual_optimizer = load_optimizer_checkpoint(out, 2, cpu)
+    expected_optimizer = load_optimizer_checkpoint(full, 2, cpu)
+    assert compare_state(actual_optimizer, expected_optimizer)["mismatches"] == []
     training = meta["stage_training"]
     assert training["settings"][flag[2:].replace("-", "_")]
     if text_response:

@@ -1,9 +1,13 @@
-"""Compare continuous and process-interrupted 43M BASE training on admitted LCCC."""
+"""Compare continuous and genuinely interrupted 43M BASE training on admitted LCCC."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,44 +15,326 @@ import sys
 import torch
 
 from nanochat.checkpoint_manager import find_last_step, load_checkpoint_with_tokenizer
-from scripts.accept_lccc_resume import compare_values
+from nanochat.dataset_isolation import checked_sha256, split_inventory
+from nanochat.run_identity import source_fingerprint
+from scripts.accept_lccc_resume import compare_state
+from scripts.ampere_verify import tensor_digest
+from scripts.cloud_torch24_compat import probe_runtime
 
 
-CRASH_AFTER_SAVE = """
-import os, runpy
-from nanochat import checkpoint_manager
-original = checkpoint_manager.publish_checkpoint_labels
-def publish(directory, step, *args, **kwargs):
-    result = original(directory, step, *args, **kwargs)
-    if step == int(os.environ['NANOCHAT_ACCEPT_INTERRUPT_STEP']):
-        os._exit(75)
-    return result
-checkpoint_manager.publish_checkpoint_labels = publish
-runpy.run_module('scripts.base_train', run_name='__main__')
-"""
+TAG = "lccc-43m-resume"
+PROTOCOL = 2
+EXPECTED_VOCAB = 16_384
+EXPECTED_PARAMETERS = 43_253_760
+WALL_TIME = frozenset({"cumulative_update_seconds", "total_training_time"})
+UPDATE_KEYS = ("step", "nominal_tokens", "valid_targets", "loss_nats_sum", "loss_per_target",
+               "lr_multiplier", "learning_rates")
+REPO = Path(__file__).resolve().parents[1]
 
 
-def relative_l2(left, right):
-    """Compare all tensor values without hiding mismatched shapes or missing keys."""
-    if type(left) is not type(right):
-        raise ValueError("Checkpoint state types differ")
-    if isinstance(left, torch.Tensor):
-        if left.shape != right.shape or left.dtype != right.dtype:
-            raise ValueError("Checkpoint tensor shape or dtype differs")
-        difference = (left.double() - right.double()).square().sum().item()
-        reference = left.double().square().sum().item()
-        return difference, reference
-    if isinstance(left, dict):
-        if left.keys() != right.keys():
-            raise ValueError("Checkpoint state keys differ")
-        pairs = [relative_l2(left[key], right[key]) for key in left]
-    elif isinstance(left, (list, tuple)):
-        if len(left) != len(right):
-            raise ValueError("Checkpoint state lengths differ")
-        pairs = [relative_l2(a, b) for a, b in zip(left, right)]
-    else:
-        return 0.0, 0.0
-    return sum(item[0] for item in pairs), sum(item[1] for item in pairs)
+def _write_json(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def _file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _checkpoint_identity(directory, step, metadata):
+    return {"step": step, "checkpoint_id": metadata["checkpoint_id"],
+            "metadata_sha256": _file_hash(directory / f"meta_{step:06d}.json"),
+            "manifest": metadata["checkpoint_manifest"]}
+
+
+def _append_trace(stream, event, **fields):
+    stream.write(json.dumps({"event": event, **fields}, allow_nan=False) + "\n")
+    stream.flush()
+
+
+def _worker():
+    """Observe real model inputs and stop only after the checkpoint's labels commit."""
+    from nanochat import checkpoint_manager
+    from nanochat.exposure_audit import ExposureAudit
+    from nanochat.gpt import GPT
+    from nanochat.run_identity import RunRecorder
+
+    runtime = probe_runtime(os.environ["NANOCHAT_ACCEPT_COMPAT_MODE"])
+    init, forward, log, publish, record = (GPT.init_weights, GPT.forward, RunRecorder.log,
+        checkpoint_manager.publish_checkpoint_labels, ExposureAudit.record_step)
+    inputs = []
+    references = []
+    stream = Path(os.environ["NANOCHAT_ACCEPT_TRACE"]).open("x", encoding="utf-8")
+    with stream:
+        _append_trace(stream, "runtime", **runtime)
+
+        def observe_init(model, *args, **kwargs):
+            result = init(model, *args, **kwargs)
+            state = model.state_dict()
+            if state and not any(value.is_meta for value in state.values()):
+                _append_trace(stream, "initialization", parameter_count=sum(p.numel() for p in model.parameters()),
+                              state_sha256=tensor_digest(state.values()))
+            return result
+
+        def observe_forward(model, tokens, targets=None, *args, **kwargs):
+            if model.training and torch.is_grad_enabled() and targets is not None:
+                documents = kwargs.get("document_ids")
+                if documents is None:
+                    raise RuntimeError("43M acceptance requires actual packed document IDs")
+                inputs.append(tensor_digest((tokens, targets, documents)))
+            return forward(model, tokens, targets, *args, **kwargs)
+
+        def observe_exposure(audit, step, packed_refs, **kwargs):
+            references.append(hashlib.sha256(json.dumps(packed_refs, sort_keys=True).encode()).hexdigest())
+            return record(audit, step, packed_refs, **kwargs)
+
+        def observe_update(recorder, event, *, step=None, **fields):
+            result = log(recorder, event, step=step, **fields)
+            if event == "started":
+                manifest = recorder.directory / "manifest.json"
+                recorded = json.loads(manifest.read_text(encoding="utf-8"))
+                if recorded["source_fingerprint"] != os.environ["NANOCHAT_ACCEPT_SOURCE"]:
+                    raise RuntimeError("Training process source differs from the frozen 43M plan")
+                _append_trace(stream, "source", source_fingerprint=recorded["source_fingerprint"],
+                              manifest_path=str(manifest), manifest_sha256=_file_hash(manifest))
+            if event == "update":
+                if not inputs or len(references) != 1:
+                    raise RuntimeError("43M acceptance missed an update's inputs or packed document references")
+                _append_trace(stream, "update", **{key: step if key == "step" else fields[key] for key in UPDATE_KEYS},
+                              input_target_document_sha256=inputs, packed_references_sha256=references[0])
+                inputs.clear()
+                references.clear()
+            return result
+
+        def interrupt(directory, step, *args, **kwargs):
+            result = publish(directory, step, *args, **kwargs)
+            if step == int(os.environ["NANOCHAT_ACCEPT_INTERRUPT_STEP"]):
+                os.fsync(stream.fileno())
+                os._exit(75)
+            return result
+
+        GPT.init_weights, GPT.forward, RunRecorder.log = observe_init, observe_forward, observe_update
+        ExposureAudit.record_step = observe_exposure
+        checkpoint_manager.publish_checkpoint_labels = interrupt
+        sys.argv = ["scripts.base_train", *sys.argv[1:]]
+        runpy.run_module("scripts.base_train", run_name="__main__")
+
+
+def _read_trace(path, expected_steps):
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    updates = [row for row in rows if row["event"] == "update"]
+    if [row["step"] for row in updates] != list(expected_steps):
+        raise ValueError(f"Missing, repeated or unordered optimizer updates in {path}")
+    init = [row for row in rows if row["event"] == "initialization"]
+    if not rows or rows[0]["event"] != "runtime":
+        raise ValueError(f"Interpreter verification is missing in {path}")
+    for row in updates:
+        inputs = row.get("input_target_document_sha256")
+        packed = row.get("packed_references_sha256")
+        if (not set(UPDATE_KEYS) <= row.keys() or row["nominal_tokens"] != 4096
+                or type(row["valid_targets"]) is not int or not 0 < row["valid_targets"] <= 4096
+                or not isinstance(inputs, list) or len(inputs) != 1 or not all(map(_is_hash, [*inputs, packed]))
+                or not isinstance(row["learning_rates"], list) or not row["learning_rates"]
+                or not all(type(value) in (int, float) and math.isfinite(value)
+                           for value in [row["lr_multiplier"], row["loss_nats_sum"], row["loss_per_target"],
+                                         *row["learning_rates"]])):
+            raise ValueError(f"Malformed committed update at step {row['step']} in {path}")
+    return rows[0], init, updates
+
+
+def _is_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _verify_dataset(data_dir, identity):
+    inventory = split_inventory(data_dir)
+    actual = {(split, source, path) for split, roots in inventory.items() for source, path in roots}
+    recorded = {(row["split"], row["source"], row["path"]) for row in identity["shards"]}
+    if actual != recorded:
+        raise ValueError("Dataset split inventory differs from the recorded trajectory")
+    for row in (*identity["shards"], *identity["manifests"]):
+        path = Path(row["path"])
+        digest = checked_sha256(path)[0] if path.is_file() else None
+        if digest != row["sha256"]:
+            raise ValueError(f"Dataset file differs from the recorded trajectory: {path}")
+
+
+def _training_arguments(args, dtype):
+    return [
+        "--dataset-path", str(args.dataset_path), f"--device-type={args.device}", "--training-mode=single",
+        f"--compute-dtype={dtype}", "--fp32-matmul-mode=strict", "--attention-backend=sdpa", "--depth=8",
+        "--aspect-ratio=64", "--head-dim=64", "--attention=mha", "--text-profile=plain",
+        "--max-seq-len=1024", "--ffn-align=64", "--ffn-hidden-dim=1472", "--device-batch-size=4",
+        "--total-batch-size=4096", f"--num-iterations={args.steps}",
+        "--independent-documents", "--packing-policy=obfd", "--track-packed-refs",
+        "--reject-cross-split-duplicates", f"--model-tag={TAG}",
+        "--model-seed=42", "--data-shuffle-seed=42", "--warmup-steps=40",
+        "--warmdown-ratio=.65", "--final-lr-frac=.05", "--eval-every=100",
+        "--eval-tokens=16384", "--core-metric-every=-1", "--sample-every=-1",
+        f"--save-every={args.interrupt_step}", "--save-every-seconds=0", "--cuda-graph=off",
+        "--compile-projection=off", "--compile-rmsnorm=off", "--tune-gemm=off",
+        "--grouped-gemm=off", "--moe-fusion=off", "--fused-ce=off",
+        "--tokenized-cache-dir", str(args.work / "token_cache"),
+    ]
+
+
+def _runs(args, roots, common, runtime):
+    tracker = args.work / "run_execution.json"
+    plan = {"protocol": PROTOCOL, "steps": args.steps, "interrupt_step": args.interrupt_step,
+            "command_arguments": common, "dataset_path": str(args.dataset_path),
+            "tokenizer_snapshot_sha256": _file_hash(args.tokenizer_dir / "tokenizer.json"),
+            "runtime": runtime, "source_fingerprint": source_fingerprint(REPO)["sha256"],
+            "dependency_lock_sha256": _file_hash(REPO / "uv.lock")}
+    if args.compare_only:
+        recorded = json.loads(tracker.read_text(encoding="utf-8"))
+        if recorded["plan"] != plan:
+            raise ValueError("Prior 43M execution does not match the current plan or runtime")
+        return recorded["runs"], plan
+
+    args.work.mkdir(parents=True)
+    for root in roots.values():
+        root.mkdir()
+        shutil.copytree(args.tokenizer_dir, root / "tokenizer")
+    execution = {"plan": plan, "runs": {}}
+    _write_json(tracker, execution)
+    for name, root_name, crash, extra, expected in (
+        ("full", "full", False, (), 0),
+        ("crash", "resumed", True, (), 75),
+        ("resume", "resumed", False, (f"--resume-from-step={args.interrupt_step}",), 0),
+    ):
+        root = roots[root_name]
+        command = [sys.executable, "-c", "from scripts.accept_lccc_resume_43m import _worker; _worker()",
+                   *common, "--exposure-audit-dir", str(root / "exposure"), *extra]
+        env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), NANOCHAT_TOKENIZER_DIR=str(root / "tokenizer"),
+                   NANOCHAT_OFFLINE="1", WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                   NANOCHAT_STRICT_REPLAY="1", CUBLAS_WORKSPACE_CONFIG=":4096:8",
+                   NANOCHAT_ACCEPT_COMPAT_MODE=args.compat,
+                   NANOCHAT_ACCEPT_SOURCE=plan["source_fingerprint"],
+                   NANOCHAT_ACCEPT_INTERRUPT_STEP=str(args.interrupt_step if crash else -1),
+                   NANOCHAT_ACCEPT_TRACE=str(args.work / f"{name}.trace.jsonl"))
+        for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
+            env.pop(key, None)
+        log = args.work / f"{name}.log"
+        outcome = execution["runs"][name] = {"command": command, "log": str(log), "exit_code": None,
+                                              "expected_exit_code": expected}
+        _write_json(tracker, execution)
+        try:
+            with log.open("x", encoding="utf-8") as stream:
+                completed = subprocess.run(command, env=env, cwd=REPO,
+                                           stdout=stream, stderr=subprocess.STDOUT, timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            outcome["timed_out"] = True
+            _write_json(tracker, execution)
+            raise
+        outcome["exit_code"] = completed.returncode
+        outcome["log_sha256"] = _file_hash(log)
+        trace = args.work / f"{name}.trace.jsonl"
+        if trace.is_file():
+            outcome["trace_sha256"] = _file_hash(trace)
+        _write_json(tracker, execution)
+        if completed.returncode != expected:
+            raise RuntimeError(f"{name} exited {completed.returncode}, expected {expected}. See {log}")
+        if name == "crash":
+            directory = root / "base_checkpoints" / TAG
+            if find_last_step(directory, purpose="resume") != args.interrupt_step:
+                raise RuntimeError("Interrupted run did not publish the expected recoverable checkpoint")
+            metadata_path = directory / f"meta_{args.interrupt_step:06d}.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            outcome["checkpoint"] = _checkpoint_identity(directory, args.interrupt_step, metadata)
+            _write_json(tracker, execution)
+    return execution["runs"], plan
+
+
+def _compare(args, roots, outcomes, plan):
+    runtime = plan["runtime"]
+    if {name: record["exit_code"] for name, record in outcomes.items()} != {"full": 0, "crash": 75, "resume": 0}:
+        raise ValueError("43M comparison needs original process exits 0, 75 and 0")
+    directories = [root / "base_checkpoints" / TAG for root in roots.values()]
+
+    def state(directory, step):
+        return load_checkpoint_with_tokenizer(directory, step, torch.device("cpu"), load_optimizer=True)
+
+    def compare_checkpoints(loaded):
+        model, optimizer, metadata, _ = zip(*loaded)
+        if any(sum(tensor.numel() for tensor in item.values()) != EXPECTED_PARAMETERS for item in model):
+            raise ValueError("Checkpoint is outside the frozen 43,253,760-parameter model contract")
+        if any(not data or not data["state"] for data in optimizer):
+            raise ValueError("Missing optimizer tensors")
+        for row in metadata:
+            cursor = row["dataloader"]["states"][0]
+            if cursor["version"] != 3 or cursor["config"]["packing_algorithm"] != "obfd_window_v1":
+                raise ValueError("43M comparison needs OBFD loader v3 on both sides")
+        items = {"model": model, "optimizer": optimizer}
+        for key in ("dataloader", "precision_policy", "training_schedule", "validation_details",
+                    "training_data_identity", "model_config", "tokenizer"):
+            items[key] = tuple(row[key] for row in metadata)
+        items["loop_state"] = tuple({key: value for key, value in row["loop_state"].items() if key not in WALL_TIME}
+                                     for row in metadata)
+        return {key: compare_state(*pair) for key, pair in items.items()}
+
+    boundary_loaded = [state(directory, args.interrupt_step) for directory in directories]
+    crash_metadata = boundary_loaded[1][2]
+    boundary_identity = _checkpoint_identity(directories[1], args.interrupt_step, crash_metadata)
+    if outcomes["crash"].get("checkpoint") != boundary_identity:
+        raise ValueError("Interrupted checkpoint identity differs from the recorded process boundary")
+    boundary = compare_checkpoints(boundary_loaded)
+    del boundary_loaded
+    final = [state(directory, args.steps) for directory in directories]
+    if any(row[3].get_vocab_size() != EXPECTED_VOCAB or not row[2]["optimization_run"]["terminal_work_complete"]
+           for row in final):
+        raise ValueError("Final checkpoints must have the accepted tokenizer size and completed terminal work")
+    comparisons = compare_checkpoints(final)
+    if args.compare_only:
+        _verify_dataset(args.dataset_path, final[0][2]["training_data_identity"])
+    initializations, updates = {}, {}
+    for name, span in (("full", range(1, args.steps + 1)), ("crash", range(1, args.interrupt_step + 1)),
+                       ("resume", range(args.interrupt_step + 1, args.steps + 1))):
+        trace = args.work / f"{name}.trace.jsonl"
+        if (outcomes[name].get("trace_sha256") != _file_hash(trace)
+                or outcomes[name].get("log_sha256") != _file_hash(args.work / f"{name}.log")):
+            raise ValueError(f"{name} process evidence differs from the original execution")
+        observed_runtime, initializations[name], updates[name] = _read_trace(trace, span)
+        if any(observed_runtime.get(key) != value for key, value in runtime.items()):
+            raise ValueError(f"{name} imported a different runtime")
+        (source,) = (row for row in map(json.loads, trace.read_text(encoding="utf-8").splitlines())
+                     if row["event"] == "source")
+        if (source["source_fingerprint"] != plan["source_fingerprint"]
+                or source["manifest_sha256"] != _file_hash(Path(source["manifest_path"]))):
+            raise ValueError(f"{name} process source evidence differs")
+    comparisons["initializations"] = compare_state(initializations["full"], initializations["crash"])
+    if len(initializations["full"]) != 1 or initializations["full"][0]["parameter_count"] != EXPECTED_PARAMETERS \
+            or initializations["resume"]:
+        raise ValueError("Expected one real initialization per fresh process and none during resume")
+    comparisons["observed_updates"] = compare_state(updates["full"], updates["crash"] + updates["resume"])
+    if updates["full"][-1]["lr_multiplier"] != .05:
+        raise ValueError("The last actual update did not use a 0.05 LR multiplier")
+    first_after_resume = updates["resume"][:3]
+    identical = all(row["bitwise_equal"] for row in (*comparisons.values(), *boundary.values()))
+    return {
+        "comparison_protocol": PROTOCOL, "model_tag": TAG, "dataset_path": str(args.dataset_path),
+        "planned_updates": args.steps, "interruption_step": args.interrupt_step, "runs": outcomes,
+        "runtime": runtime, "source_fingerprint": plan["source_fingerprint"],
+        "dependency_lock_sha256": plan["dependency_lock_sha256"],
+        "bitwise_equal": identical, "within_tolerance": identical,
+        "floating_point_acceptance": "bitwise", "model_state_elements": EXPECTED_PARAMETERS,
+        "model_tensor_count": comparisons["model"]["tensor_count"],
+        "optimizer_tensor_count": comparisons["optimizer"]["tensor_count"],
+        "model_max_abs_error": comparisons["model"]["max_abs_error"],
+        "optimizer_max_abs_error": comparisons["optimizer"]["max_abs_error"],
+        "model_relative_l2_error": comparisons["model"]["relative_l2_error"],
+        "optimizer_relative_l2_error": comparisons["optimizer"]["relative_l2_error"],
+        "tokenizer_same": comparisons["tokenizer"]["bitwise_equal"],
+        "checkpoint_identities": [_checkpoint_identity(directory, args.steps, row[2])
+                                  for directory, row in zip(directories, final)],
+        "initializations": initializations, "first_updates_after_resume": first_after_resume,
+        "boundary_comparison": boundary, "comparison": comparisons,
+        "excluded_wall_time_fields": sorted(WALL_TIME),
+    }
 
 
 def main(argv=None):
@@ -58,100 +344,34 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--interrupt-step", type=int, default=50)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--compute-dtype", choices=("bfloat16", "float32"))
+    parser.add_argument("--compat", choices=("auto", "required", "off"), default="auto")
+    parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--compare-only", action="store_true")
     args = parser.parse_args(argv)
-    if not 0 < args.interrupt_step < args.steps:
-        parser.error("Require 0 < interrupt-step < steps")
+    if not 0 < args.interrupt_step < args.steps or args.timeout < 1:
+        parser.error("Require 0 < interrupt-step < steps and a positive timeout")
+    for name in ("dataset_path", "tokenizer_dir", "work"):
+        setattr(args, name, getattr(args, name).resolve())
     if args.work.exists() != args.compare_only:
         parser.error("Work directory must be new, or existing with --compare-only")
-    roots = {name: args.work / name for name in ("full", "resumed")}
-    tag = "lccc-43m-resume"
-    if args.compare_only:
-        outcomes = json.loads((args.work / "comparison.json").read_text())["runs"]
-    else:
-        args.work.mkdir(parents=True)
-        for root in roots.values():
-            root.mkdir()
-            shutil.copytree(args.tokenizer_dir, root / "tokenizer")
-        common = [
-            "--dataset-path", str(args.dataset_path), "--device-type=cuda", "--training-mode=single",
-            "--compute-dtype=bfloat16", "--attention-backend=sdpa", "--depth=8",
-            "--aspect-ratio=64", "--head-dim=64", "--attention=mha", "--text-profile=plain",
-            "--max-seq-len=1024", "--ffn-align=64", "--device-batch-size=4",
-            "--total-batch-size=4096", f"--num-iterations={args.steps}",
-            "--independent-documents", "--packing-policy=obfd", "--track-packed-refs",
-            "--reject-cross-split-duplicates", "--model-tag=" + tag,
-            "--model-seed=42", "--data-shuffle-seed=42", "--warmup-steps=40",
-            "--warmdown-ratio=.65", "--final-lr-frac=.05", "--eval-every=100",
-            "--eval-tokens=16384", "--core-metric-every=-1", "--sample-every=-1",
-            f"--save-every={args.interrupt_step}", "--cuda-graph=off",
-            "--compile-projection=off", "--compile-rmsnorm=off", "--tune-gemm=off",
-            "--grouped-gemm=off", "--moe-fusion=off", "--fused-ce=off",
-            "--tokenized-cache-dir", str(args.work / "token_cache"),
-        ]
-        outcomes = {}
-        for name, root_name, crash, extra, expected in (
-            ("full", "full", False, (), 0),
-            ("crash", "resumed", True, (), 75),
-            ("resume", "resumed", False, (f"--resume-from-step={args.interrupt_step}",), 0),
-        ):
-            root = roots[root_name]
-            command = [sys.executable, "-c", CRASH_AFTER_SAVE] if crash else [
-                sys.executable, "-m", "scripts.base_train"]
-            env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), NANOCHAT_OFFLINE="1",
-                       WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
-                       NANOCHAT_ACCEPT_INTERRUPT_STEP=str(args.interrupt_step))
-            env.pop("PYTHONPATH", None)
-            log = args.work / f"{name}.log"
-            with log.open("x", encoding="utf-8") as stream:
-                completed = subprocess.run([*command, *common, *extra], env=env,
-                                           cwd=Path(__file__).resolve().parents[1],
-                                           stdout=stream, stderr=subprocess.STDOUT, timeout=3600)
-            outcomes[name] = {"exit_code": completed.returncode, "log": str(log)}
-            if completed.returncode != expected:
-                raise RuntimeError(f"{name} exited {completed.returncode}, expected {expected}; see {log}")
-            if name == "crash" and find_last_step(root / "base_checkpoints" / tag,
-                                                   purpose="resume") != args.interrupt_step:
-                raise RuntimeError("Interrupted run did not publish the expected checkpoint")
+    if not args.dataset_path.is_dir() or not (args.tokenizer_dir / "tokenizer.json").is_file():
+        parser.error("Dataset directory and a real tokenizer snapshot are required")
+    from nanochat.tokenizer import RustBPETokenizer
 
-    loaded = [load_checkpoint_with_tokenizer(
-        root / "base_checkpoints" / tag, args.steps, torch.device("cpu"),
-        load_optimizer=True,
-    ) for root in roots.values()]
-    model, optimizer, metadata, tokenizer = zip(*loaded)
-    model_diffs, model_max, model_tensors = compare_values(*model)
-    optim_diffs, optim_max, optim_tensors = compare_values(*optimizer)
-    data_diffs, _, _ = compare_values(metadata[0]["dataloader"], metadata[1]["dataloader"])
-    loop = [{key: value for key, value in item["loop_state"].items()
-             if key != "cumulative_update_seconds"} for item in metadata]
-    loop_diffs, _, _ = compare_values(*loop)
-    validation_diffs, _, _ = compare_values(metadata[0].get("validation_details"),
-                                             metadata[1].get("validation_details"))
-    model_sq, model_ref = relative_l2(*model)
-    optim_sq, optim_ref = relative_l2(*optimizer)
-    result = {
-        "dataset_path": str(args.dataset_path), "model_tag": tag, "planned_updates": args.steps,
-        "interruption_step": args.interrupt_step, "runs": outcomes,
-        "model_state_elements": sum(value.numel() for value in model[0].values()
-                                    if isinstance(value, torch.Tensor)),
-        "model_tensor_count": model_tensors, "optimizer_tensor_count": optim_tensors,
-        "model_mismatches": model_diffs, "optimizer_mismatches": optim_diffs,
-        "dataloader_mismatches": data_diffs, "loop_state_mismatches": loop_diffs,
-        "validation_mismatches": validation_diffs,
-        "model_max_abs_error": model_max, "optimizer_max_abs_error": optim_max,
-        "model_relative_l2_error": (model_sq / model_ref) ** .5 if model_ref else 0.0,
-        "optimizer_relative_l2_error": (optim_sq / optim_ref) ** .5 if optim_ref else 0.0,
-        "tokenizer_same": metadata[0]["tokenizer"]["sha256"] == metadata[1]["tokenizer"]["sha256"],
-        "excluded_wall_time_seconds": [item["loop_state"].get("cumulative_update_seconds")
-                                       for item in metadata],
-    }
-    result["bitwise_equal"] = result["tokenizer_same"] and not any((
-        model_diffs, optim_diffs, data_diffs, loop_diffs, validation_diffs))
+    if RustBPETokenizer.from_directory(args.tokenizer_dir).get_vocab_size() != EXPECTED_VOCAB:
+        parser.error(f"43M acceptance requires actual vocabulary size {EXPECTED_VOCAB}")
+    runtime = probe_runtime(args.compat)
+    dtype = args.compute_dtype or ("bfloat16" if args.device == "cuda" else "float32")
+    roots = {name: args.work / name for name in ("full", "resumed")}
+    outcomes, plan = _runs(args, roots, _training_arguments(args, dtype), runtime)
+    result = _compare(args, roots, outcomes, plan)
     output = args.work / ("comparison_rechecked.json" if args.compare_only else "comparison.json")
-    output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, ensure_ascii=False))
+    _write_json(output, result)
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     if not result["bitwise_equal"]:
-        raise RuntimeError("Continuous and resumed 43M states differ; see comparison.json")
+        raise RuntimeError(f"Continuous and resumed 43M states differ. See {output}")
 
 
 if __name__ == "__main__":

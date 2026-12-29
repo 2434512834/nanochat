@@ -142,7 +142,8 @@ def test_base_to_sft(tmp_path):
               "--model-tag=trajectory","--continual-config",str(path)]
     result = _run_training(common+["--depth=1","--aspect-ratio=64","--head-dim=64","--attention=mha",
         "--window-pattern=L","--ffn-align=64","--embedding-precision=C","--packing-buffer-size=4",
-        "--eval-tokens=0","--core-metric-every=-1","--sample-every=-1",f"--dataset-path={data}"],
+        "--eval-every=1","--eval-final-only","--eval-tokens=64","--reject-cross-split-duplicates",
+        "--core-metric-every=-1","--sample-every=-1",f"--dataset-path={data}"],
         base_dir=root,send_signal=False,offline=True)
     assert result.returncode == 0, result.stderr[-1800:]
     config["kd_weight"] = .4

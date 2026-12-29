@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from filelock import FileLock
 
 from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES, _read_metadata, _sync_directory, _verify_candidate_checkpoint, find_last_step
+from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.cycle_manifest import CycleManifest, digest as cycle_digest
 from nanochat.model_eligibility import EXCLUDED_IDS, require_eligible
 from nanochat.run_identity import _write_json_atomic
@@ -90,7 +91,7 @@ def validate(spec):
             check_inputs(args)
         if options & {"--model-tag", "--num-iterations", "--model-step", "--init-source", "--output-dir",
                       "--resume", "--run-id", "--resume-step", "--resume-from-step",
-                      "--load-optimizer", "--init-model-tag"}:
+                      "--load-optimizer", "--init-model-tag", "--init-checkpoint-id", "--diagnostic-init"}:
             raise ValueError("The cycle manages checkpoint selection and steps")
         if "local_recipe" in s:
             from scripts import sft_cycle
@@ -174,34 +175,29 @@ def execute(module, args):
 def sft_evaluation_complete(output, step):
     from scripts.chat_sft_core import validate_sft_final_eval_report
     meta = _verify_candidate_checkpoint(output, step, purpose="model")
-    if not (meta.get("sft_final_eval_required") or meta.get("sft_final_eval_pending")):
-        return True
     path = output / f"sft_eval_{step:06d}.json"
     if not path.is_file():
         return False
-    validate_sft_final_eval_report(parse_training_row(path.read_bytes()), step, meta["checkpoint_id"],
-                                   metadata=meta, require_qualified=True)
-    return True
+    report = parse_training_row(path.read_bytes())
+    validate_sft_final_eval_report(report, step, meta["checkpoint_id"], metadata=meta)
+    if report["status"] == "evaluation_failed":
+        return False
+    if report["status"] == "evaluation_unqualified":
+        raise ValueError("SFT final validation did not qualify")
+    return direct_final_checkpoint(output, "sft", step=step) is not None
+
+
+def direct_final_checkpoint(output, mode, *, step=None):
+    labels = output / "labels.json"
+    if not labels.is_file() or "final" not in parse_training_row(labels.read_bytes()):
+        return None
+    return resolve_checkpoint(output.parent, source=mode, purpose="initialize", model_tag=output.name, step=step)
 
 
 def verify_sft_parent(output, step, expected):
     """Check the original input even when the latest save followed a restart."""
     meta = _verify_candidate_checkpoint(output, step, purpose="model")
-    if "sft_parent_id" in meta:
-        parent = meta["sft_parent_id"]
-    else:
-        parent = meta.get("source_checkpoint_id")
-        if parent != expected:
-            for path in sorted(output.glob("meta_*.json"), reverse=True):
-                suffix = path.stem[5:]
-                if not suffix.isdigit() or int(suffix) >= step:
-                    continue
-                prior = _verify_candidate_checkpoint(output, int(suffix), purpose="model")
-                if prior["checkpoint_id"] == parent:
-                    parent = prior.get("sft_parent_id", prior.get("source_checkpoint_id"))
-                    if parent == expected:
-                        break
-    if not expected or parent != expected:
+    if not expected or meta.get("sft_parent_id") != expected:
         raise ValueError("SFT checkpoint does not descend from the promoted input")
 
 
@@ -212,27 +208,28 @@ def train_direct(stage, output, previous):
         from scripts import sft_cycle
         sft_cycle.validate(stage)
 
-    def epoch_complete(step):
-        meta = _verify_candidate_checkpoint(output, step, purpose="model")
-        return sft_cycle.complete(stage, meta, step) and sft_evaluation_complete(output, step)
+    def completed_step():
+        final = direct_final_checkpoint(output, mode)
+        if final is None:
+            return None
+        if mode == "sft" and "checkpoint_id" in previous:
+            verify_sft_parent(output, final.step, previous["checkpoint_id"])
+        if local and not sft_cycle.complete(stage, final.metadata, final.step):
+            raise ValueError("Local SFT needs a fully committed epoch before promotion")
+        if not local and (final.step > stage["steps"] or mode == "base" and final.step != stage["steps"]):
+            raise ValueError("Finished checkpoint differs from the cycle's update budget")
+        return final.step
 
     args = [*stage.get("args", []), "--num-iterations", str(stage["steps"]), "--model-tag", output.name]
+    completed = completed_step()
+    if completed is not None:
+        return completed
     if any(output.glob("meta_*.json")):
-        step = find_last_step(output, purpose="model")
+        step = find_last_step(output, purpose="resume")
         if mode == "sft" and "checkpoint_id" in previous:
             verify_sft_parent(output, step, previous["checkpoint_id"])
-        # The last optimizer step may be saved before terminal validation.
-        if local:
-            if epoch_complete(step):
-                return step
-        elif step == stage["steps"]:
-            if mode == "base":
-                meta = _verify_candidate_checkpoint(output, step, purpose="model")
-                run = meta.get("optimization_run", {})
-                if run.get("status") not in ("signal_stopped", "budget_stopped") or run.get("terminal_work_complete"):
-                    return
-            elif sft_evaluation_complete(output, step):
-                return
+        if mode == "sft":
+            sft_evaluation_complete(output, step)
         if not local and step > stage["steps"]:
             raise ValueError("Unexpected checkpoint past planned step")
         if not local and step < stage["steps"]:
@@ -243,6 +240,8 @@ def train_direct(stage, output, previous):
     elif mode == "sft":
         args.extend(["--init-source", previous["family"], "--model-step", str(previous["step"]),
                      "--load-optimizer", "0"])
+        if "checkpoint_id" in previous:
+            args.extend(["--init-checkpoint-id", previous["checkpoint_id"]])
         if "dir" in previous and Path(previous["dir"]).name != output.name:
             args.extend(["--init-model-tag", Path(previous["dir"]).name])
     module = "base_train" if mode == "base" else "chat_sft"
@@ -252,16 +251,10 @@ def train_direct(stage, output, previous):
                         f"--nproc-per-node={workers}", "-m", "scripts."+module, *args], check=True)
     else:
         execute(module, args)
-    step = find_last_step(output, purpose="model") if local else stage["steps"]
-    if mode == "sft" and "checkpoint_id" in previous:
-        verify_sft_parent(output, step, previous["checkpoint_id"])
-    if local:
-        if not epoch_complete(step):
-            raise ValueError("Local SFT needs a fully committed epoch and final evaluation before promotion")
-        return step
-    if mode == "sft" and not sft_evaluation_complete(output, step):
-        raise ValueError("Fixed-step SFT needs final evaluation before promotion")
-    return step
+    completed = completed_step()
+    if completed is None:
+        raise ValueError(f"{mode.upper()} needs final evaluation and publication before promotion")
+    return completed
 
 
 @contextmanager
@@ -896,7 +889,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     raise
             else:
                 actual_step = train_direct(stage, output, previous)
-                if "local_recipe" in stage:
+                if actual_step is not None:
                     step = actual_step
             promote(i, stage, output, step, family)
             if window is not None:

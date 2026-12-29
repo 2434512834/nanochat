@@ -85,7 +85,7 @@ def sampling_schedule(path, names, steps):
     return result, {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def enable_exact_short_backward(model):
+def enable_exact_short_backward(model, *, connect_zero_gradients=False):
     """Drop only a redundant STE when the whole input fits the DSA budget."""
     from nanochat.attention.dsa import DeepSeekSparseAttention
     layers = [block.attn for block in model.transformer.h]
@@ -94,6 +94,7 @@ def enable_exact_short_backward(model):
         raise ValueError("Exact short backward requires independent DSA layers without score pruning or MLA")
     for layer in layers:
         layer.exact_short_backward = True
+        layer.exact_short_optimizer = connect_zero_gradients
 
 
 def main(mode):
@@ -337,7 +338,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     conditioned = mode == "distill" and (args.self_distill or args.teacher_route)
     capacity = model.config.sequence_len
     if getattr(args, "dsa_exact_short_backward", False):
-        enable_exact_short_backward(model)
+        enable_exact_short_backward(model, connect_zero_gradients=True)
     quant_schedule = None
     if hasattr(args, "quant_config"):
         from nanochat.quantization.qat import Schedule

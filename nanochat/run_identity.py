@@ -47,7 +47,7 @@ ACTUAL_CONFIG_KEYS = (
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
     "validation_partition", "model_seed", "sft_shuffle_seed",
-    "model_config", "model_parameters", "experiment_name",
+    "model_config", "model_parameters", "experiment_name", "sft_parent", "sft_eval_protocol", "sft_qualification",
 )
 
 

@@ -1,62 +1,275 @@
-"""Measure synthetic long-context execution and an untrained recall diagnostic."""
+"""Measure synthetic long-context execution or evaluate a frozen keyed-retrieval checkpoint."""
 
 import argparse
+from contextlib import redirect_stdout
+import hashlib
 import json
-import time
+import math
 from pathlib import Path
+import random
+import sys
+import time
 
+import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
 
+from data.parquet.quality import sha256_file
+from nanochat.checkpoint_manager import build_model, model_config_from_checkpoint, save_checkpoint
+from nanochat.common import resolve_precision_policy
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.model_config import bind_model_config, load_model_config_json
+from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
 
 
-def real_recall_probe(work, length, *, seeds=(43, 917), checkpoint_step=3):
-    """Evaluate held-out keyed recall against a real document background."""
-    # Import the training runner's compatibility layer for older cloud images.
-    from scripts import accept_real_long_context  # noqa: F401
-    work = Path(work)
-    device = torch.device("cuda")
-    tokens = torch.load(work / "tokens.pt", map_location="cpu", weights_only=True)
-    if tokens.numel() < length:
-        raise ValueError("Background document is shorter than the probe")
-    from nanochat.tokenizer import RustBPETokenizer
-    tokenizer = RustBPETokenizer.from_snapshot_bytes((work / "tokenizer.json").read_bytes())
-    config = GPTConfig(sequence_len=length, vocab_size=tokenizer.get_vocab_size(),
-                       n_embd=32, n_layer=1, n_head=1, n_kv_head=1,
-                       attention_variant="gdn", compute_dtype="bfloat16")
-    with torch.device(device):
-        model = GPT(config)
-        model.init_weights()
-    model.configure_attention_backend(device, "sdpa")
-    state = torch.load(work / "checkpoint-1048576.pt", map_location=device, weights_only=False)
-    if state["step"] != checkpoint_step:
-        raise ValueError("Unexpected checkpoint step")
-    model.load_state_dict(state["model"])
+def _background(path, tokenizer):
+    digest = sha256_file(path)
+    with pq.ParquetFile(path) as file:
+        table = file.read(columns=["text"])
+    if table.num_rows != 1 or not isinstance(text := table.column("text")[0].as_py(), str) or not text.strip():
+        raise ValueError(f"Expected one nonempty text document in {path}")
+    if digest != sha256_file(path):
+        raise ValueError(f"Retrieval background changed while reading {path}")
+    tokens = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+    return tokens, {
+        "path": str(path.resolve()), "parquet_sha256": digest,
+        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "tokens": len(tokens),
+    }
+
+
+def _token_pool(tokenizer):
+    """Use actual, printable ordinary token IDs from the bound tokenizer."""
+    special = {tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
+    pool = []
+    for token in range(tokenizer.get_vocab_size()):
+        if token in special:
+            continue
+        try:
+            text = tokenizer.decode_single_token_bytes(token).decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if text.isprintable() and text.strip():
+            pool.append(token)
+    return pool
+
+
+def _case(positions, identities, length, depth, keys, values, distractors):
+    target_offset = min(int(length * depth), length - 5)
+    available = range(0, length - 4, 3)
+    # Grid locations are disjoint from one another. Omit those intersecting
+    # the requested target location before adding other keyed records.
+    if distractors > len(available) - 2:
+        raise ValueError("Too many distractors for the available context")
+    zones = []
+    while len(zones) < distractors:
+        location = positions.choice(available)
+        if location not in zones and abs(location - target_offset) >= 3:
+            zones.append(location)
+    selected_keys = identities.sample(keys, distractors + 2)
+    selected_values = identities.sample(values, distractors + 2)
+    records = [[position, key, value] for position, key, value in
+               zip([target_offset, *zones], selected_keys[:-1], selected_values[:-1], strict=True)]
+    return {"depth": depth, "target_offset": target_offset, "key": selected_keys[0],
+            "expected": selected_values[0], "records": records,
+            "alternate_key": selected_keys[-1], "alternate_value": selected_values[-1]}
+
+
+def _input(background, length, case, marker, device, control=None):
+    start = case["background_offset"]
+    tokens = background[start:start + length].to(device, copy=True)
+    key, expected = case["key"], case["expected"]
+    for index, (position, record_key, value) in enumerate(case["records"]):
+        if index == 0:
+            if control == "removed_target":
+                continue
+            if control == "same_key_new_value":
+                value = expected = case["alternate_value"]
+            if control == "same_value_new_key":
+                record_key = key = case["alternate_key"]
+        tokens[position:position + 3] = torch.tensor((marker, record_key, value), device=device)
+    if control == "switch_query":
+        _, key, expected = case["records"][1]
+    tokens[-2:] = torch.tensor((marker, key), device=device)
+    return tokens, key, expected
+
+
+def _cases(background, length, depths, seed, keys, values, distractors, samples):
+    if len(background) < length:
+        raise ValueError(f"Background has {len(background)} tokens, shorter than requested {length}")
+    identities = random.Random(seed)
+    positions = random.Random(f"positions:{seed}")
+    cases = []
+    for index in range(samples):
+        case = _case(positions, identities, length, depths[index % len(depths)], keys, values, distractors)
+        case["background_offset"] = positions.randrange(len(background) - length + 1)
+        cases.append(case)
+    return cases
+
+
+@torch.inference_mode()
+def _evaluate(model, background, cases, length, marker, device, controls=()):
+    started = time.perf_counter()
+    scores = []
+    controls_results = []
+    for case in cases:
+        for control in (None, *controls):
+            tokens, key, expected = _input(background, length, case, marker, device, control)
+            logits = model(tokens.unsqueeze(0), logits_mode="last").reshape(-1).float()
+            if not torch.isfinite(logits).all():
+                raise ValueError("Non-finite logits in keyed retrieval")
+            predicted = int(logits.argmax())
+            row = {**case, "query_key": key, "expected_at_query": expected,
+                   "predicted": predicted, "expected_probability": float(logits.softmax(0)[expected]),
+                   "correct": predicted == expected if control != "removed_target" else None}
+            if control is None:
+                scores.append(row)
+            else:
+                controls_results.append({**row, "control": control})
+    hits = sum(item["correct"] for item in scores)
+    depth_results = {}
+    for item in scores:
+        depth = depth_results.setdefault(str(item["depth"]), {"hits": 0, "count": 0})
+        depth["hits"] += item["correct"]
+        depth["count"] += 1
+    return {"hits": hits, "count": len(scores), "accuracy": hits / len(scores), "by_depth": depth_results,
+            "cases": scores, "controls": controls_results, "seconds": time.perf_counter() - started}
+
+
+def _memorize(model, tokenizer, meta, background, background_identity, cases, args, marker, device):
+    """Supervise only the queried value on a fixed three-example training set."""
+    if args.memorize_work.exists():
+        raise FileExistsError(args.memorize_work)
+    args.memorize_work.mkdir(parents=True)
+    rows = [_input(background, args.lengths[0], case, marker, device) for case in cases]
+    inputs = torch.stack([tokens for tokens, _, _ in rows])
+    targets = torch.full_like(inputs, -1)
+    targets[:, -1] = torch.tensor([expected for _, _, expected in rows], device=device)
+    weights_before = {name: value.detach().clone() for name, value in model.named_parameters()}
+    initial = _evaluate(model, background, cases, args.lengths[0], marker, device)
+    torch.manual_seed(args.fixed_seed)
+    model.train()
+    optimizer = model.setup_optimizer(
+        unembedding_lr=args.memorize_lr, embedding_lr=args.memorize_lr,
+        matrix_lr=args.memorize_lr, scalar_lr=args.memorize_lr, weight_decay=0.,
+    )
+    losses, gradients = [], []
+    for step in range(args.memorize_steps):
+        optimizer.zero_grad(set_to_none=True)
+        loss = model(inputs, targets)
+        if not torch.isfinite(loss):
+            raise ValueError(f"Non-finite retrieval training loss at update {step + 1}")
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.detach()))
+        gradients.append(optimizer.last_step_stats["global_grad_norm"])
+    changed = any(not torch.equal(param, weights_before[name]) for name, param in model.named_parameters())
+    if not changed:
+        raise ValueError("Retrieval updates did not change any parameter")
     model.eval()
-    results = []
-    background = tokens[:length].to(device)[None, :]
-    with torch.inference_mode():
-        for seed in seeds:
-            rng = torch.Generator(device=device).manual_seed(seed)
-            for depth, offset in ((0.0625, length // 16), (0.5, length // 2),
-                                  (0.9375, length * 15 // 16)):
-                key = int(torch.randint(265, config.vocab_size, (), device=device, generator=rng))
-                value = int(torch.randint(265, config.vocab_size, (), device=device, generator=rng))
-                probe = background.clone()
-                probe[0, offset:offset + 3] = torch.tensor((256, key, value), device=device)
-                probe[0, -2:] = torch.tensor((256, key), device=device)
-                logits = model(probe, logits_mode="last").reshape(-1)
-                prediction = int(logits.argmax())
-                results.append({"seed": seed, "depth": depth, "offset": offset,
-                                "key": key, "expected": value, "predicted": prediction,
-                                "correct": prediction == value})
-    return {"length": length, "checkpoint_step": checkpoint_step,
-            "background": "Gutenberg ID 100", "cases": results,
-            "fixed_hits": sum(x["correct"] for x in results if x["seed"] == seeds[0]),
-            "held_out_hits": sum(x["correct"] for x in results if x["seed"] == seeds[1]),
-            "short_context_capability_required": True,
-            "backend": model.transformer.h[0].attn.last_gdn_backend}
+    evidence = {
+        "parent_checkpoint_id": meta["checkpoint_id"], "steps": args.memorize_steps,
+        "used_keys": sorted({entry[1] for case in cases for entry in case["records"]}),
+        "used_values": sorted({entry[2] for case in cases for entry in case["records"]}),
+        "training_background": background_identity, "seed": args.fixed_seed,
+    }
+    save_checkpoint(args.memorize_work / "checkpoint", args.memorize_steps, model.state_dict(), None,
+                    {**bind_model_config(model.config), "retrieval_training": evidence}, tokenizer=tokenizer)
+    report = {"updates": len(losses), "losses": losses, "gradient_norms": gradients,
+              "fixed_hits_before_training": initial["hits"], "evidence": evidence, "parameter_changed": changed,
+              "supervised_targets_per_update": len(cases), "work": str(args.memorize_work)}
+    (args.memorize_work / "training.json").write_text(
+        json.dumps(report, allow_nan=False) + "\n", encoding="utf-8")
+    return report
+
+
+def real_recall_probe(args):
+    """Run frozen checkpoint evaluation with a short-context admission gate."""
+    device = torch.device(args.device)
+    precision = resolve_precision_policy(device, args.compute_dtype) if args.compute_dtype else None
+    with redirect_stdout(sys.stderr):
+        model, tokenizer, meta = build_model(args.checkpoint_dir, args.checkpoint_step, device, "eval",
+                                             attention_backend=args.attention_backend, precision_policy=precision)
+    if args.checkpoint_id is not None and args.checkpoint_id != meta["checkpoint_id"]:
+        raise ValueError("Checkpoint ID conflicts with the requested checkpoint")
+    if args.model_config is not None:
+        config = load_model_config_json(args.model_config)
+        expected = bind_model_config(config)["model_config_sha256"]
+        actual = bind_model_config(model_config_from_checkpoint(meta))["model_config_sha256"]
+        if expected != actual:
+            raise ValueError("Declared model configuration differs from the checkpoint")
+    if args.tokenizer is not None:
+        supplied = (RustBPETokenizer.from_directory(args.tokenizer) if args.tokenizer.is_dir()
+                    else RustBPETokenizer.from_snapshot_bytes(args.tokenizer.read_bytes()))
+        if tokenizer_sha256(supplied) != tokenizer_sha256(tokenizer):
+            raise ValueError("Declared tokenizer differs from the checkpoint")
+    fixed_background, fixed_identity = _background(args.background_parquet, tokenizer)
+    held_background, held_identity = _background(args.held_out_parquet, tokenizer)
+    if fixed_identity["text_sha256"] == held_identity["text_sha256"]:
+        raise ValueError("Fixed and held-out backgrounds require distinct documents")
+    previous_training = meta.get("retrieval_training", {})
+    if previous_training.get("training_background", {}).get("text_sha256") == held_identity["text_sha256"]:
+        raise ValueError("Held-out background occurs in this checkpoint's retrieval training")
+    pool = _token_pool(tokenizer)
+    keys, values = pool[::2], pool[1::2]
+    if min(len(keys), len(values)) < args.distractors + len(args.depths) + 2:
+        raise ValueError("Tokenizer has too few printable ordinary tokens for distinct keys and values")
+    marker = tokenizer.get_bos_token_id()
+    controls = ("same_key_new_value", "same_value_new_key", "removed_target")
+    if args.distractors:
+        controls += ("switch_query",)
+    first = args.lengths[0]
+    model.context_policy.check_sequence_len(first, model=model, purpose="keyed retrieval")
+    fixed_cases = _cases(fixed_background, first, args.depths, args.fixed_seed, keys, values,
+                         args.distractors, 3)
+    fixed_keys = {entry[1] for case in fixed_cases for entry in case["records"]}
+    fixed_values = {entry[2] for case in fixed_cases for entry in case["records"]}
+    fixed_keys.update(case["alternate_key"] for case in fixed_cases)
+    fixed_values.update(case["alternate_value"] for case in fixed_cases)
+    fixed_keys.update(previous_training.get("used_keys", []))
+    fixed_values.update(previous_training.get("used_values", []))
+    eval_keys = [key for key in keys if key not in fixed_keys]
+    eval_values = [value for value in values if value not in fixed_values]
+    if min(len(eval_keys), len(eval_values)) < args.distractors + 2:
+        raise ValueError("Tokenizer has too few disjoint tokens for held-out probes")
+    original_id = meta["checkpoint_id"]
+    training = None
+    if args.memorize_work is not None:
+        with redirect_stdout(sys.stderr), torch.compiler.set_stance("force_eager"):
+            training = _memorize(model, tokenizer, meta, fixed_background, fixed_identity,
+                                 fixed_cases, args, marker, device)
+        with redirect_stdout(sys.stderr):
+            model, tokenizer, meta = build_model(args.memorize_work / "checkpoint",
+                                                 args.memorize_steps, device, "eval",
+                                                 attention_backend=args.attention_backend,
+                                                 precision_policy=precision)
+    model.eval()
+    for length in args.lengths:
+        model.context_policy.check_sequence_len(length, model=model, purpose="keyed retrieval")
+        fixed_cases = _cases(fixed_background, length, args.depths, args.fixed_seed, keys, values,
+                             args.distractors, 3)
+        held_cases = _cases(held_background, length, args.depths, args.held_out_seed, eval_keys, eval_values,
+                            args.distractors, 3)
+        independent_cases = _cases(held_background, length, args.depths, args.sample_seed, eval_keys, eval_values,
+                                   args.distractors, args.samples)
+        fixed = _evaluate(model, fixed_background, fixed_cases, length, marker, device,
+                          controls if length == first else ())
+        held = _evaluate(model, held_background, held_cases, length, marker, device)
+        independent = _evaluate(model, held_background, independent_cases, length, marker, device)
+        passed = (fixed["hits"] == held["hits"] == 3 and independent["accuracy"] >= args.min_accuracy)
+        yield {"length": length, "checkpoint_id": meta["checkpoint_id"], "checkpoint_step": meta["step"],
+               "parent_checkpoint_id": original_id if training else None, "checkpoint_model_config": meta["model_config"],
+               "model_config_sha256": meta["model_config_sha256"], "tokenizer_sha256": tokenizer_sha256(tokenizer),
+               "fixed_background": fixed_identity, "held_out_background": held_identity,
+               "fixed_seed": args.fixed_seed, "held_out_seed": args.held_out_seed,
+               "sample_seed": args.sample_seed, "fixed_hits": fixed["hits"], "held_out_hits": held["hits"],
+               "fixed": fixed, "held_out": held, "independent": independent,
+               "uniform_value_baseline": 1 / len(eval_values), "minimum_accuracy": args.min_accuracy,
+               "memorization_training": training if length == first else None,
+               "attention_backend": model.attention_backend,
+               "recurrent_backends": [getattr(block.attn, "last_gdn_backend", None) for block in model.transformer.h],
+               "passed": passed}
+        if not passed:
+            raise ValueError(f"Frozen checkpoint did not meet keyed retrieval criteria at length {length}")
 
 
 @torch.inference_mode()
@@ -143,21 +356,60 @@ def benchmark(length, device, *, packed=False):
     }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lengths", nargs="+", type=int)
-    parser.add_argument("--packed", action="store_true", help="Train with two isolated documents per sequence")
-    parser.add_argument("--real-work", help="Probe a trained checkpoint with the real Gutenberg token cache")
-    args = parser.parse_args()
-    if any(length < 64 for length in args.lengths):
-        parser.error("Context lengths must be at least 64")
-    if not torch.cuda.is_available():
-        parser.error("This benchmark requires CUDA")
-    for length in args.lengths:
-        result = (real_recall_probe(args.real_work, length) if args.real_work else
-                  benchmark(length, torch.device("cuda"), packed=args.packed))
-        print(json.dumps(result, sort_keys=True), flush=True)
-        torch.cuda.empty_cache()
+    parser.add_argument("--packed", action="store_true", help="Synthetic benchmark with two isolated documents")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Directory with published checkpoint metadata and payloads")
+    parser.add_argument("--checkpoint-step", type=int)
+    parser.add_argument("--checkpoint-id", help="Require this additional checkpoint identity")
+    parser.add_argument("--model-config", type=Path, help="Require this model config to match checkpoint metadata")
+    parser.add_argument("--tokenizer", type=Path, help="Require this tokenizer snapshot or directory to match")
+    parser.add_argument("--background-parquet", type=Path, help="Fixed probe document")
+    parser.add_argument("--held-out-parquet", type=Path, help="Independent probe document")
+    parser.add_argument("--attention-backend", default="sdpa")
+    parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"))
+    parser.add_argument("--fixed-seed", type=int, default=43)
+    parser.add_argument("--held-out-seed", type=int, default=917)
+    parser.add_argument("--sample-seed", type=int, default=1409)
+    parser.add_argument("--depths", type=float, nargs="+", default=[0.0625, 0.5, 0.9375])
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--distractors", type=int, default=2)
+    parser.add_argument("--min-accuracy", type=float, default=0.9)
+    parser.add_argument("--memorize-work", type=Path, help="Train on the three fixed probes in a new directory")
+    parser.add_argument("--memorize-steps", type=int, default=64)
+    parser.add_argument("--memorize-lr", type=float, default=0.01)
+    args = parser.parse_args(argv)
+    if any(length < 64 for length in args.lengths) or sorted(set(args.lengths)) != args.lengths:
+        parser.error("Context lengths must be unique, ascending and at least 64")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is not available")
+    if args.checkpoint_dir is not None:
+        if args.checkpoint_step is None or args.checkpoint_step < 0:
+            parser.error("Keyed retrieval requires an explicit nonnegative --checkpoint-step")
+        if args.background_parquet is None or args.held_out_parquet is None:
+            parser.error("Keyed retrieval requires --background-parquet and --held-out-parquet")
+        if args.lengths[0] != 128:
+            parser.error("Keyed retrieval must start at the 128-token gate")
+        if (len(args.depths) != 3 or len(set(args.depths)) != 3 or
+                not all(0.0 <= value <= 1.0 for value in args.depths)):
+            parser.error("Provide three distinct depths within [0, 1]")
+        if (args.samples < 30 or args.distractors < 0 or not 0 < args.min_accuracy <= 1
+                or len({args.fixed_seed, args.held_out_seed, args.sample_seed}) != 3):
+            parser.error("Require at least 30 samples, distinct seeds, nonnegative distractors and a valid threshold")
+        if args.memorize_work is not None and (args.memorize_steps <= 0 or not 0 < args.memorize_lr < math.inf):
+            parser.error("Memorization requires positive updates and a finite positive learning rate")
+        results = real_recall_probe(args)
+    else:
+        if (args.checkpoint_step is not None or args.background_parquet is not None
+                or args.held_out_parquet is not None or args.memorize_work is not None or args.device != "cuda"):
+            parser.error("Synthetic benchmark uses CUDA. Retrieval requires --checkpoint-dir.")
+        results = (benchmark(length, torch.device("cuda"), packed=args.packed) for length in args.lengths)
+    for result in results:
+        print(json.dumps(result, sort_keys=True, allow_nan=False), flush=True)
+        if args.device == "cuda":
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

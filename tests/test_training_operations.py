@@ -172,15 +172,11 @@ def test_offline_blocks_external_socket_events(monkeypatch):
     _deny_external("socket.connect", (None, ("::1", 1234)))
 
 
-def _epoch(root, tok, cfg, state, path, *, interrupt):
-    from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint
-    from nanochat.model_config import bind_model_config
+def _epoch(root, tok, path, monkeypatch, *, interrupt):
+    from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
+    from test_sft_trajectory import train_verified_base_parent
     import torch
-    base = root / "base_checkpoints" / "mix"
-    save_checkpoint(base, 0, state, None,
-                    {**bind_model_config(cfg), "base_lr_scale": .015625, "training_schedule": {"total_batch_size": 128}},
-                    tokenizer=tok)
-    parent = dict(family="base", step=0, checkpoint_id=json.loads((base/"meta_000000.json").read_bytes())["checkpoint_id"])
+    parent, base_weights = train_verified_base_parent(root, "mix", tok, monkeypatch)
     stage = dict(mode="sft", args=[
         "--device-type=cpu", "--compute-dtype=float32", "--attention-backend=sdpa", "--cuda-graph=off",
         "--device-batch-size=1", "--total-batch-size=128", "--eval-every=-1", "--eval-tokens=512",
@@ -202,18 +198,18 @@ def interrupted(directory, step, *args, **kwargs):
 manager.save_checkpoint = interrupted
 runpy.run_module("scripts.chat_sft", run_name="__main__")
 """
-            cmd = [sys.executable, "-c", code, *stage["args"], "--model-tag=mix", "--model-step=0",
+            cmd = [sys.executable, "-c", code, *stage["args"], "--model-tag=mix", "--model-step=1",
                    "--num-iterations=-1", "--init-source=base", "--load-optimizer=0"]
             assert subprocess.run(cmd, timeout=180).returncode == 75
         step = training_cycle.train_direct(stage, dest, parent)
     assert step == 4
-    return load_checkpoint_with_tokenizer(dest, step, torch.device("cpu"), load_optimizer=True)
+    weights, optim, meta, _ = load_checkpoint_with_tokenizer(dest, step, torch.device("cpu"), load_optimizer=True)
+    assert optim and any(not torch.equal(weights[name], initial) for name, initial in base_weights.items())
+    return weights, optim, meta
 
 
 def test_three_source_committed_epoch_and_two_plus_two(tmp_path, monkeypatch):
     from test_sft_trajectory import _assert_identical
-    import torch
-    from nanochat.gpt import GPT, GPTConfig
     tok = make_tokenizer()
     plan, _, _ = local_recipe.build(_sources(tmp_path), tok, 129)
     path = tmp_path / "frozen.json"
@@ -224,16 +220,8 @@ def test_three_source_committed_epoch_and_two_plus_two(tmp_path, monkeypatch):
                             NANOCHAT_OFFLINE="1", WANDB_MODE="disabled", OMP_NUM_THREADS="1",
                             MKL_NUM_THREADS="1", TORCH_COMPILE_DISABLE="1").items():
         monkeypatch.setenv(name, value)
-    cfg = GPTConfig(sequence_len=128, vocab_size=tok.get_vocab_size(), n_layer=2, n_head=4,
-                    n_kv_head=2, n_embd=128, compute_dtype="float32", window_pattern="L")
-    with torch.random.fork_rng(devices=[]):
-        torch.random.default_generator.manual_seed(42)
-        model = GPT(cfg)
-        model.init_weights()
-    state = model.state_dict()
-    weights, optim, meta, _ = _epoch(tmp_path / "full", tok, cfg, state, path, interrupt=False)
-    recovered, recovered_opt, resumed, _ = _epoch(tmp_path / "resumed", tok, cfg, state, path, interrupt=True)
-    assert optim and any(not torch.equal(weights[k], v) for k, v in model.named_parameters())
+    weights, optim, meta = _epoch(tmp_path / "full", tok, path, monkeypatch, interrupt=False)
+    recovered, recovered_opt, resumed = _epoch(tmp_path / "resumed", tok, path, monkeypatch, interrupt=True)
     _assert_identical(weights, recovered)
     _assert_identical(optim, recovered_opt)
     for item in (meta, resumed):

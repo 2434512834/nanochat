@@ -40,14 +40,14 @@ def test_finalizer_preserves_input_hashes_and_environment(tmp_path):
 
 
 @pytest.mark.parametrize("config", [{"attention_variant": "gdn"}, {"dsa_top_k": 8}, {"qsa_budget": 8}])
-def test_stage_profile_resolves_auto_against_loaded_architecture(config, monkeypatch):
+def test_stage_profile_resolves_auto_against_loaded_architecture(config):
     from nanochat.gpu_profiles import attention, detect
     from nanochat.model_config import GPTConfig
 
-    monkeypatch.setattr(attention, "find_spec", lambda _: True)
     selected = attention.stage_selector(detect.lookup("4060"), "auto")["attention_selector"]
     assert selected(GPTConfig(**config), torch.bfloat16) == "sdpa"
-    assert selected(GPTConfig(), torch.bfloat16) == "fa2"
+    assert selected(GPTConfig(), torch.bfloat16) == "auto"
+    assert selected(GPTConfig(), torch.float32) == "sdpa"
     assert attention.stage_selector(detect.lookup("4060"), "fa2") == {}
 
 

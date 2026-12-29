@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from nanochat.checkpoint_manager import (
-    CheckpointError, _CHECKPOINT_FAMILIES, _checkpoint_filenames,
+    CHECKPOINT_FAMILIES, CheckpointError, _checkpoint_filenames,
     _read_checkpoint_bytes, _read_metadata, _verify_candidate_checkpoint,
 )
 from nanochat.disk_preflight import target_filesystem
@@ -54,7 +54,7 @@ def plan_checkpoint_retention(checkpoint_dir, *, run_root, keep_recent=2,
         if "tokenizers" in path.relative_to(scope).parts:
             continue
         if path.is_relative_to(directory / "quarantine") or any(
-                parent.name == "quarantine" and parent.parent.parent.name in _CHECKPOINT_FAMILIES
+                parent.name == "quarantine" and parent.parent.parent.name in CHECKPOINT_FAMILIES.values()
                 for parent in path.parents if parent.is_relative_to(scope)):
             continue  # Rejected snapshots can contain unreadable metadata and stale references.
         if path.is_symlink():

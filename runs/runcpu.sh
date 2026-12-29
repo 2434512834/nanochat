@@ -38,7 +38,7 @@ model_tag=d6
     --sample-every=100 \
     --num-iterations=5000 \
     --run="$WANDB_RUN"
-base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
+base_step=$(nanochat_final_step "$model_tag" base)
 "$python" -m eval.base_eval --model-tag="$model_tag" --step="$base_step" \
     --device-batch-size=1 --split-tokens=16384 --max-per-task=16
 
@@ -49,7 +49,7 @@ base_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR"
     --eval-tokens=524288 \
     --num-iterations=1500 \
     --run="$WANDB_RUN"
-sft_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" sft)
+sft_step=$(nanochat_final_step "$model_tag" sft)
 printf 'Completed Base step %s and SFT step %s in %s\n' "$base_step" "$sft_step" "$NANOCHAT_BASE_DIR"
 
 # Chat with the model over CLI

@@ -106,9 +106,9 @@ def test_architecture_train_reload_and_hybrid_cache(index, tmp_path):
         step(clone, other, batch, j)
     for p, q in zip(net.parameters(), clone.parameters(), strict=True):
         assert torch.equal(p, q)
+        assert (p in opt.state) == (q in other.state)
         if p in opt.state:
-            for k, v in opt.state[p].items():
-                assert torch.equal(v, other.state[q][k])
+            torch.testing.assert_close(opt.state[p], other.state[q], atol=0, rtol=0)
     net.eval()
     with torch.inference_mode():
         x = torch.arange(96)[None]

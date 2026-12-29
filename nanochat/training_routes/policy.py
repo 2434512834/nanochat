@@ -280,7 +280,10 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                     if observed is not None and attempt == 0:
                         observed.append((rewards >= 1).float().mean().item())
                     # Preserve the verification and scheduling counters before shaping.
-                    flat_scores = raw_flat if not joint else False
+                    # A singleton PPO episode uses the critic as its baseline.
+                    # Its raw verifier must still confirm the outcome before it can train.
+                    verified_singleton = ppo and not joint and len(seqs) == 1 and verified == 1
+                    flat_scores = raw_flat and not verified_singleton if not joint else False
                     if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
                         # Unequal lengths alone must not turn a group of equally wrong
                         # completions into a positive reinforcement signal.

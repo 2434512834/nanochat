@@ -169,6 +169,7 @@ def run_chat(args, parser):
         _, _, _, _, device = compute_init(device_type)
         model, tokenizer, meta = load_model(
             args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
+            diagnostic_checkpoint=args.diagnostic_checkpoint, checkpoint_id=args.checkpoint_id,
             inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
             context_validation_report=args.context_validation_report,
             attention_backend=args.attention_backend,

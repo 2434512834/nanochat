@@ -177,11 +177,46 @@ def validation_capacity(batch_rows, context, dataset_examples):
     return examples, targets
 
 
-def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata=None, require_qualified=False):
+def _validation_rejection(metrics, min_examples, min_targets, min_task_examples, expected_tasks):
+    if metrics.get("coverage_verified") is not True:
+        return "coverage_unverified"
+    if type(metrics.get("evaluated_examples")) is not int or metrics["evaluated_examples"] < min_examples:
+        return "too_few_examples"
+    if type(metrics.get("valid_targets")) is not int or metrics["valid_targets"] < min_targets:
+        return "too_few_targets"
+    task_counts = metrics.get("task_counts") or {}
+    if (not isinstance(task_counts, dict) or any(
+        type(task_counts.get(task)) is not int or task_counts[task] < min_task_examples
+        for task in expected_tasks
+    )):
+        return "missing_task_coverage"
+    return None
+
+
+def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata, require_qualified=False):
     if (not isinstance(report, dict) or type(report.get("step")) is not int or report["step"] != step
             or not isinstance(checkpoint_id, str) or not checkpoint_id
             or report.get("checkpoint_id") != checkpoint_id):
         raise ValueError("SFT final evaluation report belongs to a different checkpoint")
+    protocol = metadata.get("sft_eval_protocol")
+    if not isinstance(protocol, dict) or protocol.get("version") != 3:
+        raise ValueError("Unsupported SFT final evaluation protocol; expected version 3")
+    resume = metadata.get("sft_resume") or {}
+    expected = resume.get("data_fingerprint")
+    if (not isinstance(expected, str) or not expected
+            or report.get("evaluation_data_fingerprint") != expected):
+        raise ValueError("SFT final evaluation belongs to different validation data")
+    status = report.get("status")
+    if status not in (
+        "complete", "early_stopped", "evaluation_unqualified", "evaluation_failed",
+    ):
+        raise ValueError("SFT final evaluation has no valid completion status")
+    if status == "evaluation_failed":
+        if require_qualified:
+            raise ValueError("SFT final evaluation failed")
+        if not isinstance(report.get("error"), str) or not report["error"]:
+            raise ValueError("SFT final evaluation failure has no error details")
+        return
     if (not isinstance(report.get("chatcore"), dict)
             or any(name not in report or (report[name] is not None and not isinstance(report[name], dict))
                    for name in ("validation", "test"))):
@@ -196,9 +231,33 @@ def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata=None
     qualification = val.get("qualification") if isinstance(val, dict) else None
     if not valid_metrics(val) or not isinstance(qualification, dict) or type(qualification.get("accepted")) is not bool:
         raise ValueError("SFT final validation needs finite BPB, positive counts and qualification evidence")
-    if require_qualified and not qualification["accepted"]:
+    qualified = qualification["accepted"]
+    if qualified != (status in ("complete", "early_stopped")):
+        raise ValueError("SFT final evaluation status differs from its qualification")
+    config = resume.get("config", {})
+    thresholds = [config.get(name) for name in ("min_val_examples", "min_val_targets", "min_val_task_examples")]
+    expected_tasks = protocol.get("validation_tasks")
+    if (any(type(value) is not int or value < 1 for value in thresholds)
+            or not isinstance(expected_tasks, list) or not expected_tasks
+            or any(not isinstance(task, str) or not task for task in expected_tasks)
+            or sorted(set(expected_tasks)) != expected_tasks):
+        raise ValueError("SFT final evaluation has no valid checkpoint qualification policy")
+    rejection = _validation_rejection(val, *thresholds, expected_tasks)
+    if qualified != (rejection is None):
+        raise ValueError("SFT final validation qualification conflicts with scored coverage")
+    if qualified and (set(val["task_counts"]) - set(expected_tasks)
+                      or sum(val["task_counts"].values()) != val["evaluated_examples"]):
+        raise ValueError("SFT final validation task counts disagree with distinct examples")
+    if require_qualified and not qualified:
         raise ValueError("SFT final validation did not qualify")
-    protocol = (metadata or {}).get("sft_eval_protocol", {})
+    if status == "evaluation_unqualified":
+        return
+    if status == "early_stopped":
+        early_stop = resume.get("early_stop_state") or {}
+        if early_stop.get("stopped") is not True or early_stop.get("last_evaluation_step") != step:
+            raise ValueError("SFT final evaluation lacks evidence of qualified early stopping")
+    elif type(resume.get("lr_total_steps")) is not int or resume["lr_total_steps"] != step:
+        raise ValueError("SFT final evaluation does not match the planned update budget")
     if protocol.get("test_steps", 0) and not valid_metrics(report["test"]):
         raise ValueError("SFT final evaluation is missing required test metrics")
     if protocol.get("chatcore_required"):
@@ -209,11 +268,6 @@ def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata=None
                        for key in ("overall", "categorical"))
                 or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in tasks.values())):
             raise ValueError("SFT final evaluation is missing required ChatCORE metrics")
-    if protocol.get("version") == 2:
-        expected = (metadata.get("sft_resume") or {}).get("data_fingerprint")
-        if (not isinstance(expected, str) or not expected
-                or report.get("evaluation_data_fingerprint") != expected):
-            raise ValueError("SFT final evaluation belongs to different validation data")
 
 
 def peak_learning_rates(param_groups):
@@ -286,19 +340,8 @@ def advance_early_stopping(state, step, metrics, *, patience, min_delta,
     bpb = metrics.get("bpb")
     if not isinstance(bpb, (int, float)) or not math.isfinite(bpb):
         raise ValueError("SFT validation BPB must be finite")
-    task_counts = metrics.get("task_counts") or {}
-    if not metrics.get("coverage_verified"):
-        reason = "coverage_unverified"
-    elif (metrics.get("evaluated_examples") is None
-          or metrics["evaluated_examples"] < min_examples):
-        reason = "too_few_examples"
-    elif metrics.get("valid_targets", 0) < min_targets:
-        reason = "too_few_targets"
-    elif any(task_counts.get(task, 0) < min_task_examples for task in expected_tasks):
-        reason = "missing_task_coverage"
-    else:
-        reason = "accepted"
-    if reason != "accepted":
+    reason = _validation_rejection(metrics, min_examples, min_targets, min_task_examples, expected_tasks)
+    if reason is not None:
         updated["ineligible_streak"] += 1
         return updated, {"accepted": False, "improved": False, "reason": reason}
     updated["ineligible_streak"] = 0
@@ -406,9 +449,6 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
     saved_config = state.get("config")
     if isinstance(saved_config, dict) and saved_config.get("reset_conversation_positions"):
         raise ValueError("Segmented SFT checkpoints with position resets cannot resume with continuous RoPE")
-    if isinstance(saved_config, dict) and ({"sparse_loss_chunk_size", "sft_eval_chunk_size"} & saved_config.keys()):
-        saved_config = {key: value for key, value in saved_config.items()
-                        if key not in ("sparse_loss_chunk_size", "sft_eval_chunk_size")}
     if saved_config != config:
         raise ValueError("SFT training configuration or distributed layout differs")
     if state.get("optimizer_groups") != optimizer_groups:
@@ -536,7 +576,7 @@ class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
                  source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None,
-                 prepared_examples=None, indexed_render=False):
+                 prepared_examples=None, indexed_render=False, excluded_examples=frozenset()):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
@@ -559,6 +599,7 @@ class ConversationPacker:
         self.data_binding = data_binding
         self.vocab_size = vocab_size
         self.prepared_examples = prepared_examples
+        self.excluded_examples = excluded_examples
         self.bind_admission_plan = True
         self.epoch = 0
         self.epoch_position = 0
@@ -643,6 +684,8 @@ class ConversationPacker:
 
     def prepare_example(self, index, item_epoch=0):
         """The single admission path used by streaming and prepared epochs."""
+        if index in self.excluded_examples:
+            return None, "heldout_overlap"
         try:
             conversation = self.dataset[index]
         except UnsupportedChatFieldError as error:

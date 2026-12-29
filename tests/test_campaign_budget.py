@@ -16,6 +16,7 @@ from nanochat.campaign import Campaign, CampaignError
 from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
 import scripts.campaign as campaign_script
 from scripts.campaign import _run_charged
+from test_campaign import mock_release, sft_quality_fixture
 
 
 HASH = "a" * 64
@@ -42,6 +43,7 @@ def _campaign(tmp_path, monkeypatch, *, cap=600.0, used=100.0, sidecar=None):
                  for path in directory.glob("meta_*.json")]
         return max(steps), []
     monkeypatch.setattr(campaign_module, "find_last_step", fake_latest)
+    monkeypatch.setattr(campaign_module, "require_completed_checkpoint", mock_release)
     campaign = Campaign(tmp_path / "run")
     with campaign.locked():
         campaign.open(mode="fresh", model_tag="d1", base_steps=2, sft_steps=2,
@@ -140,12 +142,20 @@ def test_sft_evaluation_does_not_double_charge_base_and_catches_late_base_charge
         campaign.finish_external_evaluation(sft_training, succeeded=True)
     folder = campaign.root / "chatsft_checkpoints" / "d1"
     folder.mkdir(parents=True)
+    quality_meta, report = sft_quality_fixture(2, "2" * 32)
+    quality_meta["chat_protocol"] = chat_protocol_record()
+    quality_meta["sft_resume"].update(format_version=SFT_RESUME_VERSION,
+                                       chat_binding=chat_resume_binding(TOKENIZER))
     (folder / "meta_000002.json").write_text(json.dumps({
         **_boundary(2), "checkpoint_id": "2" * 32, "source_checkpoint_id": BASE_ID,
         "tokenizer": {"sha256": TOKENIZER}, "campaign_dataset_sha256": HASH,
         "run_identity": {"run_id": campaign.manifest["run_id"]},
         "sft_budget": {"total_gpu_seconds": 500, "used_gpu_seconds": 200},
+        **quality_meta,
     }), encoding="utf-8")
+    (folder / "sft_eval_000002.json").write_text(json.dumps(report), encoding="utf-8")
+    (folder / "labels.json").write_text(json.dumps({"final": {"step": 2, "checkpoint_id": "2" * 32}}),
+                                        encoding="utf-8")
     with campaign.locked():
         campaign.load()
         sft_attempt, limit = campaign.start_external_evaluation("sft_eval")
@@ -206,6 +216,7 @@ def test_base_failure_before_first_checkpoint_is_charged_on_retry(tmp_path, monk
     monkeypatch.setattr(campaign_module.time, "monotonic_ns", lambda: clock[0])
     monkeypatch.setattr(campaign_module, "find_last_step",
                         lambda *_args, **_kwargs: (2, []))
+    monkeypatch.setattr(campaign_module, "require_completed_checkpoint", mock_release)
     campaign = Campaign(tmp_path / "run")
     with campaign.locked():
         campaign.open(mode="fresh", model_tag="d1", base_steps=2, sft_steps=2,

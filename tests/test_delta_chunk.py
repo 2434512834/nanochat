@@ -1,9 +1,12 @@
+import json
+
 import pytest
 import torch
 from nanochat.attention.delta_chunk import chunk_delta
 from nanochat.attention.gdn import GatedDeltaNet
 from nanochat.attention.hybrids import GatedDeltaProduct, KimiDeltaAttention
 from nanochat.model_config import GPTConfig
+from scripts.bench_bf16_gradient_reference import metrics
 
 
 @pytest.mark.parametrize("layer", [GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention])
@@ -34,6 +37,67 @@ def test_chunk_vs_scan(layer, packed, device):
     actual = torch.autograd.grad(fast, inputs, seeds)
     for a, r in zip(fast + actual, ref + expected):
         torch.testing.assert_close(a, r, atol=2e-5, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
+                    reason="requires native CUDA BF16")
+@pytest.mark.parametrize("layer", [GatedDeltaNet, KimiDeltaAttention])
+@pytest.mark.parametrize("packed", [True, False])
+def test_cuda_bf16_chunk_against_fp32_scan(layer, packed, record_property):
+    generator = torch.Generator(device="cuda").manual_seed(91)
+    batch, length, heads, dim = 2, 69, 4, 16
+    net = layer(GPTConfig(n_head=heads, n_kv_head=heads, n_embd=heads * dim), 0).cuda()
+    channels = net.taps.size(0)
+
+    def normal(*shape):
+        return torch.randn(shape, device="cuda", generator=generator)
+
+    decay_width = dim if net.channel_decay else 1
+    source = (normal(batch, length, channels), -normal(batch, length, heads, decay_width).abs(),
+              normal(batch, length, 1, heads).sigmoid(), normal(batch, heads, dim, dim) * .03,
+              normal(batch, 3, channels), normal(channels, 4) * .2)
+    keep = None
+    if packed:
+        keep = torch.ones(batch, length, device="cuda", dtype=torch.bool)
+        keep[0, [3, 16, 31, 48, 67]] = False
+        keep[1, [1, 2, 32, 65]] = False
+
+    def evaluate(values, parallel):
+        leaves = tuple(tensor.detach().requires_grad_() for tensor in values)
+        raw, log_decay, beta, state, history, taps = leaves
+        if parallel:
+            results = chunk_delta(raw, log_decay, beta, state, history, keep, taps)
+        else:
+            results = net._scan(raw, log_decay.exp(), beta, state, history, keep, taps)
+        cotangents = tuple(seed.to(result.dtype) for seed, result in zip(seeds, results, strict=True))
+        return *results, *torch.autograd.grad(results, leaves, cotangents)
+
+    bf16 = tuple(tensor.bfloat16() if index in (0, 4) else tensor for index, tensor in enumerate(source))
+    quantized = (*[tensor.float() for tensor in bf16[:-1]], bf16[-1].bfloat16().float())
+    seeds = (normal(batch, length, heads, dim), normal(batch, heads, dim, dim),
+             normal(batch, 3, channels).bfloat16())
+    original_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        actual = evaluate(bf16, parallel=True)
+        expected = evaluate(quantized, parallel=False)
+        full = evaluate(source, parallel=False)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_tf32
+
+    comparisons = {}
+    names = ("output", "final_state", "history", "d_raw", "d_decay", "d_beta", "d_state", "d_history", "d_taps")
+    for name, value, reference, original in zip(names, actual, expected, full, strict=True):
+        comparisons[name] = {
+            "bf16_vs_quantized_fp32": metrics(value, reference),
+            "input_quantization": metrics(reference, original),
+            "output_rounding": metrics(reference.to(value.dtype), reference),
+        }
+    record_property("precision_diagnostics", json.dumps(comparisons, allow_nan=False))
+    for name, row in comparisons.items():
+        # Keep the existing BF16 delta recurrence gradient budget from test_fla_gradients.
+        error = row["bf16_vs_quantized_fp32"]["relative_l2"]
+        assert error is not None and error < .025, (name, row)
 
 
 @pytest.mark.parametrize("layer", [GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention])

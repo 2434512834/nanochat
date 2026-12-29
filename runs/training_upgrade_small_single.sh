@@ -14,6 +14,8 @@ mkdir -p "$work/base/tokenizer"
 work=$(realpath "$work")
 cp "$tokenizer"/* "$work/base/tokenizer/"
 cd "$repo"
+source "$repo/runs/training_helpers.sh"
+python=$(command -v python)
 
 if python -c 'import torch; assert torch.__version__.startswith("2.4.")' 2>/dev/null; then
   export PYTHONPATH="$repo/scripts/cloud_torch24_compat:$repo${PYTHONPATH:+:$PYTHONPATH}"
@@ -34,32 +36,36 @@ python -m scripts.base_train \
   --head-dim=64 --attention=mha --text-profile=plain --max-seq-len=128 \
   --ffn-align=64 --device-batch-size=1 --total-batch-size=128 --num-iterations=2 \
   --model-tag=defaults-smoke --model-seed=42 --data-shuffle-seed=42 \
-  --eval-every=-1 --eval-tokens=0 --core-metric-every=-1 --sample-every=-1 \
+  --eval-every=1 --eval-final-only --eval-tokens=4096 --core-metric-every=-1 --sample-every=-1 \
   --save-every=1 --cuda-graph=off --compile-projection=off --compile-rmsnorm=off \
   --tune-gemm=off --grouped-gemm=off --moe-fusion=off --fused-ce=off \
   > "$work/base.log" 2>&1
+base_step=$(nanochat_final_step defaults-smoke base)
 
 python -m scripts.chat_sft \
   --device-type=cuda --training-mode=single --compute-dtype=bfloat16 \
-  --attention-backend=sdpa --model-step=2 --init-model-tag=defaults-smoke \
+  --attention-backend=sdpa --model-step="$base_step" --init-model-tag=defaults-smoke \
   --model-tag=defaults-sft --load-optimizer=0 --sft-dataset-path="$work/lccc-small" \
   --mmlu-epochs=0 --gsm8k-epochs=0 --num-iterations=1 --max-seq-len=128 \
-  --device-batch-size=1 --total-batch-size=128 --eval-every=-1 --eval-tokens=128 \
+  --device-batch-size=1 --total-batch-size=128 --eval-every=-1 --eval-tokens=4096 \
+  --min-val-examples=1 --min-val-targets=1 --min-val-task-examples=1 \
   --save-every=1 --cuda-graph=off > "$work/sft.log" 2>&1
+sft_step=$(nanochat_final_step defaults-sft sft)
 
 python -m scripts.accept_lccc_resume \
   --dataset-path "$work/lccc-small" --tokenizer-dir "$tokenizer" \
   --work "$work/resume" --device cuda --compute-dtype bfloat16 \
   > "$work/resume.log" 2>&1
 
-python - "$work" <<'PY'
+python - "$work" "$base_step" "$sft_step" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-base = json.loads((root / "base/base_checkpoints/defaults-smoke/meta_000002.json").read_text())
-sft = json.loads((root / "base/chatsft_checkpoints/defaults-sft/meta_000001.json").read_text())
+base_step, sft_step = map(int, sys.argv[2:])
+base = json.loads((root / f"base/base_checkpoints/defaults-smoke/meta_{base_step:06d}.json").read_text())
+sft = json.loads((root / f"base/chatsft_checkpoints/defaults-sft/meta_{sft_step:06d}.json").read_text())
 resume = json.loads((root / "resume/comparison.json").read_text())
 result = {
     "base_packing_algorithm": base["dataloader"]["states"][0]["config"]["packing_algorithm"],

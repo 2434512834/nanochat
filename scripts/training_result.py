@@ -1,4 +1,4 @@
-"""Read confirmed training completions for the legacy Bash launchers."""
+"""Read confirmed training completions for the Bash launchers."""
 
 import argparse
 import csv
@@ -10,10 +10,10 @@ from uuid import uuid4
 
 from filelock import FileLock
 
-from nanochat.checkpoint_manager import find_last_step
+from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
+from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.run_identity import _write_json_atomic
 from nanochat.training_routes.admission import parse_training_row
-from scripts.chat_sft_core import validate_sft_final_eval_report
 
 
 ATTEMPT_FIELDS = ("attempt_updates", "attempt_tokens", "attempt_wall_seconds", "attempt_tokens_per_second")
@@ -30,14 +30,14 @@ def _model_tag(tag):
     return tag
 
 
-def _completed_checkpoint(root, tag, stage):
-    _model_tag(tag)
-    directory = root / ("base_checkpoints" if stage == "base" else "chatsft_checkpoints") / tag
-    step, rejected = find_last_step(directory, purpose="resume", return_details=True)
-    if rejected:
-        raise ValueError(f"{stage} has a rejected newer checkpoint")
-    meta = parse_training_row((directory / f"meta_{step:06d}.json").read_text(encoding="utf-8"))
-    identity = meta["run_identity"]
+def _select_completed_checkpoint(root, tag, stage):
+    return resolve_checkpoint(root / CHECKPOINT_FAMILIES[stage], source=stage,
+                              purpose="inference", model_tag=tag)
+
+
+def _finished_event(selection, stage):
+    step, meta, directory = selection.step, selection.metadata, selection.directory
+    identity = (meta.get("optimization_run") or {}).get("finalized_by") or meta["run_identity"]
     if any(not re.fullmatch(r"[0-9a-f]{32}", identity[k]) for k in ("run_id", "attempt_id")):
         raise ValueError(f"{stage} checkpoint has an invalid attempt identity")
     log = directory / "run_records" / identity["run_id"] / identity["attempt_id"] / "events.jsonl"
@@ -45,19 +45,21 @@ def _completed_checkpoint(root, tag, stage):
     with log.open(encoding="utf-8") as stream:
         for line in stream:
             event = parse_training_row(line)
+    allowed_statuses = {"complete", "early_stopped"} if stage == "sft" else {"complete"}
     if (event.get("event") != "finished" or event.get("phase") != stage
-            or type(event.get("step")) is not int or event["step"] != step or event.get("status") != "complete"
+            or type(event.get("step")) is not int or event["step"] != step or event.get("status") not in allowed_statuses
             or any(event.get(key) != identity[key] for key in ("run_id", "attempt_id"))):
         raise ValueError(f"{stage} did not finish at its verified checkpoint")
-    if stage == "base":
-        if (meta["training_schedule"]["num_iterations"] != step
-                or meta["optimization_run"]["status"] != "complete"):
-            raise ValueError("Base did not finish the scheduled number of updates")
-    else:
-        report = directory / f"sft_eval_{step:06d}.json"
-        validate_sft_final_eval_report(parse_training_row(report.read_text(encoding="utf-8")),
-                                       step, meta["checkpoint_id"], metadata=meta, require_qualified=True)
-    return step, meta, event
+    return event
+
+
+def _completed_checkpoint(root, tag, stage):
+    from nanochat.checkpoint_manager import _verify_candidate_checkpoint
+
+    selected = _select_completed_checkpoint(root, tag, stage)
+    if _verify_candidate_checkpoint(selected.directory, selected.step, purpose="resume") != selected.metadata:
+        raise ValueError(f"{stage} final checkpoint changed during result inspection")
+    return selected.step, selected.metadata, _finished_event(selected, stage)
 
 
 def _sweep_row(root, tag, depth, budget):
@@ -178,8 +180,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "checkpoint":
-            step, _, _ = _completed_checkpoint(args.root, args.tag, args.stage)
-            print(step)
+            print(_select_completed_checkpoint(args.root, args.tag, args.stage).step)
         elif args.command == "sync":
             _write_results(args.directory, args.kind)
         elif args.command == "verify":

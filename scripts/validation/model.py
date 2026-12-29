@@ -6,7 +6,7 @@ import math
 import torch
 from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
-from nanochat.ffn import swiglu
+from nanochat.ffn import get_ffn_activation, swiglu
 from nanochat.gpt import GPT, GPTConfig, _supervised_cross_entropy, norm
 from nanochat.model_config import validate_model_config
 from nanochat.optim import MuonAdamW, NonFiniteGradientError
@@ -175,7 +175,9 @@ def _check_initial(model, ctx, name):
         compare(table[0, :16, 0], expected, TOL[ctx.dtype], "rotary table")
     if name in ("dense_mha", "gqa", "high_base", "partial", "hprope"):
         d = cfg.n_embd
-        expected = (10 * d + 2 * cfg.n_kv_head * cfg.attention_head_dim) * d * cfg.n_layer
+        attn_rows = 2 * (cfg.n_head + cfg.n_kv_head) * cfg.attention_head_dim
+        ffn_matrices = 3 if get_ffn_activation(cfg.ffn_activation).gated else 2
+        expected = (attn_rows + ffn_matrices * cfg.ffn_hidden_dim) * d * cfg.n_layer
         require(counts["transformer_matrices"] == expected, "incorrect MHA/GQA parameter dimensions")
         if ctx.dtype == "fp32":
             _dense_projection(model, angles)

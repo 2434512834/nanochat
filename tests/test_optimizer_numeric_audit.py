@@ -207,9 +207,9 @@ def test_removed_fp16_optimizer_parameters_are_rejected():
         opt.step()
     assert not opt.state and p.item() == 1
     opt = _adam(p, state_dtype="float32")
-    opt.step()
-    assert opt.state[p]["exp_avg_sq"].item() == pytest.approx(200000.)
-    assert p.item() < 1
+    with pytest.raises(ValueError, match="FP16 optimizer parameters are unsupported"):
+        opt.step()
+    assert not opt.state and p.item() == 1
 
 
 def test_adam_square_overflow_is_atomic():

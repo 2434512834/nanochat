@@ -88,11 +88,12 @@ def _base(meta, step, world):
 
 def _sft(state, world):
     from scripts.sft_admission import ADMITTED_DATA_POLICY, validate_data_budget_policy
-    from nanochat.training_routes.lr_schedule import get_lr_multiplier
+    from nanochat.training_routes.lr_schedule import SFT_LR_POLICY, get_lr_multiplier
 
     config = state["config"]
     validate_data_budget_policy(config.get("data_budget_policy"), config.get("num_iterations"))
-    if (config.get("lr_policy") != "nanochat-linear-v1"
+    if (config.get("lr_policy") != SFT_LR_POLICY
+            or not 0 < _number(config.get("sft_lr_multiplier"), "SFT LR multiplier")
             or type(state.get("lr_total_steps")) is not int
             or state["lr_total_steps"] < max(1, state["step"])
             or config["num_iterations"] > 0 and state["lr_total_steps"] != config["num_iterations"]):

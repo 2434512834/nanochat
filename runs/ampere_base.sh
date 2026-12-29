@@ -136,11 +136,11 @@ PY
     "${launch[@]}" -m scripts.base_train \
         "${ffn_args[@]}" \
         --device-type=cuda --gpu-model="$gpu" --compute-dtype=bfloat16 \
-        --attention=mha --attention-backend=fa2 --fa2-mode=full \
+        --attention=mha --attention-backend=fa2 \
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \
         "${rope_args[@]}" \
         --full-sequence-backend=standard --window-pattern=L \
-        --model-type=dense --ngram-buckets=0 --no-mtp \
+        --ngram-buckets=0 --no-mtp \
         --fused-ce="${FUSED_CE:-off}" \
         --cuda-graph="$CUDA_GRAPH" --compile-projection=off --compile-rmsnorm=off \
         --grouped-gemm=off --moe-fusion=off --tune-gemm=off \
@@ -155,7 +155,7 @@ PY
         --eval-tokens="${EVAL_TOKENS:-41943040}" --save-every="${SAVE_EVERY:-250}" \
         --core-metric-every=-1 --sample-every=-1
     local final_step
-    final_step=$("$python" -m scripts.training_result checkpoint "$NANOCHAT_BASE_DIR" "$model_tag" base)
+    final_step=$(nanochat_final_step "$model_tag" base)
     if [[ $final_step != "$NUM_ITERATIONS" ]]; then
         printf 'BASE checkpoint step %s does not match requested step %s\n' "$final_step" "$NUM_ITERATIONS" >&2
         return 1

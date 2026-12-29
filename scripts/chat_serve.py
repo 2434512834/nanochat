@@ -190,6 +190,7 @@ def main():
     _, _, _, _, device = compute_init(args.device_type or autodetect_device_type())
     model, tokenizer, _ = load_inference_model(
         args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag,
+        diagnostic_checkpoint=args.diagnostic_checkpoint, checkpoint_id=args.checkpoint_id,
         step=args.step, inference_context_len=args.inference_context_len,
         inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
         packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,

@@ -74,7 +74,7 @@ def report(tmp_path, monkeypatch):
     assert experiments_main([
         "--depth", "1", "--aspect-ratio", "128", "--head-dim", "64",
         "--vocab-size", "128", "--sequence-len", "8", "--attention", "mha",
-        "--window-pattern", "L", "--gpu-preflight", "--device-batch-size", "4",
+        "--window-pattern", "L", "--gpu-preflight", "--device-batch-size", "4", "--attention-backend", "sdpa",
         "--max-grad-norm", "1.25",
         "--nproc-per-node", "2", "--output", str(path),
     ]) == 0
@@ -141,7 +141,7 @@ def test_stale_or_mixed_recommendation_is_rejected(report, change):
     ["--max-grad-norm=100"],
     ["--ffn-hidden-dim", "256"], ["--ffn-activation=swiglu"], ["--ffn-h", "256"],
     ["--moe"], ["--experts=4"],
-    ["--fa2-mode=merged-graph"], ["--cuda-graph=on"],
+    ["--fa2-deterministic"], ["--cuda-graph=on"],
 ])
 def test_extra_args_cannot_override_probed_configuration(report, extra):
     with pytest.raises(ValueError, match="override or bypass"):

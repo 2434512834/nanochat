@@ -4,6 +4,9 @@ import math
 from itertools import zip_longest
 
 
+SFT_LR_POLICY = "nanochat-linear-update-v2"
+
+
 def get_lr_multiplier(step, total_steps, warmup_steps, warmdown_ratio, final_lr_frac):
     if (type(total_steps) is not int or total_steps < 1 or type(step) is not int
             or not 0 <= step <= total_steps or type(warmup_steps) is not int
@@ -22,6 +25,16 @@ def get_lr_multiplier(step, total_steps, warmup_steps, warmdown_ratio, final_lr_
     else:
         progress = (total_steps - step) / warmdown_steps
         return progress + (1 - progress) * final_lr_frac
+
+
+def optimizer_lr_multiplier(step, total_steps, warmup_steps, warmdown_ratio, final_lr_frac):
+    """Use the scheduled endpoint on the last update of a nontrivial warmdown."""
+    if not 0 <= step < total_steps:
+        raise ValueError("Learning rate requested outside the optimizer-update budget")
+    index = step
+    if step == total_steps - 1 and total_steps > 1 and round(warmdown_ratio * total_steps):
+        index = total_steps
+    return get_lr_multiplier(index, total_steps, warmup_steps, warmdown_ratio, final_lr_frac)
 
 
 def effective_update_steps(rank_batches, accumulation_steps):

@@ -13,6 +13,9 @@ from nanochat.mx_quant import PackedMXLinear, pack_inference_weights
 
 
 def add_inference_weight_arguments(parser):
+    parser.add_argument("--diagnostic-checkpoint", action="store_true",
+                        help="Inspect an unpublished checkpoint at an explicit model tag and step")
+    parser.add_argument("--checkpoint-id", help="Require the selected checkpoint to have this ID")
     parser.add_argument("--prepack-qkv", action="store_true",
                         help="Cache a combined QKV projection for native dense generation (extra memory)")
     parser.add_argument("--context-validation-report",
@@ -34,15 +37,19 @@ def add_inference_weight_arguments(parser):
 def load_inference_model(source, device, *, resident_weights=True, model_tag=None, step=None,
                          attention_backend=None, qsa_overrides=None,
                          inference_context_len=None, inference_dtype=None, context_validation_report=None,
-                         packed_mx=False, moe_skip_empty=False, prepack_qkv=False):
+                         packed_mx=False, moe_skip_empty=False, prepack_qkv=False,
+                         diagnostic_checkpoint=False, checkpoint_id=None):
     """Load a fresh eval checkpoint. The only conversion site is inside this loader."""
     precision = resolve_precision_policy(device, inference_dtype or os.getenv("NANOCHAT_INFER_DTYPE", "auto"))
     model, tokenizer, meta = checkpoint_manager.load_model(
         source, device, phase="eval", model_tag=model_tag, step=step,
+        purpose="diagnostic" if diagnostic_checkpoint else "inference", checkpoint_id=checkpoint_id,
         attention_backend=attention_backend or os.getenv("NANOCHAT_INFER_ATTENTION_BACKEND"),
         precision_policy=precision,
         **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),
     )
+    if diagnostic_checkpoint:
+        checkpoint_manager.log0(f"Diagnostic inference from {meta['checkpoint_dir']} step {meta['step']}")
     if model.training:
         raise RuntimeError("Inference loader requires an eval model")
     if prepack_qkv and not resident_weights:

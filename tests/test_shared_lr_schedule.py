@@ -3,7 +3,7 @@
 import unittest
 from pathlib import Path
 
-from nanochat.training_routes.lr_schedule import effective_update_steps, get_lr_multiplier
+from nanochat.training_routes.lr_schedule import effective_update_steps, get_lr_multiplier, optimizer_lr_multiplier
 
 
 class SharedLearningRateScheduleTests(unittest.TestCase):
@@ -33,10 +33,18 @@ class SharedLearningRateScheduleTests(unittest.TestCase):
 
     def test_resume_starts_at_next_committed_step_for_both_stages(self):
         for total, committed in ((8, 3), (5, 2)):
-            full = [get_lr_multiplier(i, total, 2, .5, .1) for i in range(total)]
-            resumed = [get_lr_multiplier(i, total, 2, .5, .1)
+            full = [optimizer_lr_multiplier(i, total, 2, .5, .1) for i in range(total)]
+            resumed = [optimizer_lr_multiplier(i, total, 2, .5, .1)
                        for i in range(committed, total)]
             self.assertEqual(resumed, full[committed:])
+            self.assertEqual(full[-1], .1)
+
+    def test_zero_based_updates_apply_the_terminal_rate_only_with_warmdown(self):
+        self.assertEqual([optimizer_lr_multiplier(i, 2, 0, .5, 0.) for i in range(2)], [1., 0.])
+        self.assertEqual(optimizer_lr_multiplier(0, 1, 40, 1., 0.), 1.)
+        self.assertEqual(optimizer_lr_multiplier(3, 4, 2, 0., 0.), 1.)
+        with self.assertRaises(ValueError):
+            optimizer_lr_multiplier(4, 4, 2, .5, 0.)
 
     def test_sft_epoch_budget_counts_effective_windows(self):
         self.assertEqual(effective_update_steps([[2, 0, 3], [0, 0]], 1), 2)
@@ -48,7 +56,7 @@ class SharedLearningRateScheduleTests(unittest.TestCase):
         for name in ("base_train", "chat_sft"):
             source = (root / "scripts" / f"{name}.py").read_text(encoding="utf-8")
             self.assertIn("from nanochat.training_routes.lr_schedule import", source)
-            self.assertIn("get_lr_multiplier(step,", source)
+            self.assertIn("optimizer_lr_multiplier(step,", source)
             self.assertNotIn("args.lr_phases", source)
             self.assertNotIn("args.lr_decay", source)
             self.assertNotIn("args.init_lr_frac", source)

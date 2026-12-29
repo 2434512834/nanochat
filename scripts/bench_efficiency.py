@@ -103,7 +103,7 @@ def checked_vector(tensors):
 
 
 def audit(model, optimizer, batch):
-    """Outside the timer, compare forward, all gradients, actual updates and Adam moments."""
+    """Outside the timer, compare forward, all gradients, actual updates and optimizer moments."""
     if optimizer is None:
         return {"logits": checked_vector([step(model, optimizer, batch)])}
     parameters = [p for p in model.parameters() if p.requires_grad]
@@ -120,8 +120,14 @@ def audit(model, optimizer, batch):
         result[section] = checked_vector(
             p.grad for p in getattr(model.transformer.h[0], section).parameters()
         )
-    for key in ("exp_avg", "exp_avg_sq"):
-        result[key] = checked_vector(optimizer.state[p][key] for p in parameters)
+    # AdamW has one moment pair per parameter. Muon stores a whole matrix
+    # group's stacked moments on its first parameter.
+    adamw = [p for group in optimizer.param_groups if group["kind"] == "adamw" for p in group["params"]]
+    muon = [group["params"][0] for group in optimizer.param_groups if group["kind"] == "muon"]
+    for keys, owners in ((("exp_avg", "exp_avg_sq"), adamw),
+                         (("momentum_buffer", "second_momentum_buffer"), muon)):
+        for key in keys:
+            result[key] = checked_vector(optimizer.state[p][key] for p in owners)
     return result
 
 

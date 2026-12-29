@@ -80,11 +80,21 @@ def test_lccc_uses_bound_full_precision_validation(tmp_path):
         path = root / "chatsft_checkpoints" / name
         path.mkdir(parents=True)
         identity = {"step": 12, "checkpoint_id": name}
+        data_fingerprint = "held-out-lccc-fixture"
+        examples = 2 if accepted else 1
         (path / "labels.json").write_text(json.dumps({"final": identity}))
-        (path / "meta_000012.json").write_text(json.dumps({**identity, "model_config": {}}))
+        (path / "meta_000012.json").write_text(json.dumps({
+            **identity, "model_config": {},
+            "sft_eval_protocol": {"version": 3, "validation_tasks": ["lccc"]},
+            "sft_resume": {"data_fingerprint": data_fingerprint, "lr_total_steps": 12,
+                           "config": {"min_val_examples": 2, "min_val_targets": 2, "min_val_task_examples": 1}},
+        }))
         (root / "chat_sft.log").write_text("Step 12 | Validation bpb: 1.8000 allocated: 10 MiB | reserved: 20 MiB")
-        record = {**identity, "chatcore": {}, "test": None,
+        record = {**identity, "chatcore": {}, "test": None, "evaluation_data_fingerprint": data_fingerprint,
+                  "status": "complete" if accepted else "evaluation_unqualified",
                   "validation": {"bpb": bpb, "valid_targets": 2, "valid_bytes": 8,
+                                 "coverage_verified": True, "evaluated_examples": examples,
+                                 "task_counts": {"lccc": examples},
                                  "qualification": {"accepted": accepted}}}
         report = path / "sft_eval_000012.json"
         report.write_text(json.dumps(record))
@@ -103,6 +113,9 @@ def test_lccc_uses_bound_full_precision_validation(tmp_path):
     root, report, record = roots["lower"]
     report.write_text(json.dumps({**record, "checkpoint_id": "wrong"}))
     with pytest.raises(ValueError, match="different checkpoint"):
+        metrics(root, "chat_sft", "chatsft_checkpoints", "lower")
+    report.write_text(json.dumps({**record, "evaluation_data_fingerprint": "other-validation"}))
+    with pytest.raises(ValueError, match="different validation data"):
         metrics(root, "chat_sft", "chatsft_checkpoints", "lower")
 
 
@@ -210,6 +223,7 @@ def test_total_storage_budget_accounts_for_hybrid_state(route):
 @pytest.mark.parametrize("gap", [0., None])
 def test_real_indexer_cli_skips_single_key_supervision(tmp_path, monkeypatch, gap):
     import sys
+    from nanochat.attention.dsa import DeepSeekSparseAttention
     from nanochat.checkpoint_manager import save_checkpoint, build_model
     from nanochat.model_config import bind_model_config
     from scripts import indexer_train
@@ -229,6 +243,16 @@ def test_real_indexer_cli_skips_single_key_supervision(tmp_path, monkeypatch, ga
     monkeypatch.setattr(sys, "argv", ["indexer", "--source-dir", str(source), "--source-step", "1",
                                       "--data", str(data), "--output-dir", str(output), "--selected-only"])
     if gap == 0.:
+        original_scores = DeepSeekSparseAttention._scores
+
+        def distinct_scores(layer, iq, ik, weights, visible):
+            scores = original_scores(layer, iq, ik, weights, visible)
+            # ReLU index projections can tie at zero. A zero score gap retains
+            # every tied maximum, so use distinct scores to guarantee one key.
+            order = torch.arange(scores.shape[-1], device=scores.device)
+            return (scores.masked_fill(~visible, 0.) * 0 + order).masked_fill(~visible, -torch.inf)
+
+        monkeypatch.setattr(DeepSeekSparseAttention, "_scores", distinct_scores)
         with pytest.raises(ValueError, match="0 effective updates"):
             indexer_train.run()
         assert not list(output.glob("meta_*.json"))

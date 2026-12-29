@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from nanochat import flash_attention
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_routes.mtp import auxiliary_loss, future_labels
 
@@ -17,7 +18,7 @@ def _model():
 
 
 @pytest.mark.parametrize("use_documents", [False, True])
-def test_mtp_block_replays_masks_and_matches_dense_gradients(use_documents):
+def test_mtp_block_replays_masks_and_matches_dense_gradients(use_documents, monkeypatch):
     torch.manual_seed(31)
     dense, blocked = _model(), _model()
     blocked.load_state_dict(dense.state_dict())
@@ -31,9 +32,25 @@ def test_mtp_block_replays_masks_and_matches_dense_gradients(use_documents):
     expected = auxiliary_loss(dense, x, labels, 3, 0, docs)
     expected.backward()
 
+    # Exercise multiple blocks and verify that backward reconstructs their masks.
+    monkeypatch.setattr(flash_attention, "DOCUMENT_QUERY_BLOCK", 4)
+    monkeypatch.setenv(flash_attention.BACKEND_ENV, "fa2")
+    shapes = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record_blocks(query, key, value, **kwargs):
+        shapes.append(kwargs["attn_mask"].shape[-2:])
+        return sdpa(query, key, value, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_blocks)
     actual = auxiliary_loss(blocked, y, labels, 3, 0, docs)
+    forward_calls = len(shapes)
+    assert forward_calls == 8
+    assert all(rows <= 4 for rows, _ in shapes)
+    assert (2, 10) in shapes
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
     actual.backward()
+    assert len(shapes) == 2 * forward_calls
     torch.testing.assert_close(y.grad, x.grad, atol=1e-5, rtol=1e-5)
     for a, b in zip(blocked.parameters(), dense.parameters(), strict=True):
         torch.testing.assert_close(a.grad, b.grad, atol=1e-5, rtol=1e-5)

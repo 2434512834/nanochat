@@ -1,4 +1,5 @@
 """Numerical references and native RLVR interruption/resume cases."""
+from itertools import repeat
 import json
 import sys
 
@@ -112,3 +113,11 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_
         assert not torch.equal(first["rlvr_critic"]["weight"], last["rlvr_critic"]["weight"])
         assert all(int(last["state"][i]["step"]) == 4 for i in last["param_groups"][0]["params"][-2:])
         assert all("critic" not in key for key in trained.state_dict())
+        rejected = tmp_path / "rejected"
+        invalid_args = list(argv)
+        invalid_args[invalid_args.index("--output-dir") + 1] = str(rejected)
+        replies = repeat("3")
+        monkeypatch.setattr(sys, "argv", invalid_args)
+        with pytest.raises(ValueError, match="No reward variation"):
+            main("rlvr")
+        assert not list(rejected.glob("model_*.pt"))

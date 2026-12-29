@@ -28,8 +28,12 @@ def build(**changes):
 
 class TextRefinement(unittest.TestCase):
     def test_old_config_identity_and_roundtrip(self):
-        self.assertEqual(bind_model_config(GPTConfig())["model_config_sha256"],
+        legacy = GPTConfig(ffn_activation="relu2", ffn_hidden_dim=None,
+                           attention_layout="auto", attention_last_readout="auto")
+        legacy_document = bind_model_config(legacy, schema_version=1)
+        self.assertEqual(legacy_document["model_config_sha256"],
                          "4684d7afc57a17d75027c8c8fbb0912b10e53dd71218529750305fe958b87f8b")
+        self.assertEqual(parse_model_config(legacy_document, require_digest=True), legacy)
         cfg = replace(CFG, depth_init="scaled")
         doc = bind_model_config(cfg)
         self.assertEqual(parse_model_config(doc, require_digest=True), cfg)

@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 from torch.nn.attention.bias import causal_lower_right
+from torch.utils.checkpoint import checkpoint
 
 
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
@@ -45,8 +46,7 @@ def add_attention_backend_argument(parser, *, training=False):
     env = "NANOCHAT_TRAIN_ATTENTION_BACKEND" if training else BACKEND_ENV
     parser.add_argument(
         "--attention-backend", choices=ATTENTION_BACKENDS,
-        help=(f"Attention backend (default: ${env}, or FA2 for CUDA half-precision dense attention)"
-              if training else f"Attention backend (default: ${env}, or FA2 for CUDA half precision)"),
+        help=f"Attention backend (default: ${env}, or automatic selection)",
     )
 
 
@@ -133,10 +133,6 @@ def _missing_candidate(error, candidate):
     """Only classified availability failures may advance automatic selection."""
     if _cuda_failure_reason(error, None) is not None:
         return False
-    if (candidate == "fa3" and isinstance(error, (ModuleNotFoundError, FileNotFoundError))
-            and _fa3_local_only()):
-        # Keep the selected offline candidate's repairable local error visible.
-        return False
     dependency = "kernels" if candidate == "fa3" else "flash_attn"
     if isinstance(error, ModuleNotFoundError):
         return error.name == dependency
@@ -161,7 +157,7 @@ def _load_backend(backend, device, capability, report):
         return None
     implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
     if implementation is None:
-        raise RuntimeError("找不到兼容的内核版本")
+        raise FileNotFoundError("找不到兼容的内核版本")
     required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
     if not all(callable(getattr(implementation, name, None)) for name in required_functions):
         raise RuntimeError("已安装内核缺少必需的 Attention 接口")
@@ -173,13 +169,12 @@ def _load_backend(backend, device, capability, report):
     return implementation
 
 
-def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None):
+def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None, packed=False):
     """Resolve once before compiling or running the model on its target device."""
     if requested is None:
         requested = os.environ.get(BACKEND_ENV)
-    implicit = requested is None
-    if implicit:
-        requested = "fa2" if torch.device(device).type == "cuda" and dtype == torch.bfloat16 else "sdpa"
+    if requested is None:
+        requested = "auto"
     if requested not in ATTENTION_BACKENDS:
         choices = ", ".join(ATTENTION_BACKENDS)
         raise ValueError(f"Invalid attention backend {requested!r}. Choose one of {choices}.")
@@ -193,7 +188,6 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
 
     if requested == "sdpa":
         return resolved("sdpa")
-
     device = torch.device(device)
     if device.type != "cuda":
         if requested == "auto":
@@ -207,16 +201,12 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
             f"Attention 后端 {requested} 检测设备 {device} 失败，{reason}。原始错误：{error}"
         ) from error
 
-    if implicit and capability[0] not in (8, 9):
-        if report is not None:
-            report["resolution_requested"] = "sdpa"
-        return resolved("sdpa")
-
     # Choose before execution. A failed forward/backward is never retried.
     automatic = requested == "auto"
     candidates = (requested,)
     if automatic:
-        candidates = ("fa3", "fa2") if dtype == torch.bfloat16 and head_dim % 8 == 0 else ("fa2",)
+        candidates = ("fa3", "fa2") if (not packed and dtype == torch.bfloat16
+                                         and head_dim % 8 == 0) else ("fa2",)
     for backend in candidates:
         if report is not None:
             report.update(candidate=backend, capability=list(capability), stage="加载内核")
@@ -371,6 +361,7 @@ def _document_attention_mask(positions, same_document, left):
     return (visible & same_document).unsqueeze(1)
 
 
+DOCUMENT_QUERY_BLOCK = 512
 
 
 def packed_document_attention_masks(positions, starts, window_sizes):
@@ -393,6 +384,19 @@ def _cpu_bf16(q, k, v):
     return q.device.type == "cpu" and q.dtype == k.dtype == v.dtype == torch.bfloat16
 
 
+def _document_block(q, k, v, positions, segments, start, end, left, dropout_p):
+    first = max(0, start - left) if left >= 0 else 0
+    rows, columns = positions[start:end, None], positions[None, first:end]
+    visible = columns <= rows
+    if left >= 0:
+        visible &= columns >= rows - left
+    same_document = segments[:, start:end, None] == segments[:, None, first:end]
+    return F.scaled_dot_product_attention(
+        q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
+        attn_mask=(visible & same_document).unsqueeze(1), enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
+    )
+
+
 def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     sequence_length = q.size(1)
@@ -403,9 +407,24 @@ def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0):
     if promote:
         q, k, v = q.float(), k.float(), v.float()
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    output = F.scaled_dot_product_attention(
-        q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-    )
+    if isinstance(mask, tuple):
+        positions, segments, left = mask
+        recompute = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        blocks = []
+        for start in range(0, sequence_length, DOCUMENT_QUERY_BLOCK):
+            end = min(start + DOCUMENT_QUERY_BLOCK, sequence_length)
+            args = (q, k, v, positions, segments, start, end, left, dropout_p)
+            # Rebuild each small mask on backward without saving every block.
+            if recompute:
+                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=dropout_p > 0)
+            else:
+                block = _document_block(*args)
+            blocks.append(block)
+        output = torch.cat(blocks, dim=2)
+    else:
+        output = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
+        )
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
 

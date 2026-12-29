@@ -3,6 +3,7 @@ import argparse
 from contextlib import redirect_stdout
 import json
 import math
+from pathlib import Path
 import sys
 
 
@@ -25,6 +26,9 @@ def _build(scale, variant, options, parser):
              f"--max-seq-len={options.context}", f"--device-batch-size={options.microbatch}",
              f"--total-batch-size={options.batch_tokens}", "--ffn-activation=swiglu", "--ffn-align=128",
              "--compute-dtype=bfloat16", "--embedding-precision=C", "--window-pattern=L", "--no-mtp"]
+    if scale == "D32":
+        contract = Path(__file__).resolve().parents[1] / "runs" / "d32_preflight.json"
+        flags.append(f"--ffn-hidden-dim={json.loads(contract.read_bytes())['ffn']}")
     if variant == "dsa":
         flags.extend(["--attention=dsa", "--dsa-top-k=128", "--dsa-score-gap=4"])
     else:

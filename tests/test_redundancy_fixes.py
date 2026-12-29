@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -141,10 +142,16 @@ def test_offline_inherits_local_source(tmp_path, monkeypatch, source):
     root.mkdir(parents=True)
     (root / "meta_000001.json").write_text("{}")
     config = {source: str(tmp_path / "local-missing"), "chatcore_every": -1}
-    monkeypatch.setattr(offline, "_read_metadata", lambda *_: {"sft_resume": {"config": config}})
-    monkeypatch.setattr(offline, "_verify_bound_tokenizer_snapshot", lambda *_: None)
+
+    def resolve(root, **kwargs):
+        assert root == tmp_path / "chatsft_checkpoints"
+        assert kwargs["purpose"] == "resume"
+        return SimpleNamespace(metadata={
+            "sft_resume": {"config": config}, "optimizer_ranks": [0], "tokenizer": {"sha256": "fixture"},
+        })
+
+    monkeypatch.setattr(offline, "resolve_checkpoint", resolve)
     monkeypatch.setattr(offline, "require_training_chat_binding", lambda *_: None)
-    monkeypatch.setattr(offline, "_verify_candidate_checkpoint", lambda *a, **kw: None)
     issues = offline.sft_offline_issues(**options(tmp_path, source="sft", dataset_path=None))
     assert any("local-missing" in msg for msg in issues)
     assert not any("smol-smoltalk" in msg for msg in issues)

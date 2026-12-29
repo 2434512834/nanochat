@@ -53,15 +53,18 @@ def test_historical_binding_and_strict_load():
 def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(monkeypatch, tmp_path):
     from nanochat import checkpoint_manager as manager
     from nanochat.inference import load_inference_model
-    model = _model()
+    from test_checkpoint_manager import make_tokenizer
+
+    tokenizer = make_tokenizer()
+    model = _model(vocab_size=tokenizer.get_vocab_size())
     meta = dict(bind_model_config(model.config), checkpoint_id="old-qsa",
                 context_policy=dict(runtime_max_len=100, validated_context_len=100, validation_record={}))
     monkeypatch.setattr(manager, "get_base_dir", lambda: tmp_path)
-    monkeypatch.setattr(manager, "load_checkpoint_with_tokenizer",
-                        lambda *args: (model.state_dict(), None, meta.copy(), None))
+    checkpoint_dir = tmp_path / "base_checkpoints" / "test"
+    manager.save_checkpoint(checkpoint_dir, 1, model.state_dict(), None, meta, tokenizer=tokenizer)
     opts = dict(qsa_attention_backend="compact", qsa_paged_cache=True, qsa_dynamic_rope=True)
     loaded, _, effective = load_inference_model("base", torch.device("cpu"), model_tag="test", step=1,
-                                                qsa_overrides=opts)
+                                                qsa_overrides=opts, diagnostic_checkpoint=True)
     assert opts.items() <= effective["effective_qsa"].items()
     assert effective["model_config"] == meta["model_config"]
     assert loaded.context_policy.runtime_max_len == 80
@@ -73,7 +76,7 @@ def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(mo
     assert qsa_execution(loaded) == {"3": "compact"}
     for phase, overrides in (("train", opts), ("eval", {"qsa_budget": 32})):
         with pytest.raises(manager.CheckpointCompatibilityError):
-            manager.build_model(tmp_path, 1, torch.device("cpu"), phase, qsa_overrides=overrides)
+            manager.build_model(checkpoint_dir, 1, torch.device("cpu"), phase, qsa_overrides=overrides)
 
 
 def test_qsa_unquantized_cache_and_model_scale():

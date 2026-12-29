@@ -44,7 +44,7 @@ def test_bounded_stop_and_error(monkeypatch):
 @pytest.mark.parametrize("repeat", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
-@pytest.mark.parametrize("policy", ["best_fit", "fair"])
+@pytest.mark.parametrize("policy", ["bfd", "best_fit", "epoch_first"])
 def test_sft_replay_and_accounting(monkeypatch, repeat, device, policy):
     data = [([i + 3] * 5, [0, 1, 1, 1, 1]) if i % 4 else None for i in range(21)]
 
@@ -76,6 +76,11 @@ def test_sft_replay_and_accounting(monkeypatch, repeat, device, policy):
         assert torch.equal(regions.cpu(), torch.tensor(expected.region_ids)[:, 1:])
         assert exposures == tuple(zip(expected.epoch_ids, expected.item_ids, expected.item_target_counts))
     stream.close()
+
+
+def test_removed_fair_packing_policy_is_rejected():
+    with pytest.raises(ValueError, match="Unknown SFT packing policy"):
+        ConversationPacker([None], lambda item: item, 1, 8, 2, packing_policy="fair")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

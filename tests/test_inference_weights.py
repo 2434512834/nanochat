@@ -54,6 +54,7 @@ def test_inference_weights_are_private_to_generation(tmp_path, monkeypatch, devi
     saved = path.read_bytes()
     options = dict(model_tag="tiny", step=1, attention_backend="sdpa")
     training, _, _ = checkpoints.load_model("base", device, phase="train", **options)
+    options["diagnostic_checkpoint"] = True
     training.eval()
     baseline, _, _ = load_inference_model("base", device, resident_weights=False, **options)
     model, _, meta = load_inference_model("base", device, inference_context_len=4, **options)

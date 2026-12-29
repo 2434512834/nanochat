@@ -231,12 +231,12 @@ def test_indexcache_direct_gradients(monkeypatch, latent):
     calls = []
     gather = dsa.DeepSeekSparseAttention._gather
 
-    def record(module, *args):
-        calls.append(module.layer_idx)
-        return gather(module, *args)
+    def record(module, query, *args):
+        calls.append((module.layer_idx, query.size(1)))
+        return gather(module, query, *args)
 
     monkeypatch.setattr(dsa.DeepSeekSparseAttention, "_gather", record)
     actual = train()
-    assert [calls.count(i) for i in range(4)] == [4] * 4  # Two chunks in each direction.
+    assert [[width for layer, width in calls if layer == i] for i in range(4)] == [[64, 15]] * 4
     assert actual[1]["transformer.h.0.attn.index_q.weight"].norm() > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

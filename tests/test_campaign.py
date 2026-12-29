@@ -43,6 +43,30 @@ def fake_latest(directory, *, purpose, return_details):
     return max(steps), []
 
 
+def sft_quality_fixture(step, checkpoint_id, data_fingerprint=HASH):
+    metadata = {
+        "sft_eval_protocol": {"version": 3, "validation_tasks": ["fixture"]},
+        "sft_resume": {"data_fingerprint": data_fingerprint, "lr_total_steps": step,
+                       "config": {"min_val_examples": 1, "min_val_targets": 2, "min_val_task_examples": 1}},
+    }
+    report = {"step": step, "checkpoint_id": checkpoint_id, "status": "complete", "chatcore": {}, "test": None,
+              "evaluation_data_fingerprint": data_fingerprint,
+              "validation": {"bpb": 1.0, "valid_targets": 2, "valid_bytes": 10,
+                             "coverage_verified": True, "evaluated_examples": 1, "task_counts": {"fixture": 1},
+                             "qualification": {"accepted": True}}}
+    return metadata, report
+
+
+def mock_release(directory, phase, step, metadata):
+    if phase == "base":
+        if metadata.get("optimization_run", {}).get("status") != "complete":
+            raise ValueError("Base completion not yet reached")
+        return
+    labels = json.loads((directory / "labels.json").read_text())
+    if labels.get("final") != {"step": step, "checkpoint_id": metadata["checkpoint_id"]}:
+        raise ValueError("SFT did not publish its final checkpoint")
+
+
 @pytest.mark.parametrize("dtype, scaler_state, expected", [
     ("bfloat16", None, True),
     ("torch.bfloat16", None, True),
@@ -112,6 +136,7 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
         all_unseen, reported_unseen):
     monkeypatch.setenv("NANOCHAT_DTYPE", "bfloat16")
     monkeypatch.setattr(campaign_module, "find_last_step", fake_latest)
+    monkeypatch.setattr(campaign_module, "require_completed_checkpoint", mock_release)
     monkeypatch.setattr(campaign_module, "_read_metadata",
                         lambda directory, step: json.loads((directory / f"meta_{step:06d}.json").read_bytes()))
     def fake_checkpoint(_directory, step, *_args, **_kwargs):
@@ -120,6 +145,7 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
             "tokenizer": {"sha256": TOKENIZER},
             "checkpoint_file_integrity": "sha256_model_and_optimizer",
             "checkpoint_format_version": 2, "optimizer_ranks": [0],
+            "precision_policy": {"device": "cpu", "compute_dtype": "float32"},
             "dataloader": {"states": [{"config": {}}]},
             "loop_state": {"rng_version": 2, "torch_rng_states": [capture_base_rng("cpu", 0)]},
             "sft_resume": {
@@ -183,20 +209,33 @@ def test_resume_routes_every_stage_and_acceptance_binds_reports(
                      chat_protocol=chat_protocol_record(), sft_resume=resume_state)
     with campaign.locked():
         assert campaign.next_action() == ("chat_sft", 1)
+    quality_meta, internal_evidence = sft_quality_fixture(2, "sft2")
+    quality_meta["sft_resume"].update(resume_state)
     write_checkpoint(campaign.root, "sft", 2, run_id, "sft2",
-                     source_checkpoint_id="sft1", chat_protocol=chat_protocol_record(), sft_resume=resume_state,
-                     sft_final_eval_required=True, sft_eval_protocol={"version": 2})
+                     source_checkpoint_id="sft1", chat_protocol=chat_protocol_record(), **quality_meta)
     with campaign.locked():
         assert campaign.next_action() == ("chat_sft", 2)
         internal_report = campaign.root / "chatsft_checkpoints" / campaign.manifest["model_tag"] / "sft_eval_000002.json"
-        internal_evidence = {"step": 2, "checkpoint_id": "sft2", "chatcore": {}, "test": None,
-                             "validation": {"bpb": 1.0, "valid_targets": 2, "valid_bytes": 10,
-                                            "qualification": {"accepted": True}},
-                             "evaluation_data_fingerprint": TOKENIZER}
+        internal_evidence["evaluation_data_fingerprint"] = TOKENIZER
         internal_report.write_text(json.dumps(internal_evidence), encoding="utf-8")
         assert campaign.next_action() == ("chat_sft", 2)
         internal_evidence["evaluation_data_fingerprint"] = HASH
         internal_report.write_text(json.dumps(internal_evidence), encoding="utf-8")
+        assert campaign.next_action() == ("chat_sft", 2)
+        failed = dict(internal_evidence, status="evaluation_failed", error="injected failure")
+        internal_report.write_text(json.dumps(failed), encoding="utf-8")
+        assert campaign.next_action() == ("chat_sft", 2)
+        unqualified = dict(internal_evidence, status="evaluation_unqualified", validation={
+            **internal_evidence["validation"], "valid_targets": 1,
+            "qualification": {"accepted": False, "reason": "too_few_targets"},
+        })
+        internal_report.write_text(json.dumps(unqualified), encoding="utf-8")
+        with pytest.raises(CampaignError, match="did not qualify: too_few_targets"):
+            campaign.next_action()
+        internal_report.write_text(json.dumps(internal_evidence), encoding="utf-8")
+        (internal_report.parent / "labels.json").write_text(json.dumps({
+            "final": {"step": 2, "checkpoint_id": "sft2"},
+        }), encoding="utf-8")
         assert campaign.next_action() == ("sft_eval", 2)
         report = campaign.root / "sft_report.json"
         protocol = {"version": 1, "suite_sha256": HASH,

@@ -112,7 +112,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         if device.type == "cuda":
             report["gpu"] = torch.cuda.get_device_name(device)
         selected = model.configure_attention_backend(
-            device, requested, preflight_batch_size=batch_size, report=report,
+            device, requested, preflight_batch_size=batch_size, report=report, packed=independent,
         )
         if independent and selected == "fa2":
             from nanochat.attention.fa2_train import preflight_packed_fa2

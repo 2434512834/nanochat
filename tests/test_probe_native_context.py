@@ -81,6 +81,7 @@ def test_post_update_context_and_adamw(length):
     assert result["post_update"]["kv_max_abs"] <= 1e-5
     assert result["post_update"]["rotary_capacity"] == length
     assert result["adamw"]["state_count"] > 0 and result["adamw"]["step"] == 1
+    assert result["muon"]["group_count"] > 0 and result["muon"]["updated_parameters"] > 0
     assert "cuda_update_ms" not in result and "cuda_tokens_per_second" not in result
     calls = result["post_update"]["attention"]["calls"]
     assert calls[0]["q"][2] == length and calls[0]["causal"]

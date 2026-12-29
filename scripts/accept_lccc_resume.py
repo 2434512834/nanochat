@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -27,30 +29,109 @@ runpy.run_module('scripts.base_train', run_name='__main__')
 """
 
 
+def compare_state(left, right, path=""):
+    """Compare checkpoint trees using exact bytes and FP64 diagnostic norms."""
+    mismatches = []
+    tensor_count = 0
+    finite = True
+    maximum = None
+    norm_delta = norm_reference = 0.0
+    metrics_valid = True
+
+    def mismatch(path, reason):
+        mismatches.append({"path": path or "<root>", "reason": reason})
+
+    def norm(tensor):
+        return torch.linalg.vector_norm(tensor).item()
+
+    def visit(a, b, path):
+        nonlocal tensor_count, finite, maximum, norm_delta, norm_reference, metrics_valid
+        if type(a) is not type(b):
+            mismatch(path, f"type: {type(a).__name__} != {type(b).__name__}")
+            metrics_valid = False
+            return
+        if isinstance(a, torch.Tensor):
+            tensor_count += 1
+            if (a.dtype, a.shape, a.layout) != (b.dtype, b.shape, b.layout):
+                mismatch(path, f"tensor schema: {a.dtype},{tuple(a.shape)},{a.layout} != "
+                               f"{b.dtype},{tuple(b.shape)},{b.layout}")
+                metrics_valid = False
+                return
+            if a.layout != torch.strided:
+                mismatch(path, f"unsupported tensor layout: {a.layout}")
+                metrics_valid = False
+                return
+            numerical = a.is_floating_point() or a.is_complex()
+            if numerical and not bool(torch.isfinite(a).all() & torch.isfinite(b).all()):
+                mismatch(path, "nonfinite tensor values")
+                finite = False
+                metrics_valid = False
+                return
+            a, b = a.detach().cpu().contiguous().reshape(-1), b.detach().cpu().contiguous().reshape(-1)
+            exact = torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            if not exact:
+                mismatch(path, "tensor bytes differ")
+            if numerical and a.numel():
+                dtype = torch.complex128 if a.is_complex() else torch.float64
+                a = a.to(dtype)
+                norm_reference = math.hypot(norm_reference, norm(a))
+                if exact:
+                    maximum = max(maximum or 0.0, 0.0)
+                else:
+                    delta = b.to(dtype) - a
+                    norm_delta = math.hypot(norm_delta, norm(delta))
+                    maximum = max(maximum or 0.0, delta.abs().max().item())
+            elif exact:
+                maximum = max(maximum or 0.0, 0.0)
+            return
+        if isinstance(a, dict):
+            for key in a:
+                child_path = f"{path}.{key}" if path else str(key)
+                if key in b:
+                    visit(a[key], b[key], child_path)
+                else:
+                    mismatch(child_path, "missing from candidate")
+                    metrics_valid = False
+            for key in b:
+                if key not in a:
+                    child_path = f"{path}.{key}" if path else str(key)
+                    mismatch(child_path, "unexpected in candidate")
+                    metrics_valid = False
+            return
+        if isinstance(a, (list, tuple)):
+            if len(a) != len(b):
+                mismatch(path, f"sequence length: {len(a)} != {len(b)}")
+                metrics_valid = False
+            for index, (item_a, item_b) in enumerate(zip(a, b)):
+                visit(item_a, item_b, f"{path}[{index}]")
+            return
+        if type(a) is float:
+            if not math.isfinite(a) or not math.isfinite(b):
+                mismatch(path, "nonfinite scalar value")
+                finite = False
+            elif struct.pack("d", a) != struct.pack("d", b):
+                mismatch(path, "scalar bits differ")
+        elif a != b:
+            mismatch(path, "scalar values differ")
+
+    visit(left, right, path)
+    relative_l2 = absolute_error = None
+    if metrics_valid and finite and maximum is not None and math.isfinite(maximum):
+        absolute_error = maximum
+        if math.isfinite(norm_delta) and math.isfinite(norm_reference):
+            relative_l2 = norm_delta / norm_reference if norm_reference else (0.0 if norm_delta == 0 else None)
+    return {"bitwise_equal": not mismatches, "finite": finite, "mismatches": mismatches,
+            "max_abs_error": absolute_error, "relative_l2_error": relative_l2,
+            "tensor_count": tensor_count}
+
+
 def compare_values(left, right, path=""):
-    """Return exact mismatch paths and the largest tensor absolute error."""
-    if type(left) is not type(right):
-        return [path or "<root>"], None, 0
-    if isinstance(left, torch.Tensor):
-        if left.dtype != right.dtype or left.shape != right.shape:
-            return [path or "<root>"], None, 1
-        if torch.equal(left, right):
-            return [], 0.0, 1
-        difference = (left.float() - right.float()).abs().max().item()
-        return [path or "<root>"], difference, 1
-    if isinstance(left, dict):
-        if left.keys() != right.keys():
-            return [path or "<root>"], None, 0
-        results = [compare_values(left[key], right[key], f"{path}.{key}") for key in left]
-    elif isinstance(left, (list, tuple)):
-        if len(left) != len(right):
-            return [path or "<root>"], None, 0
-        results = [compare_values(a, b, f"{path}[{i}]") for i, (a, b) in enumerate(zip(left, right))]
-    else:
-        return ([] if left == right else [path or "<root>"]), None, 0
-    return ([item for paths, _, _ in results for item in paths],
-            max((value for _, value, _ in results if value is not None), default=None),
-            sum(count for _, _, count in results))
+    """Return exact mismatch paths and the largest floating tensor error."""
+    result = compare_state(left, right, path)
+    paths = [item["path"] for item in result["mismatches"]]
+    if not path and isinstance(left, dict):
+        paths = [f".{item}" if item != "<root>" else item for item in paths]
+    return paths, result["max_abs_error"], result["tensor_count"]
 
 
 def main(argv=None):

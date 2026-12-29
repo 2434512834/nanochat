@@ -67,11 +67,28 @@ def test_auto_missing_extensions_falls_back_but_explicit_request_fails(mock_gpu,
     assert [row["candidate"] for row in report["fallbacks"]] == ["fa3", "fa2"]
     report = {}
     monkeypatch.delenv(attention.BACKEND_ENV, raising=False)
-    for requested in ("fa2", None):
-        with pytest.raises(RuntimeError, match="flash_attn"):
+    assert attention.resolve_attention_backend(mock_gpu, torch.bfloat16, 64, report=report).name == "sdpa"
+    assert report["fallback_count"] == 2
+    for requested, dependency in (("fa2", "flash_attn"), ("fa3", "kernels")):
+        with pytest.raises(RuntimeError, match=dependency):
             attention.resolve_attention_backend(mock_gpu, torch.bfloat16, 64, requested, report=report)
-        assert report["resolution_requested"] == "fa2"
+        assert report["resolution_requested"] == requested
         assert report["fallback_count"] == 0 and report["resolved_backend"] is None
+
+
+@pytest.mark.parametrize("requested", [None, "auto"])
+def test_packed_training_falls_back_without_loading_unsegmented_fa3(mock_gpu, monkeypatch, requested):
+    monkeypatch.delenv(attention.BACKEND_ENV, raising=False)
+    monkeypatch.setattr(attention, "_load_flash_attention_3", lambda _: pytest.fail("unexpected FA3"))
+
+    def missing_fa2():
+        raise _missing("flash_attn")
+
+    monkeypatch.setattr(attention, "_load_flash_attention_2", missing_fa2)
+    report = {}
+    resolved = attention.resolve_attention_backend(mock_gpu, torch.bfloat16, 64, requested, report=report, packed=True)
+    assert resolved.name == "sdpa"
+    assert report["fallback_count"] == 1 and report["fallbacks"][0]["candidate"] == "fa2"
 
 
 def test_explicit_fa3_does_not_silently_replace_packed_attention(mock_gpu, monkeypatch):

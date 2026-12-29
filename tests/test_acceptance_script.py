@@ -18,6 +18,7 @@ def _run(tmp_path, *args, extra_env=None):
                 "NANOCHAT_ACCEPT_SPLIT_AUDIT_REPORT"):
         environment.pop(key, None)
     environment["NANOCHAT_ACCEPT_REPORT_ROOT"] = str(tmp_path)
+    environment["NANOCHAT_4060_PYTHON"] = sys.executable
     environment.update(extra_env or {})
     result = subprocess.run(
         ["bash", "runs/acceptance.sh", *args], cwd=ROOT, env=environment,

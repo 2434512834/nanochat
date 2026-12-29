@@ -1,7 +1,7 @@
 {
   "controls": {"baseline":"GQA-2","gqa-4":"GQA-4","mla":"MLA"},
   "supplement": {
-    "gdn-qsa":{"text-profile":"qwen4","qsa-kv-heads":2,"qsa-multiscale":true,"qsa-adaptive":true,"ffn-activation":"swiglu"},
+    "gdn-qsa":{"text-profile":"qwen4","attention-layout":"grouped-qsa","qsa-kv-heads":2,"qsa-multiscale":true,"qsa-adaptive":true,"ffn-activation":"swiglu"},
     "kda-dsa":{"text-profile":"kimi-pro","dsa-mla":true,"ffn-activation":"situ"}
   },
   "extra": {

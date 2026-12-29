@@ -153,17 +153,22 @@ def test_partial_fp32_moments_are_valid_only_for_imports():
 
 
 def test_fresh_stage_preserves_small_updates_to_bf16_source_table():
-    table = torch.nn.Embedding(16, 4, dtype=torch.bfloat16)
+    model = _model()
+    table = model.transformer.wte.to(torch.bfloat16)
     with torch.no_grad():
         table.weight.fill_(1)
-    opt = make_optimizer(table, SimpleNamespace(optimizer="adamw", lr=1e-5))
-    table(torch.arange(16)).sum().backward()
+    opt = make_optimizer(model, SimpleNamespace(lr=1e-5))
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            parameter.grad = torch.zeros_like(parameter)
+    table(torch.arange(model.config.vocab_size)).sum().backward()
     opt.step()
     assert table.weight.dtype == torch.float32 and (table.weight < 1).all()
     assert opt.state[table.weight]["exp_avg"].dtype == torch.float32
-    resumed = torch.nn.Embedding(16, 4, dtype=torch.bfloat16)
-    make_optimizer(resumed, SimpleNamespace(optimizer="adamw", lr=1e-5, resume_step=1))
-    assert resumed.weight.dtype == torch.float32
+    resumed = _model()
+    resumed_table = resumed.transformer.wte.to(torch.bfloat16)
+    make_optimizer(resumed, SimpleNamespace(lr=1e-5, resume_step=1))
+    assert resumed_table.weight.dtype == torch.float32
 
 
 def _missing_gradient_worker(rank, rendezvous):

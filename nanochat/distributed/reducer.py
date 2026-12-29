@@ -1,5 +1,6 @@
 """DDP owns reduction. MuonAdamW still owns clipping, state and parameter gathers."""
 
+import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
@@ -8,8 +9,13 @@ from nanochat.optim import MuonAdamW
 
 def _gloo_sum(group, bucket):
     # MuonAdamW.step handles Gloo SUM -> AVG after selecting local owners.
-    work = dist.all_reduce(bucket.buffer(), group=group, async_op=True)
-    return work.get_future().then(lambda future: future.value()[0])
+    # Finish the CPU reduction before returning a completed future so the hook
+    # cannot leave a Python callback running during process-group teardown.
+    grad = bucket.buffer()
+    dist.all_reduce(grad, group=group)
+    future = torch.futures.Future()
+    future.set_result(grad)
+    return future
 
 
 class DDPMuonAdamW(MuonAdamW):

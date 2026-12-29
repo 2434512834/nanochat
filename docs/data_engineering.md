@@ -23,11 +23,11 @@ The source is ModelScope `common-pile/project_gutenberg_filtered`, pinned to
 revision `0085662f59d69c7c54eb6051e9652c9322f84846`. The preparation script
 streams the first gzip shard and stops at Project Gutenberg ID 100, *The Complete
 Works of William Shakespeare*. It writes one Parquet row in `train/`, preserving
-the document boundary, and a `source.json` manifest with the original ID, URL,
+the document boundary, and a manifest with the original ID, URL,
 license, revision, text SHA256, Parquet SHA256, tokenizer and token count. The
 large Parquet file and model checkpoints belong outside Git. A second,
-independent Gutenberg record (ID 10, the King James Bible) is used only as the
-`val/` split required by the CPT loader. Its provenance is in
+independent Gutenberg record (ID 10, the King James Bible) supplies the CPT
+`val/` split and held-out retrieval background. Its provenance is in
 `gutenberg_val_actual.json`.
 
 On the cloud host, the source is under `/hy-tmp/gutenberg`. The observed GPT-2
@@ -45,41 +45,43 @@ python -m scripts.prepare_gutenberg_long /hy-tmp/gutenberg \
   --document-id 10 --split val --min-tokens 1
 ```
 
-The engineering training probe uses a native BPE tokenizer trained on this
-document with 1,024 vocabulary entries. Its actual token count and tokenizer
-snapshot are recorded separately from the GPT-2 source measurement. It performs
-full next-token supervision over each continuous sequence and saves model and
-optimizer state after every step:
+The engineering probe runs `scripts.base_train` with the formal OBFD loader
+and a native 1,024-entry BPE tokenizer fitted to Train. Its report binds the
+dataset and tokenizer fingerprints, records actual supervised source offsets,
+and compares standard checkpoints after an uninterrupted run and a new process
+started from the first committed update.
 
 ```bash
-for length in 8192 32768 131072 524288 1048576; do
+data=/hy-tmp/gutenberg
+work=/hy-tmp/long-accept
+for length in 8192 32768 131072 524288; do
   python -m scripts.accept_real_long_context \
-    --parquet /hy-tmp/gutenberg/train/gutenberg-100.parquet \
-    --work /hy-tmp/long-accept --length "$length" --steps 1
+    --data "$data" --work "$work" --length "$length" --steps 2 --compare-resume
 done
 python -m scripts.accept_real_long_context \
-  --parquet /hy-tmp/gutenberg/train/gutenberg-100.parquet \
-  --work /hy-tmp/long-accept --length 1048576 --steps 2 --resume
+  --data "$data" --work "$work" --length 1048576 --steps 3 --compare-resume
 python -m scripts.bench_data_context \
-  128 8192 32768 131072 524288 1048576 \
-  --real-work /hy-tmp/long-accept
-python -m scripts.bench_bf16_gradient_reference
-for mode in off miss hit resume; do
+  128 512 2048 8192 32768 131072 524288 1048576 \
+  --checkpoint-dir "$work/1048576/full/base_checkpoints/long-context" --checkpoint-step 3 \
+  --background-parquet "$data/train/gutenberg-100.parquet" \
+  --held-out-parquet "$data/val/gutenberg-10.parquet" \
+  --memorize-work "$work/retrieval-fixed"
+for mode in off miss hit resume verify; do
   python -m scripts.accept_real_cpt_cache \
-    --data /hy-tmp/gutenberg \
-    --tokenizer /hy-tmp/long-accept/tokenizer.json \
+    --data "$data" --tokenizer "$work/tokenizer" \
     --work /hy-tmp/cpt-cache-accept --mode "$mode"
 done
+python -m scripts.bench_bf16_gradient_reference
 python -m pytest -q tests/test_prepare_gutenberg_long.py \
   tests/test_bench_data_context.py \
   tests/test_qsa_backends.py::test_historical_binding_and_strict_load
 ```
 
-This is an engineering check using repeated exposure to one real document. It
-does not measure broad pretraining quality. A random or minimally trained model's
-key-value recall score is not a valid long-distance retrieval acceptance result;
-the short-context ability must be established first, then tested with held-out
-keys, values, and seeds.
+The fixed-three memorization stage writes a separate checkpoint and records the
+training examples and losses. Retrieval advances from 128 tokens only after
+three fixed cases, three held-out cases and at least 90% of 30 additional
+independent cases pass. Its metrics are separate from the engineering training
+and replay results.
 
 The recorded cloud run used an RTX 3090 and a legacy PyTorch 2.4 image with
 compatibility shims for two API calls; project-required PyTorch is 2.9.1.

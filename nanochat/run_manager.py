@@ -197,9 +197,16 @@ def select_resume(root, *, phase, run_id=None, step=None, model_tag=None):
             if not owners:
                 continue
             owner, rows = next(iter(owners.items()))
-            if any(_terminal(raw) for _, raw in rows) or (
-                labels is not None and parse_training_json(labels).get("final") is not None
-            ):
+            final_published = labels is not None and parse_training_json(labels).get("final") is not None
+            terminal_rows = [(number, raw) for number, raw in rows if _terminal(raw)]
+            unpublished_base_final = None
+            if phase == "base" and not final_published and len(terminal_rows) == 1:
+                number, raw = terminal_rows[0]
+                state = raw.get("optimization_run") or {}
+                if (state.get("status") == "complete" and state.get("terminal_work_complete") is True
+                        and state.get("final_evaluation_complete") is True):
+                    unpublished_base_final = number
+            if final_published or (terminal_rows and unpublished_base_final is None):
                 raise ValueError(f"run {owner} is complete")
             chosen = max(rows, key=lambda row: row[0]) if step is None else next(
                 (row for row in rows if row[0] == step), None,
@@ -207,6 +214,8 @@ def select_resume(root, *, phase, run_id=None, step=None, model_tag=None):
             if chosen is None:
                 raise ValueError(f"run {owner} has no checkpoint at step {step}")
             number, raw = chosen
+            if unpublished_base_final is not None and number != unpublished_base_final:
+                raise ValueError(f"run {owner} can only recover publication of step {unpublished_base_final}")
             attempt = raw["run_identity"].get("attempt_id")
             if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
                 raise ValueError("invalid checkpoint attempt ID")
@@ -227,6 +236,7 @@ def select_resume(root, *, phase, run_id=None, step=None, model_tag=None):
                 raw["sft_resume"]["data_fingerprint"] != manifest["data_fingerprints"]["sft_source"]
                 or raw["source_checkpoint_id"] != manifest["source_checkpoint"]["checkpoint_id"]
                 or not re.fullmatch(r"[0-9a-f]{32}", raw["sft_parent_id"])
+                or raw.get("sft_parent") != config.get("sft_parent")
             ):
                 raise ValueError("SFT checkpoint data or parent differs from the run manifest")
             if phase == "rl" and (
@@ -243,7 +253,12 @@ def select_resume(root, *, phase, run_id=None, step=None, model_tag=None):
             ):
                 raise ValueError("DPO checkpoint data or parent differs from the run manifest")
             status = (raw.get("optimization_run") or {}).get("status", raw.get("run_status", "in_progress"))
-            if status not in {"in_progress", "signal_stopped", "budget_stopped"}:
+            recoverable = {"in_progress", "signal_stopped", "budget_stopped"}
+            if phase in {"base", "sft"}:
+                recoverable.update(("evaluation_pending", "evaluation_failed"))
+            if unpublished_base_final is not None:
+                recoverable.add("complete")
+            if status not in recoverable:
                 raise ValueError(f"checkpoint status {status!r} does not permit resume")
             with ExitStack() as probe:
                 lock = acquire_training_lock(directory, phase=phase)
@@ -255,7 +270,7 @@ def select_resume(root, *, phase, run_id=None, step=None, model_tag=None):
                 event = _last_event(manifest_path.with_name("events.jsonl"))
                 if event.get("event") == "finished":
                     status = event.get("status", status)
-                    if status not in {"signal_stopped", "budget_stopped", "in_progress"}:
+                    if status not in recoverable:
                         raise ValueError(f"run {owner} finished with status {status!r}")
                 metadata = _verify_candidate_checkpoint(directory, number, purpose="resume")
                 verify_selection(directory, {"snapshot": snapshot, "labels": labels})

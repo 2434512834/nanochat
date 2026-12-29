@@ -1,5 +1,5 @@
-from test_checkpoint_manager import make_tokenizer, save
-import json
+from test_checkpoint_manager import make_tokenizer, optimizer_fixture, save
+from test_checkpoint_selection import publish_base
 import os
 from pathlib import Path
 
@@ -41,9 +41,9 @@ def test_sft_offline_preflight_checks_bound_tokenizer_and_active_eval_tasks(monk
     snapshot, = (checkpoint / "tokenizers").glob("*.json")
     snapshot.write_bytes(b"wrong tokenizer")
     issues = sft_offline_issues(**options(
-        tmp_path, dataset_path=None, chatcore_enabled=True,
+        tmp_path, dataset_path=None, chatcore_enabled=True, purpose="diagnostic",
     ))
-    assert any("tokenizer binding" in issue and "SHA-256 mismatch" in issue for issue in issues)
+    assert any("source checkpoint" in issue and "SHA-256 mismatch" in issue for issue in issues)
     assert any("smol-smoltalk/default/train" in issue for issue in issues)
     assert any("cais--mmlu/all/validation" in issue for issue in issues)
     assert any("openai--gsm8k/main/train" in issue for issue in issues)
@@ -52,31 +52,28 @@ def test_sft_offline_preflight_checks_bound_tokenizer_and_active_eval_tasks(monk
     assert not any("auxiliary_train" in issue for issue in issues)
 
 
-def test_builtin_sft_dev_preflight_does_not_require_public_test_data(monkeypatch, tmp_path):
+def test_builtin_sft_preflight_requires_own_test_sources_for_isolation(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
     issues = sft_offline_issues(**options(tmp_path, dataset_path=None))
     assert any("cais--mmlu/all/validation" in issue for issue in issues)
     assert any("openai--gsm8k/main/train" in issue for issue in issues)
-    assert not any(issue.startswith("task ") and "/test:" in issue for issue in issues)
+    assert any("smol-smoltalk/default/test" in issue for issue in issues)
+    assert any("cais--mmlu/all/test" in issue for issue in issues)
+    assert any("openai--gsm8k/main/test" in issue for issue in issues)
+    assert not any("ai2_arc/" in issue or "openai_humaneval/" in issue for issue in issues)
 
 
-def test_sft_offline_requires_warm_start_shards_only_at_matching_world_size(monkeypatch, tmp_path):
+def test_sft_offline_rejects_warm_start_with_mismatched_world_size_or_corrupt_shard(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")
     checkpoint = tmp_path / "base_checkpoints" / "d1"
-    save(checkpoint, 1, make_tokenizer())
-    path = checkpoint / "meta_000001.json"
-    meta = json.loads(path.read_text())
-    meta["optimizer_ranks"] = [0, 1]
-    for rank in meta["optimizer_ranks"]:
-        meta["checkpoint_manifest"]["files"].append(dict(
-            meta["checkpoint_manifest"]["files"][0], path=f"optim_000001_rank{rank}.pt",
-        ))
-    path.write_text(json.dumps(meta))
-    changed = sft_offline_issues(**options(tmp_path, world_size=1, load_optimizer=True))
-    matching = sft_offline_issues(**options(tmp_path, world_size=2, load_optimizer=True))
-    assert not any("optim_000001_rank" in issue for issue in changed)
+    publish_base(checkpoint, step=1, optimizer=optimizer_fixture())
+    changed = sft_offline_issues(**options(tmp_path, world_size=2, load_optimizer=True))
+    assert any("optimizer state does not match" in issue for issue in changed)
+    (checkpoint / "optim_000001_rank0.pt").write_bytes(b"corrupt")
+    matching = sft_offline_issues(**options(tmp_path, world_size=1, load_optimizer=True))
     assert any("optim_000001_rank0.pt" in issue for issue in matching)
-    assert any("optim_000001_rank1.pt" in issue for issue in matching)
+    weights_only = sft_offline_issues(**options(tmp_path, world_size=1, load_optimizer=False))
+    assert not any("source checkpoint" in issue for issue in weights_only)
 
 
 def _gloo_sft_offline_worker(rank, init_file, result_dir):

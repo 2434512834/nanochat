@@ -10,7 +10,8 @@ def test_preflight_requires_loadable_dependencies(monkeypatch, tmp_path, failure
     ctx = options(["--output", str(tmp_path), "--disk-gib", "0"])
     monkeypatch.setattr(preflight, "inspect_hardware", lambda ctx: {})
     monkeypatch.setattr(preflight.importlib.metadata, "version", lambda name: {
-        "torch": "2.9.1", "tiktoken": "0.11.0", "kernels": "0.11.7"
+        "torch": "2.9.1", "tiktoken": "0.11.0", "kernels": "0.11.7",
+        "jieba": "0.42.1", "regex": "2025.9.1",
     }.get(name, "99.0"))
     seen = []
 

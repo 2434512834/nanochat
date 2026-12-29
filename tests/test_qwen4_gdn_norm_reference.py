@@ -1,9 +1,11 @@
 """Qwen4 reference-only BF16 GDN gated-norm cast order."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 
 from nanochat.attention.gdn import GatedDeltaNet
+from nanochat.gpt import GPT
 from nanochat.model_config import GPTConfig
 
 
@@ -62,3 +64,34 @@ def test_reference_gate_preserves_batch_token_and_head_order_and_gradients():
 def test_default_training_mode_keeps_original_gdn_path():
     config = GPTConfig(n_embd=32, n_head=4, n_layer=4, text_profile="qwen4", attention_layout="grouped-qsa")
     assert not GatedDeltaNet(config, 0).reference_gated_norm
+
+
+@pytest.mark.parametrize("profile", ["native", "qwen4"])
+@pytest.mark.parametrize("layout", ["standard", "grouped-qsa"])
+def test_gdn_initialization_follows_constructed_layout(profile, layout):
+    config = GPTConfig(n_layer=4, n_embd=32, n_head=4, n_kv_head=2, vocab_size=64, sequence_len=16,
+                       compute_dtype="float32", text_profile=profile, attention_layout=layout, qsa_budget=8)
+    with torch.device("meta"):
+        model = GPT(config)
+    model.to_empty(device="cpu")
+    layer = model.transformer.h[0].attn
+    assert isinstance(layer, GatedDeltaNet)
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.fill_(torch.nan)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(73)
+        model.init_weights()
+
+    assert all(parameter.isfinite().all() for parameter in layer.parameters())
+    assert layer.taps.count_nonzero() > 0
+    assert bool(layer.c_proj.weight.count_nonzero()) == (profile == "qwen4")
+    grouped = layout == "grouped-qsa"
+    assert layer.grouped_values == grouped
+    scale_parameters = {"decay_log_scale", "decay_bias", "output_scale"}
+    assert scale_parameters.intersection(dict(layer.named_parameters())) == (scale_parameters if grouped else set())
+    if grouped:
+        decay = layer.decay_log_scale.exp()
+        assert ((decay >= .01) & (decay <= 16)).all()
+        torch.testing.assert_close(layer.decay_bias, torch.ones_like(layer.decay_bias), atol=0, rtol=0)
+        torch.testing.assert_close(layer.output_scale, torch.ones_like(layer.output_scale), atol=0, rtol=0)

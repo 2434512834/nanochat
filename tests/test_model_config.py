@@ -23,8 +23,10 @@ def _config(tokenizer, **overrides):
 def _save(directory, *, optimizer=None):
     tokenizer = make_tokenizer()
     config = _config(tokenizer)
+    model = GPT(config)
+    model.init_weights()
     checkpoint_manager.save_checkpoint(
-        directory, 1, {"weights": torch.ones(1)}, optimizer,
+        directory, 1, model.state_dict(), optimizer,
         {"model_config": asdict(config)}, tokenizer=tokenizer,
     )
     return config, tokenizer
@@ -35,7 +37,7 @@ def test_legacy_config_rejection_is_nonmutating():
         "sequence_len": 16, "vocab_size": 13000, "n_layer": 2, "n_head": 2, "n_embd": 32,
     }}
     before = json.dumps(metadata)
-    with pytest.raises(ValueError, match="incomplete model config binding"):
+    with pytest.raises(ValueError, match="requires explicit attention layout and schedule"):
         checkpoint_manager.model_config_from_checkpoint(metadata)
     assert json.dumps(metadata) == before
 
@@ -90,11 +92,12 @@ def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
     ("n_kv_head", 3, "divisible by KV heads"),
     ("window_pattern", "LS?", "Invalid window_pattern"),
     ("long_window", 15, "window sizes must satisfy"),
-    ("ffn_activation", "gelu", "Unsupported FFN activation"),
+    ("ffn_activation", "unsupported_for_test", "Unsupported FFN activation"),
     ("compute_dtype", "auto", "Unknown compute dtype"),
 ])
 def test_invalid_model_config_is_rejected_before_construction(field, value, error):
-    config = _config(make_tokenizer(), **{field: value})
+    config = _config(make_tokenizer())
+    setattr(config, field, value)
     with pytest.raises(ValueError, match=error):
         parse_model_config({"model_config": asdict(config)})
     with pytest.raises(ValueError, match=error):
@@ -121,7 +124,7 @@ def test_canonical_config_and_fp8_export_round_trip(tmp_path):
 
 @pytest.mark.parametrize(("field", "value", "error"), [
     ("window_pattern", "S", "model config SHA-256 mismatch"),
-    ("ffn_activation", "swiglu", "model config SHA-256 mismatch"),
+    ("ffn_activation", "gelu", "model config SHA-256 mismatch"),
     ("rope_theta", 500000, "unknown GPTConfig fields"),
 ])
 def test_config_tampering_is_detected_before_weight_load(tmp_path, monkeypatch, field, value, error):

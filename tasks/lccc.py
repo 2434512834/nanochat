@@ -89,7 +89,9 @@ class LCCC(Task):
         row = table.slice(local_row, 1).to_pylist()[0]
         decision = classify_lccc_turns(row["turns"])
         if self._identity_fields:
-            decision["source_identity"] = {field: row[field] for field in (*self._identity_fields, "sample_id")
+            decision["source_identity"] = {field: row[field] for field in (
+                *self._identity_fields, "sample_id", "source_file", "source_position",
+            )
                                            if row.get(field) is not None}
         if row.get("expected_behavior") in ("answer", "clarify", "refuse"):
             decision["expected_behavior"] = row["expected_behavior"]

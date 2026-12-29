@@ -13,6 +13,7 @@ from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.training_routes.evidence_data import align_copy, batch, encode, load_splits
 from nanochat.training_routes.stage_options import stage_settings
 from scripts import evidence_train, paired_eval
+from scripts.accept_lccc_resume import compare_state
 from scripts.online_pair import sample_reply
 from test_checkpoint_manager import make_tokenizer
 
@@ -86,7 +87,8 @@ def test_restore_evidence_mid_interval(tmp_path, monkeypatch):
     a, opt, meta, _ = read("whole")
     b, opt2, meta2, _ = read("segment")
     torch.testing.assert_close(a, b, atol=0, rtol=0)
-    torch.testing.assert_close(opt, opt2, atol=0, rtol=0)
+    optimizer = compare_state(opt, opt2)
+    assert optimizer["bitwise_equal"], optimizer["mismatches"]
     assert meta["curve"] == meta2["curve"]
     assert all(row["weight"] == .5 for row in meta["curve"])
     assert json.loads((tmp_path/"whole/result.json").read_bytes())["test"]["total"] == 16

@@ -31,9 +31,10 @@ if [[ "$*" == *"scripts.training_result sync"* ]]; then
     exit 0
 fi
 if [[ "$*" == *"scripts.training_result verify"* ]]; then exit "${NC_VERIFY_EXIT:-0}"; fi
+if [[ "$*" == *"scripts.chat_sft"* ]]; then exit "${NC_SFT_EXIT:-0}"; fi
 if [[ "$*" == *"torch.cuda.device_count()"* ]]; then echo "${NC_DETECTED_WORKERS:-1}"; fi
 if [[ "$*" == *"scripts.training_result checkpoint"* ]]; then
-    if [[ "${!#}" == base ]]; then echo 123; else echo 456; fi
+    if [[ "${!#}" == base ]]; then printf '%s\n' "${NC_BASE_STEP:-123}"; else echo 456; fi
 fi
 """)
     python.chmod(0o755)
@@ -94,6 +95,22 @@ def test_launcher_binds_stages_to_the_new_run_and_verified_steps(launch, name, t
         assert "--step=456" in next(call for call in training if "eval.chat_eval" in call)
 
 
+@pytest.mark.parametrize("name", ["runcpu", "H100_speedrun"])
+def test_launchers_reject_polluted_step_output(launch, name):
+    result, calls, _ = launch(name, 0, extra_env={"NC_BASE_STEP": "Padding vocab_size from 303 to 320\n4"})
+    assert result.returncode == 2 and "Invalid base final checkpoint step" in result.stderr
+    assert not any("eval.base_eval" in call or "scripts.chat_sft" in call for call in calls)
+
+
+@pytest.mark.parametrize("name", ["runcpu", "H100_speedrun"])
+def test_launchers_propagate_sft_qualification_failure(launch, name):
+    result, calls, _ = launch(name, 0, extra_env={"NC_SFT_EXIT": "2"})
+    assert result.returncode == 2
+    assert any("scripts.chat_sft" in call for call in calls)
+    assert not any("scripts.training_result checkpoint" in call and call.split("\t")[1].endswith(" sft")
+                   for call in calls)
+
+
 @pytest.mark.parametrize(("name", "points", "tokens"), [
     ("scaling_laws", 24, 52428800), ("miniseries", 8, 41943040), ("H100_speedrun", 1, 41943040),
 ])
@@ -141,24 +158,19 @@ def test_sweep_uses_structured_metrics_and_effective_batch(tmp_path, monkeypatch
         training_result._sweep_row(tmp_path, "example", 2, None)
 
 
-def test_sweep_rejects_early_stop_even_when_compute_is_close_to_budget(tmp_path, monkeypatch):
+def test_sweep_rejects_early_stop_even_when_compute_is_close_to_budget(tmp_path):
+    from test_checkpoint_selection import publish_base
+
     tag, step, scheduled = "scaling", 99, 100
     batch, scaling_params = 320, 80
     budget = 6 * scaling_params * batch * scheduled
-    identity = {"run_id": "a" * 32, "attempt_id": "b" * 32}
     directory = tmp_path / "base_checkpoints" / tag
-    log = directory / "run_records" / identity["run_id"] / identity["attempt_id"] / "events.jsonl"
-    log.parent.mkdir(parents=True)
-    event = {**identity, "event": "finished", "phase": "base", "status": "complete", "step": step}
-    log.write_text(json.dumps(event) + "\n", encoding="utf-8")
-    metadata = {"run_identity": identity, "checkpoint_id": "c" * 32,
-                "training_schedule": {"num_iterations": scheduled, "total_batch_size": batch},
-                "optimization_run": {"status": "complete"}, "user_config": {"target_flops": budget}}
+    metadata = publish_base(directory, step)
+    metadata["training_schedule"]["num_iterations"] = scheduled
     (directory / f"meta_{step:06d}.json").write_text(json.dumps(metadata), encoding="utf-8")
-    monkeypatch.setattr(training_result, "find_last_step", lambda *_args, **_kwargs: (step, []))
 
     assert 6 * scaling_params * batch * step / budget == pytest.approx(.99)
-    with pytest.raises(ValueError, match="did not finish the scheduled number of updates"):
+    with pytest.raises(ValueError, match="all scheduled updates"):
         training_result._sweep_row(tmp_path, tag, 2, budget)
 
 
@@ -208,9 +220,10 @@ def test_sweep_rechecks_existing_record_before_skipping(tmp_path, launch):
 
 def _finished_scaling_attempt(tmp_path):
     from dataclasses import asdict
-    from nanochat.checkpoint_manager import save_checkpoint
+    from nanochat.checkpoint_manager import _read_metadata, publish_checkpoint_labels, save_checkpoint
     from nanochat.gpt import GPT
     from test_checkpoint_manager import base_resume_metadata, make_tokenizer, optimizer_fixture, small_config
+    from test_checkpoint_selection import write_manifest
 
     tag, step = "scaling_1e18_d1", 5
     identity = {"run_id": "a" * 32, "attempt_id": "b" * 32}
@@ -223,10 +236,15 @@ def _finished_scaling_attempt(tmp_path):
     model = GPT(config)
     model.init_weights()
     counts = model.num_scaling_params()
-    meta = {**base_resume_metadata(total=step), "run_identity": identity,
-            "optimization_run": {"status": "complete"}, "model_config": asdict(config)}
+    meta = {**base_resume_metadata(total=step), "run_identity": identity, "val_bpb": 1.1,
+            "optimization_run": {"status": "complete", "terminal_work_complete": True,
+                                 "final_evaluation_complete": True}, "model_config": asdict(config)}
+    meta["loop_state"]["min_val_bpb"] = 1.1
     meta["user_config"].update(target_flops=1e18, model_tag=tag)
     save_checkpoint(source, step, model.state_dict(), optimizer_fixture(step=step), meta, tokenizer=tokenizer)
+    saved = _read_metadata(source, step)
+    write_manifest(source, "base", saved, steps=step, data={"validation": saved["validation_data_fingerprint"]})
+    publish_checkpoint_labels(source, step, final=True)
     event = {**identity, "event": "finished", "phase": "base", "status": "complete", "step": step,
              "attempt_updates": step, "nominal_tokens": step * meta["training_schedule"]["total_batch_size"],
              "validation_bpb": 1.1, "core_score": 0.2, "attempt_wall_seconds": 3.0,

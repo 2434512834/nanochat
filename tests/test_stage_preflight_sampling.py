@@ -22,7 +22,7 @@ from nanochat.training_routes.parallel import StageGroup
 from nanochat.training_routes.stage_optimizer import make_optimizer
 from nanochat.training_routes.stage_options import stage_settings
 from scripts import stage_train
-from test_checkpoint_manager import make_tokenizer, small_config
+from test_checkpoint_manager import checkpoint_weights_fixture, make_tokenizer, small_config
 
 
 def test_hard_draw_keeps_first_tie_across_blocks_and_rng(monkeypatch):
@@ -65,8 +65,8 @@ def _payload(group):
     resume = dict(contract=contract, completed=0, rank_states=[{"rank": i} for i in range(group.size)])
     meta = dict(**bind_model_config(small_config(tok)), precision_policy=precision, step=0,
                 stage_training=dict(**binding, before={}), stage_resume=resume)
-    weights = {"table": torch.arange(6.).reshape(2, 3)}
-    state = dict(param_groups=[dict(params=[0], lr=.01)], state={},
+    weights = checkpoint_weights_fixture(tok)
+    state = dict(param_groups=[dict(kind="adamw", params=[0], lr=.01)], state={},
                  stage_rng=dict(sampler=random.Random(5 + group.rank).getstate(),
                                 cpu=torch.get_rng_state(), cuda=None))
     return weights, state, meta, tok
@@ -106,7 +106,7 @@ def test_probe_cleans_up_io_and_content_failures(tmp_path, monkeypatch, failure)
     def corrupt(*args, **kwargs):
         model, state, meta, tok = read(*args, **kwargs)
         if failure == "model":
-            model["table"] = model["table"] + 1
+            model["smear_lambda"] = model["smear_lambda"] + 1
         else:
             state["stage_rng"]["sampler"] = random.Random(9).getstate()
         return model, state, meta, tok
@@ -284,4 +284,6 @@ def test_cpt_hard_window_and_probe_do_not_change_resumed_trajectory(tmp_path, mo
     actual, actual_opt, meta = load_checkpoint(resumed, 2, "cpu", load_optimizer=True)
     assert "checkpoint_preflight" not in meta["stage_training"]["settings"]
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    torch.testing.assert_close(actual_opt, expected_opt, atol=0, rtol=0)
+    from scripts.accept_lccc_resume import compare_state
+
+    assert compare_state(actual_opt, expected_opt)["mismatches"] == []

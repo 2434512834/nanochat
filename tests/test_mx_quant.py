@@ -39,7 +39,7 @@ def test_mx_training_checkpoint_and_packed_generation(tmp_path, monkeypatch, dev
     tok = make_tokenizer()
     config = GPTConfig(sequence_len=8, vocab_size=tok.get_vocab_size(), n_layer=1,
                        n_head=2, n_kv_head=2, n_embd=32, ffn_hidden_dim=35,
-                       compute_dtype="float32", mx_qat=True, experts=experts)
+                       ffn_activation="swiglu", compute_dtype="float32", mx_qat=True, experts=experts)
     model = GPT(config).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
@@ -57,13 +57,15 @@ def test_mx_training_checkpoint_and_packed_generation(tmp_path, monkeypatch, dev
     directory = tmp_path / checkpoints.CHECKPOINT_FAMILIES["base"] / "tiny"
     directory.mkdir(parents=True)
     checkpoints.save_checkpoint(directory, 1, model.state_dict(), None, bind_model_config(config), tokenizer=tok)
-    options = dict(model_tag="tiny", step=1, attention_backend="sdpa", inference_dtype="float32")
+    options = dict(model_tag="tiny", step=1, attention_backend="sdpa", inference_dtype="float32",
+                   diagnostic_checkpoint=True)
     unpacked, _, _ = load_inference_model("base", device, **options)
     packed, _, meta = load_inference_model("base", device, packed_mx=True, **options)
     ffn = unpacked.transformer.h[0].mlp
     assert isinstance((ffn.experts[0] if experts else ffn).c_fc, MXLinear)
     report = meta["inference_weights"]
-    assert len(report["mx_packed_layers"]) == 2 * (experts or 1)
+    assert len(report["mx_packed_layers"]) == 3 * (experts or 1)
+    assert sum(name.endswith(".c_gate") for name in report["mx_packed_layers"]) == (experts or 1)
     assert report["parameter_bytes_after"] + report["mx_packed_buffer_bytes"] < report["parameter_bytes_before"]
     with torch.inference_mode():
         torch.testing.assert_close(packed(ids), unpacked(ids), rtol=0, atol=0)

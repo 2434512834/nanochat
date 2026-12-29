@@ -119,9 +119,12 @@ def test_decay_rounding_rejected_by_schedule_restore_and_step(kind, dtype, decay
     group = _muon(q) if kind == "muon" else _adam(q)
     group.update(lr=1., initial_lr=1., weight_decay=decay, matrix=True)
     opt = MuonAdamW([_adam(p), group])
-    assert safe_matrix_decay(opt.param_groups, decay, .01, 1.) == .01
-    with pytest.raises(ValueError, match="Unsafe"):
-        safe_matrix_decay(opt.param_groups, decay, .01, 1., resume=True)
+    if kind == "muon":
+        assert safe_matrix_decay(opt.param_groups, decay, .01, 1.) == .01
+        with pytest.raises(ValueError, match="Unsafe"):
+            safe_matrix_decay(opt.param_groups, decay, .01, 1., resume=True)
+    else:
+        assert safe_matrix_decay(opt.param_groups, decay, .01, 1., resume=True) == decay
     with pytest.raises(ValueError, match="weight decay"):
         opt.load_state_dict(deepcopy(opt.state_dict()))
     with pytest.raises(ValueError, match="weight decay"):

@@ -217,19 +217,10 @@ def test_one_epoch_sft_checkpoint(tmp_path):
 
 
 def _real_epoch(tmp_path, monkeypatch, device, *, interrupt=False):
+    from test_sft_trajectory import train_verified_base_parent
+
     tokenizer, plan, path = _recipe(tmp_path)
-    cfg = small_config(tokenizer)
-    cfg.sequence_len = 128
-    cfg.compute_dtype = "float32"
-    with torch.random.fork_rng(devices=[]):
-        torch.random.default_generator.manual_seed(42)
-        model = GPT(cfg)
-        model.init_weights()
-    base = tmp_path / "base_checkpoints" / "mixed"
-    save_checkpoint(base, 0, model.state_dict(), None,
-                    {**bind_model_config(cfg), "base_lr_scale": .015625, "training_schedule": {"total_batch_size": 128}},
-                    tokenizer=tokenizer)
-    parent = dict(family="base", step=0, checkpoint_id=json.loads((base/"meta_000000.json").read_bytes())["checkpoint_id"])
+    parent, base_weights = train_verified_base_parent(tmp_path, "mixed", tokenizer, monkeypatch)
     stage = dict(mode="sft", args=[
         f"--device-type={device}", "--compute-dtype=float32", "--attention-backend=sdpa", "--cuda-graph=off",
         "--device-batch-size=1", "--total-batch-size=128", "--eval-every=-1", "--eval-tokens=512",
@@ -259,7 +250,7 @@ def _real_epoch(tmp_path, monkeypatch, device, *, interrupt=False):
         monkeypatch.setattr(training_cycle, "execute", lambda *a: pytest.fail("completed SFT ran twice"))
         assert training_cycle.train_direct(stage, output, parent) == step
     weights, optim, meta, _ = load_checkpoint_with_tokenizer(output, step, torch.device("cpu"), load_optimizer=True)
-    assert optim and any(not torch.equal(weights[k], p) for k, p in model.named_parameters())
+    assert optim and any(not torch.equal(weights[name], initial) for name, initial in base_weights.items())
     assert meta["sft_coverage"]["effective_targets"] == plan["coverage"]["supervised_tokens"]
     assert meta["sft_exposures"]["local_distribution"]["difficulty"]["0"]["samples"] == 2
 

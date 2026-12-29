@@ -194,9 +194,9 @@ def _save(path, step, *, kind="latest", bad=None):
                 **base_resume_metadata(), "model_config": asdict(small_config(tok))}
     weights = checkpoint_weights_fixture(tok, float("nan") if bad == "model" else 1.)
     state = optimizer_fixture()
-    state["state"][0]["exp_avg"] = torch.tensor(float("inf") if bad == "optimizer" else 1.)
-    # Match both AdamW moments to the scalar parameter in this fixture.
-    state["state"][0]["exp_avg_sq"] = torch.ones_like(weights["smear_lambda"])
+    parameter = weights["smear_lambda"]
+    state["state"][0]["exp_avg"] = torch.full_like(parameter, float("inf") if bad == "optimizer" else 1.)
+    state["state"][0]["exp_avg_sq"] = torch.ones_like(parameter)
     save_checkpoint(path, step, weights, state, metadata, tokenizer=tok)
 
 

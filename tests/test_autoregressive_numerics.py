@@ -11,7 +11,8 @@ GRADIENT_LIMIT = 1e-3
 
 @pytest.fixture
 def bf16_device(request):
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+    if (not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8
+            or not torch.cuda.is_bf16_supported()):
         pytest.skip("requires native CUDA BF16")
     # The model initializer uses the global generator. Do not perturb other tests.
     with torch.random.fork_rng():
