@@ -33,6 +33,10 @@ SPECIAL_TOKENS = list(SPECIAL_TOKEN_IDS_V1)
 ISN_TOKENS = ("<|understand|>", "<|execute|>")
 
 
+def tokenizer_sha256(tokenizer):
+    return hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest()
+
+
 def _registry_ids(registry_version, merge_count):
     ids = dict(SPECIAL_TOKEN_IDS_V1)
     if registry_version == 2:

@@ -99,12 +99,14 @@ def test_finite_admission_budget_is_independent_of_rejection_order(tmp_path, lay
         store.close()
 
 
-def test_admission_reuse_and_packer_resume_do_not_render_again(tmp_path):
+@pytest.mark.parametrize("bind_admission_plan", [True, False])
+def test_admission_reuse_and_packer_resume_do_not_render_again(tmp_path, bind_admission_plan):
     data = ["a", None, "b", "c", "d"]
     render = lambda _: ([0, 1, 2, 3, 4, 5, 6, 7], [0, 0, 0, 0, 1, 1, 1, 1], 0)
     packer = _packer(data, render)
     store = prepare_examples(packer, tmp_path, {"data": "frozen"})
     packer.prepared_examples = store
+    packer.bind_admission_plan = bind_admission_plan
     first = next(packer)
     state = packer.state_dict()
     expected = [batch.item_ids for batch in packer]
@@ -116,9 +118,14 @@ def test_admission_reuse_and_packer_resume_do_not_render_again(tmp_path):
     try:
         assert reused.reused
         restored.prepared_examples = reused
+        restored.bind_admission_plan = bind_admission_plan
         restored.load_state_dict(state)
         assert [batch.item_ids for batch in restored] == expected
         assert first.item_ids == (0,)
+        if not bind_admission_plan:
+            uncached = _packer(data, render)
+            uncached.load_state_dict(state)
+            assert [batch.item_ids for batch in uncached] == expected
     finally:
         reused.close()
 
@@ -292,5 +299,5 @@ def test_real_finite_sft_uses_fixed_admitted_budget_and_resumes_exactly(tmp_path
     legacy = _run([*[arg for arg in args if not arg.startswith("--model-step=")],
                    "--resume-step=1"], legacy_root)
     assert legacy.returncode != 0
-    assert "Unsupported SFT learning-rate progress policy" in legacy.stdout + legacy.stderr
+    assert "Unsupported SFT data budget policy" in legacy.stdout + legacy.stderr
     assert not (legacy_checkpoint / "meta_000002.json").exists()

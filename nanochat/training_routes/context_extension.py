@@ -11,8 +11,9 @@ from .rotary import rotary_limits
 class CorpusWindows:
     """Split each order independently at training time. Never join different rows."""
 
-    def __init__(self, args, limit):
+    def __init__(self, args, limit, *, encode_document=None):
         self.limit = limit
+        self.encode_document = encode_document
         self.rules = {}
         self.stats = {}
         self.documents = {} if hasattr(args, "min_train_coverage") else None
@@ -47,7 +48,8 @@ class CorpusWindows:
         stats["rows"] += 1
         chunks = 0
         for example in encode_row(
-            row, "cpt", tokenizer, size, overlap=overlap_check, validation=validation, stride_overlap=overlap
+            row, "cpt", tokenizer, size, overlap=overlap_check, validation=validation, stride_overlap=overlap,
+            encode_document=self.encode_document,
         ):
             labels = example[0][1]
             stats["chunks"] += 1

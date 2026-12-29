@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "defaults": {
+    "base": ["--independent-documents", "--fair-packing"],
+    "cpt": ["--example-storage=disk", "--sampler=fair", "--token-weighted-sampling"],
+    "sft": ["--sft-packing-policy=fair"]
+  },
+  "presets": {
+    "4k": {"context_tokens": 4096},
+    "8k": {"context_tokens": 8192},
+    "32k": {"context_tokens": 32768},
+    "128k": {"context_tokens": 131072},
+    "256k": {"context_tokens": 262144},
+    "512k": {"context_tokens": 524288},
+    "1m": {"context_tokens": 1048576}
+  }
+}

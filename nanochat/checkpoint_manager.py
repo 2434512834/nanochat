@@ -31,7 +31,7 @@ from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
-    RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot,
+    RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot, tokenizer_sha256,
 )
 from nanochat.common import setup_default_logging
 
@@ -102,10 +102,6 @@ def _validate_chat_state(metadata):
 
 
 @lru_cache(maxsize=8)
-def tokenizer_sha256(tokenizer):
-    return hashlib.sha256(tokenizer.to_snapshot_bytes()).hexdigest()
-
-
 def _optimizer_filename(step, rank):
     return f"optim_{step:06d}_rank{rank:d}.pt"
 

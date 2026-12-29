@@ -750,6 +750,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     fim_rate=0.0, fim_spm_rate=0.0,
     finite=None,
     isolation_snapshot=None,
+    tokenized_cache_dir=None,
     _track_state=True,
     _resources=None,
 ):
@@ -876,6 +877,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             reject_cross_split_duplicates=reject_cross_split_duplicates and isolation_snapshot is None,
             isolation_snapshot=isolation_snapshot,
         )
+    if tokenized_cache_dir is not None and not _track_state:
+        raise ValueError("Tokenized cache requires a tracked dataset identity.")
+    tokenized_cache = None
     if _track_state or exact_resume:
         dataset_signature = _dataset_signature(parquet_paths)
         dataset_manifests, verified_hashes = _verified_dataset_manifests(
@@ -897,6 +901,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             dataset_signature = hashlib.sha256(json.dumps(
                 [dataset_signature, shard_hashes], sort_keys=True,
             ).encode()).hexdigest()
+        if tokenized_cache_dir is not None:
+            from nanochat.tokenized_cache import TokenizedCache
+            from nanochat.tokenizer import tokenizer_sha256
+
+            tokenized_cache = TokenizedCache(
+                _resources, tokenized_cache_dir, dataset=dataset_signature,
+                tokenizer=tokenizer_sha256(tokenizer),
+                preprocessing={"bos": tokenizer.get_bos_token_id(), "max_document_chars": max_document_chars,
+                               "max_document_tokens": max_document_tokens},
+            )
         config = {
             "rank": rank,
             "world_size": world_size,
@@ -1041,7 +1055,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             return None
         return result[0] if validate_tokens(result[0], ref) else None
 
-    def encode_documents(texts, refs):
+    def encode_uncached(texts, refs):
         try:
             result = tokenizer.encode(texts, prepend=bos_token, num_threads=tokenizer_threads)
             if len(result) != len(refs):
@@ -1051,6 +1065,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             return [encode_one(text, ref) for text, ref in zip(texts, refs)]
         return [tokens if validate_tokens(tokens, ref) else None
                 for tokens, ref in zip(result, refs)]
+
+    def encode_documents(texts, refs):
+        if tokenized_cache is None:
+            return encode_uncached(texts, refs)
+        return tokenized_cache.encode(texts, refs, encode_uncached)
 
     if exact_resume:
         texts = _restore_buffer_texts(parquet_paths, doc_refs)

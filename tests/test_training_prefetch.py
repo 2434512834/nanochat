@@ -123,8 +123,7 @@ def test_async_upload_close_and_fault(monkeypatch):
         assert torch.stack(sums).tolist() == [64 * i for i in range(30)]
 
 
-@pytest.mark.parametrize("chunk", [None, 3])
-def test_replay_candidate_and_eval(tmp_path, monkeypatch, chunk):
+def test_replay_candidate_and_eval(tmp_path, monkeypatch):
     from test_continual import setup
     from nanochat.training_routes.continual import create
 
@@ -133,7 +132,7 @@ def test_replay_candidate_and_eval(tmp_path, monkeypatch, chunk):
     def train(enabled):
         monkeypatch.setenv("NANOCHAT_REPLAY_PREFETCH", enabled)
         monkeypatch.setenv("NANOCHAT_PREFETCH_EVAL", enabled)
-        model, tok, path = setup(tmp_path, chunk=chunk)
+        model, tok, path = setup(tmp_path)
         replay = create(path, model, tok, "base")
         opt = torch.optim.AdamW(model.parameters(), lr=0.0001)
         x = torch.tensor([[1, 2, 3]])

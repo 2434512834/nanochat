@@ -88,12 +88,19 @@ def parse_routes(parser, mode):
     parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
     parser.add_argument("--sampler", choices=("uniform", "length", "hard", "fair"), default="uniform")
     if mode == "cpt":
-        parser.add_argument("--token-weighted-sampling", action="store_true", default=argparse.SUPPRESS,
+        parser.add_argument("--tokenized-cache-dir", type=Path, default=argparse.SUPPRESS)
+        parser.add_argument("--token-weighted-sampling", action=argparse.BooleanOptionalAction,
+                            default=argparse.SUPPRESS,
                             help="Interpret fair source weights as expected shares of supervised tokens")
     parser.add_argument("--initial-fraction", type=float, default=0.25)
     parser.add_argument("--hard-candidates", type=int, default=4)
     parser.add_argument("--lr-decay", choices=("linear", "cosine", "sqrt"), default="linear")
-    args = parser.parse_args()
+    if mode == "cpt":
+        from nanochat.data_profile import parse_data_profile
+
+        args = parse_data_profile(parser, "cpt")
+    else:
+        args = parser.parse_args()
     if mode == "distill":
         from .conditional_kd import configure
         configure(args, parser)
@@ -167,7 +174,7 @@ def stage_settings(args):
         key: str(value.resolve()) if isinstance(value, Path) else value
         for key, value in vars(args).items()
         if key not in ("save_every", "save_every_seconds", "resume", "run_id", "resume_step",
-                       "gpu_budget_hours", "checkpoint_preflight")
+                       "gpu_budget_hours", "checkpoint_preflight", "tokenized_cache_dir")
         and not key.startswith("budget_")
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
@@ -211,6 +218,8 @@ def stage_settings(args):
         settings.pop("prefetch_groups")
     if settings.get("example_storage") == "memory":
         settings.pop("example_storage")
+    if not settings.get("token_weighted_sampling"):
+        settings.pop("token_weighted_sampling", None)
     for key, default in {"online_max_tokens": 256, "online_attempts": 4,
                          "attention_backend": None, "preference": "dpo",
                          "compute_dtype": "float32", "skip_prompt_logits": False,

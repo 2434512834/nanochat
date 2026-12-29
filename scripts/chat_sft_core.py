@@ -561,6 +561,7 @@ class ConversationPacker:
         self.data_binding = data_binding
         self.vocab_size = vocab_size
         self.prepared_examples = prepared_examples
+        self.bind_admission_plan = True
         self.epoch = 0
         self.epoch_position = 0
         self._epoch_valid_count = 0
@@ -777,7 +778,7 @@ class ConversationPacker:
             **self._packing_layout(),
             **({"data_binding": self.data_binding} if self.data_binding is not None else {}),
             **({"admission_fingerprint": self.prepared_examples.fingerprint}
-               if self.prepared_examples is not None else {}),
+               if self.bind_admission_plan and self.prepared_examples is not None else {}),
             "epoch": self.epoch,
             "epoch_position": self.epoch_position,
             "epoch_valid_count": self._epoch_valid_count,
@@ -809,7 +810,8 @@ class ConversationPacker:
             raise ValueError("SFT packing state does not match this dataset or distributed layout")
         if state.get("data_binding") != self.data_binding:
             raise ValueError("SFT packed buffer has a different data, tokenizer or chat policy binding")
-        fingerprint = self.prepared_examples.fingerprint if self.prepared_examples is not None else None
+        fingerprint = (self.prepared_examples.fingerprint
+                       if self.bind_admission_plan and self.prepared_examples is not None else None)
         if state.get("admission_fingerprint") != fingerprint:
             raise ValueError("SFT packed buffer has a different admission plan")
         buffer = state.get("buffer")

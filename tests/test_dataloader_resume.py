@@ -1,8 +1,10 @@
 import json
 import os
 import random
+import sqlite3
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from itertools import islice
 
@@ -35,6 +37,64 @@ def training_shards(tmp_path):
 def read_batches(loader, count):
     # Retain each checkpoint after the generator advances, but copy the reused token buffers.
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
+
+
+def test_persistent_tokenized_cache_is_equivalent_and_versioned(tmp_path):
+    class CountingTokenizer(SyntheticTokenizer):
+        def __init__(self, version):
+            self.version = version
+            self.calls = 0
+
+        def to_snapshot_bytes(self):
+            return self.version
+
+        def encode(self, documents, *, prepend, num_threads):
+            self.calls += 1
+            return super().encode(documents, prepend=prepend, num_threads=num_threads)
+
+    split = tmp_path / "val"
+    split.mkdir()
+    shard = split / "data.parquet"
+    pq.write_table(pa.table({"text": ["1", "2", "3"]}), shard)
+    cache = tmp_path / "cache"
+
+    def run(tokenizer, directory, resume=None, max_document_tokens=None):
+        with closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            tokenizer, 1, 3, "val", device="cpu", data_dir=tmp_path,
+            buffer_size=2, tokenizer_batch_size=2, independent_documents=True,
+            resume_state_dict=resume, tokenized_cache_dir=directory, max_document_tokens=max_document_tokens,
+        )) as batches:
+            return [(x.tolist(), y.tolist(), state, docs.tolist()) for x, y, state, docs in batches]
+
+    before = run(CountingTokenizer(b"v1"), None)
+    cold = CountingTokenizer(b"v1")
+    assert run(cold, cache) == before
+    assert cold.calls > 0
+    warm = CountingTokenizer(b"v1")
+    assert run(warm, cache) == before
+    assert run(warm, cache, before[1][2]) == before[1:]
+    assert warm.calls == 0
+    cache_file, = cache.glob("*.sqlite3")
+    with closing(sqlite3.connect(cache_file)) as connection, connection:
+        connection.execute("UPDATE documents SET payload = ?", (b"corrupt",))
+    recovered = CountingTokenizer(b"v1")
+    assert run(recovered, cache) == before
+    assert recovered.calls > 0
+    concurrent_cache = tmp_path / "concurrent_cache"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        jobs = [workers.submit(run, CountingTokenizer(b"v1"), concurrent_cache) for _ in range(2)]
+        assert all(job.result() == before for job in jobs)
+    other = CountingTokenizer(b"v2")
+    assert run(other, cache) == before
+    assert other.calls > 0
+    changed_config = CountingTokenizer(b"v1")
+    run(changed_config, cache, max_document_tokens=20)
+    assert changed_config.calls > 0
+    pq.write_table(pa.table({"text": ["1", "2", "4"]}), shard)
+    changed_data = CountingTokenizer(b"v1")
+    assert run(changed_data, cache) != before
+    assert changed_data.calls > 0
+    assert len(list(cache.glob("*.sqlite3"))) == 4
 
 
 def test_experiment_pack_preserves_fixed_input_and_target_order():

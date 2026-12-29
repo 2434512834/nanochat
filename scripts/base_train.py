@@ -105,6 +105,7 @@ from nanochat.gpu_profiles.precision import check_fp8
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.attention_report import configure_training_attention, hybrid_execution
 from eval.base_eval import evaluate_core
+from nanochat.data_profile import parse_data_profile
 print_banner()
 
 # -----------------------------------------------------------------------------
@@ -113,7 +114,7 @@ parser = base_parser()
 parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
 parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
-args = parser.parse_args()
+args = parse_data_profile(parser, "base")
 if args.attention_config is not None and (args.resume or args.resume_from_step >= 0):
     parser.error("--attention-config applies only to fresh runs; resume uses checkpoint attention")
 if args.attention_config is not None:
@@ -1300,6 +1301,7 @@ with measure_phase("data_init"):
             fair_packing=args.fair_packing,
             context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
             row_group_cache_bytes=args.row_group_cache_bytes,
+            tokenized_cache_dir=args.tokenized_cache_dir,
             bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,

@@ -885,7 +885,8 @@ class GPT(ModelStats, nn.Module):
             positions = torch.arange(T, device=idx.device)
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
-            if self.config.qsa_budget is not None and compact_qsa(self.config):
+            if (self.config.attention_variant == "gdn"
+                    or (self.config.qsa_budget is not None and compact_qsa(self.config))):
                 # Both GDN and QSA consume segment boundaries directly. Reused
                 # document labels must never connect disjoint packed segments.
                 segments = torch.cumsum(starts, 1, dtype=torch.int32)

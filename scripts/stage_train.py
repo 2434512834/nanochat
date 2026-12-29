@@ -446,7 +446,23 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
 
     if mode == "cpt":
         from nanochat.training_routes.context_extension import CorpusWindows
-        windows = CorpusWindows(args, limit)
+        encode_document = None
+        cache_dir = getattr(args, "tokenized_cache_dir", None)
+        if cache_dir is not None:
+            from data.parquet.quality import sha256_file
+            from nanochat.tokenized_cache import TokenizedCache
+
+            sources = [args.train, args.validation, args.replay, args.replay_validation,
+                       *(Path(path) for _, path in args.task)]
+            dataset = [sha256_file(path) for path in sources if path is not None]
+            cache = TokenizedCache(resources, cache_dir, dataset=dataset,
+                                   tokenizer=tokenizer_sha256(tokenizer), preprocessing={"stage": "cpt"},
+                                   write_buffer_bytes=4 * 1024**2)
+
+            def encode_document(text):
+                return cache.encode([text], [None], lambda texts, _: [tokenizer.encode(texts[0])])[0]
+
+        windows = CorpusWindows(args, limit, encode_document=encode_document)
         guard = guard or SplitGuard("cpt", include_documents=args.selection_manifest is not None)
 
     def encode_text(row, split, validation=False):

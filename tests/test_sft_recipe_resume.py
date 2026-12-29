@@ -62,8 +62,11 @@ def test_capped_recipe_survives_process_restart(tmp_path):
     ]
 
     def run(folder, *, resume=False, crash=False):
-        result = _run([*args, "--resume-step=1" if resume else "--model-step=0"], folder, crash=crash)
+        cache_args = ["--tokenized-cache-dir", str(tmp_path / "sft_tokens")] if folder == part else []
+        result = _run([*args, *cache_args, "--resume-step=1" if resume else "--model-step=0"], folder, crash=crash)
         assert result.returncode == (75 if crash else 0), result.stdout[-1400:] + result.stderr[-1600:]
+        if resume:
+            assert "local cache reused" in result.stdout
 
     directory = "chatsft_checkpoints/trajectory"
     run(root)

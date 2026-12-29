@@ -90,6 +90,7 @@ from scripts.chat_sft_core import (
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
 from nanochat import local_recipe
+from nanochat.data_profile import parse_data_profile
 from scripts.sft_admission import (
     ADMITTED_DATA_POLICY, STEP_DATA_POLICY,
     combine_admission_plans, prepare_examples, validate_data_budget_policy,
@@ -101,7 +102,7 @@ from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = sft_parser()
-args = parser.parse_args()
+args = parse_data_profile(parser, "sft")
 if args.run_id is not None and not args.resume:
     parser.error("--run-id requires --resume")
 from nanochat.training_ops.runtime import Controls, operations, activation_sampling
@@ -1087,12 +1088,13 @@ if args.sft_dataset_path or local_mix:
 admission_store = None
 admission_plan = None
 lr_epoch_examples = len(train_dataset)
-if data_budget_policy == ADMITTED_DATA_POLICY or args.reasoning_corpus:
+needs_admission_plan = data_budget_policy == ADMITTED_DATA_POLICY or args.reasoning_corpus
+if needs_admission_plan or args.tokenized_cache_dir:
     admission_started = time.monotonic()
     admission_error = None
     try:
         admission_store = prepare_examples(
-            train_packer, Path(base_dir) / "sft_admission",
+            train_packer, args.tokenized_cache_dir or Path(base_dir) / "sft_admission",
             {"data_fingerprint": data_fingerprint, "chat": chat_binding,
              "max_sft_chars": args.max_sft_chars,
              "mmlu_epochs": args.mmlu_epochs, "gsm8k_epochs": args.gsm8k_epochs,
@@ -1116,10 +1118,10 @@ if data_budget_policy == ADMITTED_DATA_POLICY or args.reasoning_corpus:
         plans = [item for item, _ in admissions]
         if train_packer.repeat and any(plan != plans[0] for plan in plans[1:]):
             raise ValueError("SFT ranks disagree on full-corpus admission")
-        admission_plan = combine_admission_plans(plans[:1] if train_packer.repeat else plans, len(train_dataset))
-        if local_mix and admission_plan["accepted_examples"] != len(train_dataset):
+        prepared_plan = combine_admission_plans(plans[:1] if train_packer.repeat else plans, len(train_dataset))
+        if local_mix and prepared_plan["accepted_examples"] != len(train_dataset):
             raise ValueError("frozen local mixture lost examples during admission")
-        if resuming and resume_meta.get("admission_plan") != admission_plan:
+        if needs_admission_plan and resuming and resume_meta.get("admission_plan") != prepared_plan:
             raise ValueError("SFT effective admission budget or rendered data differs from the checkpoint")
     except Exception as error:
         plan_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
@@ -1131,9 +1133,12 @@ if data_budget_policy == ADMITTED_DATA_POLICY or args.reasoning_corpus:
         raise ValueError("SFT admission plan differs across ranks or resume: " +
                          "; ".join(error for error in plan_errors if error))
     train_packer.prepared_examples = admission_store
-    lr_epoch_examples = admission_plan["accepted_examples"]
+    train_packer.bind_admission_plan = bool(needs_admission_plan)
+    if needs_admission_plan:
+        admission_plan = prepared_plan
+        lr_epoch_examples = admission_plan["accepted_examples"]
     atexit.register(admission_store.close)
-    print0(f"SFT admission: {lr_epoch_examples:,}/{len(train_dataset):,} usable examples; "
+    print0(f"SFT admission: {prepared_plan['accepted_examples']:,}/{len(train_dataset):,} usable examples; "
            f"local cache {'reused' if admission_store.reused else 'prepared'} in "
            f"{time.monotonic() - admission_started:.2f}s")
     mark_startup_phase("admission_prepare")

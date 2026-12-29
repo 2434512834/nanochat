@@ -3,7 +3,8 @@
 from .admission import distill_messages, preference_trajectories, rlvr_messages
 
 
-def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0):
+def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, stride_overlap=0,
+               encode_document=None):
     from .admission import validate_declared_split
 
     validate_declared_split(row, validation)
@@ -12,7 +13,7 @@ def encode_row(row, mode, tokenizer, limit, *, overlap=None, validation=False, s
         if not isinstance(content, str) or not content.strip():
             raise ValueError("text must be a nonempty string")
         bos = tokenizer.get_bos_token_id()
-        tokens = tokenizer.encode(content)
+        tokens = (encode_document or tokenizer.encode)(content)
         if overlap is not None:
             overlap.check(tokens, validation)
         if not tokens:

@@ -177,6 +177,9 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "0")
     stage_train.main("cpt")
     monkeypatch.setenv("NANOCHAT_PREFETCH_BATCHES", "3")
+    if token_weighted:
+        args_cache = tmp_path / "cpt_tokens"
+        argv.extend(["--tokenized-cache-dir", str(args_cache)])
 
     class PendingStop:
         polls = iter([False, True])
@@ -234,6 +237,7 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
     expected, _, reference = build_model(uninterrupted, 3, torch.device("cpu"), "eval")
     actual, _, restored = build_model(resumed, 3, torch.device("cpu"), "eval")
     if token_weighted:
+        assert len(list(args_cache.glob("*.sqlite3"))) >= 1
         assert restored["stage_training"]["settings"]["supervised_tokens_per_example"] == {
             "train": (len(tokenizer.encode("abc")) + len(tokenizer.encode("defgh"))) / 2,
             "replay": float(len(tokenizer.encode("q"))),

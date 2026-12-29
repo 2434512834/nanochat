@@ -106,6 +106,8 @@ def base_parser():
     parser.add_argument("--shuffle-active-groups", type=int, help="Maximum row groups per window (4)")
     parser.add_argument("--shuffle-buffer-bytes", type=int, help="Estimated payload budget per window (256 MiB, minimum one raw batch)")
     parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
+    parser.add_argument("--tokenized-cache-dir", type=str,
+                        help="Optional persistent cache for pre-packing training document tokens")
     parser.add_argument("--row-group-cache-mib", type=int, default=None,
                         help="experimental decoded Parquet text cache per rank in MiB (default: off, inherited on resume)")
     parser.add_argument("--prefetch", action=argparse.BooleanOptionalAction, default=None,
@@ -305,6 +307,7 @@ def sft_parser():
     parser.add_argument("--reasoning-corpus", type=lambda path: str(Path(path).resolve()),
                         help="Use a compiled reasoning train/dev bundle; SFT never reads sealed test data")
     parser.add_argument("--sft-sampling-recipe", help="Frozen TaskMixture or standalone local-sft-v1 JSON")
+    parser.add_argument("--tokenized-cache-dir", help="Optional directory for persistent rendered SFT examples")
     parser.add_argument("--reject-cross-split-duplicates", action="store_true",
                         help="require a local converted manifest and reject normalized exact duplicates across splits")
     parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")

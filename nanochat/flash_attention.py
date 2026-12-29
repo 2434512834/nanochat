@@ -375,6 +375,8 @@ def _document_attention_mask(positions, same_document, left):
 
 def packed_document_attention_masks(positions, starts, window_sizes):
     """Protect packed source boundaries without splitting any visible document prefix."""
+    if positions.numel() > 8192:
+        raise ValueError("Packed documents above 8192 tokens require a backend that supports compact boundaries")
     # Count transitions so reused document IDs cannot connect distant segments.
     segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
     same_document = segments[:, :, None] == segments[:, None, :]

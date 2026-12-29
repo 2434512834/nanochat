@@ -6,6 +6,36 @@ from nanochat.gpt import GPT, GPTConfig
 from scripts.training_cli import base_parser
 
 
+def test_gdn_packing_uses_segment_boundaries(monkeypatch):
+    config = GPTConfig(sequence_len=128, vocab_size=64, n_embd=64, n_layer=1,
+                       n_head=1, n_kv_head=1, attention_variant="gdn", compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    torch.nn.init.normal_(model.transformer.h[0].attn.c_proj.weight, std=0.05)
+    ids = torch.randint(64, (1, 128))
+    documents = torch.arange(128).div(64, rounding_mode="floor")[None, :]
+
+    def no_dense(*args):
+        pytest.fail("GDN packed documents must use segment boundaries")
+
+    monkeypatch.setattr("nanochat.gpt.packed_document_attention_masks", no_dense)
+    changed = ids.clone()
+    changed[:, :64] = (changed[:, :64] + 1) % 64
+    original = model(ids, document_ids=documents)
+    actual = model(changed, document_ids=documents)
+    torch.testing.assert_close(original[:, 64:], actual[:, 64:])
+    actual.square().mean().backward()
+
+
+def test_long_packed_dense_mask_is_rejected_before_allocation():
+    from nanochat.flash_attention import packed_document_attention_masks
+
+    positions = torch.arange(8193)
+    with pytest.raises(ValueError, match="require a backend that supports compact boundaries"):
+        packed_document_attention_masks(positions, torch.zeros((1, len(positions)), dtype=torch.bool), [(-1, 0)])
+
+
 @pytest.mark.parametrize("variant", ["gdn+qsa", "kda+dsa", "gdp", "gdp+sparse-mqa", "dsa",
                                      "gated-dsa+indexcache", "csa2"])
 def test_full_sequence(variant):

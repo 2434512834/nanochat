@@ -268,6 +268,20 @@ checkpoint_manager.load_checkpoint_with_tokenizer = load_without_data_identity
     assert checkpoints(root) == original
 
 
+def test_base_profile_enables_persistent_token_cache(tmp_path):
+    _, root, args = prepare(tmp_path)
+    cache = tmp_path / "tokens"
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "version": 1,
+        "presets": {"fixture": {"context_tokens": 8, "base": ["--tokenized-cache-dir", str(cache)]}},
+    }), encoding="utf-8")
+    result = run(root, [*args, "--data-profile", str(profile), "fixture"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "First BASE update" in result.stdout
+    assert len(list(cache.glob("*.sqlite3"))) == 1
+
+
 def test_base_scan_refuses_file_mutation_and_cleans_index(tmp_path, monkeypatch):
     _, root, args = prepare(tmp_path)
     hook = """
