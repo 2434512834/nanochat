@@ -224,6 +224,16 @@ def _verify_dataset(data_dir, identity):
             raise ValueError(f"Dataset file differs from the recorded trajectory: {path}")
 
 
+def _dataset_binding(data_dir):
+    inventory = split_inventory(data_dir)
+    return {
+        "shards": [{"split": split, "source": source, "path": path, "sha256": checked_sha256(Path(path))[0]}
+                   for split, entries in inventory.items() for source, path in entries],
+        "manifests": [{"path": str(path), "sha256": checked_sha256(path)[0]}
+                      for path in (data_dir / "manifest.json",) if path.is_file()],
+    }
+
+
 def _training_arguments(args, dtype):
     return [
         "--dataset-path", str(args.dataset_path), f"--device-type={args.device}", "--training-mode=single",
@@ -239,7 +249,7 @@ def _training_arguments(args, dtype):
         f"--save-every={args.interrupt_step}", "--save-every-seconds=0", "--cuda-graph=off",
         "--compile-projection=off", "--compile-rmsnorm=off", "--tune-gemm=off",
         "--grouped-gemm=off", "--moe-fusion=off", "--fused-ce=off",
-        "--tokenized-cache-dir", str(args.work / "token_cache"),
+        "--prefetch" if args.device == "cuda" else "--no-prefetch",
     ]
 
 
@@ -247,6 +257,8 @@ def _runs(args, roots, common, runtime):
     tracker = args.work / "run_execution.json"
     plan = {"protocol": PROTOCOL, "steps": args.steps, "interrupt_step": args.interrupt_step,
             "command_arguments": common, "dataset_path": str(args.dataset_path),
+            "dataset_binding": _dataset_binding(args.dataset_path),
+            "cache_plan": "Each fresh arm starts with its own cold cache. Restore reuses only the interrupted arm's cache.",
             "tokenizer_snapshot_sha256": _file_hash(args.tokenizer_dir / "tokenizer.json"),
             "runtime": runtime, "source_fingerprint": source_fingerprint(REPO)["sha256"],
             "dependency_lock_sha256": _file_hash(REPO / "uv.lock")}
@@ -262,6 +274,7 @@ def _runs(args, roots, common, runtime):
         shutil.copytree(args.tokenizer_dir, root / "tokenizer")
     execution = {"plan": plan, "runs": {}}
     _write_json(tracker, execution)
+    _write_json(args.work / "resume43m_config.json", plan)
     for name, root_name, crash, extra, expected in (
         ("full", "full", False, (), 0),
         ("crash", "resumed", True, (), 75),
@@ -269,11 +282,13 @@ def _runs(args, roots, common, runtime):
     ):
         root = roots[root_name]
         command = [sys.executable, "-c", "from scripts.accept_lccc_resume_43m import _worker; _worker()",
-                   *common, "--exposure-audit-dir", str(root / "exposure"), *extra]
+                   *common, "--exposure-audit-dir", str(root / "exposure"),
+                   "--tokenized-cache-dir", str(root / "token_cache"), *extra]
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), NANOCHAT_TOKENIZER_DIR=str(root / "tokenizer"),
                    NANOCHAT_OFFLINE="1", WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                    NANOCHAT_STRICT_REPLAY="1", CUBLAS_WORKSPACE_CONFIG=":4096:8",
                    NANOCHAT_ACCEPT_COMPAT_MODE=args.compat,
+                   NANOCHAT_ACCEPT_DEVICE=args.device,
                    NANOCHAT_ACCEPT_SOURCE=plan["source_fingerprint"],
                    NANOCHAT_ACCEPT_INTERRUPT_STEP=str(args.interrupt_step if crash else -1),
                    NANOCHAT_ACCEPT_TRACE=str(args.work / f"{name}.trace.jsonl"))
@@ -281,24 +296,28 @@ def _runs(args, roots, common, runtime):
             env.pop(key, None)
         log = args.work / f"{name}.log"
         outcome = execution["runs"][name] = {"command": command, "log": str(log), "exit_code": None,
-                                              "expected_exit_code": expected}
+                                              "expected_exit_code": expected, "started_at": _now()}
         _write_json(tracker, execution)
-        try:
-            with log.open("x", encoding="utf-8") as stream:
-                completed = subprocess.run(command, env=env, cwd=REPO,
-                                           stdout=stream, stderr=subprocess.STDOUT, timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            outcome["timed_out"] = True
+        with log.open("x", encoding="utf-8") as stream, subprocess.Popen(
+            command, env=env, cwd=REPO, stdout=stream, stderr=subprocess.STDOUT,
+        ) as child:
+            outcome["pid"] = child.pid
             _write_json(tracker, execution)
-            raise
-        outcome["exit_code"] = completed.returncode
+            try:
+                outcome["exit_code"] = child.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                outcome.update(timed_out=True, exit_code=child.wait(), finished_at=_now())
+                _write_json(tracker, execution)
+                raise
+        outcome["finished_at"] = _now()
         outcome["log_sha256"] = _file_hash(log)
         trace = args.work / f"{name}.trace.jsonl"
         if trace.is_file():
             outcome["trace_sha256"] = _file_hash(trace)
         _write_json(tracker, execution)
-        if completed.returncode != expected:
-            raise RuntimeError(f"{name} exited {completed.returncode}, expected {expected}. See {log}")
+        if outcome["exit_code"] != expected:
+            raise RuntimeError(f"{name} exited {outcome['exit_code']}, expected {expected}. See {log}")
         if name == "crash":
             directory = root / "base_checkpoints" / TAG
             if find_last_step(directory, purpose="resume") != args.interrupt_step:
