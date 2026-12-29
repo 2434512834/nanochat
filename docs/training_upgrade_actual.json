@@ -8,7 +8,7 @@
     "gpu": "NVIDIA GeForce RTX 3090",
     "gpu_count": 1,
     "torch": "2.4.0+cu121",
-    "compatibility_shim": "/hy-tmp/sitecustomize.py",
+    "compatibility_shim": "/hy-tmp/nanochat/scripts/cloud_torch24_compat/sitecustomize.py",
     "actual_attention_backend": "sdpa"
   },
   "data": "training_upgrade_subset_actual.json",

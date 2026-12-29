@@ -18,7 +18,7 @@
 
 ## 云端条件与实际结果
 
-云端是一张 RTX 3090，PyTorch `2.4.0+cu121`，以 `/hy-tmp/sitecustomize.py` 兼容层执行；这不能替代目标 PyTorch 2.9.1 或本地 RTX 4060 Ti 的性能结论。模型 2,203,648 参数，真实 tokenizer 词表 16,384，SDPA、BF16、128 token 上下文。源文件为 ModelScope `OmniData/LCCC` 的 `raw/LCCC-base-split.zip`，修订 `f10e2a940db862dd744a4f92faa4c90f58f4c567`，SHA256 为 `f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886`。此次复用已下载并准入的数据，未再次下载全集。
+云端是一张 RTX 3090，PyTorch `2.4.0+cu121`，以 `scripts/cloud_torch24_compat/sitecustomize.py` 兼容层执行；这不能替代目标 PyTorch 2.9.1 或本地 RTX 4060 Ti 的性能结论。模型 2,203,648 参数，真实 tokenizer 词表 16,384，SDPA、BF16、128 token 上下文。源文件为 ModelScope `OmniData/LCCC` 的 `raw/LCCC-base-split.zip`，修订 `f10e2a940db862dd744a4f92faa4c90f58f4c567`，SHA256 为 `f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886`。此次复用已下载并准入的数据，未再次下载全集。
 
 BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserved 为 305.91/520 MiB。第二次更新观测到 6,452 有效 token/s，但不足以给出稳态吞吐结论。Checkpoint 明确记录 `obfd_window_v1`、状态版本 3。SFT 1 次真实更新的 loss 为 9.702152，提交 51 个有效监督 token，峰值 295.45/520 MiB，checkpoint 记录 `bfd`。SFT 验证集资格为 `missing_task_coverage`，未晋级为质量通过。
 
@@ -37,7 +37,7 @@ BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserv
 在云端仓库 `/hy-tmp/nanochat`、已准入数据 `/hy-tmp/lccc-derived-v1/lccc_base` 与 tokenizer `/hy-tmp/lccc-run1/tokenizer` 存在时：
 
 ```bash
-export PYTHONPATH=/hy-tmp:. NANOCHAT_OFFLINE=1
+export PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1
 python -m scripts.prepare_modelscope_lccc_acceptance \
   --accepted-dataset /hy-tmp/lccc-derived-v1/lccc_base \
   --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \
