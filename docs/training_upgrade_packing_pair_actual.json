@@ -1,0 +1,112 @@
+{
+  "dataset_path": "/hy-tmp/training-upgrade/lccc-small-v1",
+  "sequence_len": 128,
+  "buffer_size": 64,
+  "repeats": 3,
+  "mode": "finite CPU packing with warm persistent token cache",
+  "policies": {
+    "fifo_bestfit": {
+      "warm": {
+        "batches": 315,
+        "source_body_tokens_accepted": 38869,
+        "document_body_tokens": 38869,
+        "supervised_tokens": 38869,
+        "padding_tokens": 609,
+        "documents_started": 1024,
+        "seconds": 0.26297833025455475,
+        "effective_tokens_per_second": 147803.0526788121,
+        "padding_fraction": 0.014987080103359173
+      },
+      "runs": [
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 609,
+          "documents_started": 1024,
+          "seconds": 0.148080974817276,
+          "effective_tokens_per_second": 262484.76583816565,
+          "padding_fraction": 0.014987080103359173
+        },
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 609,
+          "documents_started": 1024,
+          "seconds": 0.1461016684770584,
+          "effective_tokens_per_second": 266040.7673996098,
+          "padding_fraction": 0.014987080103359173
+        },
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 609,
+          "documents_started": 1024,
+          "seconds": 0.14603959023952484,
+          "effective_tokens_per_second": 266153.8555144502,
+          "padding_fraction": 0.014987080103359173
+        }
+      ],
+      "median_seconds": 0.1461016684770584,
+      "median_effective_tokens_per_second": 266040.7673996098,
+      "median_padding_fraction": 0.014987080103359173
+    },
+    "obfd": {
+      "warm": {
+        "batches": 315,
+        "source_body_tokens_accepted": 38869,
+        "document_body_tokens": 38869,
+        "supervised_tokens": 38869,
+        "padding_tokens": 559,
+        "documents_started": 1024,
+        "seconds": 0.142262801527977,
+        "effective_tokens_per_second": 273219.70031889284,
+        "padding_fraction": 0.013756613756613757
+      },
+      "runs": [
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 559,
+          "documents_started": 1024,
+          "seconds": 0.14254047721624374,
+          "effective_tokens_per_second": 272687.4552344387,
+          "padding_fraction": 0.013756613756613757
+        },
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 559,
+          "documents_started": 1024,
+          "seconds": 0.14277420192956924,
+          "effective_tokens_per_second": 272241.0594819794,
+          "padding_fraction": 0.013756613756613757
+        },
+        {
+          "batches": 315,
+          "source_body_tokens_accepted": 38869,
+          "document_body_tokens": 38869,
+          "supervised_tokens": 38869,
+          "padding_tokens": 559,
+          "documents_started": 1024,
+          "seconds": 0.14255890995264053,
+          "effective_tokens_per_second": 272652.19699640427,
+          "padding_fraction": 0.013756613756613757
+        }
+      ],
+      "median_seconds": 0.14255890995264053,
+      "median_effective_tokens_per_second": 272652.19699640427,
+      "median_padding_fraction": 0.013756613756613757
+    }
+  },
+  "effective_throughput_ratio_obfd_over_fifo": 1.0248511897684602
+}

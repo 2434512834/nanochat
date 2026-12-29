@@ -3,7 +3,8 @@
 本地代码为准；未访问或修改 GitHub 远端。基线提交为
 `e900c587495d74bd831ca54bd55d7a02fd90ccef`。旧版快照在本地分支
 `legacy/training-before-20261229-e900c587`，新实现位于
-`feat/training-defaults-e900c587`。本文记录实际执行的工程测试；小样本训练不构成模型质量验收。
+`feat/training-defaults-e900c587`，实现提交为
+`7995369dca6b99ec480affe04152304afc6fb698`。本文记录实际执行的工程测试；小样本训练不构成模型质量验收。
 
 ## 本轮实现
 
@@ -22,6 +23,8 @@
 BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserved 为 305.91/520 MiB。第二次更新观测到 6,452 有效 token/s，但不足以给出稳态吞吐结论。Checkpoint 明确记录 `obfd_window_v1`、状态版本 3。SFT 1 次真实更新的 loss 为 9.702152，提交 51 个有效监督 token，峰值 295.45/520 MiB，checkpoint 记录 `bfd`。SFT 验证集资格为 `missing_task_coverage`，未晋级为质量通过。
 
 另以同一真实小样本做单卡 CUDA BF16 四步对照：完整运行与第 2 步退出后重新加载继续运行，在第 4 步的模型、优化器、数据游标、循环状态和验证状态均逐项一致；最大绝对差为 0。详见 [续训 JSON](training_upgrade_resume_actual.json)。
+
+在同一小样本上对旧 FIFO Best Fit 与新 OBFD 做了热 token 缓存、CPU 有限遍历的三次配对打包测量。两者均精确消费 1,024 篇及 38,869 个正文 token；OBFD 的 padding 从 609 降至 559，按有效 token 计算的中位吞吐从 266,041 升至 272,652 token/s，比例 1.0249。此结果仅测数据打包，不代表模型训练吞吐或长期显存收益。详见 [配对基准 JSON](training_upgrade_packing_pair_actual.json)。
 
 修复前 B01–B04 定向测试 8 失败，修复后 8 通过。随后 37 项打包与正式预设测试、46 项 SFT 与预设测试、38 项 FIM 路由测试分别通过。受影响单卡回归为 **175 通过、3 排除、0 失败**；RLVR 回归为 **74 通过、2 排除、0 失败**，另有进阶无信号拒绝测试通过。训练调度扩展回归有 61 通过、9 跳过、3 失败；3 项因云端 Torch 2.4 缺少 `torch.compiler.set_stance`，启用专用兼容层后定向重跑 3 项全通过。此前另一轮较宽回归曾有 56 通过、8 失败：6 项为多进程测试（本轮按用户要求不验收多卡），2 项依赖云端缺失的 `/usr/bin/bwrap`。完整原始计数见 [结果 JSON](training_upgrade_actual.json)，云端日志位于 `/hy-tmp/training-upgrade/`。
 
@@ -66,6 +69,12 @@ python -m scripts.accept_lccc_resume \
   --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \
   --work /hy-tmp/training-upgrade/obfd-resume-gpu \
   --device cuda --compute-dtype bfloat16
+python -m scripts.bench_packing_policy \
+  --dataset-path /hy-tmp/training-upgrade/lccc-small-v1 \
+  --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \
+  --cache-dir /hy-tmp/training-upgrade/packing-cache \
+  --output /hy-tmp/training-upgrade/packing_pair_actual.json \
+  --sequence-len 128 --buffer-size 64 --repeats 3
 ```
 
 小样本集需要足够多的验证任务才能做正式质量晋级。完整 CPT、长上下文、冷启动、蒸馏、RLVR、模式融合和 DPO 路线可参考 `runs/formal_cycle.json` 及已有入口；本轮没有其各自所需的领域、教师、偏好和封存评测数据，不能标为 T0–T6 全部通过。百万 token 默认 OBFD、完整新旧性能配对、RTX 4060 Ti 与 PyTorch 2.9.1 仍待实际执行。历史百万 token、QSA 与 BF16 记录保留在 [长上下文结果](long_context_actual.json)，其中 BF16 梯度等价仍未通过。

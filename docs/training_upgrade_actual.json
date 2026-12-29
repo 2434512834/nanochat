@@ -1,6 +1,7 @@
 {
   "status": "partial_engineering_acceptance",
   "git_base": "e900c587495d74bd831ca54bd55d7a02fd90ccef",
+  "implementation_commit": "7995369dca6b99ec480affe04152304afc6fb698",
   "legacy_branch": "legacy/training-before-20261229-e900c587",
   "implementation_branch": "feat/training-defaults-e900c587",
   "cloud": {
@@ -43,6 +44,7 @@
   },
   "base_gpu_resume": "training_upgrade_resume_actual.json",
   "full_recipe": "training_upgrade_full_recipe_actual.json",
+  "packing_pair": "training_upgrade_packing_pair_actual.json",
   "test_runs": [
     {"name": "B01-B04 baseline", "passed": 0, "failed": 8, "exit_code": 1},
     {"name": "B01-B04 after fix", "passed": 8, "failed": 0, "exit_code": 0},
@@ -67,7 +69,7 @@
   ],
   "unverified": [
     "T0-T6 full matrix",
-    "legacy versus new paired performance",
+    "legacy versus new paired full-model training performance (pure packing measured)",
     "full optional-stage route without domain, teacher, preference and sealed evaluation data",
     "quality promotion of the small SFT smoke run",
     "new default packing at million-token context"
