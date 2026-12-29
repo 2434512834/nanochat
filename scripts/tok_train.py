@@ -18,14 +18,16 @@ from itertools import chain
 from pathlib import Path
 
 import pyarrow.parquet as pq
+import regex
 import torch
 
-from nanochat.common import get_base_dir
 from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer,
+    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, JIEBA_DEFAULT_DICTIONARY_SHA256,
+    JIEBA_PRETOKENIZER_V2, MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer,
     SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
-    TOKENIZER_SNAPSHOT_FILENAME, get_token_bytes, read_tokenizer_manifest,
+    TOKENIZER_SNAPSHOT_FILENAME, _check_jieba_v2_runtime, _jieba_tokenizer,
+    get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
 )
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
@@ -36,6 +38,9 @@ SAMPLED_TEXT_STREAM_PREFIX = b"nanochat-sampled-text-v1\x00"
 TOKENIZER_OUTPUTS = (TOKENIZER_SNAPSHOT_FILENAME, "token_bytes.pt")
 LENGTH_CUTOFFS = (16, 64, 256, 1024, 4096)
 LENGTH_LABELS = ("1-15", "16-63", "64-255", "256-1023", "1024-4095", "4096+")
+HAN_CHARACTER = regex.compile(r"\p{Han}")
+TOKEN_BYTE_CUTOFFS = (2, 3, 4, 8, 16, 32)
+TOKEN_BYTE_LABELS = ("1", "2", "3", "4-7", "8-15", "16-31", "32+")
 
 
 def canonical_sha256(value):
@@ -171,6 +176,7 @@ def sample_stats():
         "skipped_empty": 0, "whitespace_only_document": 0, "whitespace_only_window": 0,
         "by_source": Counter(), "by_domain": Counter(), "by_quota": Counter(),
         "by_language": Counter(), "selected_length_groups": Counter(), "unlabeled_unicode_categories": Counter(),
+        "han_characters": 0, "han_unique": set(),
         "unicode_analysis_seconds": 0.0,
         "stream_digest": hashlib.sha256(SAMPLED_TEXT_STREAM_PREFIX),
     }
@@ -233,6 +239,9 @@ def _record_window(stats, doc, language, source, domain):
     stats["characters"] += chars
     stats["utf8_bytes"] += len(content)
     stats["documents"] += 1
+    han = HAN_CHARACTER.findall(doc)
+    stats["han_characters"] += len(han)
+    stats["han_unique"].update(han)
     stats["whitespace_only_window"] += doc.isspace()
     stats["by_source"][source] += chars
     stats["by_domain"][domain] += chars
@@ -260,7 +269,38 @@ def _sampled_report(stats):
     report["unlabeled_character_share"] = shares["by_language"].get("unlabeled", 0.0)
     report["unlabeled_unicode_categories"] = dict(stats["unlabeled_unicode_categories"])
     report["selected_length_groups"] = {label: stats["selected_length_groups"][label] for label in LENGTH_LABELS}
+    report["han_characters"] = stats["han_characters"]
+    report["distinct_han_characters"] = len(stats["han_unique"])
     return report
+
+
+def vocabulary_diagnostics(tokenizer, sampled, han_unique, target_vocab_size):
+    """Report byte-token coverage and a small-corpus warning without altering training."""
+    specials = {tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
+    lengths = Counter()
+    incomplete = 0
+    ordinary = 0
+    for token_id in range(tokenizer.get_vocab_size()):
+        if token_id in specials:
+            continue
+        ordinary += 1
+        raw = tokenizer.decode_single_token_bytes(token_id)
+        lengths[TOKEN_BYTE_LABELS[bisect_right(TOKEN_BYTE_CUTOFFS, len(raw))]] += 1
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            incomplete += 1
+    covered = sum(len(tokenizer.encode(char)) == 1 for char in han_unique)
+    return {
+        "target_vocab_size": target_vocab_size,
+        "actual_vocab_size": tokenizer.get_vocab_size(),
+        "incomplete_utf8_tokens": incomplete,
+        "incomplete_utf8_fraction": incomplete / ordinary if ordinary else 0,
+        "token_byte_lengths": {label: lengths[label] for label in TOKEN_BYTE_LABELS},
+        "han_single_token_characters": covered,
+        "han_single_token_coverage": covered / len(han_unique) if han_unique else None,
+        "small_corpus_large_vocab_warning": sampled["characters"] < target_vocab_size * 4,
+    }
 
 
 def _require_nonempty_sample(sampled):
@@ -280,7 +320,7 @@ def _matching_manifest(directory, policy, identity):
             or manifest.get("identity_sha256") != identity or manifest.get("sampling_policy") != policy):
         raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
     if manifest.get("encoding_versions") != {
-        name: policy[name] for name in ("rustbpe", "tiktoken", "jieba") if name in policy
+        name: policy[name] for name in ("rustbpe", "tiktoken", "jieba", "regex") if name in policy
     }:
         raise ValueError("Tokenizer manifest encoding versions disagree with the sampling identity")
     _require_nonempty_sample(manifest.get("sampled"))
@@ -334,7 +374,7 @@ def main(argv=None):
     if args.retrain and args.verify_sampled_stream:
         parser.error("--retrain and --verify-sampled-stream cannot be used together")
 
-    directory = (args.output_dir or Path(get_base_dir()) / "tokenizer").expanduser().resolve()
+    directory = (args.output_dir or get_tokenizer_dir()).expanduser().resolve()
     print(f"max_chars: {args.max_chars:,}")
     print(f"doc_cap: {args.doc_cap:,}")
     print(f"vocab_size: {args.vocab_size:,}")
@@ -350,7 +390,10 @@ def _train_or_reuse(args, directory):
     packages = ("tiktoken",) if args.character else ("rustbpe", "tiktoken")
     encoding_versions = {name: version(name) for name in packages}
     if args.jieba:
+        _jieba_tokenizer()  # Fail before version lookup with an actionable missing-dependency error.
+        _check_jieba_v2_runtime()
         encoding_versions["jieba"] = version("jieba")
+        encoding_versions["regex"] = version("regex")
     policy = {
         "sampling_policy_version": SAMPLING_POLICY_VERSION,
         **input_identity,
@@ -364,6 +407,9 @@ def _train_or_reuse(args, directory):
     }
     if args.character:
         policy["tokenizer_mode"] = CHARACTER_PRETOKENIZER
+    elif args.jieba:
+        policy["tokenizer_mode"] = JIEBA_PRETOKENIZER_V2
+        policy["jieba_dictionary_sha256"] = JIEBA_DEFAULT_DICTIONARY_SHA256
     identity = canonical_sha256(policy)
     stats = sample_stats()
     texts = text_iterator(paths, budgets, stats, seed=args.seed, doc_cap=args.doc_cap,
@@ -412,6 +458,7 @@ def _train_or_reuse(args, directory):
     if tokenizer.decode(tokenizer.encode(test_text)) != test_text:
         raise ValueError("Trained tokenizer failed its round-trip check")
     sampled = _sampled_report(stats)
+    diagnostics = vocabulary_diagnostics(tokenizer, sampled, stats["han_unique"], args.vocab_size)
     directory.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
     try:
@@ -429,6 +476,7 @@ def _train_or_reuse(args, directory):
             "tokenizer_snapshot_sha256": outputs[TOKENIZER_SNAPSHOT_FILENAME]["sha256"],
             "outputs": outputs,
             "sampled": sampled,
+            "vocabulary_diagnostics": diagnostics,
             "training_seconds": train_time,
         }
         (stage / "training_manifest.json").write_text(
@@ -442,7 +490,7 @@ def _train_or_reuse(args, directory):
         shutil.rmtree(stage)
         raise
     print(json.dumps({"status": "trained", "directory": str(directory), "identity_sha256": identity,
-                      "sampled": sampled}, ensure_ascii=False))
+                      "sampled": sampled, "vocabulary_diagnostics": diagnostics}, ensure_ascii=False))
     return 0
 
 

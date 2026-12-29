@@ -3,12 +3,18 @@ Evaluate compression ratio of the tokenizer.
 """
 
 import argparse
+import json
+import os
+from pathlib import Path
 
-from nanochat.tokenizer import get_tokenizer, RustBPETokenizer
+from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, tokenizer_sha256, RustBPETokenizer
 from nanochat.dataset import add_dataset_path_argument, parquets_iter_batched
 
 parser = argparse.ArgumentParser(description="Evaluate tokenizer compression")
 add_dataset_path_argument(parser)
+parser.add_argument("--tokenizer-dir", type=Path,
+                    help="Evaluate this tokenizer directory instead of NANOCHAT_TOKENIZER_DIR or the default")
+parser.add_argument("--only-ours", action="store_true", help="Evaluate only the selected nanochat tokenizer offline")
 args = parser.parse_args()
 
 # Random text I got from a random website this morning
@@ -170,14 +176,20 @@ if val_text:
 tokenizer_results = {}
 vocab_sizes = {}
 
-for tokenizer_name in ["gpt2", "gpt4", "ours"]:
+for tokenizer_name in (["ours"] if args.only_ours else ["gpt2", "gpt4", "ours"]):
 
     if tokenizer_name == "gpt2":
         tokenizer = RustBPETokenizer.from_pretrained("gpt2") # gpt-2 base model tokenizer
     elif tokenizer_name == "gpt4":
         tokenizer = RustBPETokenizer.from_pretrained("cl100k_base") # gpt-4 base model tokenizer
     else:
-        tokenizer = get_tokenizer()
+        directory = (args.tokenizer_dir.expanduser().resolve() if args.tokenizer_dir else get_tokenizer_dir())
+        tokenizer = (RustBPETokenizer.from_directory(directory,
+                     expected_sha256=os.environ.get("NANOCHAT_TOKENIZER_SHA256"))
+                     if args.tokenizer_dir else get_tokenizer())
+        print(json.dumps({"tokenizer_dir": str(directory), "tokenizer_sha256": tokenizer_sha256(tokenizer),
+                          "tokenizer_mode": tokenizer.pretokenizer or "default-bpe",
+                          "actual_vocab_size": tokenizer.get_vocab_size()}, ensure_ascii=False))
 
     vocab_sizes[tokenizer_name] = tokenizer.get_vocab_size()
     tokenizer_results[tokenizer_name] = {}
@@ -202,8 +214,9 @@ RESET = '\033[0m'
 
 # Print vocab sizes
 print(f"\nVocab sizes:")
-print(f"GPT-2: {vocab_sizes['gpt2']}")
-print(f"GPT-4: {vocab_sizes['gpt4']}")
+if not args.only_ours:
+    print(f"GPT-2: {vocab_sizes['gpt2']}")
+    print(f"GPT-4: {vocab_sizes['gpt4']}")
 print(f"Ours: {vocab_sizes['ours']}")
 
 def print_comparison(baseline_name, baseline_results, ours_results, all_text):
@@ -245,5 +258,6 @@ def print_comparison(baseline_name, baseline_results, ours_results, all_text):
               f"{better:<10}")
 
 # Print comparisons
-print_comparison("GPT-2", tokenizer_results['gpt2'], tokenizer_results['ours'], all_text)
-print_comparison("GPT-4", tokenizer_results['gpt4'], tokenizer_results['ours'], all_text)
+if not args.only_ours:
+    print_comparison("GPT-2", tokenizer_results['gpt2'], tokenizer_results['ours'], all_text)
+    print_comparison("GPT-4", tokenizer_results['gpt4'], tokenizer_results['ours'], all_text)

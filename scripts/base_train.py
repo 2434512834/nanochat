@@ -57,7 +57,7 @@ from nanochat.dataset_isolation import admit_base_dataset, dataset_identity, ver
 from nanochat.common import (print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
-from nanochat.tokenizer import get_tokenizer, get_token_bytes
+from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, get_token_bytes
 from nanochat.checkpoint_manager import (
     finalize_base_checkpoint,
     load_checkpoint_with_tokenizer,
@@ -268,7 +268,7 @@ def check_offline_resources():
     )
     missing = preflight_offline(
         dataset_paths=offline_dataset_paths,
-        tokenizer_dir=None if args.resume_from_step >= 0 else offline_base_dir / "tokenizer",
+        tokenizer_dir=None if args.resume_from_step >= 0 else get_tokenizer_dir(),
         model_paths=offline_model_paths, core_eval=args.core_metric_every > 0,
         attention_backend=requested_backend, base_dir=offline_base_dir,
     )
