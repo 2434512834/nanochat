@@ -16,14 +16,10 @@ from nanochat.training_routes.experts import SparseExperts, finish_routing
 from nanochat.training_routes.parallel import checkpoint_weights
 
 
-def document_windows(ids, capacity, fair):
+def document_windows(ids, capacity):
     if len(ids) < 2 or capacity < 2:
         raise ValueError("Need at least two tokens")
     yield ids[:capacity]
-    if fair:
-        # One context token overlaps so even a single trailing target is trained.
-        for start in range(capacity - 1, len(ids) - 1, capacity - 1):
-            yield ids[start:start + capacity]
 
 
 def run(evaluate=False):
@@ -54,7 +50,6 @@ def run(evaluate=False):
         p.add_argument("--validation", type=Path)
         p.add_argument("--min-mass", type=float, default=0.)
         p.add_argument("--expected-steps", type=int)
-        p.add_argument("--fair-packing", action="store_true", help="Use all document windows, one update per window")
     p.add_argument("--expert-parallel", action="store_true")
     a = p.parse_args()
     from nanochat.training_routes.parallel import StageGroup
@@ -148,7 +143,6 @@ def _execute(a, p, group, evaluate):
                 if not layer.reuse:
                     layer.observer = observer
     with a.data.open() as f:
-        fair = not evaluate and a.fair_packing
         capacity = model.config.sequence_len
 
         def encode_document(line):
@@ -158,7 +152,7 @@ def _execute(a, p, group, evaluate):
             return tok.encode(row["text"])
 
         count = sum(1 for line in filter(str.strip, f)
-                    for _ in document_windows(encode_document(line), capacity, fair))
+                    for _ in document_windows(encode_document(line), capacity))
         f.seek(0)
         if not evaluate and a.expected_steps is not None and count != a.expected_steps:
             p.error("Expected one training window per planned step")
@@ -170,9 +164,9 @@ def _execute(a, p, group, evaluate):
             index = 0
             for line in filter(str.strip, f):
                 ids = encode_document(line)
-                for window in document_windows(ids, capacity, fair):
+                for window in document_windows(ids, capacity):
                     index += 1
-                    yield (index, 0 if fair else len(ids) - len(window)), Matrix([window])
+                    yield (index, len(ids) - len(window)), Matrix([window])
 
         started = time.monotonic()
         total_targets = 0
@@ -310,7 +304,6 @@ def _execute(a, p, group, evaluate):
         fields["indexer_dense_warmup"] = dense_warmup
         fields["indexer_selected_only"] = getattr(a, "selected_only", False)
         fields["indexer_lm_weight"] = a.lm_weight
-        fields["indexer_fair_packing"] = fair
         fields["indexer_conversion_seed"] = a.conversion_seed
         fields["indexer_sparse_weight"] = weight
         fields["indexer_train_sha256"] = sha256_file(a.data)
@@ -324,7 +317,7 @@ def _execute(a, p, group, evaluate):
                     validation_documents += 1
                     row = parse_training_row(line)
                     validate_declared_split(row, True)
-                    for window, ids in enumerate(document_windows(tok.encode(row["text"]), capacity, fair)):
+                    for window, ids in enumerate(document_windows(tok.encode(row["text"]), capacity)):
                         start = len(observer.rows)
                         model(torch.tensor([ids], device=a.device), logits_mode="hidden")
                         validation_windows += 1
@@ -337,7 +330,7 @@ def _execute(a, p, group, evaluate):
                 observer.rows.extend(first_windows)
                 first_quality = observer.summary()
             quality.update(windows=validation_windows, first_window=first_quality, top_k=final,
-                           fair_packing=fair, tail_windows=validation_windows - validation_documents)
+                           tail_windows=validation_windows - validation_documents)
             fields["indexer_validation_sha256"] = sha256_file(a.validation)
             fields["indexer_quality"] = quality
             print(json.dumps(quality, allow_nan=False))

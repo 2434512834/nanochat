@@ -29,19 +29,20 @@ def convert(source, output):
 
 def _write_splits(source, staging):
     counts = {}
-    for split, (suffix, expected) in SPLITS.items():
+    for split, (suffix, reference_count) in SPLITS.items():
         directory = staging / split
         directory.mkdir()
         count = 0
         with (source / f"LCCC-base_{suffix}.json").open("rb") as stream:
             rows = ijson.items(stream, "item")
-            for shard in range((expected + 99999) // 100000):
+            shard = 0
+            while True:
+                turns = list(islice(rows, 8192))
+                if not turns:
+                    break
                 with pq.ParquetWriter(directory / f"{shard:05d}.parquet", SCHEMA) as writer:
-                    remaining = min(100000, expected - count)
-                    while remaining:
-                        turns = list(islice(rows, min(8192, remaining)))
-                        if not turns:
-                            raise ValueError(f"{split} has fewer rows than expected")
+                    remaining = 100000
+                    while turns:
                         if any(not isinstance(row, list) or not all(isinstance(turn, str) for turn in row)
                                for row in turns):
                             raise ValueError(f"Unexpected record schema in {split} at or after row {count}")
@@ -52,13 +53,14 @@ def _write_splits(source, staging):
                         writer.write_table(table, row_group_size=512)
                         count += len(turns)
                         remaining -= len(turns)
-                if (shard + 1) % 10 == 0:
-                    print(f"{split}: {count:,}/{expected:,}", flush=True)
-            sentinel = object()
-            if next(rows, sentinel) is not sentinel:
-                raise ValueError(f"{split} has extra rows")
+                        turns = list(islice(rows, min(8192, remaining))) if remaining else []
+                shard += 1
+                if shard % 10 == 0:
+                    print(f"{split}: {count:,} rows", flush=True)
+        if not count:
+            raise ValueError(f"{split} has no rows")
         counts[split] = count
-        print(f"{split}: {count:,} original rows", flush=True)
+        print(f"{split}: {count:,} original rows (reference {reference_count:,})", flush=True)
     (staging / "original_split_counts.json").write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8")
 
 

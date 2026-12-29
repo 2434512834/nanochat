@@ -77,6 +77,17 @@ def test_teacher_route_excludes_unselected_models_and_survives_opd(monkeypatch):
         encode_conditional(dict(row, task="unknown"), tok, 256, args, "train")
 
 
+@pytest.mark.parametrize("label", ["val", "valid", "dev", "validation"])
+def test_conditional_kd_preserves_validation_role(label):
+    tok = make_tokenizer()
+    row = dict(correction("独立验证"), split=label)
+    args = SimpleNamespace(self_distill="sdft", teacher_route=None)
+    example, = encode_conditional(row, tok, 256, args, "validation", validation=True)
+    assert example[0][0]
+    with pytest.raises(ValueError, match="Forbidden declared split"):
+        encode_conditional(row, tok, 256, args, "train")
+
+
 def test_bucket_projection_matches_probability_sum_and_has_finite_gradients():
     scores = torch.tensor([[1000., 999., -1000., -1001.]], requires_grad=True)
     q = bucket_log_probs(scores, torch.tensor([0, 0, 1, 1]), 2, 1.)

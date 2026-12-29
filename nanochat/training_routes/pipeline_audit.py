@@ -67,7 +67,11 @@ def stage_sources(stage):
     if stage["mode"] == "cpt":
         parser.add_argument("--replay")
         parser.add_argument("--replay-validation")
-    args, _ = parser.parse_known_args(stage["args"])
+    raw = stage["args"]
+    if stage["mode"] == "cpt":
+        from nanochat.data_profile import expand_data_profile
+        raw = expand_data_profile(parser, "cpt", raw)
+    args, _ = parser.parse_known_args(raw)
     yield "train", args.train, False
     yield "validation", args.validation, True
     for name, path in args.task:

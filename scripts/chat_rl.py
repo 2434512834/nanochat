@@ -149,7 +149,6 @@ parser.add_argument("--rl-active-only", action="store_true",
 from scripts.optimization_profile import add_stage_budget, stage_budget
 add_stage_budget(parser)
 parser.add_argument("--continual-config")
-parser.add_argument("--fair-packing", action="store_true", help="Cover every prompt before repeating globally")
 parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified RL run")
 parser.add_argument("--run-id", help="Select a specific RL run when using --resume")
@@ -339,8 +338,6 @@ try:
             "init_lr_frac", "eval_every", "eval_examples", "save_every",
             "policy_probe_every", "policy_probe_examples", "max_no_signal_windows",
         )
-        if not cli_supplied("fair_packing"):
-            args.fair_packing = saved_rl_resume.get("fair_packing", False)
         saved_source = saved_config.get("init_source", "sft")
         if cli_supplied("init_source") and args.init_source != saved_source:
             parser.error("--init-source conflicts with the RL checkpoint")
@@ -363,9 +360,8 @@ try:
                 or saved_rl_resume.get("attention_backend") != model.attention_backend
                 or saved_rl_resume.get("world_size") != ddp_world_size
                 or saved_rl_resume.get("device_type") != device.type
-                or saved_rl_resume.get("fair_packing", False) != args.fair_packing
                 or saved_rl_resume.get("base_seed") != args.sampling_base_seed):
-            raise ValueError("RL checkpoint precision, backend, device, world size, packing policy or seed changed")
+            raise ValueError("RL checkpoint precision, backend, device, world size or seed changed")
         num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
         validate_runtime_config(args, ddp_world_size)
     if args.compute_dtype is None and not args.strict_fp32:
@@ -427,8 +423,6 @@ try:
     if not use_dummy_wandb:
         wandb_run.config.update({"validation_partition": validation_partition}, allow_val_change=True)
     num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
-    if args.fair_packing:
-        num_steps = math.ceil(len(train_task) * args.num_epochs / args.examples_per_step)
     if num_steps <= 0:
         parser.error("RL schedule has zero updates; reduce --examples-per-step or increase --num-epochs")
     print0(f"Calculated number of steps: {num_steps}")
@@ -474,7 +468,7 @@ try:
 
         def prompts():
             for cursor in range(start_cursor, num_steps * examples_per_rank):
-                idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor, fair=args.fair_packing)
+                idx = example_index(ddp_rank, ddp_world_size, len(train_task), cursor)
                 item = train_task[idx]
                 prompt = render_completion_prompt(
                     tokenizer, item, rollout_policy, model=model,
@@ -730,7 +724,6 @@ try:
                 "successful_update_step": successful_updates,
                 "num_attempts": num_steps,
                 "base_seed": args.sampling_base_seed,
-                "fair_packing": args.fair_packing,
                 "data_fingerprint": train_data_fingerprint,
                 "eval_data_fingerprint": dev_data_fingerprint,
                 "validation_partition": validation_partition,
@@ -763,12 +756,9 @@ try:
         prompt_error = None
         try:
             local_examples = len(range(ddp_rank, len(train_task), ddp_world_size))
-            if args.fair_packing:
-                local_examples = len(train_task) // math.gcd(len(train_task), ddp_world_size)
             remaining_examples = (num_steps - attempt_start) * examples_per_rank
             for offset in range(min(local_examples, remaining_examples)):
-                index = example_index(ddp_rank, ddp_world_size, len(train_task), local_example_cursor + offset,
-                                      fair=args.fair_packing)
+                index = example_index(ddp_rank, ddp_world_size, len(train_task), local_example_cursor + offset)
                 render_completion_prompt(
                     tokenizer, train_task[index], rollout_policy,
                     model=model, max_new_tokens=args.max_new_tokens, label=f"RL train example {index}",

@@ -35,6 +35,8 @@ def parse_routes(parser, mode):
                             help="Set a token window and masked overlap per train, validation, replay or task split")
         parser.add_argument("--extension-rope", choices=("auto", "native"), default="auto")
         fim_options(parser)
+        parser.add_argument("--fim-source", action="append", default=argparse.SUPPRESS,
+                            help="CPT source permitted to receive FIM (default: primary train only)")
         parser.add_argument("--reject-overlap-tokens", type=int, default=0)
     if mode in ("distill", "cpt", "dpo", "rlvr"):
         parser.add_argument("--expert-parallel", action="store_true",
@@ -116,6 +118,8 @@ def parse_routes(parser, mode):
     if not 0 < args.initial_fraction <= 1 or args.hard_candidates < 1:
         parser.error("Invalid sampler parameters")
     if mode == "cpt":
+        if getattr(args, "fim_source", None) and not args.fim_rate:
+            parser.error("--fim-source requires --fim-rate")
         if args.reject_overlap_tokens < 0 or args.reject_overlap_tokens == 1:
             parser.error("reject-overlap-tokens must be zero or at least two")
         try:

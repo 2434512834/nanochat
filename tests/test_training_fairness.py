@@ -82,10 +82,7 @@ def test_permutation_cache_never_advances_a_prefetched_consumer(monkeypatch):
     assert producer.index("new", 19) == (start + stride) % 19
 
 
-def test_indexer_preserves_each_next_token_once():
+def test_indexer_uses_first_window():
     for size in range(2, 30):
         tokens = list(range(size))
-        windows = list(document_windows(tokens, 5, True))
-        assert all(2 <= len(w) <= 5 for w in windows)
-        assert [t for window in windows for t in window[1:]] == tokens[1:]
-        assert list(document_windows(tokens, 5, False)) == [tokens[:5]]
+        assert list(document_windows(tokens, 5)) == [tokens[:5]]

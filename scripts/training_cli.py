@@ -25,8 +25,12 @@ def validate_base_lr(args, steps, rates):
     from nanochat.training_routes.lr_schedule import get_lr_multiplier
     start = steps - round(args.warmdown_ratio * steps)
     indices = {0, steps - 1, start - 1, start, steps - 2, args.warmup_steps}
+    terminal_update = steps > 1 and round(args.warmdown_ratio * steps) > 0
+    if terminal_update:
+        indices.add(steps)  # The final BASE optimizer update uses this endpoint.
     scales = [get_lr_multiplier(i, steps, args.warmup_steps, args.warmdown_ratio,
-                                args.final_lr_frac) for i in indices if 0 <= i < steps]
+                                args.final_lr_frac) for i in indices
+              if 0 <= i < steps or (terminal_update and i == steps)]
     from nanochat.training_routes.decay import check_stage_lr
     active = [x for x in scales if x != 0]
     rates = [r for r in rates if r != 0]
@@ -106,6 +110,8 @@ def base_parser():
     parser.add_argument("--shuffle-active-groups", type=int, help="Maximum row groups per window (4)")
     parser.add_argument("--shuffle-buffer-bytes", type=int, help="Estimated payload budget per window (256 MiB, minimum one raw batch)")
     parser.add_argument("--packing-buffer-size", type=int, default=None, help="Best-Fit document buffer size (default: 1000; checkpoint value on resume)")
+    parser.add_argument("--packing-policy", choices=("obfd", "fifo_bestfit"),
+                        help="BASE document packing (default: bounded OBFD; resume inherits checkpoint)")
     parser.add_argument("--tokenized-cache-dir", type=str,
                         help="Optional persistent cache for pre-packing training document tokens")
     parser.add_argument("--row-group-cache-mib", type=int, default=None,
@@ -116,8 +122,6 @@ def base_parser():
                         help="how to handle invalid Parquet text/tokenizer rows (default: error; checkpoint value on resume)")
     parser.add_argument("--max-document-chars", type=int, default=None, help="optional character limit before tokenization")
     parser.add_argument("--max-document-tokens", type=int, default=None, help="optional encoded document length limit")
-    parser.add_argument("--fair-packing", action=argparse.BooleanOptionalAction, default=None,
-                        help="Round-robin long documents and track source exposure")
     parser.add_argument("--context-overlap", type=int, default=None,
                         help="Replay this many masked body tokens at each continuation (default 0)")
     parser.add_argument("--long-doc-fraction", type=float, default=None,
@@ -313,8 +317,8 @@ def sft_parser():
     parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
     parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
     parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")
-    parser.add_argument("--sft-packing-policy", choices=("best_fit", "epoch_first", "fair"), default=None,
-                        help="packing policy (new fixed-step runs default to epoch_first)")
+    parser.add_argument("--sft-packing-policy", choices=("bfd", "best_fit", "epoch_first"), default=None,
+                        help="packing policy (new runs default to bounded best-fit decreasing)")
     parser.add_argument("--max-sft-chars", type=int, default=100000, help="reject a conversation above this many source characters before tokenization")
     parser.add_argument("--verify-rl-holdout", action="store_true",
                         help="Check local SFT prompts against the GSM8K RL development partition")

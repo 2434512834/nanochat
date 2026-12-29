@@ -5,6 +5,11 @@ from bisect import bisect_right
 MARKERS = ("<fim_prefix>", "<fim_suffix>", "<fim_middle>", "<fim_end>")
 
 
+def transform_for_source(fim, source, allowed, example, rng):
+    """Apply CPT infilling only to explicitly designated code sources."""
+    return fim.transform(example, rng) if source in allowed else example
+
+
 def fim_options(parser):
     parser.add_argument("--fim-rate", type=float, default=0., help="Reorder eligible samples for code infilling")
     parser.add_argument("--fim-spm-rate", type=float, default=0.,

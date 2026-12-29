@@ -165,6 +165,13 @@ def compile_plan(spec, root, *, source_context=None):
         check_fim_rates(fim_rate, spm_rate)
         if objective == "fim":
             args.extend(["--fim-rate", str(fim_rate)])
+            fim_sources = stage.get("fim_sources", ["train"])
+            if (not isinstance(fim_sources, list) or not fim_sources
+                    or any(not isinstance(source, str) or source not in {"train", "replay", *tasks}
+                           for source in fim_sources) or len(set(fim_sources)) != len(fim_sources)):
+                raise ValueError("fim_sources must be distinct named training inputs")
+            for source in fim_sources:
+                args.extend(["--fim-source", source])
             if spm_rate:
                 args.extend(["--fim-spm-rate", str(spm_rate)])
         elif objective == "kd":

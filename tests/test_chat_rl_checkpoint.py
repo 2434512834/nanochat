@@ -35,7 +35,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
         dist.all_gather_object(rank_states, local_state)
         config = dict(
             init_source="sft", model_step=2, device_type="cpu", compute_dtype="float32",
-            strict_fp32=False, attention_backend="sdpa", fair_packing=False,
+            strict_fp32=False, attention_backend="sdpa",
             advantage="center", audit_logp=False, audit_logp_update=False, tools="off",
             num_epochs=1, device_batch_size=2, examples_per_step=4, num_samples=2,
             max_new_tokens=1, temperature=1.0, top_k=0, sampling_base_seed=42,
@@ -63,7 +63,7 @@ def _save_and_restore_rl_rank(rank: int, directory_name: str, rendezvous: str):
                 "num_attempts": 3, "base_seed": 42,
                 "config": config, "world_size": 2, "device_type": "cpu",
                 "compute_dtype": "torch.float32", "attention_backend": "sdpa",
-                "no_signal_windows": 0, "fair_packing": False, "run_id": "c" * 32,
+                "no_signal_windows": 0, "run_id": "c" * 32,
                 "policy_probe_sha256": "e" * 64,
                 "data_fingerprint": train_identity,
                 "eval_data_fingerprint": eval_identity,

@@ -7,7 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from nanochat.rewards import NAMES
-from .advantages import group_advantages
+from .advantages import group_advantages, verifiable_group_signal
 from nanochat.rollout import sample_group, stream_groups
 from .agent_examples import task_key
 
@@ -219,10 +219,11 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                   limit, args, scorer, False, tasks)
         try:
             if evidence is not None:
-                return sample_group(*values, audit=bool(joint), evidence=evidence)
+                return sample_group(*values, audit=bool(joint), evidence=evidence,
+                                    **({"include_raw": True} if scorer and not joint else {}))
             if joint:
                 return sample_group(*values, audit=True)
-            return sample_group(*values)
+            return sample_group(*values, **({"include_raw": True} if scorer else {}))
         except InvalidReward:
             # Let every rank reach the existing invalid-reward reduction.
             return None
@@ -267,17 +268,23 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                             continue
                         domain, seqs, lengths = name, [s[0] for s in samples], [s[2] for s in samples]
                     else:
-                        seqs, raw = zip(*samples)
-                        rewards = torch.tensor(raw, dtype=torch.float32)
-                        domain, lengths, verified = task[0], [(1,)]*len(seqs), int((rewards >= 1).sum())
+                        if scorer:
+                            seqs, shaped, raw = zip(*samples)
+                        else:
+                            seqs, raw = zip(*samples)
+                            shaped = raw
+                        rewards, raw_flat = verifiable_group_signal(
+                            torch.tensor(raw, dtype=torch.float32),
+                            torch.tensor(shaped, dtype=torch.float32))
+                        domain, lengths, verified = task[0], [(1,)]*len(seqs), sum(r == 1 for r in raw)
                     if observed is not None and attempt == 0:
                         observed.append((rewards >= 1).float().mean().item())
                     # Preserve the verification and scheduling counters before shaping.
-                    flat_scores = False
+                    flat_scores = raw_flat if not joint else False
                     if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
                         # Unequal lengths alone must not turn a group of equally wrong
                         # completions into a positive reinforcement signal.
-                        flat_scores = rewards.max() == rewards.min()
+                        flat_scores = flat_scores or rewards.max() == rewards.min()
                         rewards = rewards - rewards.new_tensor([
                             overlong_penalty(labels, args.reply_budget, args.overlong_buffer, args.overlong_penalty)
                             for _, labels in seqs
@@ -295,7 +302,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                             # Use the shared failure reduction before any model collective.
                             invalid_rewards = True
                             continue
-                    if not ppo and (flat_scores or rewards.max() == rewards.min()):
+                    if flat_scores or (not ppo and rewards.max() == rewards.min()):
                         retry.append(item)
                     else:
                         groups.append((domain, seqs, rewards, lengths, verified))

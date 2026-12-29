@@ -19,6 +19,10 @@ def specification(row, default, gold):
     verifier = row.get("verifier", default) if default == "mixed" else default
     history = row.get("messages", [{"role":"user", "content":row.get("prompt","")}, {}])[:-1]
     env = row.get("environment", {})
+    output_mode = row.get("output_mode", "chat")
+    from nanochat.reasoning.protocol import ANSWER_MODES
+    if output_mode not in ANSWER_MODES:
+        raise ValueError(f"Unsupported RLVR output mode: {output_mode!r}")
     validate(verifier, history, gold, env)
     if verifier == "numeric_last":
         try:
@@ -34,12 +38,30 @@ def specification(row, default, gold):
             isinstance(s.get(k), str) and s[k].strip() for k in ("action", "observation")) for s in steps):
         raise ValueError("agent_steps must contain action and observation strings")
     if env.get("interactive"):
+        if output_mode != "chat":
+            raise ValueError("Interactive agent tasks require chat output mode")
         validate_interactive(verifier, steps, env)
+    if output_mode != "chat":
+        env = {**env, "_output_mode": output_mode}
     return verifier, steps, history, env, difficulty
 
 
 def verify(verifier, gold, text, history=(), env=None):
     return score(verifier, history, text, gold, env or {}) == 1
+
+
+def _scored_completion(text, verifier, env):
+    """Validate visible format before handing the answer to a task verifier."""
+    mode = env.get("_output_mode", "chat")
+    if mode == "chat":
+        return text
+    from nanochat.reasoning.protocol import parse_completion
+    parsed = parse_completion(text, mode)
+    if not parsed.format_valid:
+        return None
+    if mode == "steps" and verifier in ("process", "algebra_process"):
+        return "\n".join((parsed.reasoning_content, parsed.content))
+    return parsed.content
 
 
 def prompt(example):
@@ -99,7 +121,8 @@ def stream_groups(examples, sample, rng, prefetch, *, group_size=None, legacy_rn
             yield consume()
 
 
-def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *, audit=False, evidence=None):
+def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks, *,
+                 audit=False, evidence=None, include_raw=False):
     from nanochat.training_routes.agent_examples import task_key
     key = prompt(example)
     identity = task_key(example)
@@ -136,8 +159,10 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
             # In strict mode only independently verified successes may
             # receive a learned bonus. Joint control consumes raw components.
             if not bonus or (getattr(args, "verified_bonus_only", False) and raw != 1):
-                return seq, raw
-            return seq, raw + bonus if raw == 1 else min(.999, raw + bonus)
+                shaped = raw
+            else:
+                shaped = raw + bonus if raw == 1 else min(.999, raw + bonus)
+            return (seq, shaped, raw) if include_raw else (seq, shaped)
 
         prefix = list(key)
         labels = [-100] * (len(prefix)-1)
@@ -192,8 +217,11 @@ def sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
                             learned = scorer(prefix, text)
                     return finish(seq, reward, learned=learned)
             elif turn == len(steps):
-                reward = score(verifier, history_messages, text, answer, env) if valid else 0.
-                learned = scorer(prefix, text) if scorer and valid else 0.
+                scored = _scored_completion(text, verifier, env) if valid else None
+                if valid and scored is None:
+                    issue = "format"
+                reward = score(verifier, history_messages, scored, answer, env) if scored is not None else 0.
+                learned = scorer(prefix, text) if scorer and scored is not None else 0.
                 return finish(seq, reward, issue, learned)
             elif not valid or text != steps[turn]["action"].strip():
                 return finish(seq, 0., issue)

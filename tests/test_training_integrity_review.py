@@ -42,6 +42,12 @@ def test_schedule_inactive_groups_and_retries(steps):
     assert scaled_lr(0, 10) == scaled_lr(1, 0) == 0
 
 
+def test_base_preflight_checks_final_applied_lr_for_fp32_underflow():
+    args = SimpleNamespace(warmup_steps=0, warmdown_ratio=.5, final_lr_frac=1e-36)
+    with pytest.raises(ValueError, match="learning rate"):
+        validate_base_lr(args, 2, [1e-3])
+
+
 def test_positive_input_never_becomes_a_frozen_group():
     parser = base_parser()
     assert parser.parse_args(["--matrix-lr=0e-999"]).matrix_lr == 0

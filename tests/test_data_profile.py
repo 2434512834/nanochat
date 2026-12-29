@@ -16,9 +16,9 @@ def test_shared_profile_supports_base_sft_and_cli_override(length):
     preset = "1m" if length == 1048576 else f"{length // 1024}k"
     options = ["--data-profile", str(PROFILES), preset]
     base = parse_data_profile(base_parser(), "base", options)
-    assert base.max_seq_len == length and base.independent_documents and base.fair_packing
+    assert base.max_seq_len == length and base.independent_documents
     sft = parse_data_profile(sft_parser(), "sft", [*options, "--max-seq-len=32"])
-    assert sft.max_seq_len == 32 and sft.sft_packing_policy == "fair"
+    assert sft.max_seq_len == 32 and sft.sft_packing_policy == "bfd"
 
 
 def test_profile_uses_the_native_parser_for_required_paths_and_restricts_non_data_flags(tmp_path):
@@ -37,7 +37,45 @@ def test_profile_uses_the_native_parser_for_required_paths_and_restricts_non_dat
     options = ["--data-profile", str(path), "small"]
     args = parse_data_profile(parser(), "cpt", options)
     assert args.train == "train.jsonl" and args.max_seq_len == 32
+    first_identity = args.data_profile_identity
+    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    assert parse_data_profile(parser(), "cpt", options).data_profile_identity["sha256"] != first_identity["sha256"]
     preset["cpt"].append("--lr=1")
     path.write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(SystemExit, match="2"):
         parse_data_profile(parser(), "cpt", options)
+
+    path.write_text('{"version":1,"version":1,"presets":{}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="2"):
+        parse_data_profile(parser(), "cpt", options)
+    path.write_text('{"version":1,"presets":{"small":{"context_tokens":32,"typo":[]}}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="2"):
+        parse_data_profile(parser(), "cpt", options)
+
+
+def test_profile_only_cpt_sources_reach_split_audit_and_bind_bytes(tmp_path):
+    from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
+
+    train, validation = (tmp_path / name for name in ("train.jsonl", "validation.jsonl"))
+    train.write_text('{"text":"独立训练文本"}\n', encoding="utf-8")
+    validation.write_text('{"text":"独立验证文本"}\n', encoding="utf-8")
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "version": 1,
+        "presets": {"tiny": {"context_tokens": 32, "cpt": [
+            "--train", str(train), "--validation", str(validation),
+        ]}},
+    }), encoding="utf-8")
+    stage = {"name": "cpt", "mode": "cpt", "args": ["--data-profile", str(profile), "tiny"]}
+    assert [(name, Path(path)) for name, path, _ in stage_sources(stage)] == [
+        ("train", train), ("validation", validation),
+    ]
+    first = audit_stage_splits([stage])
+    assert set(first["cpt"]) == {"train", "validation"}
+    train.write_text('{"text":"改变后的训练文本"}\n', encoding="utf-8")
+    assert audit_stage_splits([stage])["cpt"]["train"] != first["cpt"]["train"]
+
+    override = tmp_path / "other.jsonl"
+    override.write_text('{"text":"显式覆盖训练文本"}\n', encoding="utf-8")
+    stage["args"].extend(["--train", str(override)])
+    assert dict((name, path) for name, path, _ in stage_sources(stage))["train"] == str(override)

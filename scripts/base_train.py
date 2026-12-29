@@ -382,6 +382,9 @@ if resuming:
         parallel_config.check_restart(meta_data)
     tokenizer_verified = meta_data["tokenizer_verified"]
     saved_user_options = meta_data.get("user_config")
+    if (isinstance(saved_user_options, dict)
+            and getattr(args, "data_profile_identity", None) != saved_user_options.get("data_profile_identity")):
+        parser.error("Data profile identity differs from the BASE checkpoint")
     if not isinstance(saved_user_options, dict):
         parser.error("BASE resume requires the saved training configuration")
     frozen_options = (
@@ -500,7 +503,8 @@ if resuming:
     saved_seeds = set()
     for rank, state in enumerate(saved_shuffle_states):
         config = state.get("config") if isinstance(state, dict) else None
-        if not isinstance(state, dict) or state.get("version") != 2 or not isinstance(config, dict):
+        if (not isinstance(state, dict) or not isinstance(config, dict)
+                or state.get("version") != (3 if config.get("packing_algorithm") == "obfd_window_v1" else 2)):
             raise ValueError(f"Checkpoint has no supported shuffled dataloader state for rank {rank}.")
         seed = config.get("shuffle_seed")
         if type(seed) is not int:
@@ -573,6 +577,16 @@ if resuming:
     args.packing_buffer_size = saved_buffer_size
 else:
     args.packing_buffer_size = 1000 if args.packing_buffer_size is None else args.packing_buffer_size
+if resuming:
+    algorithms = {state["config"].get("packing_algorithm") for state in saved_shuffle_states}
+    if len(algorithms) != 1 or next(iter(algorithms)) not in ("fifo_bestfit_v1", "obfd_window_v1"):
+        parser.error("Checkpoint has an unsupported or inconsistent packing algorithm")
+    saved_policy = "obfd" if "obfd_window_v1" in algorithms else "fifo_bestfit"
+    if args.packing_policy is not None and args.packing_policy != saved_policy:
+        parser.error("--packing-policy conflicts with the checkpoint dataloader state")
+    args.packing_policy = saved_policy
+else:
+    args.packing_policy = args.packing_policy or "obfd"
 args.row_group_cache_bytes = 0
 if args.row_group_cache_mib is not None:
     if args.row_group_cache_mib < 0:
@@ -585,8 +599,6 @@ if resuming:
     if args.row_group_cache_mib is not None and args.row_group_cache_bytes != sizes[0]:
         parser.error("--row-group-cache-mib conflicts with the checkpoint dataloader state")
     args.row_group_cache_bytes = sizes[0]
-if resuming and args.fair_packing is None:
-    args.fair_packing = saved_shuffle_states[0]["config"].get("packing_algorithm") == "round_robin_v1"
 for option, default in (("context_overlap", 0), ("long_doc_fraction", None)):
     value = getattr(args, option)
     if resuming:
@@ -604,10 +616,6 @@ packed_epoch_budget = "max_epoch" in ops_config.get("training_budget", {})
 if packed_epoch_budget and not resuming:
     if args.track_packed_refs is False:
         parser.error("max_epoch requires packed reference tracking")
-    args.track_packed_refs = True
-if args.fair_packing:
-    if args.track_packed_refs is False:
-        parser.error("--fair-packing requires source tracking")
     args.track_packed_refs = True
 if args.packing_buffer_size <= 0:
     parser.error("--packing-buffer-size must be positive")
@@ -1298,7 +1306,7 @@ with measure_phase("data_init"):
             shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
             shuffle_buffer_bytes=args.shuffle_buffer_bytes,
             buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate, fim_spm_rate=args.fim_spm_rate,
-            fair_packing=args.fair_packing,
+            packing_policy=args.packing_policy,
             context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
             row_group_cache_bytes=args.row_group_cache_bytes,
             tokenized_cache_dir=args.tokenized_cache_dir,
@@ -1451,7 +1459,7 @@ DATA_METRIC_NAMES = (
     "omitted_history_tokens", "targets_with_omitted_history", "omitted_history_token_target_pairs",
     "source_body_tokens_accepted", "body_input_tokens", "packed_segment_bos_tokens",
     "short_fragments", "long_cropped_tokens", "pending_tail_tokens", "fetch_ns",
-    "wait_turns", "long_chunks", "short_chunks", "continuation_chunks", "pending_tail_delta",
+    "long_chunks", "short_chunks", "continuation_chunks", "pending_tail_delta",
     "packed_adjacent_pairs", "packed_same_group_pairs",
     "documents_read", "documents_accepted", "documents_packed", "documents_cropped",
     "cropped_tokens", "input_tokens", "supervised_tokens", "boundary_targets_masked",
@@ -2099,6 +2107,12 @@ while True:
     nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
     lrm = get_lr_multiplier(step, num_iterations, args.warmup_steps,
                             args.warmdown_ratio, args.final_lr_frac)
+    # The loop index is zero-based, while the schedule's terminal value lives
+    # at the completed-update endpoint. Apply it on the last actual update.
+    if (num_iterations > 1 and step + 1 == num_iterations
+            and round(args.warmdown_ratio * num_iterations) > 0):
+        lrm = get_lr_multiplier(num_iterations, num_iterations, args.warmup_steps,
+                                args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step)
     matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
@@ -2504,9 +2518,6 @@ while True:
             log_data["data/domain_supervised_tokens"] = dict(domain_supervised_tokens)
             total = max(1, sum(source_supervised_tokens.values()))
             log_data["data/source_token_share"] = {k: v / total for k, v in source_supervised_tokens.items()}
-            if args.fair_packing:
-                log_data["data/mean_wait_turns"] = cumulative_data_metrics["wait_turns"] / max(
-                    1, cumulative_data_metrics["documents_packed"])
         if args.row_group_cache_bytes:
             stats = dict(zip(cache_fields, reduced_metrics[len(DATA_METRIC_NAMES):], strict=True))
             log_data.update({f"data/row_group_cache_{key}": value for key, value in stats.items()})

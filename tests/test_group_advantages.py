@@ -188,3 +188,25 @@ def test_adjacent_rewards_keep_both_signals(method, sign):
         actual = group_advantages(pair, method)
         assert torch.equal(actual, reference.float())
         assert actual.sum() == 0 and actual[pair.argmax()] > 0
+
+
+def test_verifier_flat_groups_ignore_auxiliary_score_differences(monkeypatch):
+    from types import SimpleNamespace
+    from nanochat.training_routes.advantages import verifiable_group_signal
+    from scripts import rlvr_train
+
+    raw = torch.zeros(4)
+    shaped = torch.tensor([0., .05, .1, .2])
+    chosen, flat = verifiable_group_signal(raw, shaped)
+    assert flat and torch.equal(chosen, raw)
+    assert not group_advantages(chosen, "grpo").any()
+    mixed, flat = verifiable_group_signal(torch.tensor([0., 0., 1., 1.]), shaped)
+    assert not flat and torch.equal(mixed, shaped)
+    torch.testing.assert_close(group_advantages(torch.tensor([0., 0., 1., 1.]), "grpo"),
+                               torch.tensor([-1., -1., 1., 1.]))
+
+    samples = [(([1], [1]), value, 0.) for value in shaped.tolist()]
+    monkeypatch.setattr(rlvr_train, "sample_group", lambda *a, **kw: samples)
+    group, hits = rlvr_train.rollout(None, None, None, None, 8,
+                                     SimpleNamespace(advantage="grpo"), scorer=lambda *a: 0.)
+    assert hits == 0 and all(advantage == 0 for _, advantage in group)

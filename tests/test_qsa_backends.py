@@ -32,12 +32,20 @@ def _cache(m, batch=2):
 
 
 def test_historical_binding_and_strict_load():
-    # Captured before adding the execution switches.
-    doc = bind_model_config(_config())
+    # Captured under schema 1, relu2, and the historical automatic layout.
+    legacy = replace(_config(), ffn_activation="relu2", ffn_hidden_dim=None,
+                     attention_layout="auto", attention_last_readout="auto")
+    doc = bind_model_config(legacy, schema_version=1)
     assert not QSA_DEFAULTS.keys() & doc["model_config"].keys()
     assert doc["model_config_sha256"] == "8a8680fab7a6c5c011584c6037b39944e527e4ce764a1e594a6d5431e585db5b"
+    assert parse_model_config(doc, require_digest=True) == legacy
+    tampered = {**doc, "model_config": {**doc["model_config"], "qsa_budget": 8}}
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        parse_model_config(tampered, require_digest=True)
     old = GPT(parse_model_config(doc, require_digest=True))
-    changed = _model(qsa_attention_backend="compact", qsa_dynamic_rope=True)
+    changed = _model(ffn_activation="relu2", ffn_hidden_dim=None,
+                     attention_layout="auto", attention_last_readout="auto",
+                     qsa_attention_backend="compact", qsa_dynamic_rope=True)
     old.load_state_dict(changed.state_dict(), strict=True)
     assert parse_model_config(bind_model_config(changed.config), require_digest=True) == changed.config
 

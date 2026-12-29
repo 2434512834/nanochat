@@ -34,7 +34,7 @@ from nanochat.dataset_isolation import audit_split_isolation, shard_stat as _sha
 _STATE_VERSION = 2
 _SHUFFLE_ALGORITHM = "hierarchical_v1"
 _PACKING_ALGORITHM = "fifo_bestfit_v1"
-_FAIR_PACKING = "round_robin_v1"
+_OBFD_ALGORITHM = "obfd_window_v1"
 _PARQUET_STAT_SETTLE_NS = 1_000_000_000
 DEFAULT_DATA_SHUFFLE_SEED = 42
 _TRAIN_DATA_IDENTITY_FIELDS = (
@@ -745,20 +745,19 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     max_document_chars=None, max_document_tokens=None, track_packed_refs=False,
     reject_cross_split_duplicates=False,
     allow_empty_eval_rank=False,
-    fair_packing=None,
     context_overlap=None, long_doc_fraction=None,
     fim_rate=0.0, fim_spm_rate=0.0,
     finite=None,
     isolation_snapshot=None,
     tokenized_cache_dir=None,
+    packing_policy="fifo_bestfit",
     _track_state=True,
     _resources=None,
 ):
     """
     BOS-aligned packing with oldest-first row starts by default.
 
-    Optional length buckets steer row starts by fresh body-token share. Fair
-    packing rotates tails and takes the oldest fitting filler. Continuations
+    Optional length buckets steer row starts by fresh body-token share. Continuations
     replay up to context_overlap prior tokens as input only. Saved offsets
     always identify the first unseen token, even for overlapping windows.
     Batch metrics count omitted body history once per continuation segment
@@ -792,6 +791,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         raise ValueError("Batch size and sequence length must be positive integers.")
     if tokenizer_batch_size <= 0 or buffer_size <= 0:
         raise ValueError("tokenizer_batch_size and buffer_size must be positive.")
+    if packing_policy not in ("fifo_bestfit", "obfd"):
+        raise ValueError("packing_policy must be 'fifo_bestfit' or 'obfd'.")
+    if packing_policy == "obfd":
+        tokenizer_batch_size = min(tokenizer_batch_size, buffer_size)
     if type(allow_empty_eval_rank) is not bool:
         raise ValueError("allow_empty_eval_rank must be a boolean.")
     if finite is None:
@@ -837,18 +840,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         if not isinstance(resume_state_dict, dict) or "version" not in resume_state_dict:
             raise ValueError("Unsupported dataloader state without a version.")
         version = resume_state_dict["version"]
-        if type(version) is not int or version != _STATE_VERSION:
+        if type(version) is not int or version not in (_STATE_VERSION, 3):
             raise ValueError(f"Unsupported dataloader state version {version}.")
         if not isinstance(resume_state_dict.get("config"), dict):
             raise ValueError("Missing dataloader config in the checkpoint.")
         packing_algorithm = resume_state_dict["config"].get("packing_algorithm")
-        if fair_packing is not None and fair_packing != (packing_algorithm == _FAIR_PACKING):
-            raise ValueError("fair_packing conflicts with checkpoint")
-        if packing_algorithm not in (_PACKING_ALGORITHM, _FAIR_PACKING):
+        expected_algorithm = (_OBFD_ALGORITHM if packing_policy == "obfd" else _PACKING_ALGORITHM)
+        if (packing_algorithm != expected_algorithm
+                or version != (3 if packing_policy == "obfd" else _STATE_VERSION)):
             raise ValueError(f"Unsupported dataloader packing algorithm: {packing_algorithm!r}.")
     else:
-        packing_algorithm = _FAIR_PACKING if fair_packing else _PACKING_ALGORITHM
-    fair = packing_algorithm == _FAIR_PACKING
+        packing_algorithm = _OBFD_ALGORITHM if packing_policy == "obfd" else _PACKING_ALGORITHM
     saved = resume_state_dict["config"] if exact_resume else {}
     if context_overlap is None:
         context_overlap = saved.get("context_overlap", 0)
@@ -1209,15 +1211,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         provenance_cache = _RowGroupProvenanceCache(parquet_paths)
         _resources.callback(provenance_cache.close)
 
-    turn, arrivals = 0, []
     pending_tail = sum(len(doc) - offset for doc, offset in zip(doc_buffer, doc_offsets)
                        if offset > 1)
-    if fair and resume_state_dict:
-        turn = resume_state_dict["packing_turn"]
-        arrivals = list(resume_state_dict["packing_arrivals"])
-        if (type(turn) is not int or turn < 0 or len(arrivals) != len(doc_buffer)
-                or any(type(t) is not int or not 0 <= t <= turn for t in arrivals)):
-            raise ValueError("Invalid fair packing queue")
 
     def provenance_by_ref(ref):
         _, source_pq, source_rg, source_row = ref
@@ -1228,7 +1223,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         state_dict = {}
         if _track_state:
             state_dict = {
-                "version": _STATE_VERSION,
+                "version": 3 if packing_policy == "obfd" else _STATE_VERSION,
                 "config": config.copy(),
                 "cursor": None if cursor is None else cursor.copy(),
                 "buffer": doc_refs.copy(),
@@ -1240,8 +1235,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             state_dict["buffer_offsets"] = doc_offsets.copy()
             if length_mix:
                 state_dict["length_mix_state"] = [balance, rows_seen]
-            if fair:
-                state_dict.update(packing_turn=turn, packing_arrivals=arrivals.copy())
         rejected_before = bad_sample_stats["rejected_rows"]
         batch_metrics = {
             "documents_read": 0, "documents_accepted": 0,
@@ -1252,8 +1245,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         packed_refs = [] if track_packed_refs and _track_state else None
         batch_metrics.update(long_chunks=0, short_chunks=0, short_fragments=0,
                              long_cropped_tokens=0, pending_tail_delta=0)
-        if fair:
-            batch_metrics["wait_turns"] = 0
         previous_group = None
         adjacent_pairs = same_group_pairs = 0
         batch_read_refs = [] if track_packed_refs and _track_state else None
@@ -1271,23 +1262,28 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if empty_rank or (source_exhausted and not doc_buffer) or remaining < 2:
                     break
                 # Ensure buffer has documents
-                while len(doc_buffer) < buffer_size and not source_exhausted:
+                while (len(doc_buffer) < buffer_size and not source_exhausted
+                       and (packing_policy == "fifo_bestfit" or not doc_buffer)):
                     refill_buffer()
-                    if fair:
-                        arrivals.extend([turn] * (len(doc_buffer) - len(arrivals)))
                     if empty_rank:
                         break
                 if empty_rank or not doc_buffer:
                     continue
 
-                best_idx = 0 if pos == 0 else -1
+                best_idx = (max(range(len(doc_buffer)),
+                                key=lambda i: len(doc_buffer[i]) - doc_offsets[i])
+                            if pos == 0 and packing_policy == "obfd" else
+                            0 if pos == 0 else -1)
                 if length_mix and pos == 0:
                     # Two logical length buckets. Periodically serve the oldest entry
                     # even if its bucket is over quota, so neither bucket can starve.
                     if rows_seen % 16 != 15:
                         want_long = balance + long_doc_fraction * T >= T / 2
-                        best_idx = next((i for i, d in enumerate(doc_buffer)
-                                         if (len(d) > row_capacity) == want_long), 0)
+                        candidates = [i for i, d in enumerate(doc_buffer)
+                                      if (len(d) > row_capacity) == want_long]
+                        if candidates:
+                            best_idx = (max(candidates, key=lambda i: len(doc_buffer[i]) - doc_offsets[i])
+                                        if packing_policy == "obfd" else candidates[0])
                     rows_seen += 1
                 if best_idx < 0:
                     best_len = 0
@@ -1298,8 +1294,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         if doc_len <= remaining and doc_len > best_len:
                             best_idx = i
                             best_len = doc_len
-                            if fair or doc_len == remaining:
-                                break  # oldest fit, or first maximal fit
+                            if doc_len == remaining:
+                                break  # first maximal fit
                 if best_idx < 0:
                     # No complete document fits. Keep the buffer for the next row.
                     break
@@ -1309,9 +1305,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 offset = doc_offsets[best_idx]
                 overlap = min(context_overlap, offset - 1)
                 next_offset = min(original_length, offset + remaining - 1 - overlap)
-                if fair:
-                    batch_metrics["wait_turns"] += turn - arrivals.pop(best_idx)
-                    turn += 1
                 is_long = original_length > row_capacity
                 batch_metrics["long_chunks" if is_long else "short_chunks"] += 1
                 # Sum only committed deltas across steps and ranks, including resumed tails.
@@ -1319,13 +1312,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                                                         else offset - next_offset)
                 if next_offset < original_length:
                     doc_offsets[best_idx] = next_offset
-                    if fair:
-                        # Give other documents a turn before resuming this tail.
-                        doc_buffer.append(doc_buffer.pop(best_idx))
-                        doc_offsets.append(doc_offsets.pop(best_idx))
-                        if _track_state:
-                            doc_refs.append(doc_refs.pop(best_idx))
-                        arrivals.append(turn)
                 else:
                     doc_buffer.pop(best_idx)
                     doc_offsets.pop(best_idx)

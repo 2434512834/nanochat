@@ -18,7 +18,7 @@ from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.parallel import StageGroup
 from nanochat.training_routes.stage_optimizer import make_optimizer
 from nanochat.training_routes.context_extension import extension_config, apply_extension, check_extension_data
-from nanochat.training_routes.fim import FillMiddle, MARKERS
+from nanochat.training_routes.fim import FillMiddle, MARKERS, transform_for_source
 from nanochat.training_routes.overlap import ValidationOverlap
 from nanochat.training_routes.exposure import Exposure
 from nanochat.training_routes.admission import SplitGuard, parse_training_json, parse_training_row, rlvr_messages, questions
@@ -470,7 +470,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             return reference.encode(row, limit)
         if conditioned:
             from nanochat.training_routes.conditional_kd import encode_conditional
-            return encode_conditional(row, tokenizer, limit, args, split)
+            return encode_conditional(row, tokenizer, limit, args, split, validation=validation)
         return encode_row(row, mode, tokenizer, limit, overlap=overlap, validation=validation)
 
     def encode(row, split="train"):
@@ -591,9 +591,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         curriculum = AgentCurriculum(args.agent_curriculum, datasets)
     if extend or getattr(args, "require_full_length", False):
         check_extension_data(datasets, val, original_length, limit)
+    fim_sources = set(getattr(args, "fim_source", None) or ("train",)) if fim else set()
     if fim:
-        sources = datasets.values() if schedule or args.replay_fraction else (train,)
-        if not any(fim.eligible(example) for dataset in sources for example in dataset):
+        if not fim_sources <= datasets.keys() or not fim_sources:
+            parser.error(f"FIM sources must name active CPT training inputs: {sorted(datasets)}")
+        if not any(fim.eligible(example) for name in fim_sources for example in datasets[name]):
             parser.error("FIM needs a training window with three nonempty UTF-8 spans that fit the context")
 
     objective = make_objective(mode, model, None if mode == "rlvr" else reference, args, device)
@@ -631,6 +633,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         return identity
 
     settings = stage_settings(args)
+    if mode == "rlvr" and scorer is not None and not args.joint_policy:
+        settings["verifier_signal_version"] = 2
     if token_means:
         settings["supervised_tokens_per_example"] = token_means
     if quant_schedule:
@@ -670,6 +674,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                       for meta, weight in extra_records]
     if fim:
         settings["fim_markers"] = list(MARKERS)
+        settings["fim_source_policy_version"] = 2
+        settings["fim_sources"] = sorted(fim_sources)
     binding = {
         "objective": getattr(args, "preference", mode) if mode != "distill" else ("logits_kd" if reference else "response_ce"),
         "source": checkpoint_identity(source),
@@ -879,7 +885,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                 max_tokens=args.online_max_tokens, attempts=args.online_attempts)
         if student_fraction and rng.random() < student_fraction:
             return sample_candidates(model, tokenizer, example, limit, rng, args, objective)
-        return fim.transform(example, rng) if fim else example
+        return transform_for_source(fim, split, fim_sources, example, rng) if fim else example
 
     from nanochat.stage_prefetch import batches, pair_plan
 

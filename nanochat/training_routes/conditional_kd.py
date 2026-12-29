@@ -52,11 +52,11 @@ def _teacher_prompt(row, messages, method):
     return [*messages[:-2], dict(question, content=f"{original}\n\n{hint}"), messages[-1]]
 
 
-def encode_conditional(row, tokenizer, limit, args, split):
+def encode_conditional(row, tokenizer, limit, args, split, *, validation=False):
     """Keep hints out of student tokens and loss, including for disk-backed datasets."""
     if "agent_metadata" in row:
         raise ValueError("Conditioned KD requires text responses")
-    (ids, labels), = next(encode_row(row, "distill", tokenizer, limit))
+    (ids, labels), = next(encode_row(row, "distill", tokenizer, limit, validation=validation))
     info = {}
     if args.teacher_route:
         task = required_text(row.get("task", split), "teacher task")

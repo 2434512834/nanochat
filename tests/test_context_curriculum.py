@@ -19,7 +19,7 @@ from eval.context_curriculum import (
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.admission import SplitGuard
-from nanochat.training_routes.context_extension import CorpusWindows
+from nanochat.training_routes.context_extension import CorpusWindows, check_extension_data
 from scripts.stage_train import main
 from scripts.training_cycle import validate
 
@@ -50,6 +50,19 @@ def test_windows():
     guard.check(row, True)
     with pytest.raises(ValueError):
         guard.check(dict(row, text="another part"), False)
+
+
+def test_extension_requires_full_length_in_primary_train():
+    def sample(length):
+        return ((list(range(length)), list(range(length))),)
+
+    datasets = {"train": [sample(4)], "replay": [sample(8)]}
+    with pytest.raises(ValueError, match="primary training"):
+        check_extension_data(datasets, [sample(8)], 4, 8)
+    datasets["train"].append(sample(8))
+    check_extension_data(datasets, [sample(8)], 4, 8)
+    with pytest.raises(ValueError, match="validation"):
+        check_extension_data(datasets, [sample(4)], 4, 8)
 
 
 def test_levels_and_probe_evidence():

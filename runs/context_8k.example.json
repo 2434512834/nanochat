@@ -38,8 +38,7 @@
         "--eval-every=200",
         "--eval-tokens=65536",
         "--context-overlap=256",
-        "--long-doc-fraction=0.6",
-        "--fair-packing"
+        "--long-doc-fraction=0.6"
       ]
     },
     {

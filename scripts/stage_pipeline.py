@@ -16,6 +16,7 @@ from eval import capabilities
 from eval.fixed_scoring import sha256_file, load_suite
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
+from nanochat.data_profile import expand_data_profile
 
 
 ENTRY_POINTS = {"cpt": "cpt_train", "distill": "distill_train", "dpo": "chat_dpo", "rlvr": "rlvr_train"}
@@ -64,6 +65,8 @@ def read_manifest(path):
         if (not isinstance(args, list) or any(not isinstance(arg, str) for arg in args)
                 or any(arg.split("=", 1)[0] in MANAGED_OPTIONS for arg in args)):
             raise ValueError(f"{name} args must be strings and cannot override pipeline checkpoint options")
+        effective_args = (expand_data_profile(argparse.ArgumentParser(add_help=False), "cpt", args)
+                          if stage["mode"] == "cpt" else args)
         gates = stage.get("gates", [])
         if not isinstance(gates, list) or (profile == "formal" and not gates):
             raise ValueError(f"{name} requires evaluation gates in a formal pipeline")
@@ -74,10 +77,10 @@ def read_manifest(path):
         if profile == "formal":
             if not any(g.get("split") == "validation" for g in gates):
                 raise ValueError(f"{name} needs a primary validation gate")
-            if any(a.split("=", 1)[0] == "--data-guard" for a in args):
+            if any(a.split("=", 1)[0] == "--data-guard" for a in effective_args):
                 options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
                 options.add_argument("--data-guard")
-                if options.parse_known_args(args)[0].data_guard not in ("reject", "dedup"):
+                if options.parse_known_args(effective_args)[0].data_guard not in ("reject", "dedup"):
                     raise ValueError(f"{name} cannot disable formal data checks")
             else:
                 stage["args"] = [*args, "--data-guard=reject"]
@@ -106,7 +109,7 @@ def read_manifest(path):
                     or (gate["split"] == "replay_validation" and stage["mode"] != "cpt")):
                 raise ValueError(f"{name} has an incompatible formal gate")
             if gate["split"] == "replay_validation" and not any(
-                    arg.split("=", 1)[0] == "--replay-validation" for arg in args):
+                    arg.split("=", 1)[0] == "--replay-validation" for arg in effective_args):
                 raise ValueError(f"{name} replay gate requires --replay-validation")
             if (gate["split"] not in ("validation", "replay_validation")
                     or (not domain and metric not in ("loss", "verified_accuracy", *PREFERENCE_RULES))

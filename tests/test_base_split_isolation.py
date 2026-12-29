@@ -282,6 +282,22 @@ def test_base_profile_enables_persistent_token_cache(tmp_path):
     assert len(list(cache.glob("*.sqlite3"))) == 1
 
 
+def test_base_resume_rejects_same_path_profile_content_change(tmp_path):
+    _, root, args = prepare(tmp_path)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"version": 1, "presets": {
+        "fixture": {"context_tokens": 8, "base": ["--independent-documents"]},
+    }}), encoding="utf-8")
+    command = [*args, "--data-profile", str(profile), "fixture"]
+    first = run(root, command)
+    assert first.returncode == 0, first.stdout + first.stderr
+    before = checkpoints(root)
+    profile.write_text(profile.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    resume = run(root, [*command, "--resume-from-step=1"])
+    assert_rejected(resume, root, "Data profile identity differs")
+    assert checkpoints(root) == before
+
+
 def test_base_scan_refuses_file_mutation_and_cleans_index(tmp_path, monkeypatch):
     _, root, args = prepare(tmp_path)
     hook = """

@@ -1,0 +1,7 @@
+{
+  "base_packing_algorithm": "obfd_window_v1",
+  "sft_packing_policy": "bfd",
+  "resume_bitwise_equal": true,
+  "base_log": "/hy-tmp/training-upgrade/full-recipe/base.log",
+  "sft_log": "/hy-tmp/training-upgrade/full-recipe/sft.log"
+}

@@ -225,21 +225,6 @@ def test_repeating_state_roundtrip_preserves_epoch_permutation():
     assert restored.packed_counts == original.packed_counts
 
 
-def test_fair_queue_finite_and_resume():
-    data = [([10 + i] * n, [0] + [1] * (n - 1)) for i, n in enumerate((2, 7, 4, 5, 6))]
-    def create():
-        return make_packer(data, batch_size=1, buffer_size=5, repeat=False, packing_policy="fair")
-    packer = create()
-    first = next(packer)
-    assert first.item_ids[0] == 0
-    restored = create()
-    restored.load_state_dict(packer.state_dict())
-    rest = [tuple(b.item_ids) for b in packer]
-    assert rest == [tuple(b.item_ids) for b in restored]
-    assert sorted([*first.item_ids, *(i for batch in rest for i in batch)]) == list(range(5))
-    assert restored.wait_turns == packer.wait_turns == 10
-
-
 def test_epoch_first_changes_update_windows_and_resumes_with_buffer():
     data = [([10 + i] * (i + 2), [0] + [1] * (i + 1)) for i in range(6)]
 
@@ -281,6 +266,20 @@ def test_epoch_first_changes_update_windows_and_resumes_with_buffer():
     del legacy_state["packing_policy"]
     with pytest.raises(ValueError, match="packing state"):
         make_packer(data, repeat=True, packing_policy="best_fit").load_state_dict(legacy_state)
+
+
+def test_bfd_packs_complete_conversations_and_binds_resume_policy():
+    data = [([10 + i] * (i + 2), [0] + [1] * (i + 1)) for i in range(6)]
+    bfd = make_packer(data, batch_size=1, buffer_size=6, repeat=True, packing_policy="bfd")
+    legacy = make_packer(data, batch_size=1, buffer_size=6, repeat=True, packing_policy="best_fit")
+    assert [(next(bfd).item_ids) for _ in range(4)] == [(next(legacy).item_ids) for _ in range(4)]
+    state = json.loads(json.dumps(bfd.state_dict()))
+    restored = make_packer(data, batch_size=1, buffer_size=6, repeat=True, packing_policy="bfd")
+    restored.load_state_dict(state)
+    assert next(bfd).item_ids == next(restored).item_ids
+    with pytest.raises(ValueError, match="packing state"):
+        make_packer(data, batch_size=1, buffer_size=6, repeat=True,
+                    packing_policy="best_fit").load_state_dict(state)
 
 
 def test_interrupted_resume_replays_identical_rank_windows():

@@ -99,6 +99,31 @@ def test_packing_masks_only_cross_document_targets_and_replays(tiny_shard):
     assert "packed_refs" not in state
 
 
+def test_obfd_window_is_default_eligible_and_exactly_resumable(tmp_path):
+    val = tmp_path / "val"
+    val.mkdir()
+    pq.write_table(pa.table({"text": ["1", "2", "3"]}), val / "data.parquet")
+
+    def batch(policy, state=None):
+        return next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            TinyTokenizer(), 1, 7, "val", device="cpu", data_dir=tmp_path,
+            tokenizer_batch_size=3, buffer_size=3, independent_documents=True,
+            packing_policy=policy, resume_state_dict=state,
+        ))
+
+    x, y, state, docs = batch("obfd")
+    assert state["version"] == 3
+    assert state["config"]["packing_algorithm"] == "obfd_window_v1"
+    assert x[0, :4].tolist() == [0, 2, 2, 2]
+    rx, ry, _, rd = batch("obfd", state)
+    assert torch.equal(x, rx) and torch.equal(y, ry) and torch.equal(docs, rd)
+    legacy = batch("fifo_bestfit")[2]
+    assert legacy["version"] == 2
+    assert legacy["config"]["packing_algorithm"] == "fifo_bestfit_v1"
+    with pytest.raises(ValueError, match="packing algorithm"):
+        batch("obfd", legacy)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_cuda_packed_batches_match_cpu_with_reused_buffers(tiny_shard, monkeypatch):
     pinned_allocations = []

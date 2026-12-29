@@ -7,7 +7,7 @@ import torch
 
 from eval.fixed_scoring import score_case, score_completion
 from nanochat.rewards import NAMES, VERIFIERS, score, suspicious
-from nanochat.rollout import specification
+from nanochat.rollout import specification, sample_group
 from nanochat.training_routes.policy import adapt, clipped
 
 
@@ -20,6 +20,33 @@ def test_all_rewards():
         case = dict(metric=name, answer=answer, messages=history, environment=env)
         assert score_case(case, answer)["normalized_correct"], name
         assert not score_case(case, "invalid")["normalized_correct"], name
+
+
+@pytest.mark.parametrize("verifier", ["exact", "numeric_last"])
+def test_rlvr_scores_only_complete_structured_final_answer(verifier):
+    from types import SimpleNamespace
+    from test_checkpoint_manager import make_tokenizer
+
+    tok = make_tokenizer()
+    prefix = tok.render_next_turn("计算 6×7")
+    end = tok.encode_special("<|assistant_end|>")
+    answer = tok.encode("42")
+    example = ((prefix + answer, [-100] * (len(prefix) - 1) + answer + [end]),)
+    task = specification({"prompt": "计算 6×7", "output_mode": "steps"}, verifier, "42")
+    args = SimpleNamespace(reply_budget=128)
+
+    def result(text, *, stopped=True):
+        reply = tok.encode(text) + ([end] if stopped else [])
+        model = SimpleNamespace(generate=lambda *a, **kw: reply)
+        return sample_group(model, tok, example, None, 256, args, None, True,
+                            {tuple(prefix): task})[0][1]
+
+    good = "【推导】\n6×7=42\n【答案】\n42"
+    assert result(good) == 1
+    for bad in ("【推导】\n6×7=42", "【推导】\n6×7=42\n【答案】\n43",
+                good + "\n【答案】\n42"):
+        assert result(bad) == 0
+    assert result(good, stopped=False) == 0
 
 
 def test_conversation_requires_the_fact_in_the_correct_role():

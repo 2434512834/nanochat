@@ -315,6 +315,30 @@ def test_rlvr_temperature_and_audited_group_normalization(monkeypatch):
             result["retry_groups"], result["policy_epochs"]) == (4, 2, 1, 1)
 
 
+def test_advanced_rlvr_rejects_auxiliary_only_group(monkeypatch):
+    import random
+    from nanochat.training_routes import policy
+    from nanochat.training_routes.agent_examples import task_key
+
+    sequence = ([0], [1])
+    model = torch.nn.Linear(2, 2)
+    initial = [parameter.detach().clone() for parameter in model.parameters()]
+    optimizer = torch.optim.AdamW(model.parameters())
+    args = SimpleNamespace(**(policy.DEFAULTS | dict(
+        group_size=2, advantage="grpo", prefetch_groups=0, temperature=1.0)))
+    monkeypatch.setattr(policy, "sample_group", lambda *a, **kw: [
+        (sequence, .1, 0.), (sequence, .2, 0.),
+    ])
+    group = SimpleNamespace(size=1, totals=lambda values: tuple(values))
+    with pytest.raises(ValueError, match="No reward variation"):
+        policy.policy_update(model, None, [(sequence,)], random.Random(42), 8, args,
+                             lambda *a: .5, {task_key((sequence,)): ("exact",)},
+                             group, torch.device("cpu"), None, 0., optimizer)
+    assert all(torch.equal(parameter, before) and parameter.grad is None
+               for parameter, before in zip(model.parameters(), initial))
+    assert not optimizer.state
+
+
 @pytest.mark.parametrize("buffer,accumulation,committed", [(1, 1, 1), (8, 1, 1), (1, 2, 0), (8, 2, 0)])
 def test_base_epoch_cap_uses_packed_documents(tmp_path, monkeypatch, buffer, accumulation, committed):
     import pyarrow as pa

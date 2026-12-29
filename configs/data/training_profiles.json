@@ -1,9 +1,9 @@
 {
   "version": 1,
   "defaults": {
-    "base": ["--independent-documents", "--fair-packing"],
+    "base": ["--independent-documents", "--packing-policy=obfd"],
     "cpt": ["--example-storage=disk", "--sampler=fair", "--token-weighted-sampling"],
-    "sft": ["--sft-packing-policy=fair"]
+    "sft": ["--sft-packing-policy=bfd"]
   },
   "presets": {
     "4k": {"context_tokens": 4096},

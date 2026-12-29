@@ -1,5 +1,6 @@
 """Offline fixture: raw JSONL -> verified Parquet -> BPE -> Base -> CPT -> fresh reload."""
 import json
+import pyarrow.parquet as pq
 import pytest
 import torch
 
@@ -74,7 +75,7 @@ def test_lccc_raw_trailing_null(tmp_path, monkeypatch):
     from scripts import prepare_lccc_raw
     monkeypatch.setattr(prepare_lccc_raw, "SPLITS", {"train": ("train", 1)})
     (tmp_path / "LCCC-base_train.json").write_text(json.dumps([["你好", "早安"], None]))
-    with pytest.raises(ValueError, match="extra rows"):
+    with pytest.raises(ValueError, match="Unexpected record schema"):
         prepare_lccc_raw.convert(tmp_path, tmp_path / "out")
     assert not list(tmp_path.glob("out*"))
     (tmp_path / "LCCC-base_train.json").write_text(json.dumps([["你好", "早安"]]))
@@ -82,3 +83,15 @@ def test_lccc_raw_trailing_null(tmp_path, monkeypatch):
     assert (tmp_path / "out/train/00000.parquet").exists()
     with pytest.raises(FileExistsError):
         prepare_lccc_raw.convert(tmp_path, tmp_path / "out")
+
+
+def test_lccc_raw_records_actual_count_instead_of_enforcing_reference(tmp_path, monkeypatch):
+    from scripts import prepare_lccc_raw
+    monkeypatch.setattr(prepare_lccc_raw, "SPLITS", {"train": ("train", 1)})
+    rows = [["你好", "早安"], ["再见", "晚安"]]
+    (tmp_path / "LCCC-base_train.json").write_text(json.dumps(rows), encoding="utf-8")
+    prepare_lccc_raw.convert(tmp_path, tmp_path / "out")
+    assert json.loads((tmp_path / "out/original_split_counts.json").read_text()) == {"train": 2}
+    table = pq.read_table(tmp_path / "out/train/00000.parquet")
+    assert table.column("turns").to_pylist() == rows
+    assert len(list((tmp_path / "out/train").glob("*.parquet"))) == 1

@@ -195,9 +195,33 @@ def test_base_and_mid_settings(tmp_path):
     mixed = compile_plan(spec, tmp_path / "mixed")["stages"]
     args, = [stage["args"] for stage in mixed if "--fim-spm-rate" in stage["args"]]
     assert args[args.index("--fim-spm-rate") + 1] == "0.25"
+    assert args[args.index("--fim-source") + 1] == "train"
+    code["fim_sources"] = ["train", "math"]
+    designated = compile_plan(spec, tmp_path / "designated")["stages"]
+    code_args, = [stage["args"] for stage in designated if "--fim-rate" in stage["args"]]
+    assert [code_args[i + 1] for i, value in enumerate(code_args[:-1]) if value == "--fim-source"] == ["train", "math"]
+    code["fim_sources"] = ["replay", "unknown"]
+    with pytest.raises(ValueError, match="fim_sources"):
+        compile_plan(spec, tmp_path / "unknown")
+    code.pop("fim_sources")
     code["fim_rate"] = 0
     with pytest.raises(ValueError, match="positive --fim-rate"):
         compile_plan(spec, tmp_path / "invalid")
+
+
+def test_cpt_fim_never_transforms_unlisted_replay_or_math():
+    from nanochat.training_routes.fim import transform_for_source
+    class Fim:
+        calls = 0
+        def transform(self, example, rng):
+            self.calls += 1
+            return "infilling"
+    fim = Fim()
+    for source in ("replay", "math", "knowledge"):
+        assert transform_for_source(fim, source, {"train"}, "original", None) == "original"
+    assert fim.calls == 0
+    assert transform_for_source(fim, "train", {"train"}, "original", None) == "infilling"
+    assert fim.calls == 1
 
 
 @pytest.mark.parametrize("spm", [0., 1.])
@@ -238,7 +262,7 @@ def test_shuffled_fim_with_long_document_tails_replays_twice(tmp_path, route):
     args = (tokenizer, 2, 64)
     options = dict(split="train", data_dir=tmp_path, shuffle_seed=71, shuffle_buffer_size=5,
                    tokenizer_batch_size=4, buffer_size=6, independent_documents=True,
-                   context_overlap=4, long_doc_fraction=0.5, fair_packing=True,
+                   context_overlap=4, long_doc_fraction=0.5,
                    track_packed_refs=True, fim_rate=0.5, fim_spm_rate=0.5)
 
     def take(stream, count, device):

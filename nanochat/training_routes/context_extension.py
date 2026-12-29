@@ -88,8 +88,14 @@ def apply_extension(model, config):
 
 
 def check_extension_data(datasets, validation, old_length, target):
-    for name, groups in (("training", datasets.values()), ("validation", [validation])):
-        if not any(len(example[0][0]) == target for group in groups for example in group):
-            raise ValueError(
-                f"Context extension from {old_length} needs a {name} sample covering {target} tokens"
-            )
+    # Only the primary train source can satisfy the promotion counter. Replay
+    # and auxiliary tasks can be useful, but cannot stand in for it.
+    primary = datasets.get("train")
+    if not primary or not any(len(example[0][0]) == target for example in primary):
+        raise ValueError(
+            f"Context extension from {old_length} needs a primary training sample covering {target} tokens"
+        )
+    if not any(len(example[0][0]) == target for example in validation):
+        raise ValueError(
+            f"Context extension from {old_length} needs a validation sample covering {target} tokens"
+        )

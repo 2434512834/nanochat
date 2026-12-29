@@ -161,30 +161,6 @@ def test_reused_rows_clear_padding_after_full_batch(tmp_path, separate):
     assert next(loader, None) is None
 
 
-def test_round_robin_preserves_tails_and_waits(tmp_path):
-    class Tokens(SyntheticTokenizer):
-        def encode(self, documents, *, prepend, num_threads):
-            return [[prepend, *map(int, doc.split())] for doc in documents]
-
-    split = tmp_path / "val"
-    split.mkdir()
-    pq.write_table(pa.table({"text": ["1 2 3 4 5 6 7 8", "9 10", "11 12"]}), split / "tiny.parquet")
-
-    def loader(state=None):
-        return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
-            Tokens(), 1, 4, "val", device="cpu", data_dir=tmp_path, buffer_size=3,
-            tokenizer_batch_size=3, resume_state_dict=state, fair_packing=True, track_packed_refs=True)
-
-    result = read_batches(loader(), 20)
-    assert [t for _, y, _ in result for t in y[0] if t > 0] == [1, 2, 3, 4, 9, 10, 11, 12, 5, 6, 7, 8]
-    assert sum(s["batch_metrics"]["wait_turns"] for _, _, s in result) == 5
-    assert [s["batch_metrics"]["pending_tail_delta"] for _, _, s in result] == [4, 0, 0, -4]
-    assert not sum(s["batch_metrics"]["cropped_tokens"] for _, _, s in result)
-    replay = read_batches(loader(json.loads(json.dumps(result[1][2]))), 20)
-    assert [(x, y, s["batch_metrics"]) for x, y, s in replay] == [
-        (x, y, s["batch_metrics"]) for x, y, s in result[1:]]
-
-
 def test_lossless_validation_replays_tail_and_counts_every_document_once(tmp_path):
     class SequenceTokenizer(SyntheticTokenizer):
         def encode(self, documents, *, prepend, num_threads):
@@ -528,15 +504,14 @@ def test_resume_rejects_changed_dataset(training_shards, monkeypatch):
     with pytest.raises(ValueError, match="dataset_signature"):
         next(make_loader(training_shards, state))
 
-@pytest.mark.parametrize("fair", [False, True])
 @pytest.mark.parametrize("independent", [False, True])
-def test_tail_snapshot_and_source_counts(tmp_path, fair, independent):
+def test_tail_snapshot_and_source_counts(tmp_path, independent):
     split = tmp_path / "val"
     split.mkdir()
     pq.write_table(pa.table({"text": ["7", "8", "16", "24"]}), split / "tiny.parquet")
     batches = list(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
         SyntheticTokenizer(), 1, 5, "val", device="cpu", data_dir=tmp_path,
-        buffer_size=4, fair_packing=fair, independent_documents=independent, track_packed_refs=True))
+        buffer_size=4, independent_documents=independent, track_packed_refs=True))
     metrics = [batch[2]["batch_metrics"] for batch in batches]
     assert metrics[0]["pending_tail_tokens"] == 3
     assert metrics[-1]["pending_tail_tokens"] == 0
@@ -547,9 +522,8 @@ def test_tail_snapshot_and_source_counts(tmp_path, fair, independent):
         assert sum(r["supervised_tokens"] for r in state["packed_refs"]) == state["batch_metrics"]["supervised_tokens"]
 
 @pytest.mark.parametrize("independent", [True, False])
-@pytest.mark.parametrize("fair", [True, False])
 @pytest.mark.parametrize("overlap", [0, 1, 3, 4])
-def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
+def test_overlap_targets_mix_and_replay(tmp_path, independent, overlap):
     class Tokens(SyntheticTokenizer):
         def encode(self, documents, *, prepend, num_threads):
             return [[prepend, *map(int, d.split())] for d in documents]
@@ -563,7 +537,7 @@ def test_overlap_targets_mix_and_replay(tmp_path, independent, fair, overlap):
         return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
             Tokens(), 1, 5, "val", device="cpu", data_dir=tmp_path, buffer_size=4,
             tokenizer_batch_size=4, track_packed_refs=True, independent_documents=independent,
-            fair_packing=fair, resume_state_dict=state, **opts)
+            resume_state_dict=state, **opts)
 
     def consume(loader):
         return [(x.tolist()[0], y.tolist()[0], state) for x, y, state, *_ in loader]

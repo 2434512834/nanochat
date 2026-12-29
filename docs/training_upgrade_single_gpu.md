@@ -1,0 +1,71 @@
+# 单卡默认训练方案改造验收（阶段性）
+
+本地代码为准；未访问或修改 GitHub 远端。基线提交为
+`e900c587495d74bd831ca54bd55d7a02fd90ccef`。旧版快照在本地分支
+`legacy/training-before-20261229-e900c587`，新实现位于
+`feat/training-defaults-e900c587`。本文记录实际执行的工程测试；小样本训练不构成模型质量验收。
+
+## 本轮实现
+
+- BASE 新运行默认采用有界窗口 OBFD，按长度从大到小稳定选择完整文档，长文档保留连续偏移；独立文档掩码沿用现有路径。OBFD 的 dataloader 状态版本为 3，旧 `fifo_bestfit_v1` 状态保持版本 2 并只按原算法精确恢复。`--packing-policy=fifo_bestfit` 可显式选择旧策略。
+- SFT 新运行默认 `bfd`，使用原有完整对话的有界 Best Fit Decreasing 实现，保留 `best_fit`、`epoch_first` 旧配置的精确恢复校验。
+- CPT 的 profile 先展开再用于来源审计、正式计划中的 Replay gate 与 data guard 检查；显式参数继续覆盖 profile。所选 profile 的路径、preset 和文件 SHA256 写入训练配置，恢复时拒绝同路径内容变更；重复 JSON 键在解析时拒绝。
+- 条件蒸馏传递验证角色，长上下文预检要求主 Train 的真实满长样本，分步 RLVR 先检查完整答案格式再按最终答案判分。
+- CPT FIM 默认仅作用于主 Train。`--fim-source` 可显式指定其他来源；正式 MID 配方写入来源约束，并将该语义绑定到 checkpoint。旧 FIM checkpoint 应在精确恢复前拒绝新策略。
+- RLVR 保留原始验证奖励与辅助评分两个分量。纯可验证组若原始奖励无差异，辅助评分或长度惩罚均不能制造有效更新；普通和进阶 policy 路径分别有回归测试。
+- ModelScope LCCC 小样本脚本从已准入的 Parquet 按需读取，输出 Train 1,024、Val 128、Test 128 条，保留原始来源和文档字段。实际 tokenizer 计数和 SHA256 见 [小样本 JSON](training_upgrade_subset_actual.json)。
+
+## 云端条件与实际结果
+
+云端是一张 RTX 3090，PyTorch `2.4.0+cu121`，以 `/hy-tmp/sitecustomize.py` 兼容层执行；这不能替代目标 PyTorch 2.9.1 或本地 RTX 4060 Ti 的性能结论。模型 2,203,648 参数，真实 tokenizer 词表 16,384，SDPA、BF16、128 token 上下文。源文件为 ModelScope `OmniData/LCCC` 的 `raw/LCCC-base-split.zip`，修订 `f10e2a940db862dd744a4f92faa4c90f58f4c567`，SHA256 为 `f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886`。此次复用已下载并准入的数据，未再次下载全集。
+
+BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserved 为 305.91/520 MiB。第二次更新观测到 6,452 有效 token/s，但不足以给出稳态吞吐结论。Checkpoint 明确记录 `obfd_window_v1`、状态版本 3。SFT 1 次真实更新的 loss 为 9.702152，提交 51 个有效监督 token，峰值 295.45/520 MiB，checkpoint 记录 `bfd`。SFT 验证集资格为 `missing_task_coverage`，未晋级为质量通过。
+
+另以同一真实小样本做单卡 CUDA BF16 四步对照：完整运行与第 2 步退出后重新加载继续运行，在第 4 步的模型、优化器、数据游标、循环状态和验证状态均逐项一致；最大绝对差为 0。详见 [续训 JSON](training_upgrade_resume_actual.json)。
+
+修复前 B01–B04 定向测试 8 失败，修复后 8 通过。随后 37 项打包与正式预设测试、46 项 SFT 与预设测试、38 项 FIM 路由测试分别通过。受影响单卡回归为 **175 通过、3 排除、0 失败**；RLVR 回归为 **74 通过、2 排除、0 失败**，另有进阶无信号拒绝测试通过。训练调度扩展回归有 61 通过、9 跳过、3 失败；3 项因云端 Torch 2.4 缺少 `torch.compiler.set_stance`，启用专用兼容层后定向重跑 3 项全通过。此前另一轮较宽回归曾有 56 通过、8 失败：6 项为多进程测试（本轮按用户要求不验收多卡），2 项依赖云端缺失的 `/usr/bin/bwrap`。完整原始计数见 [结果 JSON](training_upgrade_actual.json)，云端日志位于 `/hy-tmp/training-upgrade/`。
+
+## 复现命令
+
+以下步骤也已通过 `bash runs/training_upgrade_small_single.sh /hy-tmp/lccc-derived-v1/lccc_base /hy-tmp/lccc-run1/tokenizer /hy-tmp/training-upgrade/full-recipe` 在新工作目录完整重跑，退出码为 0；[完整配方 JSON](training_upgrade_full_recipe_actual.json) 记录 OBFD、BFD 和逐项一致的续训结果。
+
+在云端仓库 `/hy-tmp/nanochat`、已准入数据 `/hy-tmp/lccc-derived-v1/lccc_base` 与 tokenizer `/hy-tmp/lccc-run1/tokenizer` 存在时：
+
+```bash
+export PYTHONPATH=/hy-tmp:. NANOCHAT_OFFLINE=1
+python -m scripts.prepare_modelscope_lccc_acceptance \
+  --accepted-dataset /hy-tmp/lccc-derived-v1/lccc_base \
+  --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \
+  --output /hy-tmp/training-upgrade/lccc-small-v1 \
+  --train-rows 1024 --val-rows 128 --test-rows 128 \
+  --modelscope-revision f10e2a940db862dd744a4f92faa4c90f58f4c567 \
+  --source-archive-sha256 f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886
+mkdir -p /hy-tmp/training-upgrade/base-smoke/tokenizer
+cp /hy-tmp/lccc-run1/tokenizer/* /hy-tmp/training-upgrade/base-smoke/tokenizer/
+export NANOCHAT_BASE_DIR=/hy-tmp/training-upgrade/base-smoke
+python -m scripts.base_train \
+  --dataset-path /hy-tmp/training-upgrade/lccc-small-v1 \
+  --device-type=cuda --training-mode=single --compute-dtype=bfloat16 \
+  --attention-backend=sdpa --depth=2 --aspect-ratio=32 --head-dim=64 \
+  --attention=mha --text-profile=plain --max-seq-len=128 --ffn-align=64 \
+  --device-batch-size=1 --total-batch-size=128 --num-iterations=2 \
+  --model-tag=defaults-smoke --model-seed=42 --data-shuffle-seed=42 \
+  --eval-every=-1 --eval-tokens=0 --core-metric-every=-1 --sample-every=-1 \
+  --save-every=1 --cuda-graph=off --compile-projection=off --compile-rmsnorm=off \
+  --tune-gemm=off --grouped-gemm=off --moe-fusion=off --fused-ce=off
+python -m scripts.chat_sft \
+  --device-type=cuda --training-mode=single --compute-dtype=bfloat16 \
+  --attention-backend=sdpa --model-step=2 --init-model-tag=defaults-smoke \
+  --model-tag=defaults-sft --load-optimizer=0 \
+  --sft-dataset-path=/hy-tmp/training-upgrade/lccc-small-v1 \
+  --mmlu-epochs=0 --gsm8k-epochs=0 --num-iterations=1 \
+  --max-seq-len=128 --device-batch-size=1 --total-batch-size=128 \
+  --eval-every=-1 --eval-tokens=128 --save-every=1 --cuda-graph=off
+python -m scripts.accept_lccc_resume \
+  --dataset-path /hy-tmp/training-upgrade/lccc-small-v1 \
+  --tokenizer-dir /hy-tmp/lccc-run1/tokenizer \
+  --work /hy-tmp/training-upgrade/obfd-resume-gpu \
+  --device cuda --compute-dtype bfloat16
+```
+
+小样本集需要足够多的验证任务才能做正式质量晋级。完整 CPT、长上下文、冷启动、蒸馏、RLVR、模式融合和 DPO 路线可参考 `runs/formal_cycle.json` 及已有入口；本轮没有其各自所需的领域、教师、偏好和封存评测数据，不能标为 T0–T6 全部通过。百万 token 默认 OBFD、完整新旧性能配对、RTX 4060 Ti 与 PyTorch 2.9.1 仍待实际执行。历史百万 token、QSA 与 BF16 记录保留在 [长上下文结果](long_context_actual.json)，其中 BF16 梯度等价仍未通过。

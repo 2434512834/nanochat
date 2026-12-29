@@ -42,3 +42,13 @@ def group_advantages(rewards, method):
     elif method != "center":
         raise ValueError(f"Invalid method or group size: {method}")
     return centered.to(dtype)
+
+
+def verifiable_group_signal(raw, shaped):
+    """Auxiliary scores cannot activate a group with no verifier contrast."""
+    if raw.shape != shaped.shape or not raw.numel():
+        raise ValueError("Verifier and shaped reward groups must align")
+    if not torch.isfinite(raw).all() or not torch.isfinite(shaped).all():
+        raise ValueError("Nonfinite reward group")
+    flat = bool(raw.max() == raw.min())
+    return (raw if flat else shaped), flat

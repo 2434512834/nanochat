@@ -411,7 +411,7 @@ if resuming:
 if args.sft_packing_policy is None:
     args.sft_packing_policy = (
         saved_sft_config["sft_packing_policy"] if resuming
-        else "epoch_first" if args.num_iterations > 0 else "best_fit"
+        else "bfd"
     )
 if resuming:
     saved_chatcore_every = saved_sft_config["chatcore_every"]
@@ -888,6 +888,8 @@ resume_config = {
         "chatcore_top_k", "chatcore_seed", "chatcore_tools",
     )
 }
+if (resuming and "data_profile_identity" in saved_sft_config) or hasattr(args, "data_profile_identity"):
+    resume_config["data_profile_identity"] = getattr(args, "data_profile_identity", None)
 # Keep the legacy metadata keys so checkpoints without position resets can replay exactly.
 resume_config.update(world_size=ddp_world_size, isolate_conversations=args.isolate_conversations,
                      reset_conversation_positions=0)
@@ -1623,9 +1625,6 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         )
     }
     token_summary["cropped_tokens_seen"] = token_summary.pop("cropped_tokens")
-    if args.sft_packing_policy == "fair":
-        token_summary["mean_wait_turns"] = sum(s["packer"]["wait_turns"] for s in rank_states) / max(
-            1, sum(s["packer"]["emitted"] for s in rank_states))
     token_summary["processed_input_slots"] = processed_input_tokens
     skipped_input = sum(state["skipped_packer_input_tokens"] for state in rank_states)
     skipped_padding_input = sum(state["skipped_packer_padding_input_tokens"] for state in rank_states)
@@ -2414,8 +2413,6 @@ while True:
     record_run_event(
         "update", step=step, valid_targets=global_targets, **loss_metrics,
         valid_targets_per_second=global_targets / max(dt, 1e-9),
-        **({"rank_mean_wait_turns": train_packer.wait_turns / max(1, train_packer.emitted),
-            "rank_cropped_tokens": train_packer.cropped_tokens} if args.sft_packing_policy == "fair" else {}),
         step_seconds=dt, nominal_tokens=actual_input_tokens, profiled=bool(args.train_profile_dir),
         compiled=step_compile_seconds > 0,
         **({"compile_seconds": step_compile_seconds} if args.profile_compile else {}),

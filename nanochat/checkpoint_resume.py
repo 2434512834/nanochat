@@ -65,7 +65,10 @@ def _base(meta, step, world):
         cursor = row["cursor"]
         validate_buffer_references(row["buffer"])
         validate_read_epoch_progress(row.get("read_epoch_progress"))
-        if (type(row["version"]) is not int or row["version"] != 2
+        algorithm = layout.get("packing_algorithm")
+        expected_version = 3 if algorithm == "obfd_window_v1" else 2
+        if (algorithm not in ("fifo_bestfit_v1", "obfd_window_v1")
+                or type(row["version"]) is not int or row["version"] != expected_version
                 or _count(layout["rank"], "loader rank") != rank
                 or _count(layout["world_size"], "loader world size") != world
                 or type(layout["shuffle_seed"]) is not int or layout["shuffle_seed"] != schedule["data_shuffle_seed"]

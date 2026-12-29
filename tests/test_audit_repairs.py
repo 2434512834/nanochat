@@ -127,6 +127,31 @@ def test_formal_guard(tmp_path):
         read_manifest(path)
 
 
+def test_formal_cpt_profile_guard_and_replay_gate(tmp_path):
+    profile = tmp_path / "data.json"
+    profile.write_text(json.dumps({"version": 1, "presets": {
+        "tiny": {"context_tokens": 32, "cpt": [
+            "--train", "train.jsonl", "--validation", "val.jsonl",
+            "--replay-validation", "replay.jsonl", "--data-guard=dedup",
+        ]}}}), encoding="utf-8")
+    plan = tmp_path / "plan.json"
+    stage = dict(name="cpt", mode="cpt", steps=1, output_dir=str(tmp_path / "out"),
+                 args=["--data-profile", str(profile), "tiny"], gates=[
+                     dict(split="validation", metric="loss", op="max", value=4),
+                     dict(split="replay_validation", metric="loss", op="max_increase", value=0.1),
+                 ])
+    plan.write_text(json.dumps(dict(version=1, profile="formal",
+                                    source=dict(dir=str(tmp_path / "src"), step=0),
+                                    stages=[stage])), encoding="utf-8")
+    assert read_manifest(plan)[1][0]["args"] == stage["args"]
+    stage["args"] += ["--data-guard=off"]
+    plan.write_text(json.dumps(dict(version=1, profile="formal",
+                                    source=dict(dir=str(tmp_path / "src"), step=0),
+                                    stages=[stage])), encoding="utf-8")
+    with pytest.raises(ValueError, match="disable formal data checks"):
+        read_manifest(plan)
+
+
 def test_formal_launch_requires_budget():
     import os
     import subprocess

@@ -29,7 +29,7 @@ def load_sampler():
 
 
 class BonusTests(unittest.TestCase):
-    def sample(self, solved, head, *, strict=True, audit=False):
+    def sample(self, solved, head, *, strict=True, audit=False, include_raw=False):
         tok = SimpleNamespace(encode_special=lambda _s: 9,
                               get_special_tokens=lambda: ["<|assistant_end|>"],
                               decode=lambda ids: str(ids[0]))
@@ -39,7 +39,7 @@ class BonusTests(unittest.TestCase):
             args.verified_bonus_only = strict
         ex = (([1, 2, 6], [-100, 6, 9]),)
         return load_sampler()(model, tok, ex, Random(9), 16, args, lambda *_: head,
-                              False, None, audit=audit)[0]
+                              False, None, audit=audit, include_raw=include_raw)[0]
 
     def test_parser_and_resume_identity(self):
         root = Path(__file__).resolve().parents[1] / "nanochat/training_routes"
@@ -55,7 +55,7 @@ class BonusTests(unittest.TestCase):
             "torch.nn.functional": torch.nn.functional, "torch.distributed": torch.distributed,
             "nanochat.rewards": SimpleNamespace(NAMES=("process",)),
             name + ".episodes": SimpleNamespace(prompt=None, sample_group=None, stream_groups=None),
-            name + ".advantages": SimpleNamespace(group_advantages=None),
+            name + ".advantages": SimpleNamespace(group_advantages=None, verifiable_group_signal=None),
         }
         with patch.dict(sys.modules, stubs):
             policy = importlib.import_module(name + ".policy")
@@ -83,6 +83,11 @@ class BonusTests(unittest.TestCase):
 
     def test_verified_success_keeps_auxiliary_bonus(self):
         self.assertAlmostEqual(self.sample(6, .96)[1], 1.24)
+
+    def test_raw_verifier_reward_is_preserved_separately(self):
+        _, shaped, raw = self.sample(3, .96, strict=False, include_raw=True)
+        self.assertAlmostEqual(shaped, .74)
+        self.assertAlmostEqual(raw, .5)
 
     def test_joint_audit_receives_original_components(self):
         _, raw, _, _, bonus = self.sample(3, .96, audit=True)

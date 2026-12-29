@@ -4,7 +4,7 @@ import torch
 from nanochat.rollout import InvalidReward, sample_group
 from nanochat.readout import process_means, process_runs, require_process_sharing
 from nanochat.stage_objectives import completion_logps
-from nanochat.training_routes.advantages import group_advantages
+from nanochat.training_routes.advantages import group_advantages, verifiable_group_signal
 from scripts.reward_train import feature
 
 
@@ -45,14 +45,22 @@ def learned_score(tok, reference, prefix, text, head, weight):
 
 @torch.no_grad()
 def rollout(model, tok, example, rng, limit, args, scorer=None, *, evaluate=False, tasks=None):
-    samples = sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks)
-    seqs, rewards = zip(*samples)
+    samples = sample_group(model, tok, example, rng, limit, args, scorer, evaluate, tasks,
+                           **({"include_raw": True} if scorer and not evaluate else {}))
     if evaluate:
+        _, rewards = zip(*samples)
         return int(rewards[0] >= 1)
-    adv = group_advantages(torch.tensor(rewards), args.advantage)
+    if scorer:
+        seqs, rewards, raw = zip(*samples)
+    else:
+        seqs, raw = zip(*samples)
+        rewards = raw
+    rewards, _ = verifiable_group_signal(torch.tensor(raw, dtype=torch.float32),
+                                         torch.tensor(rewards, dtype=torch.float32))
+    adv = group_advantages(rewards, args.advantage)
     if not torch.isfinite(adv).all():
         raise InvalidReward("Nonfinite group advantage")
-    return list(zip(seqs, adv.tolist())), sum(r >= 1 for r in rewards)
+    return list(zip(seqs, adv.tolist())), sum(r >= 1 for r in raw)
 
 
 def backward_group(model, group, device, scale, *, active_only=False, temperature=1.0):

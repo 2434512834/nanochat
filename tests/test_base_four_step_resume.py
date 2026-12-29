@@ -374,6 +374,8 @@ GraphedTrainStep.__call__ = trace_graph
             assert len(a["consumed"][0][0][0]) == (4 if step <= 2 else 8)
         print("trajectory", step, a["loss_nats_sum"] / a["valid_targets"], a["valid_targets"],
               a["lr_multiplier"], a["learning_rates"], a["rng"], b["rng"])
+        if step == 4:
+            assert a["lr_multiplier"] == pytest.approx(.05)
         _exact(a, b)
         gradients = [torch.load(root / f"observed-{step}.pt", weights_only=True) for root in (full, part)]
         assert any(g is not None and g.count_nonzero() for group in gradients[0] for g in group)

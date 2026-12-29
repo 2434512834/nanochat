@@ -1,0 +1,75 @@
+{
+  "status": "partial_engineering_acceptance",
+  "git_base": "e900c587495d74bd831ca54bd55d7a02fd90ccef",
+  "legacy_branch": "legacy/training-before-20261229-e900c587",
+  "implementation_branch": "feat/training-defaults-e900c587",
+  "cloud": {
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "gpu_count": 1,
+    "torch": "2.4.0+cu121",
+    "compatibility_shim": "/hy-tmp/sitecustomize.py",
+    "actual_attention_backend": "sdpa"
+  },
+  "data": "training_upgrade_subset_actual.json",
+  "model": {
+    "parameters": 2203648,
+    "tokenizer_vocab": 16384,
+    "depth": 2,
+    "head_dim": 64,
+    "context_tokens": 128
+  },
+  "base_smoke": {
+    "updates": 2,
+    "losses": [9.704784, 9.703946],
+    "packing_algorithm": "obfd_window_v1",
+    "loader_state_version": 3,
+    "dtype": "bfloat16",
+    "peak_allocated_mib": 305.91,
+    "peak_reserved_mib": 520.0,
+    "second_update_input_tokens_per_second": 6502,
+    "second_update_supervised_tokens_per_second": 6452,
+    "steady_state_sample_count_sufficient": false,
+    "exit_code": 0
+  },
+  "sft_smoke": {
+    "updates": 1,
+    "objective": 9.702152,
+    "packing_policy": "bfd",
+    "committed_supervised_tokens": 51,
+    "peak_allocated_mib": 295.45,
+    "peak_reserved_mib": 520.0,
+    "validation_eligibility": "missing_task_coverage",
+    "exit_code": 0
+  },
+  "base_gpu_resume": "training_upgrade_resume_actual.json",
+  "full_recipe": "training_upgrade_full_recipe_actual.json",
+  "test_runs": [
+    {"name": "B01-B04 baseline", "passed": 0, "failed": 8, "exit_code": 1},
+    {"name": "B01-B04 after fix", "passed": 8, "failed": 0, "exit_code": 0},
+    {"name": "packing and formal profile", "passed": 37, "failed": 0, "exit_code": 0},
+    {"name": "SFT and profile", "passed": 46, "failed": 0, "deselected": 1, "exit_code": 0},
+    {"name": "FIM routes", "passed": 38, "failed": 0, "exit_code": 0},
+    {"name": "final affected single-GPU regression", "passed": 175, "failed": 0,
+      "deselected": 3, "exit_code": 0},
+    {"name": "cycle and resume broader regression on Torch 2.4", "passed": 61,
+      "failed": 3, "skipped": 9, "exit_code": 1,
+      "failures": "three strict replay cases require torch.compiler.set_stance, absent in Torch 2.4"},
+    {"name": "strict replay with Torch 2.4 compatibility shim", "passed": 3,
+      "failed": 0, "exit_code": 0},
+    {"name": "same-path BASE profile mutation exact-resume refusal", "passed": 1,
+      "failed": 0, "exit_code": 0},
+    {"name": "RLVR verifier and auxiliary reward regression", "passed": 74,
+      "failed": 0, "deselected": 2, "exit_code": 0},
+    {"name": "advanced RLVR auxiliary-only group refusal", "passed": 1,
+      "failed": 0, "exit_code": 0},
+    {"name": "broad B01-B04 regression", "passed": 56, "failed": 8, "exit_code": 1,
+      "failures": "six multi-process tests outside single-GPU scope; two tests require unavailable /usr/bin/bwrap"}
+  ],
+  "unverified": [
+    "T0-T6 full matrix",
+    "legacy versus new paired performance",
+    "full optional-stage route without domain, teacher, preference and sealed evaluation data",
+    "quality promotion of the small SFT smoke run",
+    "new default packing at million-token context"
+  ]
+}
