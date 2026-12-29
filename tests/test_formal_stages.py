@@ -1,16 +1,22 @@
 """Deferred tests for the opt-in window. All fixtures are local and synthetic."""
 import json
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from test_checkpoint_manager import make_tokenizer, small_config
+from nanochat.checkpoint_manager import save_checkpoint
+from nanochat.gpt import GPT
 from nanochat.training_ops.formal_recipe import compile_window, slots, validate_order
+from nanochat.training_ops import formal_window
 from nanochat.training_ops.formal_window import STAGES, Window, read, select
 from nanochat.training_ops.window_budget import deadline, ledger_limits, policy, projection, current_assignment
 from nanochat.training_routes.budgets import integer
 from scripts import formal_stages
 from scripts.formal_stages import configuration
+from scripts.training_cycle import stage_tag
 
 
 def example(tmp_path, *, device="cpu", micro=None, backend=None, resume=False, template=None):
@@ -36,6 +42,39 @@ def test_registered_order_and_explicit_selection():
                             (["base"], {"only": "base", "start": "base"}), (["mid"], {"skip": ["mid"]})):
         with pytest.raises(ValueError):
             select(enabled, **kwargs)
+
+
+@pytest.mark.parametrize("family", ["rlvr", "sft"])
+def test_formal_imported_sft_parent_uses_distinct_checkpoint(tmp_path, family):
+    tok = make_tokenizer()
+    config = small_config(tok)
+    model = GPT(config)
+    model.init_weights()
+    source_dir = tmp_path / "external" / "source"
+    save_checkpoint(source_dir, 3, model.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tok)
+    source = {"family": family, "dir": str(source_dir), "step": 3,
+              "checkpoint_id": json.loads((source_dir / "meta_000003.json").read_text())["checkpoint_id"]}
+    bound = formal_window.bind_sft_parent(tmp_path / "run", source)
+    assert bound["dir"] != source["dir"]
+    assert bound["family"] == family
+    assert formal_window.candidate(bound)["checkpoint_id"] == source["checkpoint_id"]
+    assert (Path(bound["dir"]) / "model_000003.pt").read_bytes() == (source_dir / "model_000003.pt").read_bytes()
+    assert (Path(bound["dir"]) / "config.json").exists()
+    tag = stage_tag("sft", bound, 1)
+    assert tag == ("stage1" if family == "sft" else "imported-parent")
+    assert tmp_path / "run" / "chatsft_checkpoints" / tag != Path(bound["dir"])
+
+    second_dir = tmp_path / "external" / "second"
+    save_checkpoint(second_dir, 3, model.state_dict(), None, {"model_config": asdict(config)}, tokenizer=tok)
+    stale = dict(source, dir=str(second_dir),
+                 checkpoint_id=json.loads((second_dir / "meta_000003.json").read_text())["checkpoint_id"])
+    with pytest.raises(ValueError, match="Checkpoint no longer matches"):
+        formal_window.bind_sft_parent(tmp_path / "run", stale)
+
+
+def test_formal_imported_sft_parent_rejects_unsupported_family(tmp_path):
+    with pytest.raises(ValueError, match="General SFT needs"):
+        formal_window.bind_sft_parent(tmp_path, {"family": "rl"})
 
 
 @pytest.mark.parametrize("name", ["cpu", "4060_ti", "3090", "a800", "a100"])

@@ -3,7 +3,7 @@
 本地代码为准；未访问或修改 GitHub 远端。基线提交为
 `e900c587495d74bd831ca54bd55d7a02fd90ccef`。旧版快照在本地分支
 `legacy/training-before-20261229-e900c587`，新实现位于
-`feat/training-defaults-e900c587`，实现提交为
+`feat/training-defaults-e900c587`，首次实现提交为
 `7995369dca6b99ec480affe04152304afc6fb698`。本文记录实际执行的工程测试；小样本训练不构成模型质量验收。
 
 ## 本轮实现
@@ -27,6 +27,8 @@ BASE 2 次真实更新的 loss 为 9.704784、9.703946，峰值 allocated/reserv
 在同一小样本上对旧 FIFO Best Fit 与新 OBFD 做了热 token 缓存、CPU 有限遍历的三次配对打包测量。两者均精确消费 1,024 篇及 38,869 个正文 token；OBFD 的 padding 从 609 降至 559，按有效 token 计算的中位吞吐从 266,041 升至 272,652 token/s，比例 1.0249。此结果仅测数据打包，不代表模型训练吞吐或长期显存收益。详见 [配对基准 JSON](training_upgrade_packing_pair_actual.json)。
 
 修复前 B01–B04 定向测试 8 失败，修复后 8 通过。随后 37 项打包与正式预设测试、46 项 SFT 与预设测试、38 项 FIM 路由测试分别通过。受影响单卡回归为 **175 通过、3 排除、0 失败**；RLVR 回归为 **74 通过、2 排除、0 失败**，另有进阶无信号拒绝测试通过。训练调度扩展回归有 61 通过、9 跳过、3 失败；3 项因云端 Torch 2.4 缺少 `torch.compiler.set_stance`，启用专用兼容层后定向重跑 3 项全通过。此前另一轮较宽回归曾有 56 通过、8 失败：6 项为多进程测试（本轮按用户要求不验收多卡），2 项依赖云端缺失的 `/usr/bin/bwrap`。完整原始计数见 [结果 JSON](training_upgrade_actual.json)，云端日志位于 `/hy-tmp/training-upgrade/`。
+
+正式窗口的 B08 父模型绑定曾拒绝 RLVR/SFT 来源，尽管 SFT 入口允许。现在这两类来源走原有模型-only 导出及 checkpoint ID 校验；SFT 来源会分配独立输出标签，避免覆盖 `imported-parent`。新增测试实际保存并导出小模型检查点，验证绑定与旧 ID 拒绝；正式窗口模块 40 通过，连同后训练、门槛和输入完整性测试在单卡 eager SDPA 下为 116 通过、6 项排除。云端默认 FA2 缺少 `flash_attn`；指定 SDPA 后，Torch 2.4 Inductor 又在 loss/grad 的 `immutable_dict` 上编译失败，3 项 CUDA 测试均未通过该编译路径；禁用 Dynamo 后这 3 项全部通过。未取得已晋级的真实 RLVR 父模型，因此正式 RLVR→SFT 全流程仍未验收。命令、失败及日志位置见 [B08 JSON](training_upgrade_b08_actual.json)。
 
 ## 复现命令
 

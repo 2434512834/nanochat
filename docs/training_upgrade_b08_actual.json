@@ -1,0 +1,60 @@
+{
+  "scope": "formal imported RLVR or SFT parent to fresh SFT on one device",
+  "cloud_gpu": "NVIDIA GeForce RTX 3090",
+  "cloud_torch": "2.4.0+cu121",
+  "fix": [
+    "formal parent binding accepts rlvr and sft checkpoint families already accepted by the SFT CLI",
+    "a fresh SFT initialized from an SFT checkpoint receives a distinct output tag"
+  ],
+  "checks": [
+    {
+      "name": "formal parent targeted tests",
+      "command": "PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1 python -m pytest -q tests/test_formal_stages.py -k 'imported_sft_parent or registered_order'",
+      "passed": 4,
+      "deselected": 36,
+      "exit_code": 0
+    },
+    {
+      "name": "formal window full module with real saved checkpoint binding and stale ID rejection",
+      "command": "PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1 python -m pytest -q tests/test_formal_stages.py",
+      "passed": 40,
+      "exit_code": 0
+    },
+    {
+      "name": "post training CUDA default backend",
+      "passed": 68,
+      "failed": 3,
+      "deselected": 6,
+      "exit_code": 1,
+      "failure": "Cloud installation has no flash_attn; CUDA BF16 auto backend requested FA2"
+    },
+    {
+      "name": "post training CUDA with SDPA and Torch 2.4 compilation",
+      "command": "NANOCHAT_ATTENTION_BACKEND=sdpa PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1 python -m pytest -q tests/test_post_train.py -k 'stage and cuda'",
+      "passed": 0,
+      "failed": 3,
+      "deselected": 6,
+      "exit_code": 1,
+      "failure": "Torch 2.4 Inductor BackendCompilerFailed: cannot extract sympy expressions from immutable_dict loss/grad output"
+    },
+    {
+      "name": "post training CUDA with SDPA eager",
+      "command": "TORCHDYNAMO_DISABLE=1 NANOCHAT_ATTENTION_BACKEND=sdpa PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1 python -m pytest -q tests/test_post_train.py -k 'stage and cuda'",
+      "passed": 3,
+      "deselected": 6,
+      "exit_code": 0
+    },
+    {
+      "name": "formal, post training, gates and input integrity on one GPU",
+      "command": "TORCHDYNAMO_DISABLE=1 NANOCHAT_ATTENTION_BACKEND=sdpa PYTHONPATH=/hy-tmp/nanochat/scripts/cloud_torch24_compat:/hy-tmp:. NANOCHAT_OFFLINE=1 python -m pytest -q tests/test_formal_stages.py tests/test_post_train.py tests/test_cycle_gates.py tests/test_stage_input_integrity.py tests/test_iterative_post_training.py -k 'not parallel and not multi'",
+      "passed": 116,
+      "deselected": 6,
+      "exit_code": 0
+    }
+  ],
+  "logs": "/hy-tmp/training-upgrade/",
+  "limitations": [
+    "Parent binding tests save and export real local model checkpoints, but no promoted checkpoint produced by an actual RLVR stage was available",
+    "Cloud Torch 2.4 compiled CUDA path did not pass; eager SDPA tests do not establish compiled-path equivalence"
+  ]
+}

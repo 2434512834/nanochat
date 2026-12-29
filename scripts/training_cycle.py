@@ -27,6 +27,13 @@ NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "
           "dpo": "dpo", "rlvr": "rlvr"}
 
 
+def stage_tag(mode, parent, index, *, post_training_loop=False):
+    # A fresh SFT from an SFT checkpoint must have a different output tag.
+    if mode == "sft" and parent["family"] != "sft" and not post_training_loop:
+        return Path(parent["dir"]).name
+    return f"stage{index}"
+
+
 def publish(path, obj):
     _write_json_atomic(path, obj)
     _sync_directory(path.parent)
@@ -754,8 +761,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 from nanochat.training_ops.admission import check_stage_identity
                 check_stage_identity(spec, stage)
             family = "cpt" if mode == "indexer" else NATIVE.get(mode, mode)
-            tag = (Path(previous["dir"]).name if mode == "sft" and "post_training_loop" not in spec
-                   else f"stage{i}")
+            tag = stage_tag(mode, previous, i, post_training_loop="post_training_loop" in spec)
             output = root / CHECKPOINT_FAMILIES[family] / tag
             inputs = dict(stage=stage, parent=previous, tokenizer_sha256=tokenizer_digest,
                           data=(bindings or {}).get(str(i)),

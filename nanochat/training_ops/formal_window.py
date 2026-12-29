@@ -142,8 +142,8 @@ def export_candidate(record, directory):
 def bind_sft_parent(root, source):
     """chat_sft resolves an initial model by family and local tag."""
     from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
-    if source["family"] not in ("base", "cpt", "dpo", "distill"):
-        raise ValueError("General SFT needs a base, cpt, dpo or distill parent")
+    if source["family"] not in ("base", "cpt", "dpo", "distill", "rlvr", "sft"):
+        raise ValueError("General SFT needs a base, cpt, dpo, distill, rlvr or sft parent")
     dest = root / CHECKPOINT_FAMILIES[source["family"]] / "imported-parent"
     if not dest.exists():
         export_candidate(source, dest)

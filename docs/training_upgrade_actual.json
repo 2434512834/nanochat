@@ -65,7 +65,9 @@
     {"name": "advanced RLVR auxiliary-only group refusal", "passed": 1,
       "failed": 0, "exit_code": 0},
     {"name": "broad B01-B04 regression", "passed": 56, "failed": 8, "exit_code": 1,
-      "failures": "six multi-process tests outside single-GPU scope; two tests require unavailable /usr/bin/bwrap"}
+      "failures": "six multi-process tests outside single-GPU scope; two tests require unavailable /usr/bin/bwrap"},
+    {"name": "formal B08 and post-training gates", "passed": 116, "failed": 0,
+      "deselected": 6, "exit_code": 0, "details": "training_upgrade_b08_actual.json"}
   ],
   "unverified": [
     "T0-T6 full matrix",
