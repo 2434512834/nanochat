@@ -29,6 +29,7 @@ PROTOCOL = 3
 EXPECTED_VOCAB = 16_384
 EXPECTED_PARAMETERS = 43_253_760
 WALL_TIME = frozenset({"cumulative_update_seconds", "total_training_time"})
+PREFLIGHT_REPORT_LOCATION = frozenset({"timestamp", "file"})
 UPDATE_KEYS = ("step", "nominal_tokens", "valid_targets", "loss_nats_sum", "loss_per_target",
                "lr_multiplier", "learning_rates")
 MODEL_SHAPE = {
@@ -224,13 +225,22 @@ def _verify_dataset(data_dir, identity):
             raise ValueError(f"Dataset file differs from the recorded trajectory: {path}")
 
 
+def _replay_training_policy(policy):
+    """Compare every preflight decision while ignoring its publication location."""
+    if not isinstance(policy.get("attention_preflight"), dict):
+        return policy
+    return {**policy, "attention_preflight": {key: value for key, value in policy["attention_preflight"].items()
+                                              if key not in PREFLIGHT_REPORT_LOCATION}}
+
+
 def _dataset_binding(data_dir):
     inventory = split_inventory(data_dir)
     return {
         "shards": [{"split": split, "source": source, "path": path, "sha256": checked_sha256(Path(path))[0]}
                    for split, entries in inventory.items() for source, path in entries],
-        "manifests": [{"path": str(path), "sha256": checked_sha256(path)[0]}
-                      for path in (data_dir / "manifest.json",) if path.is_file()],
+        "manifests": [{"path": str(path), "sha256": checked_sha256(path)[0] if path.is_file() else None}
+                      for source in dict.fromkeys(source for source, _ in inventory["train"])
+                      for path in (Path(source) / "manifest.json",)],
     }
 
 
@@ -253,7 +263,7 @@ def _training_arguments(args, dtype):
     ]
 
 
-def _runs(args, roots, common, runtime):
+def _runs(args, roots, common, runtime, *, continuous_only=False):
     tracker = args.work / "run_execution.json"
     plan = {"protocol": PROTOCOL, "steps": args.steps, "interrupt_step": args.interrupt_step,
             "command_arguments": common, "dataset_path": str(args.dataset_path),
@@ -275,11 +285,12 @@ def _runs(args, roots, common, runtime):
     execution = {"plan": plan, "runs": {}}
     _write_json(tracker, execution)
     _write_json(args.work / "resume43m_config.json", plan)
-    for name, root_name, crash, extra, expected in (
+    arms = (
         ("full", "full", False, (), 0),
         ("crash", "resumed", True, (), 75),
         ("resume", "resumed", False, (f"--resume-from-step={args.interrupt_step}",), 0),
-    ):
+    )
+    for name, root_name, crash, extra, expected in (arms[:1] if continuous_only else arms):
         root = roots[root_name]
         command = [sys.executable, "-c", "from scripts.accept_lccc_resume_43m import _worker; _worker()",
                    *common, "--exposure-audit-dir", str(root / "exposure"),
@@ -329,10 +340,13 @@ def _runs(args, roots, common, runtime):
     return execution["runs"], plan
 
 
-def _compare(args, roots, outcomes, plan):
+def _compare(args, roots, outcomes, plan, *, report_dir=None):
     runtime = plan["runtime"]
     if {name: record["exit_code"] for name, record in outcomes.items()} != {"full": 0, "crash": 75, "resume": 0}:
         raise ValueError("43M comparison needs original process exits 0, 75 and 0")
+    pids = [record.get("pid") for record in outcomes.values()]
+    if any(type(pid) is not int or pid < 1 for pid in pids) or len(set(pids)) != 3:
+        raise ValueError("43M comparison requires three distinct training processes")
     directories = [root / "base_checkpoints" / TAG for root in roots.values()]
 
     def state(directory, step):
@@ -348,10 +362,32 @@ def _compare(args, roots, outcomes, plan):
             cursor = row["dataloader"]["states"][0]
             if cursor["version"] != 3 or cursor["config"]["packing_algorithm"] != "obfd_window_v1":
                 raise ValueError("43M comparison needs OBFD loader v3 on both sides")
+            precision = row["precision_policy"]
+            dtype = args.compute_dtype or ("bfloat16" if args.device == "cuda" else "float32")
+            if (any(row["model_config"].get(key) != value for key, value in MODEL_SHAPE.items())
+                    or precision["compute_dtype"] != dtype or precision["tf32_enabled"]
+                    or precision["fp32_matmul_mode"] != "strict"
+                    or row["tokenizer"]["sha256"] != plan["tokenizer_snapshot_sha256"]):
+                raise ValueError("Checkpoint model, precision or tokenizer differs from the frozen plan")
+            schedule = row["training_schedule"]
+            expected = {"num_iterations": args.steps, "total_batch_size": 4096, "grad_accum_steps": 1,
+                        "warmup_steps": 40, "warmdown_ratio": .65, "final_lr_frac": .05,
+                        "strict_replay": True, "model_seed": 42, "data_shuffle_seed": 42}
+            if any(schedule.get(key) != value for key, value in expected.items()):
+                raise ValueError("Checkpoint schedule differs from the frozen plan")
+            identity = row["training_data_identity"]
+            for key in ("manifests", "shards"):
+                by_path = lambda record: record["path"]
+                if sorted(identity[key], key=by_path) != sorted(plan["dataset_binding"][key], key=by_path):
+                    raise ValueError("Checkpoint data differs from the frozen plan")
+            policy = row["training_policy"]
+            if policy["attention_backend"] != "sdpa" or policy["independent_documents"] is not True:
+                raise ValueError("Checkpoint did not use document-isolated SDPA")
         items = {"model": model, "optimizer": optimizer}
         for key in ("dataloader", "precision_policy", "training_schedule", "validation_details",
                     "training_data_identity", "model_config", "tokenizer"):
             items[key] = tuple(row[key] for row in metadata)
+        items["training_policy"] = tuple(_replay_training_policy(row["training_policy"]) for row in metadata)
         items["loop_state"] = tuple({key: value for key, value in row["loop_state"].items() if key not in WALL_TIME}
                                      for row in metadata)
         return {key: compare_state(*pair) for key, pair in items.items()}
@@ -362,6 +398,8 @@ def _compare(args, roots, outcomes, plan):
     if outcomes["crash"].get("checkpoint") != boundary_identity:
         raise ValueError("Interrupted checkpoint identity differs from the recorded process boundary")
     boundary = compare_checkpoints(boundary_loaded)
+    boundary_ids = [_checkpoint_identity(directory, args.interrupt_step, row[2])
+                    for directory, row in zip(directories, boundary_loaded)]
     del boundary_loaded
     final = [state(directory, args.steps) for directory in directories]
     if any(row[3].get_vocab_size() != EXPECTED_VOCAB or not row[2]["optimization_run"]["terminal_work_complete"]
@@ -378,7 +416,8 @@ def _compare(args, roots, outcomes, plan):
                 or outcomes[name].get("log_sha256") != _file_hash(args.work / f"{name}.log")):
             raise ValueError(f"{name} process evidence differs from the original execution")
         observed_runtime, initializations[name], updates[name] = _read_trace(trace, span)
-        if any(observed_runtime.get(key) != value for key, value in runtime.items()):
+        if (observed_runtime.get("pid") != outcomes[name]["pid"]
+                or any(observed_runtime.get(key) != value for key, value in runtime.items())):
             raise ValueError(f"{name} imported a different runtime")
         (source,) = (row for row in map(json.loads, trace.read_text(encoding="utf-8").splitlines())
                      if row["event"] == "source")
@@ -394,6 +433,31 @@ def _compare(args, roots, outcomes, plan):
         raise ValueError("The last actual update did not use a 0.05 LR multiplier")
     first_after_resume = updates["resume"][:3]
     identical = all(row["bitwise_equal"] for row in (*comparisons.values(), *boundary.values()))
+    final_ids = [_checkpoint_identity(directory, args.steps, row[2])
+                 for directory, row in zip(directories, final)]
+    if report_dir is None and not args.compare_only:
+        report_dir = args.work
+    if report_dir is not None:
+        for name, filename in (("full", f"continuous_{args.steps}_metrics.jsonl"),
+                               ("crash", f"interrupted_{args.interrupt_step}_metrics.jsonl"),
+                               ("resume", f"resumed_{args.steps - args.interrupt_step}_metrics.jsonl")):
+            (report_dir / filename).write_text(
+                "".join(json.dumps(row, allow_nan=False) + "\n" for row in updates[name]), encoding="utf-8")
+        _write_json(report_dir / "next_batch_comparison.json", {
+            "checkpoint_step": args.interrupt_step,
+            "cursor_contract": "Checkpoint represents the prefetched next unconsumed batch.",
+            "saved_loader_state": boundary["dataloader"],
+            "subsequent_batches": [{"step": right["step"], "continuous": left["batch"], "resumed": right["batch"],
+                                    "document_references_equal": left["packed_references_sha256"] == right["packed_references_sha256"],
+                                    "batch_equal": left["batch"] == right["batch"]}
+                                   for left, right in zip(updates["full"][args.interrupt_step:], first_after_resume)],
+        })
+        _write_json(report_dir / "checkpoint_manifest.json", {"boundary": boundary_ids, "final": final_ids})
+        _write_json(report_dir / "determinism_comparison.json", {
+            "bitwise_equal": identical, "criterion": "bitwise", "boundary": boundary, "final": comparisons,
+            "natural_variance_control_required": not identical, "wall_time_fields": sorted(WALL_TIME),
+            "attention_preflight_publication_fields": sorted(PREFLIGHT_REPORT_LOCATION),
+        })
     return {
         "comparison_protocol": PROTOCOL, "model_tag": TAG, "dataset_path": str(args.dataset_path),
         "planned_updates": args.steps, "interruption_step": args.interrupt_step, "runs": outcomes,
@@ -408,12 +472,27 @@ def _compare(args, roots, outcomes, plan):
         "model_relative_l2_error": comparisons["model"]["relative_l2_error"],
         "optimizer_relative_l2_error": comparisons["optimizer"]["relative_l2_error"],
         "tokenizer_same": comparisons["tokenizer"]["bitwise_equal"],
-        "checkpoint_identities": [_checkpoint_identity(directory, args.steps, row[2])
-                                  for directory, row in zip(directories, final)],
+        "checkpoint_identities": final_ids,
         "initializations": initializations, "first_updates_after_resume": first_after_resume,
         "boundary_comparison": boundary, "comparison": comparisons,
         "excluded_wall_time_fields": sorted(WALL_TIME),
+        "excluded_attention_preflight_publication_fields": sorted(PREFLIGHT_REPORT_LOCATION),
     }
+
+
+def _natural_variance_control(args, original, common, runtime):
+    control = argparse.Namespace(**vars(args))
+    control.work = args.work / "natural-variance-control"
+    repeated = control.work / "full"
+    outcomes, _ = _runs(control, {"full": repeated}, common, runtime, continuous_only=True)
+    _, _, first_updates = _read_trace(args.work / "full.trace.jsonl", range(1, args.steps + 1))
+    _, _, second_updates = _read_trace(control.work / "full.trace.jsonl", range(1, args.steps + 1))
+    left, right = (load_checkpoint_with_tokenizer(root / "base_checkpoints" / TAG, args.steps,
+                                                 torch.device("cpu"), load_optimizer=True)
+                   for root in (original, repeated))
+    return {"execution": outcomes["full"], "model": compare_state(left[0], right[0]),
+            "optimizer": compare_state(left[1], right[1]), "observed_updates": compare_state(first_updates, second_updates),
+            "dataloader": compare_state(left[2]["dataloader"], right[2]["dataloader"])}
 
 
 def main(argv=None):
@@ -441,13 +520,21 @@ def main(argv=None):
 
     if RustBPETokenizer.from_directory(args.tokenizer_dir).get_vocab_size() != EXPECTED_VOCAB:
         parser.error(f"43M acceptance requires actual vocabulary size {EXPECTED_VOCAB}")
-    runtime = probe_runtime(args.compat)
+    runtime = _runtime(args.compat, args.device)
     dtype = args.compute_dtype or ("bfloat16" if args.device == "cuda" else "float32")
     roots = {name: args.work / name for name in ("full", "resumed")}
-    outcomes, plan = _runs(args, roots, _training_arguments(args, dtype), runtime)
+    common = _training_arguments(args, dtype)
+    outcomes, plan = _runs(args, roots, common, runtime)
     result = _compare(args, roots, outcomes, plan)
     output = args.work / ("comparison_rechecked.json" if args.compare_only else "comparison.json")
     _write_json(output, result)
+    if not args.compare_only:
+        _write_json(args.work / "checkpoint_comparison.json", result)
+        if not result["bitwise_equal"]:
+            diagnostic = args.work / "determinism_comparison.json"
+            details = json.loads(diagnostic.read_text(encoding="utf-8"))
+            details["natural_variance_control"] = _natural_variance_control(args, roots["full"], common, runtime)
+            _write_json(diagnostic, details)
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     if not result["bitwise_equal"]:
         raise RuntimeError(f"Continuous and resumed 43M states differ. See {output}")

@@ -1,6 +1,7 @@
 """Stable source-document identities shared by conversion and training."""
 
 DOCUMENT_FIELDS = ("document_id", "source_document_id", "source_document")
+DOCUMENT_COLUMNS = (*DOCUMENT_FIELDS, "agent_metadata")
 
 
 def canonical_document_id(value, field):

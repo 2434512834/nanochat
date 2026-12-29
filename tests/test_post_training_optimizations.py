@@ -196,6 +196,37 @@ def test_old_reference_and_prefetched_actions_share_label_order(ppo):
         assert critic.critic.bias.grad.item() == 4
 
 
+def test_policy_entropy_uses_all_active_rows_in_one_pass(monkeypatch):
+    logits = torch.linspace(-3, 4, 130 * 5).reshape(1, 130, 5).requires_grad_()
+    ids = torch.ones(1, 130, dtype=torch.long)
+    labels = torch.arange(130).remainder(5).unsqueeze(0)
+    labels[:, ::10] = -100
+    targets = labels[0]
+    active = targets != -100
+    temperature = .7
+    calls = []
+    log_softmax = torch.Tensor.log_softmax
+
+    def record(rows, dim):
+        calls.append((len(rows), torch.is_grad_enabled()))
+        return log_softmax(rows, dim)
+
+    monkeypatch.setattr(torch.Tensor, "log_softmax", record)
+    totals = torch.tensor([3., 2.], dtype=torch.float64)
+    actual = token_logps(lambda _: logits, (ids, labels), "cpu", temperature=temperature, entropy=totals)
+
+    reference = log_softmax(logits[0, active].double() / temperature, -1)
+    selected = reference.gather(-1, targets[active, None]).squeeze(-1)
+    torch.testing.assert_close(actual.double(), selected, rtol=1e-6, atol=1e-6)
+    expected_entropy = 3. - (reference.exp() * reference).sum()
+    torch.testing.assert_close(totals[0], expected_entropy, rtol=1e-6, atol=1e-6)
+    assert totals[1].item() == 2 + active.sum().item()
+    actual.sum().backward()
+    assert logits.grad[0, active].count_nonzero() > 0
+    assert logits.grad[0, ~active].count_nonzero() == 0
+    assert calls == [(117, False)]
+
+
 class _Scores:
     def __init__(self):
         self.widths = []

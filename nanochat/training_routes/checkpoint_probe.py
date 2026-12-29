@@ -55,7 +55,7 @@ def _read_back(directory, step, weights, state, metadata, tokenizer, group):
     if restored.get("checkpoint_kind") != "diagnostic":
         raise ValueError("Expected an isolated diagnostic checkpoint")
     validate_resume_state(restored, step, group.size)
-    validate_optimizer_shard(restored, shard)
+    validate_optimizer_shard(restored, shard, rank=group.rank)
     if restored["stage_resume"] != json.loads(json.dumps(metadata["stage_resume"], allow_nan=False)):
         raise ValueError("Stage resume contract changed during checkpoint preflight")
     # Do not pin the temporary tokenizer in the process-wide fingerprint cache.

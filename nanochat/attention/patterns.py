@@ -39,21 +39,17 @@ class LongNetAttention(ReferenceAttention):
         key_positions = positions[:, None, None, :]
         heads = torch.arange(q.size(2), device=q.device)[None, :, None, None]
         k, v = k.float(), v.float()
-        output = []
-        for start in range(0, q.size(1), 128):
-            query = query_positions[:, :, start:start + 128]
-            count = (query // self.block_size == key_positions // self.block_size).to(torch.uint8)
-            for segment, dilation in self.dilated_scales:
-                offset = heads % dilation
-                same_segment = query // segment == key_positions // segment
-                sampled = ((query % dilation == offset) & (key_positions % dilation == offset))
-                count = count + (same_segment & sampled).to(torch.uint8)
-            # Repeated keys have one copy per matching pattern. A log-count
-            # bias performs the same softmax without materializing those copies.
-            count = count.masked_fill(~visible[:, None, start:start + 128], 0)
-            bias = count.float().log()
-            output.append(_dot_product(q[:, start:start + 128], k, v, bias))
-        return torch.cat(output, dim=1)
+        count = (query_positions // self.block_size == key_positions // self.block_size).to(torch.uint8)
+        for segment, dilation in self.dilated_scales:
+            offset = heads % dilation
+            same_segment = query_positions // segment == key_positions // segment
+            sampled = ((query_positions % dilation == offset) & (key_positions % dilation == offset))
+            count = count + (same_segment & sampled).to(torch.uint8)
+        # Repeated keys have one copy per matching pattern. Log-count bias
+        # performs the same softmax without materializing those copies.
+        bias = count.masked_fill(~visible[:, None], 0).float().log()
+        return _dot_product(q, k, v, bias)
+
 
 
 class _LocalGlobalAttention(ReferenceAttention):
@@ -113,9 +109,6 @@ class BigBirdAttention(_LocalGlobalAttention):
 class ReformerAttention(ReferenceAttention):
     """Angular LSH over a shared key space with two fixed rotation rounds (arXiv:2001.04451)."""
 
-    routing_mask_elements = 1 << 20
-    training_routing_mask_elements = 8 << 20
-
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
         blocks = (config.sequence_len + self.block_size - 1) // self.block_size
@@ -161,51 +154,27 @@ class ReformerAttention(ReferenceAttention):
         positions = torch.arange(offset + x.size(1), device=x.device)[None]
         return positions, None if document_mask is None else document_mask[:, 0]
 
-    @staticmethod
-    def _read_block(query, keys, values, buckets, positions, layout, start, stop, offset):
-        left, right = start + offset, stop + offset
-        if keys.dtype == torch.float64 and (layout is None or isinstance(layout, tuple)):
-            # Every query in this tile ends at or before right. Avoid sending
-            # masked future keys through the FP64 score and value products.
-            keys, values = keys[:, :right], values[:, :right]
-            buckets, positions = buckets[:, :, :right], positions[:, :right]
-        if isinstance(layout, tuple):
-            _, segments, window = layout
-            distance = positions[:, left:right, None] - positions[:, None, :]
-            visible = (distance >= 0) & (segments[:, left:right, None] == segments[:, None, :keys.size(1)])
+    def attend(self, x, q, k, v, positions, visible):
+        length = q.size(1)
+        rows = positions[:, -length:, None]
+        if isinstance(visible, tuple):
+            _, segments, window = visible
+            distance = rows - positions[:, None, :]
+            visible = (distance >= 0) & (segments[:, -length:, None] == segments[:, None, :])
             if window >= 0:
                 visible = visible & (distance <= window)
-        elif layout is None:
-            visible = positions[:, None, :] <= positions[:, left:right, None]
-        else:
-            visible = layout[:, start:stop]
+        elif visible is None:
+            visible = positions[:, None, :] <= rows
 
-        first, second = buckets.unbind(dim=-1)
-        match = ((first[:, :, left:right, None] == first[:, :, None, :])
-                 | (second[:, :, left:right, None] == second[:, :, None, :]))
-        self_key = positions[:, left:right, None] == positions[:, None, :]
+        first, second = self._buckets(k).unbind(dim=-1)
+        match = ((first[:, :, -length:, None] == first[:, :, None, :])
+                 | (second[:, :, -length:, None] == second[:, :, None, :]))
+        self_key = rows == positions[:, None, :]
         allowed = visible[:, None] & match & ~self_key[:, None]
         support = allowed | (visible[:, None] & self_key[:, None] & ~allowed.any(dim=-1, keepdim=True))
-        return _dot_product(query.to(keys.dtype), keys, values, support).to(query.dtype)
-
-    def attend(self, x, q, k, v, positions, visible):
-        batch, query_length, heads, _ = q.shape
-        offset = k.size(1) - query_length
-        # The training readout uses the native SDPA kernel. Keep typical
-        # training batches fused and checkpoint only larger masks.
-        budget = self.training_routing_mask_elements if self.training else self.routing_mask_elements
-        rows = max(1, budget // (batch * heads * k.size(1)))
-        buckets = self._buckets(k)
-        keys, values = (k.double(), v.double()) if not self.training and q.device.type in ("cpu", "cuda") else (k, v)
-        if query_length <= rows:
-            return self._read_block(q, keys, values, buckets, positions, visible, 0, query_length, offset)
-        # Candidate rules and cache behavior remain intact across query tiles.
-        parts = []
-        for start in range(0, query_length, rows):
-            stop = min(start + rows, query_length)
-            args = (q[:, start:stop], keys, values, buckets, positions, visible, start, stop, offset)
-            parts.append(self._read_block(*args))
-        return torch.cat(parts, dim=1)
+        if not self.training and q.device.type in ("cpu", "cuda"):
+            return _dot_product(q.double(), k.double(), v.double(), support).to(q.dtype)
+        return _dot_product(q, k, v, support)
 
 
 class LinformerAttention(ReferenceAttention):

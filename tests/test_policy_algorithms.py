@@ -50,8 +50,8 @@ def test_ppo_gae_detached_targets_and_clipped_value_fit():
 
 
 @pytest.mark.parametrize("active_only", [False, True])
-@pytest.mark.parametrize("algorithm", ["ppo", "gspo", "dapo"])
-def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_only):
+@pytest.mark.parametrize("algorithm,group_size", [("ppo", 1), ("ppo", 2), ("gspo", 2), ("dapo", 2)])
+def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, group_size, active_only):
     from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
     from nanochat.gpt import GPT
     from nanochat.model_config import bind_model_config
@@ -71,12 +71,12 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, active_
     argv = ["rlvr", "--source-dir", str(source), "--source-step=0", "--output-dir", str(out),
             "--train", str(tmp_path / "train"), "--validation", str(tmp_path / "validation"),
             "--steps=2", "--device=cpu", "--reply-budget=8", "--advantage", algorithm,
-            "--group-size", "1" if algorithm == "ppo" else "2", "--min-active-trajectories=2"]
+            "--group-size", str(group_size), f"--min-active-trajectories={group_size * 2}"]
     if algorithm == "dapo":
         argv += ["--overlong-buffer=3"]
     if active_only:
         argv += ["--rlvr-active-only"]
-    replies = iter(["2", "2"] if algorithm == "ppo" else ["2", "3"] * 2)
+    replies = iter(["2"] * (group_size * 2) if algorithm == "ppo" else ["2", "3"] * 2)
 
     def generate(self, prefix, budget, *, temperature, seed):
         text = next(replies) if temperature else "2"

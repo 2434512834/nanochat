@@ -42,7 +42,10 @@ def _fp32_head_weight_gradient(dy, x):
 @torch.library.custom_op("nanochat::bf16_head_backward", mutates_args=())
 def _bf16_head_backward(dy: torch.Tensor, x: torch.Tensor, w: torch.Tensor,
                         need_x: bool, need_w: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    dx = torch.mm(dy, w, out_dtype=torch.float32).to(x.dtype) if need_x else x.new_empty(0)
+    dx = x.new_empty(0)
+    if need_x:
+        dx = (torch.mm(dy.float(), w.float()) if x.device.type == "cpu"
+              else torch.mm(dy, w, out_dtype=torch.float32)).to(x.dtype)
     dw = (_fp32_head_weight_gradient(dy, x) if need_w
           else x.new_empty(0, dtype=torch.float32))
     return dx, dw
@@ -77,9 +80,11 @@ class Linear(nn.Linear):
     Replaces autocast: master weights stay fp32 for optimizer precision,
     but matmuls run in the activation dtype (typically bf16 from embeddings)."""
     fp32_backward = False
+    fp32_cpu_backward = False
 
     def forward(self, x):
-        if (self.fp32_backward and torch.is_grad_enabled() and x.is_cuda
+        precise_backward = self.fp32_backward if x.is_cuda else x.device.type == "cpu" and self.fp32_cpu_backward
+        if (precise_backward and torch.is_grad_enabled()
                 and x.dtype == torch.bfloat16 and self.weight.dtype == torch.float32):
             return _HeadProjection.apply(x, self.weight)
         return F.linear(x, self.weight.to(dtype=x.dtype))

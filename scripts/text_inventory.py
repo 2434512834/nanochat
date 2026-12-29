@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from filelock import FileLock
 
 from eval.fixed_scoring import sha256_file
-from nanochat.dataset import get_parquet_paths
+from nanochat.dataset import DATASET_SPLITS, get_parquet_paths
 from nanochat.training_routes.admission import prompt_key, questions
 from tasks.lccc import classify_lccc_turns
 
@@ -19,7 +19,8 @@ COLUMNS = {"base": "text", "dialogue": "turns"}
 
 
 def files(root, *, base_only=False):
-    return [(name, split, Path(file)) for name in (("base",) if base_only else COLUMNS) for split in ("train", "val")
+    return [(name, split, Path(file)) for name in (("base",) if base_only else COLUMNS) for split in DATASET_SPLITS
+            if split != "test" or (root / name / split).is_dir()
             for file in get_parquet_paths(split, root / name)]
 
 
@@ -47,9 +48,24 @@ def stage_inputs(source, dest, excluded, *, base_only=False):
     shards = files(source, base_only=base_only)
     stats = {f"{name}/{split}": Counter() for name, split, _ in shards}
     validation, held = {}, set()
+    test_keys = set()
+    for name, split, path in shards:
+        if split == "test":
+            target = dest / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            counter = stats[f"{name}/test"]
+            test_keys.update(key for keys in identities(target, name, counter) for key in keys)
+            if not counter["rows"]:
+                raise ValueError(f"Empty Test shard: {path}")
+            counter["kept"] = counter["rows"]
+    if test_keys & excluded:
+        raise ValueError("Test overlaps model-selection development data")
     for name, split, path in shards:
         if split == "val":
             rows = list(identities(path, name, stats[f"{name}/val"]))
+            if any(not test_keys.isdisjoint(keys) for keys in rows):
+                raise ValueError(f"Test overlaps validation data: {path}")
             held.update(k for row in rows for k in row)
             validation[path] = rows
     hits = set(excluded)
@@ -61,6 +77,8 @@ def stage_inputs(source, dest, excluded, *, base_only=False):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
             for keys in identities(target, name, stats[f"{name}/train"]):
+                if not test_keys.isdisjoint(keys):
+                    raise ValueError(f"Test overlaps training data: {path}")
                 for key in keys:
                     if key in excluded:
                         raise ValueError(f"Development prompt in training data: {path}")
@@ -103,7 +121,7 @@ def prepare_view(source, cache, cases, *, base_only=False):
     if any(cache.is_relative_to(source / name) for name in COLUMNS):
         raise ValueError("Do not stage into an input directory")
     excluded = {k for case in cases for k in questions(case["messages"])}
-    identity = dict(version=1, raw=fingerprints(source, base_only=base_only), dev=sorted(k.hex() for k in excluded))
+    identity = dict(version=2, raw=fingerprints(source, base_only=base_only), dev=sorted(k.hex() for k in excluded))
     if base_only:
         identity["base_only"] = True
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -142,9 +160,10 @@ def bind_view(spec, root, manifest):
                     train, _ = audit_rows(stage)
                     prompts = {key for row in train for key in questions(row["messages"])}
                     for name, split, path in files(root, base_only=True):
-                        if split == "val" and any(not prompts.isdisjoint(keys)
+                        if split in ("val", "test") and any(not prompts.isdisjoint(keys)
                                                   for keys in identities(path, name, Counter())):
-                            raise ValueError(f"SFT train prompt in BASE validation: {path}")
+                            label = "validation" if split == "val" else "Test"
+                            raise ValueError(f"SFT train prompt in BASE {label}: {path}")
                 continue
         if stage["mode"] in ("tokenizer", "base", "sft"):
             name, option = ("dialogue", "--sft-dataset-path") if stage["mode"] == "sft" else ("base", "--dataset-path")

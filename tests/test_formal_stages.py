@@ -34,14 +34,92 @@ def example(tmp_path, *, device="cpu", micro=None, backend=None, resume=False, t
 
 
 def test_registered_order_and_explicit_selection():
-    assert len(STAGES) == 28
+    from nanochat.training_ops.formal_registry import FORMAL_ORDER
+
+    assert len(STAGES) == 31
+    assert select(list(reversed(FORMAL_ORDER))) == list(FORMAL_ORDER)
     assert select(["align", "base", "mid", "dpo", "agent_sft"], start="mid", end="dpo",
-                  skip=["agent_sft"]) == ["mid", "dpo"]
+                  skip=["agent_sft"]) == ["mid", "align", "dpo"]
     assert select(["cpt", "mid"], only="cpt") == ["cpt"]
     for enabled, kwargs in (([], {}), (["base", "base"], {}), (["sft"], {"only": "base"}),
-                            (["base"], {"only": "base", "start": "base"}), (["mid"], {"skip": ["mid"]})):
+                            (["base"], {"only": "base", "start": "base"}), (["mid"], {"skip": ["mid"]}),
+                            (["joint", "align"], {})):
         with pytest.raises(ValueError):
             select(enabled, **kwargs)
+
+
+def test_compile_nine_stages_with_distinct_checkpoint_contracts(tmp_path):
+    from nanochat.training_ops.formal_registry import FORMAL_ORDER
+
+    config = example(tmp_path)
+    config["selected"] = list(FORMAL_ORDER)
+    config["operations"].pop("sft")
+    target = 4096
+    config["native"]["context"] = dict(config["native"]["cpt"], args=[
+        *config["native"]["cpt"]["args"], f"--extend-context-to={target}", f"--max-seq-len={target}"])
+    with Window(config["run_dir"], config, slots(config), False).locked() as window:
+        spec = compile_window(window)
+        records = {s["mode"]: s for s in spec["stages"]}
+        assert [s["mode"] for s in spec["stages"] if "stage_contract" in s] == list(FORMAL_ORDER)
+        assert records["cpt"]["stage_contract"]["output_checkpoint_family"] == "cpt"
+        assert records["context"]["stage_contract"]["output_checkpoint_family"] == "cpt"
+        assert records["context"]["stage_contract"]["objective_type"] != records["cpt"]["stage_contract"]["objective_type"]
+        assert integer(records["sft"], "max-seq-len") == target
+        assert records["cold_start"]["stage_contract"]["output_checkpoint_family"] == "distill"
+        assert records["cold_start"]["stage_contract"]["required_predecessors"] == ["sft"]
+        assert records["rlvr"]["stage_contract"]["objective_type"] != records["joint"]["stage_contract"]["objective_type"]
+        for slot in window.slots:
+            window.begin(slot, slot.split("-")[0])
+            window.finish({"validated": True})
+
+
+def test_production_profile_checks_order_parent_and_missing_assets(tmp_path):
+    config = read("runs/nine_stage_formal.example.json")
+    target = tmp_path / "profile.json"
+    config["run_dir"] = str(tmp_path / "run")
+    target.write_text(json.dumps(config), encoding="utf8")
+    with pytest.raises(ValueError, match=r"native\.distill.*native\.dpo.*tokenizer\.sha256.*sft\.recipe"):
+        formal_stages.main(["--run", "--config", str(target)])
+    assert not Path(config["run_dir"]).exists()
+    with pytest.raises(ValueError, match="cannot omit"):
+        formal_stages.main(["--run", "--config", str(target), "--skip", "context"])
+    with pytest.raises(ValueError, match="requires promoted sft"):
+        formal_stages.production_selection(dict(config, selected=["cold_start"], source={"mode": "distill"}))
+
+
+def test_require_committed_promotion_for_window_import(tmp_path):
+    from nanochat.cycle_manifest import CycleManifest
+    from scripts.training_cycle import publish
+
+    source = tmp_path / "base_checkpoints" / "stage1"
+    tok = make_tokenizer()
+    cfg = small_config(tok)
+    model = GPT(cfg)
+    model.init_weights()
+    save_checkpoint(source, 1, model.state_dict(), None, {"model_config": asdict(cfg)}, tokenizer=tok)
+    metadata = source / "meta_000001.json"
+    record = dict(mode="base", family="base", dir=str(source), step=1, checkpoint_id=read(metadata)["checkpoint_id"])
+    plan = tmp_path / "plan.json"
+    decision = tmp_path / "decision-1.json"
+    publish(plan, {"stages": [{"mode": "tokenizer"}, {"mode": "base"}]})
+    publish(decision, dict(candidate=record, passed=True, parent=None))
+    with pytest.raises(ValueError, match="no committed lifecycle journal"):
+        formal_window.approved_source(decision)
+    journal = CycleManifest(tmp_path, plan, publish)
+    with journal.attempt(existing_plan=False):
+        journal.start(1, "base", {})
+        with pytest.raises(ValueError, match="no committed passing promotion"):
+            formal_window.approved_source(decision)
+        with pytest.raises(ValueError, match="completed passing evaluation"):
+            journal.commit(1)
+        journal.commit(1, artifacts=[decision], checkpoint={k: record[k] for k in ("dir", "step", "checkpoint_id")},
+                       evaluation={"status": "completed", "passed": True})
+        with pytest.raises(ValueError, match="Invalid start transition"):
+            journal.start(1, "base", {})
+    assert formal_window.approved_source(metadata) == record
+    publish(decision, dict(candidate=record, passed=True, parent={"changed": True}))
+    with pytest.raises(ValueError, match="Committed cycle artifact changed"):
+        formal_window.approved_source(decision)
 
 
 @pytest.mark.parametrize("family", ["rlvr", "sft"])

@@ -195,6 +195,8 @@ def main():
     p.add_argument("--kind", choices=["pair", "outcome", "process", "quality"], required=True)
     for key in ("train", "validation", "output"):
         p.add_argument("--" + key, required=True)
+    from nanochat.training_routes.admission import parse_training_row
+    p.add_argument("--expected-data-sha256", type=parse_training_row, help=argparse.SUPPRESS)
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--feature-batch-size", type=int, default=1,
                    help="Maximum number of independent sequences per frozen model forward")
@@ -207,7 +209,11 @@ def main():
     hashes = {}
     validation = read_rows(a.validation, hashes)
     train = read_rows(a.train, hashes)
-    guard = SplitGuard("cpt" if a.kind == "quality" else "dpo", include_documents=True, reward=True)
+    role_hashes = {label: hashes[getattr(a, label)] for label in ("train", "validation")}
+    if a.expected_data_sha256 is not None and role_hashes != a.expected_data_sha256:
+        raise ValueError("Reward training inputs differ from the split audit")
+    mode = "cpt" if a.kind == "quality" else "dpo"
+    guard = SplitGuard(mode, include_documents=True, reward=True, session_isolation=True)
     for rows, held in ((validation, True), (train, False)):
         for row in rows:
             guard.check(row, held)
@@ -226,9 +232,13 @@ def main():
         result.update(share_process_prefixes=True, process_readout=process_stats)
     print(json.dumps({k: v for k, v in result.items() if k != "weight"}))
     from data.session_identity import SESSION_VERSION, compact_hash
+    from nanochat.training_routes.data_exposure import PROTOCOL, native_record
     prompts = [text for r in train + validation
                for text in questions(r["text" if a.kind == "quality" else "prompt"], key=lambda value: value)]
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
+                  data_exposure={"protocol": PROTOCOL, "sources": [
+                      native_record(label, getattr(a, label), digest, mode, reward=True)
+                      for label, digest in role_hashes.items()]},
                   prompts=[prompt_key(text).hex() for text in prompts],
                   reward_question_normalization=REWARD_QUESTION_NORMALIZATION,
                   reward_prompts=[reward_question_key(text).hex() for text in prompts],

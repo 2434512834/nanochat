@@ -31,19 +31,10 @@ class PredictionLayer(torch.nn.Module):
         shape = (x.size(-1),)
         return F.rms_norm(x + self.ffn(F.rms_norm(x, shape)), shape)
 
-    def forward(self, states, teacher, segments, cos, sin, *, query_positions=None):
+    def forward(self, states, teacher, segments, cos, sin):
         x, q, k, v = self.project(states, teacher, cos, sin)
-        if query_positions is None:
-            causal = (segments[:, :, None] == segments[:, None, :]).tril()
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal[:, None])
-        else:
-            # The auxiliary decoder uses SDPA independently of the trunk backend.
-            # The query mask is rebuilt per block during backward.
-            from nanochat.flash_attention import SDPA, flash_attn_func
-            out = flash_attn_func(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True,
-                backend=SDPA, _document_mask=(query_positions, segments, -1),
-            ).transpose(1, 2)
+        causal = (segments[:, :, None] == segments[:, None, :]).tril()
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal[:, None])
         return self.finish(x, out)
 
 
@@ -124,20 +115,16 @@ def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
     # A valid prediction must not cross even one transition on its way to
     # the target, including when the final document reuses the starting ID.
     transitions = None if document_ids is None else document_ids[:, 1:] != document_ids[:, :-1]
-    positions = None
     if transitions is None:
         starts = labels.eq(bos)
     else:
         starts = torch.cat((torch.ones_like(transitions[:, :1]), transitions), dim=1)
     segments = starts.cumsum(1, dtype=torch.int32)
-    if getattr(model, "mtp_block_attention", False):
-        positions = torch.arange(labels.size(1) - 1, device=labels.device)
     teacher_ids = labels[:, :-1].clamp_min(0)
     total = 0
     for index, targets in enumerate(future_labels(labels, depth, bos, transitions=transitions)):
         teacher = model.transformer.wte(teacher_ids[:, index:]).to(states.dtype)
         n = teacher.size(1)
-        states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n],
-                                 query_positions=None if positions is None else positions[:n])
+        states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n])
         total = total + model._training_loss(states, targets, "sum")
     return total / depth

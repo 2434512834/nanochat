@@ -63,7 +63,6 @@ def diagnose(model, tokenizer, rows, *, gradients=False):
                 with torch.enable_grad():
                     loss = model(tokens[:, :-1], targets=tokens[:, 1:])
         finally:
-            # Activation checkpointing replays the router during backward.
             for handle in handles:
                 handle.remove()
         if gradients:

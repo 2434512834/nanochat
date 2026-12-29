@@ -54,7 +54,7 @@ def configure(model, mode, a):
             continue
         count += 1
         if mode == "indexed":
-            attn.indexed_training = indexed_training(a.block, a.warps, a.stages)
+            attn.indexed_training = indexed_training(warps=a.warps, stages=a.stages)
         if mode == "compact":
             if (not attn.use_full_sequence(a.batch, a.length) or a.length < attn.top_k
                     or attn.top_k not in (32, 64, 128) or (attn.index_heads, attn.index_dim) != (4, 32)
@@ -165,7 +165,6 @@ def parser():
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--rows", type=int, default=0)
     p.add_argument("--topk", type=int, default=128)
-    p.add_argument("--block", type=int, default=256)
     p.add_argument("--warps", type=int, default=4)
     p.add_argument("--stages", type=int, default=2)
     p.add_argument("--warmup", type=int, default=20)

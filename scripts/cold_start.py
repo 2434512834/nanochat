@@ -23,7 +23,7 @@ def run(source, root, stage):
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root/".cold.lock"), timeout=0):
         path = root/"pipeline.json"
-        item = dict(stage, name="cold_start", mode="distill", output_dir=str(root/"model"))
+        item = dict(stage, name="cold_start", output_dir=str(root/"model"))
         plan = dict(version=1, source=source, profile="formal", stages=[item])
         if path.exists() and json.loads(path.read_bytes()) != plan:
             raise ValueError("Cold-start plan changed")

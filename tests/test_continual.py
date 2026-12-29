@@ -73,14 +73,15 @@ def test_cross_stage(tmp_path,monkeypatch):
     monkeypatch.setattr(GPT,"generate",generate)
     modes = ["cpt","distill","dpo","rlvr"]
     for i,mode in enumerate(modes):
+        stage_inputs = {split: tmp_path / f"{mode}-{split}" for split in ("train", "validation")}
         for split in ("train","validation"):
             prompt = "new"+split
             row = dict(cpt=dict(text=prompt),distill=dict(prompt=prompt,response="yes",teacher="t"),
                        dpo=dict(prompt=prompt,chosen="yes",rejected="no"),rlvr=dict(prompt=prompt,answer="yes"))[mode]
-            (tmp_path/split).write_text(json.dumps(row))
+            stage_inputs[split].write_text(json.dumps(row))
         out = tmp_path/mode
-        args = [mode,"--continual-config",str(path),"--train",str(tmp_path/"train"),
-                "--validation",str(tmp_path/"validation"),"--source-dir",str(src),"--source-step",str(int(i>0)),
+        args = [mode,"--continual-config",str(path),"--train",str(stage_inputs["train"]),
+                "--validation",str(stage_inputs["validation"]),"--source-dir",str(src),"--source-step",str(int(i>0)),
                 "--steps=1","--output-dir",str(out),"--device=cpu","--retention-every=1"]
         if mode=="rlvr":
             args += ["--joint-policy","--group-size=8","--policy-epochs=2"]
@@ -107,15 +108,23 @@ def test_leakage(tmp_path):
         create(path,model,tok,"base")
 
 
-def test_legacy_replay_size_is_ignored_on_resume(tmp_path):
+def test_continual_resume_only_migrates_disabled_historical_replay_size(tmp_path):
     model, tok, path = setup(tmp_path)
     saved = create(path, model, tok, "base").metadata()
-    saved["continual"]["contract"]["config"]["replay_chunk_size"] = 2
+    config = saved["continual"]["contract"]["config"]
+    config["replay_chunk_size"] = 0
+    resumed = create(path, model, tok, "base", resume=saved)
+    assert "replay_chunk_size" not in resumed.contract["config"]
+    assert config["replay_chunk_size"] == 0
+
+    config["replay_chunk_size"] = 2
+    with pytest.raises(ValueError, match="retired execution option replay_chunk_size"):
+        create(path, model, tok, "base", resume=saved)
     plan = json.loads(path.read_text())
     plan["replay_chunk_size"] = 2
     path.write_text(json.dumps(plan))
-    resumed = create(path, model, tok, "base", resume=saved)
-    assert "replay_chunk_size" not in resumed.contract["config"]
+    with pytest.raises(ValueError, match="retired replay_chunk_size option"):
+        create(path, model, tok, "base")
 
 
 def test_base_to_sft(tmp_path):

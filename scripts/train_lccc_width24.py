@@ -14,6 +14,7 @@ import torch
 from nanochat.checkpoint_manager import load_model_from_dir
 from nanochat.dataset import get_parquet_paths
 from nanochat.engine import Engine
+from nanochat.tokenizer import TOKENIZER_MODES, RustBPETokenizer, tokenizer_sha256
 
 TAG = "lccc-d24-w24-gqa4"
 CONTEXT = 256
@@ -27,7 +28,7 @@ def run(root, module, *arguments):
         "module = sys.argv.pop(1); runpy.run_module(module, run_name='__main__', alter_sys=True)"
     )
     command = [sys.executable, "-c", launch, module, *map(str, arguments)]
-    env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), WANDB_MODE="disabled",
+    env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), NANOCHAT_TOKENIZER_DIR=str(root / "tokenizer"), WANDB_MODE="disabled",
                NANOCHAT_OFFLINE="1", HF_HUB_OFFLINE="1", PYTHONUNBUFFERED="1")
     log_path = root / f"{module.rsplit('.', 1)[-1]}.log"
     print(f"{module} -> {log_path}", flush=True)
@@ -73,6 +74,7 @@ def main():
     parser.add_argument("--sft-steps", type=int, default=3000)
     parser.add_argument("--early-stop-patience", type=int, default=0, help="SFT validation patience (0 disables early stopping)")
     parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--tokenizer-mode", choices=TOKENIZER_MODES, default="jieba")
     parser.add_argument("--use-prepared", action="store_true", help="Reuse a prepared tokenizer and multi-turn split")
     parser.add_argument("--start-sft", action="store_true", help="Start from the completed BASE checkpoint")
     args = parser.parse_args()
@@ -92,14 +94,18 @@ def main():
         root.mkdir(parents=True, exist_ok=False)
         counts = select_multiturn(dataset, sft_dataset)
         count_path.write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8")
-        run(root, "scripts.tok_train", "--dataset-path", dataset, "--max-chars", 2000000,
-            "--vocab-size", VOCAB, "--seed", 1729)
+    tokenizer_dir = root / "tokenizer"
+    if not args.start_sft:
+        run(root, "scripts.tok_train", "--dataset-path", dataset, "--mode", args.tokenizer_mode,
+            "--output-dir", tokenizer_dir, "--max-chars", 2000000, "--vocab-size", VOCAB, "--seed", 1729)
+        digest = tokenizer_sha256(RustBPETokenizer.from_directory(tokenizer_dir))
     slots = args.batch * CONTEXT
     common = ("--device-type", "cuda", "--compute-dtype", "float32", "--attention-backend", "sdpa",
               "--model-tag", TAG, "--max-seq-len", CONTEXT, "--device-batch-size", args.batch,
               "--total-batch-size", slots, "--eval-tokens", 8 * slots)
     if not args.start_sft:
         run(root, "scripts.base_train", *common,
+            "--tokenizer-dir", tokenizer_dir, "--tokenizer-sha256", digest,
             "--dataset-path", dataset, "--depth", 24,
             "--aspect-ratio", 1, "--head-dim", 2, "--attention", "gqa-4", "--ffn-activation", "relu2",
             "--ffn-hidden-dim", 96, "--ffn-align", 8, "--window-pattern", "L",

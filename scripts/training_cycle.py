@@ -16,16 +16,16 @@ from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.cycle_manifest import CycleManifest, digest as cycle_digest
 from nanochat.model_eligibility import EXCLUDED_IDS, require_eligible
 from nanochat.run_identity import _write_json_atomic
+from nanochat.training_ops.formal_registry import FORMAL_ORDER, NATIVE, option_values, require_parent, validate_native_identity
 from eval.promotion import assess, assess_stage, track_domains, validate_stage_promotion
 from eval import capabilities
 from eval.fixed_scoring import load_suite, sha256_file
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes import session_audit
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, imported_reward, reward_sources
+from nanochat.training_routes.data_exposure import checkpoint_history
 
-ORDER = ("tokenizer", "base", "indexer", "cpt", "context", "sft", "cold_start", "distill", "rlvr", "joint", "agent", "dpo")
-NATIVE = {"cold_start": "distill", "agent": "rlvr", "context": "cpt", "joint": "rlvr", "cpt": "cpt", "distill": "distill",
-          "dpo": "dpo", "rlvr": "rlvr"}
+ORDER = ("tokenizer", FORMAL_ORDER[0], "indexer", *FORMAL_ORDER[1:-1], "agent", FORMAL_ORDER[-1])
 
 
 def stage_tag(mode, parent, index, *, post_training_loop=False):
@@ -79,7 +79,7 @@ def validate(spec):
         if any(item.get("mode") not in allowed for item in loop["stages"]):
             raise ValueError("Loop stages must be post-training stages")
         stages = [*stages, *loop["stages"] * loop["rounds"]]
-    if "cold_start" in modes and "sft" not in modes:
+    if "formal_window" not in spec and "cold_start" in modes and "sft" not in modes:
         raise ValueError("Cold start requires an SFT parent")
     for i, s in enumerate(stages):
         args = s.get("args", [])
@@ -129,10 +129,8 @@ def validate(spec):
                 raise ValueError("Indexer compute_dtype must be bfloat16 or float32")
             if not 0 < s.get("min_mass", 0) <= 1:
                 raise ValueError("Indexer needs a positive min_mass threshold")
-        if s["mode"] == "context" and "--extend-context-to" not in options:
-            raise ValueError("Context stage requires --extend-context-to")
-        if s["mode"] == "joint" and "--task" not in options:
-            raise ValueError("Joint training requires extra --task datasets")
+        if s["mode"] in NATIVE:
+            validate_native_identity(s["mode"], args, production="stage_contract" in s)
         if "generate" in s and ("--train" in options or s["mode"] != "distill"):
             raise ValueError("generate supplies --train for distill only")
         if "mine" in s:
@@ -170,6 +168,58 @@ def validate(spec):
 
 def execute(module, args):
     subprocess.run([sys.executable, "-m", "scripts." + module, *args], check=True)
+
+
+def prepare_teacher_targets(root, stages, native, cases, audit_options):
+    """Audit training prompts before any teacher sees them, then bind generated rows separately."""
+    jobs = {}
+    for index, stage in enumerate(stages):
+        if "generate" not in stage:
+            continue
+        generation = stage["generate"]
+        if not isinstance(generation, list) or not all(isinstance(arg, str) for arg in generation):
+            raise ValueError("Teacher generation requires CLI arguments")
+        prompts = option_values(generation, "--prompts")
+        sources = option_values(generation, "--source")
+        steps = option_values(generation, "--source-step")
+        managed = ("--output", "--expected-prompts-sha256", "--expected-teacher-checkpoint-id")
+        if (any(len(values) != 1 or not values[0] for values in (prompts, sources, steps))
+                or any(option_values(generation, option) for option in managed)):
+            raise ValueError("Teacher generation requires one prompts file and one checkpoint, with managed output")
+        jobs[str(index)] = (stage, prompts[0], Path(sources[0]).resolve(), int(steps[0]))
+    if not jobs:
+        return {}
+
+    raw = [dict(item, teacher_prompt_source=True, args=[*item["args"], "--train", jobs[item["name"]][1]])
+           if item["name"] in jobs else item for item in native]
+    approved = audit_stage_splits(raw, cases, **audit_options)
+    digests = {}
+    for item in native:
+        index = item["name"]
+        if index not in jobs:
+            continue
+        stage, _, checkpoint_dir, step = jobs[index]
+        teacher = _verify_candidate_checkpoint(checkpoint_dir, step, purpose="model")["checkpoint_id"]
+        prompts, prompt_sha = approved[index]["train"]
+        bound = {"version": 1, "prompts": prompts, "prompts_sha256": prompt_sha,
+                 "teacher_dir": str(checkpoint_dir), "teacher_step": step, "teacher_checkpoint_id": teacher}
+        targets = root / f"teacher-{index}.jsonl"
+        receipt = root / f"teacher-{index}.source.json"
+        if not targets.exists():
+            with TemporaryDirectory(dir=root, prefix=f".teacher-{index}-") as temporary:
+                generated = Path(temporary) / "targets.jsonl"
+                execute("kd_generate", [*stage["generate"], "--expected-prompts-sha256", prompt_sha,
+                                        "--expected-teacher-checkpoint-id", teacher, "--output", str(generated)])
+                publish(receipt, {**bound, "targets_sha256": sha256_file(generated)})
+                os.replace(generated, targets)
+                _sync_directory(root)
+        digest = sha256_file(targets)
+        if not receipt.is_file() or parse_training_row(receipt.read_bytes()) != {**bound, "targets_sha256": digest}:
+            raise ValueError("Cached teacher targets differ from the audited prompts, checkpoint or output receipt")
+        digests[index] = digest
+        stage["args"] = [*stage["args"], "--train", str(targets)]
+        item["args"] = stage["args"]
+    return digests
 
 
 def sft_evaluation_complete(output, step):
@@ -413,11 +463,12 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 mid = compile_plan(recipe, root, source_context=integer(expanded[1], "max-seq-len"))["stages"]
                 insertion = 3 if len(expanded) > 2 and expanded[2]["mode"] == "indexer" else 2
             else:
-                mid = compile_plan(recipe, root, source_context=spec["formal_window"]["context"])["stages"]
+                formal = spec["formal_window"]
+                mid = compile_plan(recipe, root, source_context=formal.get("mid_input_context", formal["context"]))["stages"]
                 for item in mid:
                     item.update(window_stage="mid", window_slot="mid-" + item["name"])
                 insertion = next((i for i, s in enumerate(expanded)
-                                  if s["mode"] not in ("tokenizer", "base", "indexer", "cpt")), len(expanded))
+                                  if s["mode"] not in ("tokenizer", "base", "indexer", "cpt", "context")), len(expanded))
             expanded[insertion:insertion] = mid
         stages = validate(dict(spec, stages=expanded))
         journal.register(stages)
@@ -458,13 +509,6 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         native = [dict(s, name=str(i), mode="dpo" if "mine" in s else NATIVE[s["mode"]]) for i, s in enumerate(stages)
                   if s["mode"] in NATIVE]
         for i, stage in enumerate(stages):
-            if "generate" in stage:
-                targets = root / f"teacher-{i}.jsonl"
-                if not targets.exists():
-                    execute("kd_generate", [*stage["generate"], "--output", str(targets)])
-                stage["args"] = [*stage["args"], "--train", str(targets)]
-                next(s for s in native if s["name"] == str(i))["args"] = stage["args"]
-        for i, stage in enumerate(stages):
             if stage["mode"] == "indexer":
                 native.append(dict(name=str(i), mode="cpt", args=[
                     "--train", stage["train"], "--validation", stage["validation"]]))
@@ -485,6 +529,13 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             extra["repair_train"] = repair_train
         if imported:
             extra["reward_prompts"] = set().union(*(head[1] for head in imported.values()))
+        if window is not None and spec["formal_window"]["source"]:
+            from nanochat.training_ops.formal_window import candidate
+
+            inherited = checkpoint_history(candidate(spec["formal_window"]["source"]))
+            if inherited["unverified_checkpoints"]:
+                raise ValueError(f"Production data exposure ancestry is unverified: {inherited['unverified_checkpoints']}")
+            extra["history"] = inherited
         local_stages = [s for s in stages if "local_recipe" in s]
         local = local_stages[0] if local_stages else None
         if local:
@@ -498,6 +549,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 return combined
 
             extra["sft_rows"] = local_rows()
+        teacher_outputs = prepare_teacher_targets(root, stages, native, cases, extra)
         session_digest = None
         if sessions and view is not None and "strict_policy" in spec:
             with session_audit.extended_inventory(root, view) as stream:
@@ -505,6 +557,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             session_digest = sha256_file(root / "training.sha256")
         else:
             bindings = audit_stage_splits(native, cases, **extra)
+        if any(bindings[index]["train"][1] != expected for index, expected in teacher_outputs.items()):
+            raise ValueError("Generated teacher targets changed during the stage input audit")
         if "strict_policy" in spec:
             from eval.strict import training_hashes
             probes = training_hashes(native, cases, spec.get("self_improve"), policies,
@@ -631,6 +685,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     domains.append(result["scoring"]["normalized"].get("by_domain"))
             record = dict(mode=mode, family=family, dir=str(output), step=step,
                           checkpoint_id=uid, scores=scores, mean=sum(scores)/len(scores))
+            if "stage_contract" in stage:
+                record["stage_contract"] = stage["stage_contract"]
             if "continual" in checked:
                 record["domain_best"] = checked["continual"]["best"]
                 record["domain_metrics"] = checked["continual"]["history"][-1]["end"]
@@ -687,7 +743,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 if metadata_path.is_file() and checkpoint_record(output, step, _read_metadata(output, step)) != checkpoint:
                     raise ValueError("Candidate changed before the cycle committed its promotion")
                 for path in (metadata_path, output / f"sft_eval_{step:06d}.json",
-                             root / f"stage-{i}.json", root / f"reward-{i}.pt", root / f"teacher-{i}.jsonl"):
+                             root / f"stage-{i}.json", root / f"reward-{i}.pt", root / f"teacher-{i}.jsonl",
+                             root / f"teacher-{i}.source.json"):
                     if path.is_file():
                         artifacts.append(path)
                 journal.commit(i, status="completed" if passed else "skipped",
@@ -750,6 +807,8 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
 
         for i, stage in enumerate(stages[1:], 1):
             mode = stage["mode"]
+            if "stage_contract" in stage:
+                require_parent(stage["stage_contract"]["stage_id"], previous)
             if "training_ops" in spec:
                 from nanochat.training_ops.admission import check_stage_identity
                 check_stage_identity(spec, stage)
@@ -837,6 +896,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                 elif mode == "joint":
                     args.insert(0, "--verifier=mixed")
                 source = {"dir": previous["dir"], "step": previous["step"], "checkpoint_id": previous["checkpoint_id"]}
+                stage_bindings = bindings[str(i)]
                 if "mine" in stage:
                     from scripts.general_improve import prepare_stage
                     args = prepare_stage(stage, source, bindings[str(i)], root / f"mined-{i}", i)
@@ -848,17 +908,22 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                                 window.finish(previous)
                             continue
                         raise gate_rejected("No verified training candidates. Previous promotion retained.")
+                    generated = dict(name=str(i), mode=family, args=args)
+                    sources = [generated if item["name"] == str(i) else item for item in native]
+                    stage_bindings = audit_stage_splits(sources, cases, **extra)[str(i)]
                 reward_digest = imported[i][0] if i in imported else None
                 if "reward" in stage:
                     import torch
                     head = root / f"reward-{i}.pt"
+                    key = f"reward-{i}"
                     if not head.exists():
+                        reward_inputs = {label: value[1] for label, value in bindings[key].items()}
                         execute("reward_train", [*stage["reward"]["args"], "--source-dir", source["dir"],
-                                                "--source-step", str(source["step"]), "--output", str(head)])
+                                                "--source-step", str(source["step"]), "--output", str(head),
+                                                "--expected-data-sha256", json.dumps(reward_inputs, sort_keys=True)])
                     raw = head.read_bytes()
                     metrics = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
                     reward_digest = hashlib.sha256(raw).hexdigest()
-                    key = f"reward-{i}"
                     verify_reward_inputs(metrics, rewards[key], bindings[key], previous["checkpoint_id"])
                     if not metrics["accuracy"] >= stage["reward"]["min_accuracy"]:
                         publish(root / f"decision-{i}.json", dict(passed=False, reason="reward", parent=previous))
@@ -870,7 +935,12 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                         raise ValueError("Reward validation failed")
                     args.extend(["--online-reward", str(head)])
                 item = dict(name=str(i), mode=family, args=args, steps=step, output_dir=str(output),
-                            gates=stage.get("gates", []), processes=stage.get("processes", 1))
+                            gates=stage.get("gates", []), processes=stage.get("processes", 1),
+                            expected_data_sha256={key: value[1] for key, value in stage_bindings.items()})
+                if "stage_contract" in stage:
+                    item.update(stage_contract=stage["stage_contract"], stage_mode=stage["stage_contract"]["stage_id"])
+                elif mode in {"context", "cold_start", "joint"}:
+                    item["stage_mode"] = mode
                 manifest = root / f"stage-{i}.json"
                 publish(manifest, dict(version=1, source=source, profile="formal", stages=[item]))
                 try:

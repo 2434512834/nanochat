@@ -1,21 +1,14 @@
-"""
-Evaluate compression ratio of the tokenizer.
-"""
+"""Measure compression on independent documents and annotated Chinese examples."""
 
 import argparse
 import json
-import os
 from pathlib import Path
 
-from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, tokenizer_sha256, RustBPETokenizer
+from eval.tokenizer_metrics import GOLD_DEFAULT, boundaries, document_metrics, gold, ratio, speed, underfill_reason
 from nanochat.dataset import add_dataset_path_argument, parquets_iter_batched
+from nanochat.offline import offline_enabled
+from nanochat.tokenizer import RustBPETokenizer, get_tokenizer, tokenizer_artifact_info
 
-parser = argparse.ArgumentParser(description="Evaluate tokenizer compression")
-add_dataset_path_argument(parser)
-parser.add_argument("--tokenizer-dir", type=Path,
-                    help="Evaluate this tokenizer directory instead of NANOCHAT_TOKENIZER_DIR or the default")
-parser.add_argument("--only-ours", action="store_true", help="Evaluate only the selected nanochat tokenizer offline")
-args = parser.parse_args()
 
 # Random text I got from a random website this morning
 news_text = r"""
@@ -155,109 +148,81 @@ science_text = r"""
 Photosynthesis is a photochemical energy transduction process in which light-harvesting pigment–protein complexes within the thylakoid membranes of oxygenic phototrophs absorb photons and initiate charge separation at the reaction center, driving the linear electron transport chain from water to NADP⁺ via photosystem II, the cytochrome b₆f complex, and photosystem I, concomitantly generating a trans-thylakoid proton motive force utilized by chloroplastic ATP synthase. The light-dependent reactions produce ATP and NADPH, which fuel the Calvin–Benson–Bassham cycle in the stroma, wherein ribulose-1,5-bisphosphate is carboxylated by ribulose-1,5-bisphosphate carboxylase/oxygenase (RuBisCO) to form 3-phosphoglycerate, subsequently reduced and regenerated through a series of enzymatic steps, enabling net assimilation of CO₂ into triose phosphates and ultimately carbohydrates. This process is tightly regulated by photoprotective mechanisms, redox feedback, and metabolite flux, representing a central biochemical pathway coupling solar energy capture to the biosphere’s primary productivity.
 """.strip()
 
-# The tokenizer was trained on data from earlier shards, so it has seen this data
-train_docs = next(parquets_iter_batched(split="train", data_dir=args.dataset_path))
-train_text = "\n".join(train_docs)
-val_docs = next(parquets_iter_batched(split="val", data_dir=args.dataset_path))
-val_text = "\n".join(val_docs)
 
-all_text = [
-    ("news", news_text),
-    ("korean", korean_text),
-    ("code", code_text),
-    ("math", math_text),
-    ("science", science_text),
-    ("dataset-train", train_text),
-]
-if val_text:
-    all_text.append(("dataset-val", val_text))
+def evaluate(tokenizer, *, dataset_path, splits, labels):
+    probes = (("news", news_text), ("korean", korean_text), ("code", code_text),
+              ("math", math_text), ("science", science_text))
+    results = {name: document_metrics(tokenizer, ([text],)) for name, text in probes}
+    for split in splits:
+        results[f"dataset-{split}"] = document_metrics(
+            tokenizer, parquets_iter_batched(split=split, data_dir=dataset_path))
+    artifact = tokenizer_artifact_info(tokenizer)
+    target = artifact["target_vocab_size"]
+    actual = artifact["actual_vocab_size"]
+    chinese = boundaries(tokenizer, labels["samples"])
+    chinese.update(speed(tokenizer, labels["samples"], repeats=50))
+    return {
+        **artifact,
+        "vocabulary_fill_rate": ratio(actual, target) if target is not None else None,
+        "underfill_reason": underfill_reason(artifact["tokenizer_mode"]) if target is not None and actual < target else None,
+        "documents": results,
+        "chinese": chinese,
+    }
 
-# Try out current default compared to GPT-2 and GPT-4 tokenizers
-tokenizer_results = {}
-vocab_sizes = {}
 
-for tokenizer_name in (["ours"] if args.only_ours else ["gpt2", "gpt4", "ours"]):
+def print_report(reports):
+    def display(value):
+        return "n/a" if value is None else f"{value:.4f}"
 
-    if tokenizer_name == "gpt2":
-        tokenizer = RustBPETokenizer.from_pretrained("gpt2") # gpt-2 base model tokenizer
-    elif tokenizer_name == "gpt4":
-        tokenizer = RustBPETokenizer.from_pretrained("cl100k_base") # gpt-4 base model tokenizer
-    else:
-        directory = (args.tokenizer_dir.expanduser().resolve() if args.tokenizer_dir else get_tokenizer_dir())
-        tokenizer = (RustBPETokenizer.from_directory(directory,
-                     expected_sha256=os.environ.get("NANOCHAT_TOKENIZER_SHA256"))
-                     if args.tokenizer_dir else get_tokenizer())
-        print(json.dumps({"tokenizer_dir": str(directory), "tokenizer_sha256": tokenizer_sha256(tokenizer),
-                          "tokenizer_mode": tokenizer.pretokenizer or "default-bpe",
-                          "actual_vocab_size": tokenizer.get_vocab_size()}, ensure_ascii=False))
+    for name, report in reports.items():
+        print(f"\n{name} tokenizer")
+        print(json.dumps({key: value for key, value in report.items() if key not in ("documents", "chinese")},
+                         ensure_ascii=False))
+        print(f"{'Text':<16} {'Documents':>10} {'Tokens':>10} {'Bytes/token':>12} {'Tokens/char':>12} {'Round trip':>12}")
+        for split, row in report["documents"].items():
+            print(f"{split:<16} {row['documents']:>10} {row['tokens']:>10} "
+                  f"{display(row['utf8_bytes_per_token']):>12} {display(row['tokens_per_character']):>12} "
+                  f"{display(row['roundtrip_success_rate']):>12}")
+        print("Chinese gold")
+        print(json.dumps(report["chinese"], ensure_ascii=False))
 
-    vocab_sizes[tokenizer_name] = tokenizer.get_vocab_size()
-    tokenizer_results[tokenizer_name] = {}
 
-    for name, text in all_text:
-        encoded = tokenizer.encode(text)
-        decoded = tokenizer.decode(encoded)
-        assert decoded == text
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_dataset_path_argument(parser)
+    parser.add_argument("--tokenizer-dir", type=Path)
+    parser.add_argument("--tokenizer-sha256", help="Independently trusted snapshot SHA-256")
+    parser.add_argument("--only-ours", action="store_true", help="Measure the selected native tokenizer")
+    parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=("train", "val"),
+                        help="Dataset splits to read in full (default: train val)")
+    parser.add_argument("--gold", type=Path, default=GOLD_DEFAULT)
+    parser.add_argument("--output", type=Path, help="Write a new JSON report")
+    args = parser.parse_args(argv)
+    try:
+        if args.output is not None and (args.output.exists() or args.output.is_symlink()):
+            raise ValueError("Tokenizer evaluation output must be a new file")
+        labels, gold_sha = gold(args.gold)
+        ours = get_tokenizer(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
+        reports = {"ours": evaluate(ours, dataset_path=args.dataset_path, splits=args.splits, labels=labels)}
+        if not args.only_ours and not offline_enabled():
+            for name, encoding in (("gpt2", "gpt2"), ("gpt4", "cl100k_base")):
+                reports[name] = evaluate(RustBPETokenizer.from_pretrained(encoding),
+                                         dataset_path=args.dataset_path, splits=args.splits, labels=labels)
+        report = {"schema_version": 1, "gold_sha256": gold_sha, "gold_path": str(args.gold.resolve()),
+                  "splits": list(args.splits), "tokenizers": reports}
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+        print_report(reports)
+        if any(row["roundtrip_success_rate"] not in (None, 1.0)
+               for item in reports.values() for row in item["documents"].values()):
+            raise ValueError("Tokenizer evaluation found a round-trip mismatch")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    return 0
 
-        encoded_bytes = text.encode('utf-8')
-        ratio = len(encoded_bytes) / len(encoded)
-        tokenizer_results[tokenizer_name][name] = {
-            'bytes': len(encoded_bytes),
-            'tokens': len(encoded),
-            'ratio': ratio
-        }
 
-# ANSI color codes
-GREEN = '\033[92m'
-RED = '\033[91m'
-RESET = '\033[0m'
-
-# Print vocab sizes
-print(f"\nVocab sizes:")
-if not args.only_ours:
-    print(f"GPT-2: {vocab_sizes['gpt2']}")
-    print(f"GPT-4: {vocab_sizes['gpt4']}")
-print(f"Ours: {vocab_sizes['ours']}")
-
-def print_comparison(baseline_name, baseline_results, ours_results, all_text):
-    """Print comparison table between baseline tokenizer and ours."""
-    print(f"\nComparison with {baseline_name}:")
-    print("=" * 95)
-    print(f"{'Text Type':<10} {'Bytes':<8} {baseline_name:<15} {'Ours':<15} {'Relative':<12} {'Better':<10}")
-    print(f"{'':10} {'':8} {'Tokens':<7} {'Ratio':<7} {'Tokens':<7} {'Ratio':<7} {'Diff %':<12}")
-    print("-" * 95)
-
-    for name, text in all_text:
-        baseline_data = baseline_results[name]
-        ours_data = ours_results[name]
-
-        # Calculate relative difference (positive means ours is better, negative means worse)
-        # Using tokens: fewer tokens is better, so we calculate (baseline_tokens - ours_tokens) / baseline_tokens
-        relative_diff = ((baseline_data['tokens'] - ours_data['tokens']) / baseline_data['tokens']) * 100
-
-        # Determine which has better compression (higher ratio = better)
-        if baseline_data['ratio'] > ours_data['ratio']:
-            baseline_color, ours_color = GREEN, RED
-            better = baseline_name
-            diff_color = RED
-        elif ours_data['ratio'] > baseline_data['ratio']:
-            baseline_color, ours_color = RED, GREEN
-            better = "Ours"
-            diff_color = GREEN
-        else:
-            baseline_color, ours_color = "", ""
-            better = "Tie"
-            diff_color = ""
-
-        print(f"{name:<10} {baseline_data['bytes']:<8} "
-              f"{baseline_color}{baseline_data['tokens']:<7}{RESET} "
-              f"{baseline_color}{baseline_data['ratio']:<7.2f}{RESET} "
-              f"{ours_color}{ours_data['tokens']:<7}{RESET} "
-              f"{ours_color}{ours_data['ratio']:<7.2f}{RESET} "
-              f"{diff_color}{relative_diff:+7.1f}%{RESET}     "
-              f"{better:<10}")
-
-# Print comparisons
-if not args.only_ours:
-    print_comparison("GPT-2", tokenizer_results['gpt2'], tokenizer_results['ours'], all_text)
-    print_comparison("GPT-4", tokenizer_results['gpt4'], tokenizer_results['ours'], all_text)
+if __name__ == "__main__":
+    raise SystemExit(main())

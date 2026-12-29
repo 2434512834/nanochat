@@ -35,19 +35,19 @@ def fixture(root):
                 scoring_rule="literal_v2", family_id="one", origin="authored-dev",
                 messages=[dict(role="user", content="X")], answer="Y")
     data = f"--dataset-path={root/'data'}"
-    cpu = ["--device-type=cpu", "--attention-backend=sdpa", "--device-batch-size=1",
-           "--eval-every=-1", "--sample-every=-1"]
+    cpu = ["--device-type=cpu", "--attention-backend=sdpa", "--device-batch-size=1"]
     stages = [
         dict(mode="tokenizer", args=[data, "--vocab-size=280", "--max-chars=300"]),
         dict(mode="base", steps=1, args=[*cpu, data, "--depth=1", "--aspect-ratio=64",
              "--head-dim=64", "--attention=dsa", "--dsa-top-k=4", "--window-pattern=L",
              "--max-seq-len=64", "--ffn-align=64", "--embedding-precision=C",
              "--total-batch-size=64", "--packing-buffer-size=4",
-             "--eval-tokens=0", "--core-metric-every=-1"]),
+             "--eval-every=1", "--eval-final-only", "--eval-tokens=64",
+             "--core-metric-every=-1", "--sample-every=-1"]),
         dict(mode="indexer", steps=1, train=row("idx", text="abcdefghij"),
              validation=row("idx_val", text="qrstuvwxyz"), min_mass=.01, initial_k=8),
-        dict(mode="sft", steps=1, args=[*cpu[:-1], f"--sft-dataset-path={root/'data'}",
-             "--max-seq-len=128", "--total-batch-size=128", "--eval-tokens=128",
+        dict(mode="sft", steps=1, args=[*cpu, f"--sft-dataset-path={root/'data'}",
+             "--max-seq-len=128", "--total-batch-size=128", "--eval-every=-1", "--eval-tokens=128",
              "--chatcore-every=-1", "--min-val-examples=1", "--min-val-targets=1",
              "--min-val-task-examples=1", "--mmlu-epochs=0", "--gsm8k-epochs=0"])]
     mid = json.loads(Path("runs/mid_training.json").read_bytes())

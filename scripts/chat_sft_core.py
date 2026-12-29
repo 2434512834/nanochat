@@ -22,6 +22,15 @@ from nanochat.run_identity import record_run_event
 from nanochat.supervised_loss import valid_region_ids
 
 
+def set_bf16_sft_adamw_epsilon(optimizer):
+    """Reduce AdamW's gain on near-zero gradients when starting BF16 SFT."""
+    for group in optimizer.param_groups:
+        if group["kind"] == "adamw":
+            # Keep tiny quantization perturbations from immediately becoming a
+            # nearly full sign update after the first moment bias correction.
+            group["eps"] = 1e-8
+
+
 def capture_training_rng(device):
     """Capture the process RNGs at a committed SFT update boundary as JSON data."""
     device_type = torch.device(device).type

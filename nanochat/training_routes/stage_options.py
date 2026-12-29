@@ -87,7 +87,7 @@ def parse_routes(parser, mode):
     parser.add_argument("--ffn-sharding", choices=("tp","ep"), help="Split FFNs across visible CUDA devices")
     parser.add_argument("--parallel", choices=("single", "data"), default="single")
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
-    parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="off")
+    parser.add_argument("--data-guard", choices=("off", "reject", "dedup"), default="reject")
     parser.add_argument("--sampler", choices=("uniform", "length", "hard", "fair"), default="uniform")
     if mode == "cpt":
         parser.add_argument("--tokenized-cache-dir", type=Path, default=argparse.SUPPRESS)

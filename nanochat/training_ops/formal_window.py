@@ -13,21 +13,26 @@ from filelock import FileLock
 
 from nanochat.local_recipe import digest
 from nanochat.run_identity import _write_json_atomic
+from nanochat.training_ops.formal_registry import FORMAL_ORDER, canonical
 from nanochat.training_ops.window_budget import checkpoint_usage, deadline, projection
 from nanochat.training_routes.admission import parse_training_row
 
-# Slots are stable. Different slots can share a native objective and checkpoint family.
-STAGES = (
+DATA_STAGES = (
     "register", "audit", "clean", "classify", "dedup", "quality", "split", "mixture",
-    "tokenizer", "encode", "pack", "base", "cpt", "mid", "sft", "specialist_sft", "agent_sft",
-    "distill", "preference", "dpo", "rlvr", "agent_rlvr", "align", "evaluate", "infer",
-    "candidate", "export", "quantize",
+    "tokenizer", "encode", "pack",
 )
-TRAIN = {
-    "base": "base", "cpt": "cpt", "mid": "cpt", "sft": "sft", "specialist_sft": "distill",
-    "agent_sft": "distill", "distill": "distill", "preference": "dpo", "dpo": "dpo",
-    "rlvr": "rlvr", "agent_rlvr": "agent", "align": "joint",
+MODEL_STAGES = ("evaluate", "infer", "candidate", "export", "quantize")
+_RESEARCH_SLOTS = {
+    "context": {"mid": "cpt"},
+    "sft": {"specialist_sft": "distill", "agent_sft": "distill"},
+    "rlvr": {"agent_rlvr": "agent"},
+    "joint": {"align": "joint", "preference": "dpo"},
 }
+TRAIN = {}
+for stage_id in FORMAL_ORDER:
+    TRAIN[stage_id] = stage_id
+    TRAIN.update(_RESEARCH_SLOTS.get(stage_id, {}))
+STAGES = DATA_STAGES + tuple(TRAIN) + MODEL_STAGES
 
 
 def select(enabled, *, start=None, end=None, only=None, skip=()):
@@ -43,25 +48,27 @@ def select(enabled, *, start=None, end=None, only=None, skip=()):
     result = [key for key in STAGES[left:right+1] if key in enabled and key not in skip]
     if not result:
         raise ValueError("No stages selected")
+    if len({canonical(key) for key in result}) != len(result):
+        raise ValueError("Cannot select both Joint Training and its align alias")
     return result
 
 
 def pool(key):
-    if key in ("base", "mid", "cpt"):
+    if key in ("base", "mid", "cpt", "context"):
         return "base"
-    if key in ("sft", "specialist_sft", "distill"):
+    if key in ("sft", "specialist_sft", "cold_start", "distill"):
         return "sft"
     if key in ("agent_sft", "agent_rlvr"):
         return "agent"
     if key in ("dpo", "preference"):
         return "dpo"
-    if key in ("rlvr", "align"):
+    if key in ("rlvr", "joint", "align"):
         return "rlvr"
     if key in ("evaluate", "infer", "candidate"):
         return "evaluation"
     if key in ("export", "quantize"):
         return "checkpoint"
-    if key == "admission" or key in STAGES[:11]:
+    if key == "admission" or key in DATA_STAGES:
         return "data"
     raise ValueError(f"Unknown formal stage {key}")
 
@@ -70,21 +77,22 @@ def read(path):
     return parse_training_row(Path(path).read_bytes())
 
 
-def candidate(record):
+def candidate(record, *, verify_all_shards=False):
     from nanochat.checkpoint_manager import _verify_candidate_checkpoint, CHECKPOINT_FAMILIES
     from nanochat.model_eligibility import require_eligible
     if (not isinstance(record, dict) or record.get("family") not in CHECKPOINT_FAMILIES
             or type(record.get("step")) is not int or record["step"] < 0):
         raise ValueError("Expected an explicit V2 candidate with a family and step")
     require_eligible(record)
-    meta = _verify_candidate_checkpoint(Path(record["dir"]), record["step"], purpose="model")
+    meta = _verify_candidate_checkpoint(Path(record["dir"]), record["step"], purpose="model",
+                                        verify_all_shards=verify_all_shards)
     if not record.get("checkpoint_id") or meta["checkpoint_id"] != record["checkpoint_id"]:
         raise ValueError("Checkpoint no longer matches the promoted candidate")
     return meta
 
 
 def approved_source(path):
-    """Select a promoted candidate by decision or by the exact meta_NNNNNN.json path."""
+    """Select a checkpoint bound to a durably committed promotion decision."""
     path = Path(path).resolve(strict=True)
     if path.name.startswith("meta_"):
         root = path.parents[2]
@@ -94,27 +102,52 @@ def approved_source(path):
             row = decision.get("candidate", {})
             if decision.get("passed") is True and Path(row.get("dir", "")).resolve() == path.parent and (
                     path.name == f"meta_{row['step']:06d}.json"):
-                matches.append(row)
+                matches.append((event, row))
         if len(matches) != 1:
             raise ValueError("Checkpoint must identify one previously promoted V2 decision")
-        record, = matches
+        (decision_file, record), = matches
     elif path.name.startswith("decision-"):
         root = path.parent
         decision = read(path)
         if decision.get("passed") is not True:
             raise ValueError("A rejected candidate cannot be promoted on rollback")
         record = decision["candidate"]
+        decision_file = path
     elif path.name in ("best.json", "promoted.json"):
         root = path.parent
         record = read(path)
-        if not any((row := read(event)).get("passed") is True and row.get("candidate") == record
-                   for event in root.glob("decision-*.json")):
+        matches = [event for event in root.glob("decision-*.json")
+                   if (row := read(event)).get("passed") is True and row.get("candidate") == record]
+        if len(matches) != 1:
             raise ValueError("Candidate lacks its original promotion record")
+        decision_file, = matches
     else:
         raise ValueError("Supply a V2 best, promoted, decision or checkpoint metadata file")
-    if not Path(record["dir"]).resolve().is_relative_to(root):
+    from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
+    directory = Path(record["dir"]).resolve()
+    if (not directory.is_relative_to(root)
+            or directory.parent.name != CHECKPOINT_FAMILIES.get(record.get("family"))):
         raise ValueError("Source candidate outside the original run")
-    candidate(record)
+    if not (root / "run_manifest.json").is_file():
+        raise ValueError("Candidate has no committed lifecycle journal")
+    from nanochat.cycle_manifest import CycleManifest, digest as cycle_digest
+    journal = CycleManifest(root, root / "plan.json", _write_json_atomic)
+    index = decision_file.stem.removeprefix("decision-")
+    entry = journal.state["stages"].get(index, {})
+    checkpoint = entry.get("checkpoint") or {}
+    if (entry.get("status") != "completed" or entry.get("mode") != record.get("mode")
+            or entry.get("evaluation") != {"status": "completed", "passed": True}
+            or any(checkpoint.get(field) != record.get(field) for field in ("dir", "step", "checkpoint_id"))
+            or not any(item["path"] == decision_file.name for item in entry.get("artifacts", ()))):
+        raise ValueError("Candidate has no committed passing promotion")
+    journal.verify_artifacts(entry["artifacts"])
+    meta = candidate(record, verify_all_shards=True)
+    if "manifest_sha256" in checkpoint and checkpoint["manifest_sha256"] != cycle_digest(meta.get("checkpoint_manifest")):
+        raise ValueError("Source checkpoint manifest differs from its committed promotion")
+    from nanochat.training_ops.formal_registry import NATIVE, verify_native_identity
+    kind = record.get("mode")
+    if kind in ("joint", "cold_start", "context") or (kind in NATIVE and "stage_contract" in record):
+        verify_native_identity(kind, meta.get("stage_training", {}), complete=True)
     return record
 
 

@@ -18,53 +18,59 @@ def _model():
 
 
 @pytest.mark.parametrize("use_documents", [False, True])
-def test_mtp_block_replays_masks_and_matches_dense_gradients(use_documents, monkeypatch):
+def test_mtp_whole_sequence_matches_independent_document_attention(use_documents, monkeypatch):
     torch.manual_seed(31)
-    dense, blocked = _model(), _model()
-    blocked.load_state_dict(dense.state_dict())
-    blocked.mtp_block_attention = True
+    model, reference = _model(), _model()
+    reference.load_state_dict(model.state_dict())
     labels = torch.tensor([[2, 3, 4, 5, 0, 7, 8, 9, 10, 1, 2],
                            [5, 6, 7, -1, 1, 2, 3, 4, 5, 6, 7]])
     docs = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
                          [1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]]) if use_documents else None
     x = torch.randn(2, 11, 32, requires_grad=True)
     y = x.detach().clone().requires_grad_(True)
-    expected = auxiliary_loss(dense, x, labels, 3, 0, docs)
-    expected.backward()
-
-    # Exercise multiple blocks and verify that backward reconstructs their masks.
-    monkeypatch.setattr(flash_attention, "DOCUMENT_QUERY_BLOCK", 4)
-    monkeypatch.setenv(flash_attention.BACKEND_ENV, "fa2")
-    shapes = []
     sdpa = torch.nn.functional.scaled_dot_product_attention
 
-    def record_blocks(query, key, value, **kwargs):
+    def separate(states, teacher, segments, cos, sin):
+        layer = reference.mtp_layer
+        projected, q, k, v = layer.project(states, teacher, cos, sin)
+        outputs = []
+        for row in range(segments.size(0)):
+            lengths = segments[row].unique_consecutive(return_counts=True)[1].tolist()
+            q_parts, k_parts, v_parts = (t[row:row + 1].split(lengths, dim=2) for t in (q, k, v))
+            outputs.append(torch.cat([
+                sdpa(q_part, k_part, v_part, is_causal=True)
+                for q_part, k_part, v_part in zip(q_parts, k_parts, v_parts, strict=True)
+            ], dim=2))
+        return layer.finish(projected, torch.cat(outputs))
+
+    monkeypatch.setattr(reference.mtp_layer, "forward", separate)
+    expected = auxiliary_loss(reference, x, labels, 3, 0, docs)
+    expected.backward()
+
+    monkeypatch.setenv(flash_attention.BACKEND_ENV, "fa2")
+    shapes = []
+
+    def record(query, key, value, **kwargs):
         shapes.append(kwargs["attn_mask"].shape[-2:])
         return sdpa(query, key, value, **kwargs)
 
-    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_blocks)
-    actual = auxiliary_loss(blocked, y, labels, 3, 0, docs)
-    forward_calls = len(shapes)
-    assert forward_calls == 8
-    assert all(rows <= 4 for rows, _ in shapes)
-    assert (2, 10) in shapes
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record)
+    actual = auxiliary_loss(model, y, labels, 3, 0, docs)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
     actual.backward()
-    assert len(shapes) == 2 * forward_calls
+    assert shapes == [(10, 10), (9, 9), (8, 8)]
     torch.testing.assert_close(y.grad, x.grad, atol=1e-5, rtol=1e-5)
-    for a, b in zip(blocked.parameters(), dense.parameters(), strict=True):
+    for a, b in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(a.grad, b.grad, atol=1e-5, rtol=1e-5)
-    for net in (dense, blocked):
+    for net in (model, reference):
         assert net.mtp_layer.output.weight.grad.norm() > 0
         torch.optim.SGD(net.parameters(), lr=.01).step()
-    torch.testing.assert_close(blocked.state_dict(), dense.state_dict(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(model.state_dict(), reference.state_dict(), atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_repeated_document_id_cannot_reconnect_labels_or_attention(blocked):
+def test_repeated_document_id_cannot_reconnect_labels_or_attention():
     torch.manual_seed(135)
     net = _model()
-    net.mtp_block_attention = blocked
     labels = torch.arange(1, 9).unsqueeze(0)
     repeated = torch.tensor([[3, 3, 4, 4, 3, 3, 3, 3]])
     unique = torch.tensor([[0, 0, 1, 1, 2, 2, 2, 2]])
@@ -80,9 +86,8 @@ def test_repeated_document_id_cannot_reconnect_labels_or_attention(blocked):
     torch.testing.assert_close(torch.autograd.grad(a, hidden), torch.autograd.grad(b, hidden), rtol=0, atol=0)
 
 
-def test_block_mtp_ignored_windows_keep_connected_gradients():
+def test_mtp_ignored_windows_keep_connected_gradients():
     net = _model()
-    net.mtp_block_attention = True
     hidden = torch.randn(1, 6, 32, requires_grad=True)
     labels = torch.full((1, 6), -1)
     loss = auxiliary_loss(net, hidden, labels, 3, 0)
@@ -92,26 +97,18 @@ def test_block_mtp_ignored_windows_keep_connected_gradients():
         assert grad is not None and grad.eq(0).all()
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_base_mtp_block_policy_bound_to_resume(tmp_path, blocked):
+def test_base_mtp_remains_enabled_on_resume(tmp_path):
     from nanochat.checkpoint_manager import build_model
     from test_base_signal_resume import _make_tokenizer, _periodic_args, _run_training
 
     base = tmp_path / "base"
     _make_tokenizer(base / "tokenizer")
     args = _periodic_args(tmp_path / "data", validate=False, steps=2, save_every=1)
-    opts = ["--mtp-depth=2"]
-    if blocked:
-        opts.append("--mtp-block-attention")
-    first = _run_training(args + opts, base_dir=base, send_signal=True)
+    first = _run_training(args + ["--mtp-depth=2"], base_dir=base, send_signal=True)
     assert first.returncode == 0, first.stdout + first.stderr
     resume = args + ["--resume-from-step=1"]
-    if not blocked:
-        conflict = _run_training(resume + ["--mtp-block-attention"], base_dir=base, send_signal=False)
-        assert conflict.returncode != 0 and "mtp_block_attention" in conflict.stderr
     last = _run_training(resume, base_dir=base, send_signal=False)
     assert last.returncode == 0, last.stdout + last.stderr
     model, _, meta = build_model(base / "base_checkpoints" / "periodic", 2, torch.device("cpu"), "eval")
     assert model.mtp_layer is not None
-    assert meta["user_config"].get("mtp_block_attention", False) is blocked
-    assert not getattr(model, "mtp_block_attention", False)
+    assert meta["user_config"]["mtp_depth"] == 2

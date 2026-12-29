@@ -159,7 +159,7 @@ def _write_data(path, *, chat=False, overfit=False):
                 elif overfit:
                     row["turns"] = [f"{OVERFIT_PROMPT} {split} {index}", OVERFIT_REPLY]
                 else:
-                    row["turns"] = [f"{split} {index} 的天气？", "晴天 Sunny.", f"数字 {index + 2}？",
+                    row["turns"] = [f"{split} {index} 的天气？", "晴天 Sunny.", f"{split} 数字 {index + 2}？",
                                     f"{split} 记录 {index} " + "好" * (index % 5 + 1)]
             rows.append(row)
         if chat and not overfit and split == "train":

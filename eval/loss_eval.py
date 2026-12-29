@@ -16,15 +16,17 @@ def _require_finite_scored_losses(losses, label):
         raise ValueError(f"{label} has NaN or Inf at a scored target position")
 
 
-def _synchronize_eval_error(error, context, *, steps=None, active=None, expert_forward=None):
+def _synchronize_eval_error(error, context, *, steps=None, options=None, active=None, expert_forward=None):
     """Collect local failures before another rank enters a model or reduction."""
     if dist.is_initialized() and dist.get_world_size() > 1:
         statuses = [None] * dist.get_world_size()
         message = None if error is None else f"{type(error).__name__}: {error}"
-        status = (steps, message, active, expert_forward)
+        status = (steps, message, active, expert_forward, options)
         dist.all_gather_object(statuses, status)
         if steps is not None and any(item[0] != steps for item in statuses):
             raise ValueError(f"{context}: evaluation ranks disagree on the step budget")
+        if any(item[4] != options for item in statuses):
+            raise ValueError(f"{context}: evaluation ranks disagree on evaluation options")
         failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(statuses) if item[1] is not None]
         if failures:
             raise ValueError(f"{context}: {'; '.join(failures)}")
@@ -75,7 +77,8 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, co
         batch_iter = iter(batches)
     except Exception as error:
         setup_error = error
-    _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps, expert_forward=expert_parallel)
+    _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps,
+                            options=(return_details, context_bos_id), expert_forward=expert_parallel)
     # record the losses
     total_nats = torch.tensor(0.0, dtype=torch.float64, device=device)
     total_bytes = torch.tensor(0, dtype=torch.int64, device=device)
@@ -206,10 +209,11 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     except Exception as error:
         setup_error = error
     expert_parallel = bool(getattr(model, "expert_parallel", False))
-    _synchronize_eval_error(setup_error, "SFT evaluation setup failed",
-                            steps=(steps, task_diagnostics, short_answer_tokens if task_diagnostics else None,
-                                   content_accuracy, region_weights is not None, expert_parallel,
-                                   isolate_conversations))
+    _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps,
+                            options=(assistant_end_id, should_stop is not None, task_diagnostics,
+                                     short_answer_tokens if task_diagnostics else None, content_accuracy,
+                                     region_weights is not None, isolate_conversations),
+                            expert_forward=expert_parallel)
     task_stats = defaultdict(Counter) if task_diagnostics else None
     nats = torch.zeros(3, dtype=torch.float64, device=device)
     counts = torch.zeros(9 if content_accuracy else 5, dtype=torch.int64, device=device)

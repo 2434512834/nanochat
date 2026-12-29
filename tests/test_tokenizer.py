@@ -242,7 +242,7 @@ def test_snapshot_rejects_unsupported_version(tokenizer, field, version):
         RustBPETokenizer.from_snapshot_bytes(json.dumps(snapshot).encode("utf-8"))
 
 
-def test_interrupted_snapshot_publish_preserves_the_previous_tokenizer(tokenizer, tmp_path, monkeypatch):
+def test_snapshot_publish_is_immutable_and_interruption_leaves_no_partial_file(tokenizer, tmp_path, monkeypatch):
     from tokenizer_test_helpers import make_tokenizer
 
     tokenizer.save(tmp_path)
@@ -250,20 +250,24 @@ def test_interrupted_snapshot_publish_preserves_the_previous_tokenizer(tokenizer
     replacement = make_tokenizer()
     assert replacement.to_snapshot_bytes() != original
 
-    def interrupted_replace(stage, destination):
+    new_directory = tmp_path / "new"
+
+    def interrupted_publish(stage, destination):
         assert stage.read_bytes() == replacement.to_snapshot_bytes()
-        assert destination.read_bytes() == original
+        assert not destination.exists()
         raise InterruptedError("stopped before publishing tokenizer")
 
     with monkeypatch.context() as stopped:
-        stopped.setattr(tokenizer_module.os, "replace", interrupted_replace)
+        stopped.setattr(tokenizer_module.os, "link", interrupted_publish)
         with pytest.raises(InterruptedError, match="stopped before publishing"):
-            replacement.save(tmp_path)
+            replacement.save(new_directory)
 
     assert RustBPETokenizer.from_directory(tmp_path).to_snapshot_bytes() == original
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["tokenizer.json"]
-    replacement.save(tmp_path)
-    assert RustBPETokenizer.from_directory(tmp_path).to_snapshot_bytes() == replacement.to_snapshot_bytes()
+    assert not list(new_directory.iterdir())
+    with pytest.raises(ValueError, match="overwrite"):
+        replacement.save(tmp_path)
+    replacement.save(new_directory)
+    assert RustBPETokenizer.from_directory(new_directory).to_snapshot_bytes() == replacement.to_snapshot_bytes()
 
 
 def test_snapshot_rejects_duplicate_ids(tokenizer):

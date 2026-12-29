@@ -43,7 +43,8 @@ def test_packed_backward_flag_reaches_extension(monkeypatch):
     }
     assert validate_runtime_signature(sig, world_size=1, label="BASE") == sig
     legacy = dict(sig, fa2_mode="chunked", fa2_chunk_size=64)
-    assert validate_runtime_signature(legacy, world_size=1, label="BASE") == sig
+    with pytest.raises(RuntimeSignatureError, match="fa2_mode"):
+        validate_runtime_signature(legacy, world_size=1, label="BASE")
     with pytest.raises(RuntimeSignatureError, match="bool"):
         validate_runtime_signature(
             dict(sig, fa2_deterministic="off"), world_size=1, label="BASE"

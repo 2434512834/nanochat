@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from nanochat.checkpoint_manager import build_model
+from nanochat.training_routes.admission import validate_declared_split
 from scripts.post_train import field, read_rows
 
 
@@ -40,10 +41,12 @@ def generate(model, tok, prompt, limit, *, temperature=0, seed=42, token_counter
 
 
 def main(*, rejection_only=False):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source", required=True)
     parser.add_argument("--source-step", type=int, required=True)
     parser.add_argument("--prompts", required=True)
+    parser.add_argument("--expected-prompts-sha256")
+    parser.add_argument("--expected-teacher-checkpoint-id")
     parser.add_argument("--output", required=True)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--reject-samples", type=int, default=0,
@@ -55,12 +58,20 @@ def main(*, rejection_only=False):
         parser.error("Rejection sampling requires --reject-samples >= 1")
     if args.reject_samples < 0:
         parser.error("--reject-samples must be nonnegative")
+    hashes = {}
+    rows = read_rows(args.prompts, hashes)
+    if args.expected_prompts_sha256 is not None and hashes[args.prompts] != args.expected_prompts_sha256:
+        raise ValueError("Teacher prompts changed after the split audit")
+    for row in rows:
+        validate_declared_split(row, False)
     model, tok, meta = build_model(args.source, args.source_step, torch.device(args.device), "eval")
     teacher = meta.get("checkpoint_id")
     if not teacher:
         raise ValueError("Missing teacher checkpoint identity")
+    if args.expected_teacher_checkpoint_id is not None and teacher != args.expected_teacher_checkpoint_id:
+        raise ValueError("Teacher checkpoint identity changed after the split audit")
     lines = []
-    for index, row in enumerate(read_rows(args.prompts, {})):
+    for index, row in enumerate(rows):
         if "agent_metadata" in row or (isinstance(row.get("environment"), dict)
                                       and row["environment"].get("protocol_version") == 2):
             raise ValueError("For v2 agent tasks use scripts.agent_data distill to bind splits, "

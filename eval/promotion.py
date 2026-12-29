@@ -18,17 +18,23 @@ PREFERENCE_RULES = {
     "preference_count": "min",
     "preference_decisive_count": "min",
 }
+_KTO_LABELS = ("kto_desirable", "kto_undesirable")
+for _prefix in _KTO_LABELS:
+    PREFERENCE_RULES.update({f"{_prefix}_win_rate": "min", f"{_prefix}_tie_rate": "max",
+                             f"{_prefix}_count": "min", f"{_prefix}_decisive_count": "min"})
 
 
-def preference_gates(gates=()):
+def preference_gates(gates=(), *, objective="dpo"):
     """Keep stricter custom thresholds and apply the formal minimums to legacy plans."""
     result = list(gates)
-    for metric, value in (("preference_win_rate", 0.6), ("preference_tie_rate", 0.2),
-                          ("preference_decisive_count", 3)):
-        op = PREFERENCE_RULES[metric]
-        if not any(g["split"] == "validation" and g["metric"] == metric and g["op"] == op
-                   and (g["value"] >= value if op == "min" else g["value"] <= value) for g in gates):
-            result.append(dict(split="validation", metric=metric, op=op, value=value))
+    prefixes = ("preference", *_KTO_LABELS) if objective == "kto" else ("preference",)
+    for prefix in prefixes:
+        for metric, value in (("win_rate", 0.6), ("tie_rate", 0.2), ("decisive_count", 3)):
+            metric = f"{prefix}_{metric}"
+            op = PREFERENCE_RULES[metric]
+            if not any(g["split"] == "validation" and g["metric"] == metric and g["op"] == op
+                       and (g["value"] >= value if op == "min" else g["value"] <= value) for g in gates):
+                result.append(dict(split="validation", metric=metric, op=op, value=value))
     return result
 
 
@@ -126,22 +132,32 @@ def improves(current, baseline, *, protect_first_answer=False):
         current["domains"][k] >= v for k, v in baseline["domains"].items())
 
 
+def _preference_counts(name, scores, prefix):
+    total, decisive = (scores.get(f"{prefix}_{key}") for key in ("count", "decisive_count"))
+    wins, ties = (scores.get(f"{prefix}_{key}") for key in ("win_rate", "tie_rate"))
+    if (type(total) is not int or type(decisive) is not int or not 0 <= decisive <= total or total <= 0
+            or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (wins, ties))
+            or ties != (total - decisive) / total or wins > decisive / total):
+        raise GateRejected(f"{name} missing or inconsistent strict preference measurements for {prefix}")
+    # evaluate_stage counts whole wins and credits half of each tie.
+    win_count = round(wins * total)
+    accuracy = scores.get(f"{prefix}_accuracy")
+    if wins != win_count / total or (f"{prefix}_accuracy" in scores and (
+            type(accuracy) not in (int, float) or accuracy != (win_count + 0.5 * (total - decisive)) / total)):
+        raise GateRejected(f"{name} inconsistent preference counts or accuracy for {prefix}")
+    return total, decisive, win_count
+
+
 def enforce_gates(name, training, gates):
     if any(g["metric"] in PREFERENCE_RULES for g in gates):
-        gates = preference_gates(gates)
+        objective = training.get("objective", "dpo")
+        gates = preference_gates(gates, objective=objective)
         scores = (training.get("after") or {}).get("validation", {})
-        total, decisive = (scores.get(k) for k in ("preference_count", "preference_decisive_count"))
-        wins, ties = (scores.get(k) for k in ("preference_win_rate", "preference_tie_rate"))
-        if (type(total) is not int or type(decisive) is not int or not 0 <= decisive <= total or total <= 0
-                or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (wins, ties))
-                or ties != (total - decisive) / total or wins > decisive / total):
-            raise GateRejected(f"{name} missing or inconsistent strict preference measurements")
-        # evaluate_stage counts whole wins and credits half of each tie.
-        win_count = round(wins * total)
-        accuracy = scores.get("preference_accuracy")
-        if wins != win_count / total or ("preference_accuracy" in scores and (
-                type(accuracy) not in (int, float) or accuracy != (win_count + 0.5 * (total - decisive)) / total)):
-            raise GateRejected(f"{name} inconsistent preference counts or accuracy")
+        total = _preference_counts(name, scores, "preference")
+        if objective == "kto":
+            classes = [_preference_counts(name, scores, prefix) for prefix in _KTO_LABELS]
+            if tuple(map(sum, zip(*classes, strict=True))) != total:
+                raise GateRejected(f"{name} inconsistent KTO counts between head totals and labels")
     for gate in gates:
         split, metric, op, limit = (gate[key] for key in ("split", "metric", "op", "value"))
         value = (training.get("after") or {}).get(split, {}).get(metric)

@@ -109,7 +109,8 @@ def portable_precision(policy):
             **({"cuda_sm": sm} if device == "cuda" else {})}
 
 
-def resolve_precision_policy(device, requested=None, *, strict_fp32=False, fp32_matmul_mode=None):
+def resolve_precision_policy(device, requested=None, *, strict_fp32=False, fp32_matmul_mode=None,
+                             cpu_bf16=False):
     """Resolve dtype after the process has bound its actual CPU/MPS/CUDA device.
 
     ``requested`` takes precedence over NANOCHAT_DTYPE. ``None`` uses that
@@ -150,7 +151,11 @@ def resolve_precision_policy(device, requested=None, *, strict_fp32=False, fp32_
     else:
         if requested == "auto":
             requested = "float32"
-        if requested != "float32":
+        if requested == "bfloat16" and cpu_bf16:
+            from nanochat.cpu_profiles.runtime import admit_native_bf16
+
+            admit_native_bf16()
+        elif requested != "float32":
             raise RuntimeError(f"{requested} on CPU is not validated by this model")
         reason = "CPU"
 

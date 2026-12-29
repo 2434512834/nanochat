@@ -67,15 +67,15 @@ def inspect(length, *, packed, update_dtype, rounding=False):
         rounded_vs_fp64 = gradient_errors(expected_grads, rounded)
         fp32_vs_fp64 = gradient_errors(expected_grads, grads32)
 
-    def evaluate(chunk, recompute):
+    def evaluate(chunk):
         tensors = tuple(t.detach().requires_grad_() for t in source)
         output, last = chunk_kda(*tensors[:-1], initial_state=tensors[-1], output_final_state=True,
-                                 cu_seqlens=offsets, chunk_size=chunk, disable_recompute=not recompute)
+                                 cu_seqlens=offsets, chunk_size=chunk, disable_recompute=True)
         # Two objectives exercise accumulation at the leaf tensors.
         (output.float() * upstream).sum().backward(retain_graph=True)
         (last * state_gradient).sum().backward()
         grads = [t.grad for t in tensors]
-        row = dict(chunk=chunk, recompute=recompute, output=errors(expected, output, .03, .02),
+        row = dict(chunk=chunk, output=errors(expected, output, .03, .02),
                    final_state=errors(final, last, .03, .02),
                    gradient=gradient_errors(expected_grads, grads),
                    prefix_norm={name: float(g[:, :split, 0].float().norm())
@@ -87,8 +87,8 @@ def inspect(length, *, packed, update_dtype, rounding=False):
                        fla_vs_rounded_leaf=gradient_errors(rounded, grads))
         return row
 
-    return [dict(length=length, batch=batch, heads=heads, packed=packed, dtype=str(update_dtype), **evaluate(c, r))
-            for c in (32, 64) for r in ((True, False) if length in (65, 129) else (True,))]
+    return [dict(length=length, batch=batch, heads=heads, packed=packed, dtype=str(update_dtype), **evaluate(c))
+            for c in (32, 64)]
 
 
 def main():

@@ -281,6 +281,37 @@ def test_saturated_softcap_keeps_positive_loss(bf16_device, reduction):
     assert (loss > 0).all(), f"finite nontrivial softmax produced CE {loss.detach().tolist()}"
 
 
+def test_softcap_saves_fp32_gradient_for_bf16_rows(bf16_device):
+    pytest.importorskip("triton")
+    from nanochat.training_routes.softcap_ce import softcap_ce
+
+    vocab, padded = 96, 104
+    logits = torch.randn(3, padded, dtype=torch.bfloat16, device=bf16_device)
+    logits[:, vocab:] = torch.nan
+    logits.requires_grad_()
+    targets = torch.tensor([vocab - 1, -1, 0], device=bf16_device)
+    upstream = torch.tensor([.25, 0., -.5, 0., 2.], device=bf16_device)[::2]
+    saved = []
+
+    def record(tensor):
+        saved.append((tensor.shape, tensor.dtype))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+        losses = softcap_ce(logits, targets, "none", vocab_size=vocab)
+
+    reference = F.cross_entropy(
+        15 * torch.tanh(logits[:, :vocab].double() / 15), targets, reduction="none", ignore_index=-1,
+    )
+    actual_grad, = torch.autograd.grad(losses, logits, upstream)
+    expected_grad, = torch.autograd.grad(reference, logits, upstream.to(reference.dtype))
+    torch.testing.assert_close(losses.double(), reference, rtol=1e-6, atol=0)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=.01, atol=0)
+    assert actual_grad[1].count_nonzero() == 0
+    assert actual_grad[:, vocab:].count_nonzero() == 0
+    assert saved == [(torch.Size((3, vocab)), torch.float32)]
+
+
 def _gqa_batch(model, device, length):
     # Zero output projections would hide attention errors on a fresh model.
     for block in model.transformer.h:

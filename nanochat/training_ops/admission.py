@@ -43,7 +43,7 @@ def missing_assets(spec):
     config = spec["training_ops"]
     token = config.get("tokenizer", {})
     expected = token.get("sha256") or os.getenv("NANOCHAT_TOKENIZER_SHA256")
-    for split in ("train", "val"):
+    for split in ("train", "val", "test"):
         require("base", Path("data/base") / split, parquet=True)
     for gate in spec["evaluations"]:
         require("evaluation", gate["suite"], gate["sha256"])
@@ -71,7 +71,7 @@ def missing_assets(spec):
                     if source["kind"] != "jsonl":
                         require(name, directory / "manifest.json", source.get("manifest_sha256"))
         elif mode == "sft":
-            for split in ("train", "val"):
+            for split in ("train", "val", "test"):
                 require(mode, Path("data/dialogue") / split, parquet=True)
         elif mode == "indexer":
             for split in ("train", "validation"):
@@ -207,7 +207,7 @@ def _inventory(spec, tok, base, mid):
     import pyarrow.parquet as pq
     result, cache = [], {}
     view = spec.get("parquet_view") if "formal_window" in spec else spec["parquet_view"]
-    for split in (("train", "val") if view is not None else ()):
+    for split in (("train", "val", "test") if view is not None else ()):
         for path in get_parquet_paths(split, Path(view["directory"]) / "base"):
             counts = Counter()
             with pq.ParquetFile(path) as shard:
@@ -220,7 +220,9 @@ def _inventory(spec, tok, base, mid):
             if not counts["supervised"]:
                 raise ValueError(f"Zero BASE supervision in {path}")
             name = Path(path).relative_to(view["directory"]).as_posix()
+            role = {"train": "PRETRAIN_TRAIN", "val": "STAGE_VALIDATION", "test": "PUBLIC_TEST"}[split]
             result.append(dict(counts, stage="base", split=split, path=str(path), sha256=view["shards"][name],
+                               data_role=role, consumption="reserved" if split == "test" else "planned",
                                basis="raw_before_packing"))
     stages = []
     context = base.max_seq_len
@@ -272,7 +274,7 @@ def _inventory(spec, tok, base, mid):
         for name, split, path in files(policy):
             result.append(dict(stage="continual", task=name, split=split, path=str(path), sha256=sha256_file(path)))
     for split, value in spec.get("self_improve", {}).items():
-        if split in {"train", "dev", "validation"}:
+        if split in {"train", "dev", "validation", "test"}:
             path = Path(value).resolve()
             result.append(dict(stage="self_improve", split=split, path=str(path), sha256=sha256_file(path)))
     return result

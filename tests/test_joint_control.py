@@ -137,6 +137,63 @@ def test_example_and_lag(monkeypatch):
     assert error.value.code == 2
 
 
+def test_formal_joint_pipeline_binds_controller_and_checkpoint(tmp_path, monkeypatch):
+    from scripts import stage_pipeline, stage_train
+
+    tok, model = setup()
+    source, output = tmp_path / "base", tmp_path / "joint"
+    save_checkpoint(source, 0, model.state_dict(), None, bind_model_config(model.config), tokenizer=tok)
+    for split in ("train", "science", "validation"):
+        row = dict(prompt=split, answer="ok", verifier="exact", domain=split, difficulty=.6)
+        (tmp_path / split).write_text(json.dumps(row), encoding="utf8")
+    schedule = tmp_path / "schedule.json"
+    schedule.write_text(json.dumps([dict(start_step=1, weights={"train": 1}),
+                                    dict(start_step=2, weights={"science": 1})]), encoding="utf8")
+    path = tmp_path / "pipeline.json"
+    gates = [dict(split="validation", metric="verified_accuracy", op="min", value=0.)]
+    args = [f"--train={tmp_path / 'train'}", "--task", "science", str(tmp_path / "science"),
+            f"--validation={tmp_path / 'validation'}", f"--sampling-schedule={schedule}",
+            "--device=cpu", "--group-size=8"]
+    stage = dict(mode="joint", name="joint", steps=2, output_dir=str(output), gates=gates)
+
+    def write_manifest(options):
+        plan = dict(version=1, profile="formal", source=dict(dir=str(source), step=0),
+                    stages=[dict(stage, args=options)])
+        path.write_text(json.dumps(plan), encoding="utf8")
+
+    write_manifest(args)
+    with pytest.raises(ValueError, match="explicit --joint-policy"):
+        stage_pipeline.read_manifest(path)
+    write_manifest([*args, "--joint-policy", "--verifier", "exact"])
+    with pytest.raises(ValueError, match="mixed verifier"):
+        stage_pipeline.read_manifest(path)
+    write_manifest([*args, "--joint-policy"])
+
+    def reply(self, prefix, *positional, **kwargs):
+        text = "ok" if kwargs["seed"] % 2 else "no"
+        return iter(tok.encode(text) + [tok.encode_special("<|assistant_end|>")])
+
+    calls = []
+
+    def launch(command, *, check):
+        calls.append(command)
+        monkeypatch.setattr(sys, "argv", command[2:])
+        stage_train.main("rlvr")
+
+    monkeypatch.setattr(GPT, "generate", reply)
+    monkeypatch.setattr(stage_pipeline.subprocess, "run", launch)
+    promoted = []
+    stage_pipeline.run_pipeline(path, on_promotion=promoted.append)
+    stage_pipeline.run_pipeline(path, on_promotion=promoted.append)
+    assert len(calls) == 1
+    assert promoted[0] == promoted[1]
+    assert promoted[0]["stage_contract"]["stage_id"] == "joint"
+    metadata = json.loads((output / "meta_000002.json").read_bytes())["stage_training"]
+    assert metadata["stage_identity"] == promoted[0]["stage_contract"]
+    assert metadata["settings"]["joint_policy"] is True
+    assert {name: state["count"] for name, state in metadata["joint_control"].items()} == {"train": 8, "science": 8}
+
+
 def test_adaptive_bins():
     from random import Random
     control = JointControl(["train"],SimpleNamespace(task_controls="{}",kl_target=0.,kl_coef=0.))

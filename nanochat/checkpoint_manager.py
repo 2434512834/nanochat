@@ -22,6 +22,9 @@ import torch
 import torch.distributed as dist
 from filelock import FileLock
 
+from nanochat.checkpoint_execution import (
+    EXECUTION_VERSION_FIELD, TRAINING_EXECUTION_VERSION, validate_training_execution,
+)
 from nanochat.common import apply_precision_policy, get_base_dir, resolve_precision_policy
 from nanochat.disk_preflight import (
     DEFAULT_RESERVE_BYTES, check_free_space, checkpoint_policy, filesystem_report,
@@ -31,7 +34,8 @@ from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
-    RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot, tokenizer_sha256,
+    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot,
+    tokenizer_artifact_info, tokenizer_sha256,
 )
 from nanochat.common import setup_default_logging
 
@@ -372,7 +376,8 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
     # Dataset identity alone cannot detect a valid-looking edit to a saved
     # cursor or pending document offset. Bind the exact replay state as well.
     replay = meta_data.get("dataloader") if ranks else None
-    replay_bindings = {}
+    execution_binding = {EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION} if ranks else {}
+    replay_bindings = dict(execution_binding)
     if replay is not None:
         replay_bindings["dataloader_sha256"] = _state_sha256(replay)
     if ranks and "sft_resume" in meta_data:
@@ -392,13 +397,18 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
     _check_state_rank_alignment(directory, step, meta_data, ranks)
     filenames = _checkpoint_filenames(step, ranks)
     manifest = {"version": 2, "files": [_file_record(stage / name) for name in filenames]}
+    tokenizer_binding = {"sha256": digest, "versions": tokenizer.get_encoding_versions()}
+    target_size = getattr(tokenizer, "_target_vocab_size", None)
+    if target_size is not None:
+        tokenizer_binding["target_vocab_size"] = target_size
     metadata = {
         **meta_data,
         **model_binding,
+        **execution_binding,
         "step": step,
         "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
         "checkpoint_id": checkpoint_id,
-        "tokenizer": {"sha256": digest, "versions": tokenizer.get_encoding_versions()},
+        "tokenizer": tokenizer_binding,
         "optimizer_ranks": ranks,
         "checkpoint_manifest": manifest,
         "checkpoint_saved_wall_time": time.time(),
@@ -464,8 +474,10 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
                 raise ValueError("cannot save a verified binding with an unverified tokenizer")
             if actual_rank == 0 and not isinstance(model_data, dict):
                 raise ValueError("model state must be a dictionary")
-            if optimizer_data is not None and not isinstance(optimizer_data, dict):
-                raise ValueError("optimizer state must be a dictionary")
+            if optimizer_data is not None:
+                if not isinstance(optimizer_data, dict):
+                    raise ValueError("optimizer state must be a dictionary")
+                validate_training_execution(meta_data, publishing=True)
             local_policy = (checkpoint_policy(meta_data["checkpoint_policy"])
                             if "checkpoint_policy" in meta_data else None)
             if local_policy != policy:
@@ -651,6 +663,8 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
     if model_data.get("training_data_identity_sha256") != data_identity_sha256:
         raise _checkpoint_error(directory, step, "training data identity SHA-256 mismatch between weights and metadata")
     if verify_replay and metadata["optimizer_ranks"]:
+        if model_data.get(EXECUTION_VERSION_FIELD) != metadata.get(EXECUTION_VERSION_FIELD):
+            raise _checkpoint_error(directory, step, "training execution version binding differs")
         replay = metadata.get("dataloader")
         expected = _state_sha256(replay) if replay is not None else None
         if model_data.get("dataloader_sha256") != expected:
@@ -739,14 +753,16 @@ def optimizer_restore_guard(stage, *, checkpoint_id=None):
 
 
 def load_optimizer_checkpoint(checkpoint_dir, step, device, rank=0, *, required=True,
-                              expected_checkpoint_id=None):
-    """Load an optimizer shard, optionally bound to previously loaded model weights."""
+                              expected_checkpoint_id=None, exact_resume=False):
+    """Load an optimizer shard, optionally bound to a known model and training trajectory."""
     directory = Path(checkpoint_dir).resolve()
     meta_data = _read_metadata(directory, step)
     if expected_checkpoint_id is not None and meta_data["checkpoint_id"] != expected_checkpoint_id:
         raise _checkpoint_error(directory, step, "checkpoint was replaced after loading model weights")
     ranks = meta_data["optimizer_ranks"]
     _check_state_rank_alignment(directory, step, meta_data, ranks)
+    if exact_resume:
+        _verify_training_execution(directory, step, meta_data)
     verify_ranks = ranks if required else ([rank] if rank in ranks else [])
     _verify_manifest_files(directory, step, meta_data, optimizer_ranks=verify_ranks)
     _read_model_state(directory, step, meta_data, verify_replay=True)
@@ -792,6 +808,12 @@ def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=
         directory, step, snapshot, versions, expected_vocab_size=meta_data["model_config"]["vocab_size"],
     )
     _check_vocab_size(directory, step, meta_data, tokenizer)
+    tokenizer._artifact_path = _tokenizer_snapshot_path(directory, step, meta_data["tokenizer"])
+    target_size = meta_data["tokenizer"].get("target_vocab_size")
+    if target_size is not None:
+        if type(target_size) is not int or not tokenizer.get_vocab_size() <= target_size <= MAX_TOKENIZER_VOCAB_SIZE:
+            raise _checkpoint_error(directory, step, "invalid tokenizer target vocabulary size")
+        tokenizer._target_vocab_size = target_size
     model_data = _read_model_state(directory, step, meta_data, device, mmap=mmap, verify_replay=load_optimizer)
     optimizer_data = None
     if load_optimizer:
@@ -819,7 +841,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
 def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                 precision_policy=None, qsa_overrides=None,
                 allow_precision_change=False, expert_group=None, attention_selector=None,
-                preserve_sft_backend=False, packed_attention=False):
+                preserve_sft_backend=False, packed_attention=False, preserve_stage_backend=False):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -856,6 +878,7 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                 strict_fp32=bool(saved_policy.get("strict_fp32", False)),
                 fp32_matmul_mode=saved_policy.get(
                     "fp32_matmul_mode", "tf32" if saved_policy.get("tf32_enabled") else "strict"),
+                cpu_bf16=isinstance(meta_data.get("cpu_execution"), dict),
             )
         elif phase == "train" and saved_dtype is not None:
             precision_policy = resolve_precision_policy(device, saved_dtype)
@@ -898,6 +921,9 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         saved_config = (meta_data.get("sft_resume") or {}).get("config") or {}
         attention_backend = saved_config.get("actual_attention_backend")
         packed_attention = bool(saved_config.get("isolate_conversations", packed_attention))
+    if preserve_stage_backend and attention_backend in (None, "auto"):
+        saved_attention = meta_data.get("stage_resume", {}).get("contract", {}).get("attention", {})
+        attention_backend = saved_attention.get("policy", attention_backend)
     if attention_selector is not None and attention_backend in (None, "auto"):
         attention_backend = attention_selector(model.config, model.compute_dtype)
     backend = model.configure_attention_backend(device, attention_backend, packed=packed_attention)
@@ -917,6 +943,7 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
             "checkpoint_compute_dtype": saved_dtype,
             "effective_compute_dtype": precision_policy.dtype_name,
         }
+    log0(f"Tokenizer: {json.dumps(tokenizer_artifact_info(tokenizer), ensure_ascii=False)}")
     log0(f"Attention backend: {backend}")
     # Put the model in the right training phase / mode
     if phase == "eval":
@@ -926,11 +953,19 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     return model, tokenizer, meta_data
 
 
+def _verify_training_execution(directory, step, metadata):
+    try:
+        validate_training_execution(metadata)
+    except ValueError as error:
+        raise _checkpoint_error(directory, step, str(error)) from error
+
+
 def _verify_resume_metadata(directory, step, metadata):
     ranks = metadata["optimizer_ranks"]
     if not ranks:
         raise _checkpoint_error(directory, step, "checkpoint has no optimizer shards for exact resume")
     _check_state_rank_alignment(directory, step, metadata, ranks)
+    _verify_training_execution(directory, step, metadata)
     from nanochat.checkpoint_resume import validate_resume_state
     try:
         validate_resume_state(metadata, step, len(ranks))
@@ -995,7 +1030,7 @@ def _inspect_resume_shards(directory, step, metadata, *, loaded_rank=None, loade
         shard = (loaded_shard if rank == loaded_rank else
                  _load_optimizer_checkpoint(directory, step, "cpu", rank, True, metadata, mmap=True))
         try:
-            validate_optimizer_shard(metadata, shard)
+            validate_optimizer_shard(metadata, shard, rank=rank)
         except (KeyError, IndexError, AttributeError, TypeError, ValueError, RuntimeError, OverflowError) as error:
             raise _checkpoint_error(directory, step, f"invalid optimizer shard for rank {rank}: {error}") from error
         del shard

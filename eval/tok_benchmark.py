@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from nanochat.tokenizer import RustBPETokenizer
+from nanochat.tokenizer import get_tokenizer, tokenizer_artifact_info
 
 try:
     import resource
@@ -122,7 +122,7 @@ def benchmark(tokenizer, samples: list[tuple[str, str]], *, context_tokens: int 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tokenizer-dir", required=True, type=Path)
+    parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--tokenizer-sha256", help="Independently trusted tokenizer snapshot SHA-256")
     parser.add_argument("--samples-jsonl", type=Path, help="Held-out JSONL with category and text")
     parser.add_argument("--context-tokens", type=int, default=2048)
@@ -137,10 +137,11 @@ def main(argv=None) -> int:
                        if line.strip() for row in [json.loads(line)]]
         else:
             samples = list(BUILTIN_SLICES)
-        tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
+        tokenizer = get_tokenizer(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
         report = benchmark(tokenizer, samples, context_tokens=args.context_tokens,
                            threads=_grid(args.threads), batch_sizes=_grid(args.batch_sizes), repeats=args.repeats)
         report["sample_provenance"] = str(args.samples_jsonl.resolve()) if args.samples_jsonl else "builtin_probe_v1"
+        report["tokenizer"] = tokenizer_artifact_info(tokenizer)
         serialized = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:

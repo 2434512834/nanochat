@@ -28,12 +28,80 @@ def test_gdn_packing_uses_segment_boundaries(monkeypatch):
     actual.square().mean().backward()
 
 
-def test_long_packed_dense_mask_is_rejected_before_allocation():
+def test_large_packed_mask_has_no_fixed_length_cutoff():
     from nanochat.flash_attention import packed_document_attention_masks
 
-    positions = torch.arange(8193)
-    with pytest.raises(ValueError, match="require a backend that supports compact boundaries"):
-        packed_document_attention_masks(positions, torch.zeros((1, len(positions)), dtype=torch.bool), [(-1, 0)])
+    length = 9216
+    positions = torch.arange(length, device="meta")
+    starts = torch.zeros(1, length, dtype=torch.bool, device=positions.device)
+    masks = packed_document_attention_masks(positions, starts, [(-1, 0)])
+    assert masks[-1, 0].shape == (1, 1, length, length)
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2], ids=["gqa", "mha"])
+def test_whole_sequence_packed_sdpa_matches_separate_documents(monkeypatch, kv_heads):
+    from nanochat import flash_attention
+
+    torch.manual_seed(105)
+    length = 15
+    config = GPTConfig(sequence_len=length, vocab_size=64, n_embd=32, n_layer=2, n_head=2,
+                       n_kv_head=kv_heads, window_pattern="SL", short_window=5, compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    model.configure_attention_backend("cpu", "sdpa")
+    for block in model.transformer.h:
+        torch.nn.init.normal_(block.attn.c_proj.weight, std=.02)
+    ids = torch.randint(64, (2, length))
+    boundaries = ((0, 3, 11, length), (0, 5, 9, length))
+    docs = torch.zeros_like(ids)
+    references = []
+    for row, edges in enumerate(boundaries):
+        docs[row, edges[1]:edges[2]] = 1
+        references.append(torch.cat(
+            [model(ids[row:row + 1, start:stop]) for start, stop in zip(edges[:-1], edges[1:], strict=True)], dim=1,
+        ))
+    reference = torch.cat(references)
+    upstream = torch.randn_like(reference)
+    parameters = list(model.parameters())
+    expected = torch.autograd.grad(reference, parameters, upstream, allow_unused=True)
+
+    masks = []
+    original = flash_attention._training_sdpa
+
+    def record(q, k, v, **kwargs):
+        masks.append(kwargs["attn_mask"].shape)
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(flash_attention, "_training_sdpa", record)
+    result = model(ids, document_ids=docs)
+    gradients = torch.autograd.grad(result, parameters, upstream, allow_unused=True)
+    assert masks == [(2, 1, length, length)] * len(model.transformer.h)
+    torch.testing.assert_close(result, reference, atol=1e-6, rtol=1e-4)
+    for actual, target in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(actual, target, atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2], ids=["gqa", "mha"])
+def test_long_packed_sdpa_preserves_isolation_and_qkv_gradients(kv_heads):
+    from nanochat.flash_attention import flash_attn_func
+
+    torch.manual_seed(130)
+    length = 521
+    q, k, v = (torch.randn(1, length, h, 8, dtype=torch.float64, requires_grad=True)
+               for h in (2, kv_heads, kv_heads))
+    boundaries = (0, 155, 293, length)
+    docs = torch.zeros((1, length), dtype=torch.int64)
+    docs[:, boundaries[1]:boundaries[2]] = 1
+    result = flash_attn_func(q, k, v, causal=True, window_size=(15, 0), document_ids=docs)
+    reference = torch.cat([
+        flash_attn_func(q[:, start:stop], k[:, start:stop], v[:, start:stop], causal=True, window_size=(15, 0))
+        for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True)
+    ], dim=1)
+    torch.testing.assert_close(result, reference, atol=1e-6, rtol=1e-4)
+    upstream = torch.randn_like(reference)
+    grads = torch.autograd.grad(result, (q, k, v), upstream)
+    expected = torch.autograd.grad(reference, (q, k, v), upstream)
+    torch.testing.assert_close(grads, expected, atol=1e-6, rtol=1e-4)
 
 
 @pytest.mark.parametrize("variant", ["gdn+qsa", "kda+dsa", "gdp", "gdp+sparse-mqa", "dsa",

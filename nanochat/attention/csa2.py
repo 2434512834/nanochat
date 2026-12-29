@@ -67,7 +67,6 @@ class CompressedSparseAttention(nn.Module):
                 document_mask=None, *, _validated_pos=None, shared=None, _store_only=False):
         b, t, c = x.shape
         full = kv_cache is None and not self.learned_pool and getattr(self, "full_sequence_backend", None)
-        stride = t if full else 64
         if _store_only:
             if kv_cache is None or _validated_pos is None:
                 raise ValueError("CSA2 cache writes require a validated cache position")
@@ -181,13 +180,9 @@ class CompressedSparseAttention(nn.Module):
                 ids = shared["shortlist"]
                 batch = shared["batch"]
                 index = shared["index"].float()
-                chunks = []
-                for start in range(0, t, stride):
-                    keys = index[batch, ids[:, start:start+stride]]
-                    chunks.append((query[:, start:start+stride, None] @ keys.transpose(-1, -2)).squeeze(-2))
-                    del keys
+                keys = index[batch, ids]
+                short = (query.unsqueeze(-2) @ keys.transpose(-1, -2)).squeeze(-2)
                 allowed = shared["short_valid"] if compact else shared["candidates"].gather(-1, ids)
-                short = chunks[0] if len(chunks) == 1 else torch.cat(chunks, 1)
                 short = short.masked_fill(~allowed, -torch.inf)
                 ranked = stable_indices(short, self.budget)
                 order = ids.gather(-1, ranked)
@@ -228,7 +223,7 @@ class CompressedSparseAttention(nn.Module):
         ids, bias = shared["ids"], shared["compact"]
         if full and compact and 16 <= ids.size(-1) <= 135 and self._can_tile_indexed(q):
             attended = self._tiled_indexed(q, shared, ids, bias)
-        elif t <= stride:
+        else:
             # Reuse reads the same selection as Reindex. Only retain the
             # single-step gather, and never share its backward scatter.
             if self.mode == 2 and "gathered" in shared and not torch.is_grad_enabled():
@@ -239,14 +234,6 @@ class CompressedSparseAttention(nn.Module):
                         and not self.training and not torch.is_grad_enabled()):
                     shared["gathered"] = (keys, values)
             attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=bias.unsqueeze(-2))
-        else:
-            out = []
-            for start in range(0, t, stride):
-                ids = shared["ids"][:, start:start+stride]
-                out.append(F.scaled_dot_product_attention(
-                    q[:, start:start+stride], shared["keys"][rows, ids], shared["values"][rows, ids],
-                    attn_mask=shared["compact"][:, start:start+stride, None]))
-            attended = torch.cat(out, 1)
         return self.c_proj(attended.reshape(b, t, c))
 
     def _can_tile_indexed(self, q):

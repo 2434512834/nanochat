@@ -44,7 +44,8 @@ from nanochat.chat_protocol import (
     require_training_chat_binding, validate_chat_fields,
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
-from nanochat.checkpoint_manager import _sync_directory, optimizer_restore_guard
+from nanochat.checkpoint_manager import _sync_directory, _verify_bound_tokenizer_snapshot, optimizer_restore_guard
+from nanochat.dataset_isolation import shard_stat
 from eval.loss_eval import evaluate_sft_metrics
 from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import (
@@ -84,6 +85,7 @@ from scripts.chat_sft_core import (
     update_objective_ema,
     effective_token_scale, peak_learning_rates,
     record_sft_event, resolve_sft_value, restore_training_rng,
+    set_bf16_sft_adamw_epsilon,
     split_task_holdout, supervision_labels, mark_verifiable_answer, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
 )
@@ -201,15 +203,18 @@ user_config = vars(args).copy()
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 if device_type not in ("cuda", "cpu", "mps"):
     parser.error("--device-type must be cuda, cpu, or mps")
+from nanochat.cpu_profiles import runtime as cpu_runtime
+cpu_execution = cpu_runtime.prepare(args, device_type, parser)
+cpu_distributed = args.expert_parallel or args.cpu_data_parallel
 try:
-    validate_distributed_launch(os.environ, device_type, cpu_distributed=args.expert_parallel)
+    validate_distributed_launch(os.environ, device_type, cpu_distributed=cpu_distributed)
 except ValueError as error:
     parser.error(str(error))
 try:
     training_engine = create_engine(
         args.training_mode, environ=os.environ, device_type=device_type,
         cuda_device_count=torch.cuda.device_count() if device_type == "cuda" else None,
-        distributed_initialized=dist.is_initialized(), cpu_distributed=args.expert_parallel)
+        distributed_initialized=dist.is_initialized(), cpu_distributed=cpu_distributed)
 except ValueError as error:
     parser.error(str(error))
 requested_backend = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
@@ -233,11 +238,14 @@ if args.resume:
     args.resume_step = selected_run["checkpoint_step"]
 from nanochat.gpu_profiles import detect, attention as gpu_attention
 gpu_profile = detect.select(args, device, parser)
+resuming = args.resume_step is not None
+requested_backend = gpu_attention.training_default(gpu_profile, requested_backend, resuming=resuming)
 from nanochat.training import configure_training_precision
 precision = configure_training_precision(
-    device, args, parser, requested_backend)
+    device, args, parser, requested_backend, cpu_execution=cpu_execution)
+if cpu_execution is not None:
+    print0(f"CPU execution {json.dumps(cpu_execution.contract(), ensure_ascii=False)}")
 master_process = ddp_rank == 0
-resuming = args.resume_step is not None
 parent_purpose = "resume" if resuming else "diagnostic" if args.diagnostic_init else "initialize"
 optimizer_world_size = ddp_world_size if args.load_optimizer and not resuming and args.init_source == "base" else None
 offline_base_dir = os.environ.get("NANOCHAT_BASE_DIR") or str(Path.home() / ".cache" / "nanochat")
@@ -307,6 +315,8 @@ with optimizer_restore_guard("SFT checkpoint load"):
         packed_attention=args.isolate_conversations != 0,
         **gpu_attention.stage_selector(gpu_profile, requested_backend),
     )
+if resuming:
+    cpu_runtime.validate_resume(meta, cpu_execution)
 if resuming and (meta.get("user_config") or {}).get("diagnostic_init"):
     args.diagnostic_init = user_config["diagnostic_init"] = True
 if args.diagnostic_init and not resuming:
@@ -320,6 +330,7 @@ if resuming and (not isinstance(meta.get("sft_parent"), dict)
     raise ValueError("Unsupported SFT resume metadata: missing or inconsistent parent binding")
 sft_parent = meta["sft_parent"] if resuming else {
     "stage": args.init_source, "checkpoint_id": sft_origin, "step": meta["step"],
+    "checkpoint_dir": meta["checkpoint_dir"],
     "run_id": (meta.get("run_identity") or {}).get("run_id"),
     "model_config_sha256": meta["model_config_sha256"],
     "tokenizer_sha256": meta["tokenizer"]["sha256"],
@@ -363,6 +374,7 @@ if resuming and not explicit_precision:
         device, effective_policy["compute_dtype"],
         strict_fp32=effective_policy["strict_fp32"],
         fp32_matmul_mode=effective_policy.get("fp32_matmul_mode"),
+        cpu_bf16=cpu_execution is not None,
     )
     args.compute_dtype = precision.dtype_name
     args.strict_fp32 = precision.strict_fp32
@@ -418,7 +430,12 @@ saved_sft_state = meta.get("sft_resume") if resuming else None
 if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
     raise ValueError("SFT checkpoint is missing effective resume configuration")
-saved_sft_config = saved_sft_state["config"] if resuming else {}
+from nanochat.checkpoint_execution import normalize_execution_options, validate_training_execution
+if resuming:
+    validate_training_execution(meta)
+    saved_sft_config = normalize_execution_options(saved_sft_state["config"])
+else:
+    saved_sft_config = {}
 if resuming and saved_sft_config.get("lr_policy") != SFT_LR_POLICY:
     parser.error("SFT checkpoint uses a removed learning-rate schedule")
 if resuming:
@@ -558,6 +575,9 @@ try:
     )
 except ValueError as error:
     parser.error(str(error))
+if args.isolate_conversations:
+    with optimizer_restore_guard("SFT packed SDPA preflight"):
+        model.preflight_packed_sdpa(device, args.device_batch_size, sequence_len=args.max_seq_len)
 val_eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
 test_eval_steps = args.sft_test_tokens // world_tokens_per_fwdbwd
 if args.sparse_lm_head_capacity is None:
@@ -585,7 +605,17 @@ for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
 from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
-if graph_enabled(args, device, ddp_world_size):
+if cpu_execution is not None:
+    try:
+        cpu_execution.configure_model(model)
+        cpu_execution.check_model_memory(model, args.device_batch_size, args.max_seq_len)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    if cpu_execution.compile == "inductor":
+        if args.expert_parallel or orig_model.config.mx_qat or activation_sampling(ops_config):
+            parser.error("The selected SFT options require eager execution")
+        model = compile_gpt(model, dynamic=False)
+elif graph_enabled(args, device, ddp_world_size):
     if activation_sampling(ops_config):
         parser.error("Activation sampling requires eager execution with --cuda-graph=off")
     enable_training_graphs(model)
@@ -613,6 +643,8 @@ optimizer = model.setup_optimizer(
     scalar_lr=(0.5 if resuming else pretrain_user_config.get("scalar_lr", 0.5)) * base_lr_scale,
     weight_decay=0.0, adamw_weight_decay=args.adamw_weight_decay,
 )
+if not resuming and model.compute_dtype == torch.bfloat16:
+    set_bf16_sft_adamw_epsilon(optimizer)
 base_group_lrs, expert_layout_changed = (None, False) if resuming else base_optimizer_layout(
     lr_source, optimizer.param_groups, expert_parallel=args.expert_parallel,
 )
@@ -824,7 +856,9 @@ def training_data_fingerprint():
     if not paths or any(not path.is_file() for path in paths):
         raise FileNotFoundError("SFT source shards or manifests are missing; cannot bind resume state to data")
     digest = hashlib.sha256()
-    if validation_partition is not None:
+    # Only the public partition selects training and validation data.
+    # A local RL holdout proof is generated from this fingerprint after admission.
+    if public_mix:
         partition_bytes = json.dumps(
             validation_partition, sort_keys=True, separators=(",", ":"),
         ).encode("utf-8")
@@ -832,13 +866,16 @@ def training_data_fingerprint():
         digest.update(len(partition_bytes).to_bytes(4, "big"))
         digest.update(partition_bytes)
     for path in sorted(paths):
+        before = shard_stat(path)
         relative_name = str(path.resolve().relative_to(root)).encode("utf-8")
         digest.update(len(relative_name).to_bytes(4, "big"))
         digest.update(relative_name)
-        digest.update(path.stat().st_size.to_bytes(8, "big"))
+        digest.update(before[2].to_bytes(8, "big"))
         with path.open("rb") as source:
             while chunk := source.read(1024 * 1024):
                 digest.update(chunk)
+        if shard_stat(path) != before:
+            raise ValueError(f"SFT data changed during fingerprinting: {path}")
     return digest.hexdigest()
 
 # Same-named shards on separate mounts must have the same contents on every rank.
@@ -966,18 +1003,19 @@ resume_config["data_budget_policy"] = data_budget_policy
 resume_config["lr_policy"] = SFT_LR_POLICY
 if validation_partition is not None:
     resume_config["validation_partition"] = validation_partition
-resume_meta = meta.get("sft_resume") if resuming else None
+resume_meta = dict(saved_sft_state, config=saved_sft_config) if resuming else None
 resume_config["device_type"] = device_type
 resume_config["actual_attention_backend"] = orig_model.attention_backend
 
 
-def effective_optimizer_groups():
+def effective_optimizer_groups(saved=None):
     return [{
         "kind": group["kind"],
         "state_dtype": group.get("state_dtype", "param") if group["kind"] == "adamw" else None,
         "initial_lr": group["initial_lr"],
         "weight_decay": group["weight_decay"],
-    } for group in optimizer.param_groups]
+        **({"eps": group["eps"]} if group["kind"] == "adamw" and (saved is None or "eps" in saved[index]) else {}),
+    } for index, group in enumerate(optimizer.param_groups)]
 
 
 optimizer_group_policy = resume_meta.get("optimizer_groups") if resuming else effective_optimizer_groups()
@@ -1107,8 +1145,9 @@ def packed_answer_mask(packed):
     regions = torch.tensor(packed.region_ids, dtype=torch.int8, pin_memory=use_cuda)
     return regions[:, 1:].to(device=device, non_blocking=use_cuda).eq(REGION_IDS["answer"])
 
-from scripts.sft_admission import audit_sft_splits, audit_shared_base_source
-audit_status = [None, None, None]
+from scripts.sft_admission import audit_sft_parent_source, audit_sft_splits
+from nanochat.training_routes.data_exposure import PROTOCOL, source_record
+audit_status = [None, None, None, None]
 if master_process:
     try:
         started = time.monotonic()
@@ -1126,15 +1165,31 @@ if master_process:
         elif args.sft_dataset_path:
             heldout = {split: {path for path, _ in dataset._groups}
                        for split, dataset in datasets.items() if split != "train"}
-            audit_status[2] = audit_shared_base_source(
-                meta.get("training_data_identity"), args.sft_dataset_path, heldout,
+            audit_status[2] = audit_sft_parent_source(
+                meta, args.sft_dataset_path, heldout,
             )
             print0(f"SFT Base exposure audit: {audit_status[2]['status']}")
+        if args.sft_dataset_path:
+            from nanochat.dataset_isolation import checked_sha256
+            from nanochat.training_routes.data_exposure import checkpoint_history, check_sources
+
+            roles = {"train": "STAGE_TRAIN", "val": "STAGE_VALIDATION", "test": "PUBLIC_TEST"}
+            sources = [source_record(path, checked_sha256(path)[0], roles[split], "distill",
+                                     representation="dialogue_parquet")
+                       for split, dataset in datasets.items() for path in sorted({p for p, _ in dataset._groups})]
+            if not resuming:
+                history = checkpoint_history(meta)
+                held = set()
+                check_sources(sources, held, train=False)
+                check_sources(history["sources"], held, train=True)
+                check_sources(history["sources"], held, train=False)
+                check_sources(sources, held, train=True)
+            audit_status[3] = {"protocol": PROTOCOL, "complete": "test" in datasets, "sources": sources}
     except Exception as error:
         audit_status[1] = f"{type(error).__name__}: {error}"
 if ddp:
     dist.broadcast_object_list(audit_status, src=0)
-sft_data_audit, overlap_error, base_exposure_audit = audit_status
+sft_data_audit, overlap_error, base_exposure_audit, local_data_exposure = audit_status
 if overlap_error:
     raise ValueError(f"SFT split check failed: {overlap_error}")
 excluded_train_ids = frozenset(sft_data_audit["excluded_train"])
@@ -1239,14 +1294,14 @@ if resuming:
     with optimizer_restore_guard("SFT", checkpoint_id=meta["checkpoint_id"]):
         optimizer_data = load_optimizer_checkpoint(
             meta["checkpoint_dir"], meta["step"], device, rank=ddp_rank, required=True,
-            expected_checkpoint_id=meta["checkpoint_id"],
+            expected_checkpoint_id=meta["checkpoint_id"], exact_resume=True,
         )
     with optimizer_restore_guard("SFT"):
         optimizer.load_state_dict(optimizer_data, require_initialized=meta["step"] > 0, synchronize=ddp)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("SFT resume optimizer is missing its initial learning rates")
-        if effective_optimizer_groups() != optimizer_group_policy:
+        if effective_optimizer_groups(optimizer_group_policy) != optimizer_group_policy:
             raise ValueError("SFT optimizer group policy differs from the checkpoint")
     print0(f"Restored SFT optimizer from committed step {args.resume_step}")
 from nanochat.training_ops.precision_report import training_precision_report, validate_precision_report
@@ -1842,6 +1897,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
             "sft_tokens": token_summary,
             "sft_data_audit": audit_summary,
             "sft_base_exposure_audit": base_exposure_audit,
+            **({"local_data_exposure": local_data_exposure} if local_data_exposure is not None else {}),
             "sft_rejected_reasons": dict(rejected_reasons),
             "sft_resume": {
                 "format_version": SFT_RESUME_VERSION,
@@ -1883,6 +1939,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
                 "validated_context_len": None,
             },
             "user_config": user_config, # inputs to the training script
+            **({"cpu_execution": cpu_execution.contract()} if cpu_execution is not None else {}),
         },
         rank=ddp_rank,
         tokenizer=tokenizer,
@@ -1952,7 +2009,7 @@ def publish_final_eval_report(status, *, validation=None, chatcore=None, test=No
         raise RuntimeError(f"Cannot publish SFT final evaluation report: {error_status[0]}")
 
 
-def evaluate_at_boundary(evaluate, *, terminal, phase, **kwargs):
+def evaluate_at_boundary(evaluate, *, terminal, phase, preserve_report=False, **kwargs):
     """Record a failed terminal quality attempt and keep its training checkpoint."""
     try:
         return evaluate(**kwargs)
@@ -1960,8 +2017,25 @@ def evaluate_at_boundary(evaluate, *, terminal, phase, **kwargs):
         if terminal:
             problem = f"{phase}: {type(error).__name__}: {error}"
             record_run_event("finished", step=step, status="evaluation_failed", error=problem)
-            publish_final_eval_report("evaluation_failed", error=problem)
+            if not preserve_report:
+                publish_final_eval_report("evaluation_failed", error=problem)
         raise
+
+
+def verify_terminal_inputs():
+    """Check live data and the tokenizer snapshot from which this process loaded."""
+    input_error = None
+    try:
+        if training_data_fingerprint() != data_fingerprint:
+            raise ValueError("SFT data fingerprint changed since admission")
+        _verify_bound_tokenizer_snapshot(Path(meta["checkpoint_dir"]), meta["step"], meta["tokenizer"])
+    except Exception as error:
+        input_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    errors = [input_error] if not ddp else [None] * ddp_world_size
+    if ddp:
+        dist.all_gather_object(errors, input_error)
+    if any(errors):
+        raise ValueError("SFT terminal input verification failed: " + "; ".join(filter(None, errors)))
 
 
 def finish_sft_quality(report):
@@ -2076,6 +2150,8 @@ while True:
     if final_eval_due and resuming and step == args.resume_step:
         previous_report = read_final_eval_report()
         if previous_report is not None and previous_report["status"] != "evaluation_failed":
+            evaluate_at_boundary(verify_terminal_inputs, terminal=True, phase="before reusing final evaluation",
+                                 preserve_report=True)
             last_val_metrics = previous_report["validation"]
             last_val_bpb = last_val_metrics["bpb"]
             if last_val_metrics["qualification"]["accepted"]:
@@ -2083,6 +2159,8 @@ while True:
             outcome = finish_sft_quality(previous_report)
             break
         restore_training_rng(rank_states[ddp_rank]["rng"], device)
+    if final_eval_due:
+        evaluate_at_boundary(verify_terminal_inputs, terminal=True, phase="before final evaluation")
 
     # once in a while: evaluate the val bpb (all ranks participate)
     early_stop_improved = False
@@ -2247,6 +2325,7 @@ while True:
                        if test_eval_steps and final_qualified else None)
         stop_status = stop_reason()
         if stop_status is None:
+            evaluate_at_boundary(verify_terminal_inputs, terminal=True, phase="before final report")
             outcome = (
                 "evaluation_unqualified" if not final_qualified else
                 "early_stopped" if early_stop_state["stopped"] else "complete"
@@ -2443,6 +2522,8 @@ while True:
     if health:
         health.before_step()
     update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
+    if cpu_execution is not None:
+        cpu_execution.check_update_memory(device)
     with profile_region("nanochat.train.optimizer_and_communication"):
         if continual:
             continual.step(optimizer)

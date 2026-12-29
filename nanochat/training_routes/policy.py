@@ -10,6 +10,7 @@ from nanochat.rewards import NAMES
 from .advantages import group_advantages, verifiable_group_signal
 from nanochat.rollout import sample_group, stream_groups
 from .agent_examples import task_key
+from .stage_optimizer import prepare_stage_update
 
 DEFAULTS = dict(episode_budget=0, rollout_retries=0, policy_epochs=1, clip_low=.2, clip_high=.28, kl_coef=0., kl_target=0.,
                 dynamic_retries=0, length_mode="sequence", normalize_tasks=False,
@@ -129,11 +130,9 @@ def token_logps(model, example, device, *, actor_critic=None, temperature=1., en
         logits = logits / temperature
     if entropy is not None:
         with torch.no_grad():
-            # Bound diagnostic scratch space, including for long episodes.
-            for block in logits.detach().split(64):
-                logp = block.log_softmax(-1)
-                entropy[0].sub_((logp.exp() * logp).sum(dtype=torch.float64))
-                entropy[1].add_(len(block))
+            logp = logits.detach().log_softmax(-1)
+            entropy[0].sub_((logp.exp() * logp).sum(dtype=torch.float64))
+            entropy[1].add_(len(logp))
     return -F.cross_entropy(logits, targets, reduction="none")
 
 
@@ -273,17 +272,21 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
                         else:
                             seqs, raw = zip(*samples)
                             shaped = raw
-                        rewards, raw_flat = verifiable_group_signal(
-                            torch.tensor(raw, dtype=torch.float32),
-                            torch.tensor(shaped, dtype=torch.float32))
+                        try:
+                            rewards, raw_flat = verifiable_group_signal(
+                                torch.tensor(raw, dtype=torch.float32),
+                                torch.tensor(shaped, dtype=torch.float32))
+                        except ValueError:
+                            # All workers must reach the shared invalid-reward check.
+                            invalid_rewards = True
+                            continue
                         domain, lengths, verified = task[0], [(1,)]*len(seqs), sum(r == 1 for r in raw)
                     if observed is not None and attempt == 0:
                         observed.append((rewards >= 1).float().mean().item())
                     # Preserve the verification and scheduling counters before shaping.
-                    # A singleton PPO episode uses the critic as its baseline.
-                    # Its raw verifier must still confirm the outcome before it can train.
-                    verified_singleton = ppo and not joint and len(seqs) == 1 and verified == 1
-                    flat_scores = raw_flat and not verified_singleton if not joint else False
+                    # PPO uses a critic baseline, so equally correct rollouts still have GAE signal.
+                    # Flat groups without a verified success remain ineligible.
+                    flat_scores = not joint and raw_flat and not (ppo and verified == len(seqs))
                     if args.advantage == "dapo" and getattr(args, "overlong_buffer", 0):
                         # Unequal lengths alone must not turn a group of equally wrong
                         # completions into a positive reinforcement signal.
@@ -491,18 +494,16 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
         if epoch+1 < args.policy_epochs:
             if continual:
                 continual.mix(divisor=group.size)
-            group.sync_gradients(trainable)
-            if ep:
-                from .parallel import clip_expert_gradients
-                norm = clip_expert_gradients(model, 1.)
-            else:
-                norm = torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1., error_if_nonfinite=True)
-            if (ppo or gspo or getattr(args, "overlong_buffer", 0)) and norm == 0:
-                raise ValueError("No policy gradient, refusing a zero-signal update")
+            def check_gradient(norm):
+                if (ppo or gspo or getattr(args, "overlong_buffer", 0)) and norm == 0:
+                    raise ValueError("No policy gradient, refusing a zero-signal update")
+            step_options = prepare_stage_update(trainable, group, check_gradient)
             if continual:
-                continual.step(optimizer)
+                if actor_critic is not None:
+                    step_options["trainable"] = trainable
+                continual.step(optimizer, **step_options)
             else:
-                optimizer.step()
+                optimizer.step(**step_options)
                 # The outer stage only commits routing for the last epoch.
                 if model.config.experts:
                     from .experts import finish_routing

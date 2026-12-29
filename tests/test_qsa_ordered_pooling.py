@@ -31,8 +31,7 @@ def test_qsa_packed_keys_match_cache_group_mean(monkeypatch, device, dtype):
         return rank(query, keys, first, *args)
 
     monkeypatch.setattr(layer, "_rank", capture)
-    blocks = layer._mask(iq, ik, cos, sin, (None, docs), compact=True, chunk_size=513)
-    ids, bias = blocks[0]
+    ids, bias = layer._mask(iq, ik, cos, sin, (None, docs), compact=True)
     for batch, cut in enumerate((5, 10)):
         cache = SimpleNamespace(hybrid={}, pending_hybrid={})
         def part(tensor, lo, hi):

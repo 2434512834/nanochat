@@ -2,14 +2,12 @@
 
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 
 from .dense import CausalSelfAttention, Linear
 from .mla import MultiHeadLatentAttention
 from .selection import stable_indices
 
-_MAX_QUERY_CHUNK = 64
 _MAX_FULL_SEQUENCE_LENGTH = 4096
 
 
@@ -89,15 +87,12 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                                    self.training and getattr(self, "compact_selector", False))
         scores = self._scores(iq, ik, weights, visible)
         # Stable ties ensure future padding cannot change earlier selections.
-        ids = stable_indices(scores, self.top_k)
         # Gather and scatter save their indices for backward. A sliced argsort
-        # would keep the entire B x T x T permutation alive at every layer.
-        # Leave small query chunks alone, including the square first chunk.
-        if (self.training and scores.requires_grad and getattr(self, "full_sequence_backend", None)
-                and _MAX_QUERY_CHUNK < iq.size(1) == ik.size(1)):
+        # would retain the entire key permutation when only the selection is needed.
+        ids = stable_indices(scores, self.top_k)
+        if scores.requires_grad:
             ids = ids.contiguous()
-        selected = scores.gather(-1, ids)
-        return ids, selected
+        return ids, scores.gather(-1, ids)
 
     def _refresh(self, x, k, visible, prior, indexer, cached):
         # Only re-score rows whose representations have drifted. The adjacent
@@ -119,9 +114,6 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             ids[b, token[take]], scores[b, token[take]] = new[0][0], new[1][0]
         return ids, scores
 
-    def _attend(self, q, k, v, iq, ik, weights, visible):
-        return self._gather(q, k, v, *self._select(iq, ik, weights, visible))
-
     def use_full_sequence(self, batch, length):
         """Bound score/mask allocations for uncached DSA, including wider index layouts."""
         return (bool(getattr(self, "full_sequence_backend", None)) and length <= _MAX_FULL_SEQUENCE_LENGTH
@@ -142,7 +134,8 @@ class DeepSeekSparseAttention(CausalSelfAttention):
         values = v[batch, ids].transpose(2, 3)
         bias = self._selected_bias(selected, q.dtype)
         return F.scaled_dot_product_attention(
-            q.unsqueeze(-2), keys, values, scale=self.head_dim ** -0.5, attn_mask=bias[:, :, None, None, :]
+            q.unsqueeze(-2), keys, values, scale=self.head_dim ** -0.5,
+            attn_mask=bias[:, :, None, None, :], enable_gqa=k.size(2) not in (1, q.size(2)),
         ).squeeze(-2)
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
@@ -199,7 +192,6 @@ class DeepSeekSparseAttention(CausalSelfAttention):
             weights = self.index_weight(x)
             # For complete support the index only permutes keys. Its straight-through
             # bias would inject an unrelated gradient into both x and projected K.
-            # Decide before chunking so longer sequences retain the original STE.
             if (getattr(self, "exact_short_backward", False) and self.score_gap is None
                     and k.size(1) <= self.top_k):
                 if getattr(self, "exact_short_optimizer", False):
@@ -220,121 +212,91 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                 raise ValueError("Indexed DSA training requires an independent, active selector")
             attended = indexed(self, q, k, v, iq, ik, weights, window_size[0], document_mask)
             return self._project_attended(x, attended)
-        reuse_selection = (kv_cache is not None and self.reuse and self.refresh_threshold is None
-                           and not getattr(self, "dense_warmup", False))
-        cols = None if reuse_selection else torch.arange(k.size(1), device=x.device)
-        outputs = []
-        # Bound gathered K/V temporaries during attention.
-        kv_width = max(k.size(2) * k.size(3), v.size(2) * v.size(3))
-        gather_chunk = max(1, min(_MAX_QUERY_CHUNK, 4194304 // (b * kv_width * min(self.top_k, k.size(1)))))
-        full = kv_cache is None and self.use_full_sequence(b, t)
-        if shared is not None and self.latent_projection:
-            full = False
-        chunk = t if full else gather_chunk
-        # A shared dynamic selector can remain whole under its score workspace
-        # cap, but it cannot use the dense-mask attention implementation.
-        full_attention = full and (shared is None or self.refresh_threshold is None)
-        recompute_chunks = (kv_cache is None and t > _MAX_FULL_SEQUENCE_LENGTH
-                            and self.training and torch.is_grad_enabled())
-        attend = self._attend
-        gather = self._gather
-        for start in range(0, t, chunk):
-            stop = min(start + chunk, t)
-            end = offset + stop
-            if not reuse_selection:
-                rows = cols[offset + start:end, None]
-                visible = cols[:end] <= rows
-                if window_size[0] >= 0:
-                    visible = visible & (cols[:end] >= rows - window_size[0])
-                if isinstance(document_mask, tuple):
-                    _, segments, _ = document_mask
-                    visible = visible & (segments[:, start:stop, None] == segments[:, None, :end])
-                elif document_mask is not None:
-                    visible = visible & document_mask[:, 0, start:stop, :end]
-            if not self.reuse and getattr(self, "observer", None) is not None:
-                self.observer(self, x[:, start:stop], q[:, start:stop], k[:, :end], visible)
-            if getattr(self, "dense_warmup", False):
-                # Absorbing W_k changes the physical Q/K width, not the
-                # attention scale. Project summed latent values below as usual.
-                out = F.scaled_dot_product_attention(
-                    q[:, start:stop].transpose(1, 2), k[:, :end].transpose(1, 2), v[:, :end].transpose(1, 2),
-                    attn_mask=visible.unsqueeze(-3),
-                    scale=self.head_dim ** -0.5 if kv_cache is not None and kv_cache.latent else None,
-                ).transpose(1, 2)
-            elif full_attention:
-                if self.reuse:
-                    ids, scores = shared[start]
-                else:
-                    ids, scores = self._select(iq, ik, weights, visible)
-                    if shared is not None:
-                        shared[start] = (ids, scores)
-                valid = scores.isfinite()
-                proxy = scores.masked_fill(~valid, 0)
-                bias = (proxy - proxy.detach()).masked_fill(~valid, -torch.inf)
-                if (k.size(2) == 1 and getattr(self, "fast_full", True) and q.is_cuda
-                        and q.dtype == torch.bfloat16 and q.size(2) <= 16 and q.size(3) == 64
-                        and 16 <= ids.size(-1) <= 128 and not torch.are_deterministic_algorithms_enabled()):
-                    from .sparse_cuda import IndexedMQA
-                    outputs.append(IndexedMQA.apply(q.contiguous(), k.contiguous(), v.contiguous(),
-                                                    ids.contiguous(), bias.to(q.dtype).contiguous()))
-                    continue
-                bias = bias.to(q.dtype)
-                sparse_grad = (self.training and bias.requires_grad and getattr(self, "local_4060_kernels", False)
-                               and q.dtype == torch.bfloat16 and q.shape[2:] == (8, 64)
-                               and k.shape == q.shape and t == 2048 and ids.size(-1) == 64
-                               and not torch.are_deterministic_algorithms_enabled())
-                # Write into the fresh buffer to avoid a second full attention mask.
-                mask = q.new_full((b, t, t), -torch.inf)
-                mask.scatter_(-1, ids, bias.detach() if sparse_grad else bias)
-                if k.size(2) == 1 and getattr(self, "fast_full", True):
-                    # Matching head counts permits fused SDPA without copying shared KV.
-                    k, v = k.expand_as(q), v.expand_as(q)
-                # The gathered reference accumulates its small rows in FP32.
-                # Fused BF16 masked attention can otherwise perturb Muon updates.
-                if q.is_cuda and q.dtype == torch.bfloat16 and torch.are_deterministic_algorithms_enabled():
-                    with torch.autocast(device_type="cuda", enabled=False):
-                        out = F.scaled_dot_product_attention(
-                            q.transpose(1, 2).float(), k.transpose(1, 2).float(),
-                            v.transpose(1, 2).float(), attn_mask=mask[:, None].float(),
-                        ).transpose(1, 2).to(q.dtype)
-                else:
-                    out = F.scaled_dot_product_attention(
-                        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                        attn_mask=mask[:, None]).transpose(1, 2)
-                if sparse_grad:
-                    from .ada_train import SelectedBiasGradient
-                    out = SelectedBiasGradient.apply(out, q.contiguous(), k.contiguous(), v.contiguous(),
-                                                     ids.contiguous(), bias.contiguous())
-            elif shared is None:
-                args = (q[:, start:stop], k[:, :end], v[:, :end], iq[:, start:stop], ik[:, :end],
-                        weights[:, start:stop], visible)
-                if recompute_chunks:
-                    # Do not retain all gathered K/V and selector intermediates for long training.
-                    out = checkpoint(attend, *args, use_reentrant=False, preserve_rng_state=False)
-                else:
-                    out = attend(*args)
-            else:
-                if not self.reuse:
-                    shared[start] = self._select(iq[:, start:stop], ik[:, :end], weights[:, start:stop], visible)
-                elif self.refresh_threshold is not None:
+        dense_warmup = getattr(self, "dense_warmup", False)
+        reuse_selection = self.reuse and self.refresh_threshold is None and not dense_warmup
+        if not reuse_selection:
+            cols = torch.arange(k.size(1), device=x.device)
+            rows = cols[offset:, None]
+            visible = cols <= rows
+            if window_size[0] >= 0:
+                visible = visible & (cols >= rows - window_size[0])
+            if isinstance(document_mask, tuple):
+                _, segments, _ = document_mask
+                visible = visible & (segments[:, :, None] == segments[:, None, :])
+            elif document_mask is not None:
+                visible = visible & document_mask[:, 0]
+        if not self.reuse and getattr(self, "observer", None) is not None:
+            self.observer(self, x, q, k, visible)
+
+        if dense_warmup:
+            # Absorbing W_k changes the stored Q/K width, leaving the scale unchanged.
+            attended = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                attn_mask=visible.unsqueeze(-3),
+                scale=self.head_dim ** -0.5 if kv_cache is not None and kv_cache.latent else None,
+                enable_gqa=k.size(2) not in (1, q.size(2)),
+            ).transpose(1, 2)
+        else:
+            if self.reuse:
+                selection = shared["selection"]
+                if self.refresh_threshold is not None:
                     prior, indexer = shared["source"]
-                    shared[start] = self._refresh(x[:, start:stop], k[:, :end], visible,
-                                                  prior[:, start:stop], indexer, shared[start])
-                selected_ids, selected_scores = shared[start]
-                query = q[:, start:stop]
-                if query.size(1) <= gather_chunk:
-                    out = gather(query, k, v, selected_ids, selected_scores)
-                else:
-                    out = torch.cat([
-                        gather(query[:, left:left+gather_chunk], k, v,
-                               selected_ids[:, left:left+gather_chunk], selected_scores[:, left:left+gather_chunk])
-                        for left in range(0, query.size(1), gather_chunk)
-                    ], dim=1)
-            if kv_cache is not None and kv_cache.latent:
-                out = torch.einsum("bthl,hdl->bthd", out, wv)
-            outputs.append(out)
-        attended = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+                    selection = self._refresh(x, k, visible, prior, indexer, selection)
+            else:
+                selection = self._select(iq, ik, weights, visible)
+            if shared is not None:
+                shared["selection"] = selection
+
+            use_dense_mask = (
+                kv_cache is None and self.use_full_sequence(b, t)
+                and (shared is None or (not self.latent_projection and self.refresh_threshold is None))
+            )
+            if use_dense_mask:
+                attended = self._attention_with_selected_mask(q, k, v, *selection)
+            else:
+                attended = self._gather(q, k, v, *selection)
+
+        if kv_cache is not None and kv_cache.latent:
+            attended = torch.einsum("bthl,hdl->bthd", attended, wv)
         return self._project_attended(x, attended)
+
+    def _attention_with_selected_mask(self, q, k, v, ids, scores):
+        bias = self._selected_bias(scores, q.dtype)
+        if (k.size(2) == 1 and getattr(self, "fast_full", True) and q.is_cuda
+                and q.dtype == torch.bfloat16 and q.size(2) <= 16 and q.size(3) == 64
+                and 16 <= ids.size(-1) <= 128 and not torch.are_deterministic_algorithms_enabled()):
+            from .sparse_cuda import IndexedMQA
+            return IndexedMQA.apply(q.contiguous(), k.contiguous(), v.contiguous(),
+                                   ids.contiguous(), bias.contiguous())
+
+        sparse_grad = (self.training and bias.requires_grad and getattr(self, "local_4060_kernels", False)
+                       and q.dtype == torch.bfloat16 and q.shape[2:] == (8, 64)
+                       and k.shape == q.shape and q.size(1) == 2048 and ids.size(-1) == 64
+                       and not torch.are_deterministic_algorithms_enabled())
+        # Write into the fresh buffer to avoid a second full attention mask.
+        mask = q.new_full((q.size(0), q.size(1), k.size(1)), -torch.inf)
+        mask.scatter_(-1, ids, bias.detach() if sparse_grad else bias)
+        if k.size(2) == 1 and getattr(self, "fast_full", True):
+            # Matching head counts permits fused SDPA without copying shared KV.
+            k, v = k.expand_as(q), v.expand_as(q)
+        enable_gqa = k.size(2) not in (1, q.size(2))
+        # Preserve FP32 accumulation for the deterministic BF16 reference.
+        if q.is_cuda and q.dtype == torch.bfloat16 and torch.are_deterministic_algorithms_enabled():
+            with torch.autocast(device_type="cuda", enabled=False):
+                out = F.scaled_dot_product_attention(
+                    q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float(),
+                    attn_mask=mask[:, None].float(), enable_gqa=enable_gqa,
+                ).transpose(1, 2).to(q.dtype)
+        else:
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                attn_mask=mask[:, None], enable_gqa=enable_gqa,
+            ).transpose(1, 2)
+        if sparse_grad:
+            from .ada_train import SelectedBiasGradient
+            out = SelectedBiasGradient.apply(out, q.contiguous(), k.contiguous(), v.contiguous(),
+                                             ids.contiguous(), bias.contiguous())
+        return out
 
     def _project_attended(self, x, attended):
         y = attended.reshape_as(x)

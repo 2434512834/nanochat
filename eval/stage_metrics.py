@@ -16,6 +16,8 @@ def evaluate_stage(
     with evaluating(model):
         total_loss, correct, count = 0.0, 0.0, 0
         margin_sum, wins, ties = 0.0, 0, 0
+        kto = mode == "dpo" and getattr(args, "preference", None) == "kto"
+        feedback = {}
         by_verifier = {}
         by_domain = {}
         if mode == "rlvr":
@@ -37,9 +39,18 @@ def evaluate_stage(
             total_loss += loss.double() * weight
             count += weight
             if margin is not None:
-                wins += margin.gt(0).long()
+                win, tie = margin.gt(0).long(), margin.eq(0).long()
+                wins += win
                 margin_sum += margin.double()
-                ties += margin.eq(0).long()
+                ties += tie
+                if kto:
+                    label = getattr(example, "info", {}).get("desirable")
+                    if type(label) is not bool or weight != 1 or len(example) != 1:
+                        raise ValueError("KTO validation requires individual labelled completions")
+                    bucket = feedback.setdefault(label, [0, 0, 0])
+                    bucket[0] += win
+                    bucket[1] += tie
+                    bucket[2] += 1
         if count <= 0:
             raise ValueError("Validation has no supervised targets")
         metrics = {"loss": float(total_loss) / count}
@@ -58,6 +69,12 @@ def evaluate_stage(
             metrics["preference_decisive_count"] = count - ties
             metrics["preference_margin"] = float(margin_sum) / count
             metrics["preference_tie_rate"] = ties / count
+            for label, (hits, equal, size) in feedback.items():
+                prefix = "kto_desirable" if label else "kto_undesirable"
+                metrics[f"{prefix}_count"] = size
+                metrics[f"{prefix}_win_rate"] = int(hits) / size
+                metrics[f"{prefix}_tie_rate"] = int(equal) / size
+                metrics[f"{prefix}_decisive_count"] = size - int(equal)
         if not all(math.isfinite(value) for value in metrics.values()):
             raise ValueError("Nonfinite validation metric")
         return metrics

@@ -98,7 +98,8 @@ def test_index_selects_two_highest_visible_keys():
     v = torch.arange(4.0).view(1, 4, 1, 1).expand_as(k)
     ik = torch.tensor([1., 4., 3., 9.]).view(1, 4, 1).expand(1, 4, 8)
     visible = torch.tensor([[True, True, True, False]])
-    result = layer._attend(q, k, v, torch.ones_like(q), ik, torch.ones(1, 1, 4), visible)
+    selected = layer._select(torch.ones_like(q), ik, torch.ones(1, 1, 4), visible)
+    result = layer._gather(q, k, v, *selected)
     torch.testing.assert_close(result, torch.full_like(q, 1.5))
 
 

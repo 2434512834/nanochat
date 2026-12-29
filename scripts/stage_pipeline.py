@@ -15,13 +15,17 @@ from eval.promotion import GateRejected, PREFERENCE_RULES, enforce_gates, evalua
 from eval import capabilities
 from eval.fixed_scoring import sha256_file, load_suite
 from nanochat.training_routes.admission import parse_training_row
-from nanochat.training_routes.pipeline_audit import audit_stage_splits
+from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
+from nanochat.training_routes.data_exposure import PROTOCOL, checkpoint_history
 from nanochat.data_profile import expand_data_profile
+from nanochat.training_ops.formal_registry import NATIVE, REGISTRY, canonical, option_values, validate_native_identity
+from nanochat.training_ops.formal_registry import verify_native_identity
 
 
 ENTRY_POINTS = {"cpt": "cpt_train", "distill": "distill_train", "dpo": "chat_dpo", "rlvr": "rlvr_train"}
-MANAGED_OPTIONS = {"--source-dir", "--source-step", "--output-dir", "--steps",
-                   "--resume", "--run-id", "--resume-step", "--pipeline-id"}
+MANAGED_OPTIONS = {"--source-dir", "--source-step", "--source-checkpoint-id", "--output-dir", "--steps",
+                   "--resume", "--run-id", "--resume-step", "--pipeline-id", "--stage-kind",
+                   "--expected-data-sha256"}
 
 
 def read_manifest(path):
@@ -42,14 +46,15 @@ def read_manifest(path):
         if "continual_config" in manifest and not any(
                 a.split("=",1)[0] == "--continual-config" for a in stage.get("args",[]) if isinstance(a,str)):
             stage["args"] = [*stage.get("args",[]),"--continual-config",manifest["continual_config"]]
-        if stage["mode"] in ("agent", "joint"):
-            flags = ["--verifier=mixed"]
-            if stage["mode"] == "agent":
-                flags.append("--require-agent-steps")
-            elif "--task" not in stage.get("args", []):
-                raise ValueError("Joint training requires extra --task datasets")
-            stage["args"] = flags + stage.get("args", [])
-            stage["mode"] = "rlvr"
+        mode = canonical(stage.get("stage_mode", stage["mode"]))
+        explicit = "stage_mode" in stage or "stage_contract" in stage or mode in ("context", "cold_start", "joint")
+        if "stage_contract" in stage and (mode not in NATIVE or mode not in REGISTRY
+                                          or stage["stage_contract"] != REGISTRY[mode].identity()):
+            raise ValueError(f"Invalid stage contract for {mode}")
+        if explicit and (mode not in NATIVE or mode not in REGISTRY
+                         or canonical(stage["mode"]) not in (mode, NATIVE[mode])):
+            raise ValueError(f"Incompatible native executor for {mode}")
+        stage["mode"] = NATIVE.get(mode, mode)
         workers = stage.get("processes", 1)
         if type(workers) is not int or workers < 1:
             raise ValueError("processes must be a positive integer")
@@ -67,6 +72,24 @@ def read_manifest(path):
             raise ValueError(f"{name} args must be strings and cannot override pipeline checkpoint options")
         effective_args = (expand_data_profile(argparse.ArgumentParser(add_help=False), "cpt", args)
                           if stage["mode"] == "cpt" else args)
+        validate_native_identity(mode, effective_args, production=explicit)
+        if mode in ("agent", "joint"):
+            if not option_values(args, "--verifier"):
+                args = ["--verifier=mixed", *args]
+            if mode == "agent" and "--require-agent-steps" not in args:
+                args = ["--require-agent-steps", *args]
+        # Preserve direct RLVR configs with explicit JointControl as Joint checkpoints.
+        if profile == "formal" and not explicit and mode == "rlvr" and "--joint-policy" in args:
+            mode = "joint"
+            validate_native_identity(mode, args)
+            if not option_values(args, "--verifier"):
+                args = ["--verifier=mixed", *args]
+            explicit = True
+        if explicit:
+            stage["_stage_kind"] = mode
+        if mode == "context":
+            stage["_context_target"] = int(option_values(effective_args, "--extend-context-to")[0])
+        stage["args"] = args
         gates = stage.get("gates", [])
         if not isinstance(gates, list) or (profile == "formal" and not gates):
             raise ValueError(f"{name} requires evaluation gates in a formal pipeline")
@@ -179,10 +202,10 @@ def run_pipeline(path, *, on_promotion=None):
     matrix = spec.get("capabilities")
     if "capabilities" in spec:
         cases.extend(capabilities.validate(matrix))
-    checked = audit_stage_splits(stages, cases) if stages[0].get("_formal") else {}
+    audit_requested = stages[0].get("_formal") or any("expected_data_sha256" in stage for stage in stages)
     for stage in stages:
         if "expected_data_sha256" in stage:
-            actual = {name: value[1] for name, value in checked.get(stage["name"], {}).items()}
+            actual = {name: sha256_file(file) for name, file, _ in stage_sources(stage)}
             if not actual or actual != stage["expected_data_sha256"]:
                 raise ValueError(f"{stage['name']} data differs from the pinned training views")
     source_dir, source_step = Path(source["dir"]).resolve(), source["step"]
@@ -192,6 +215,11 @@ def run_pipeline(path, *, on_promotion=None):
         raise ValueError("Pipeline requires a versioned source checkpoint with a checkpoint ID")
     if "checkpoint_id" in source and source["checkpoint_id"] != source_meta["checkpoint_id"]:
         raise ValueError("Pipeline source checkpoint changed")
+    history = checkpoint_history(source_meta) if audit_requested else None
+    if history and history["unverified_checkpoints"] and any("stage_contract" in stage for stage in stages):
+        raise ValueError(f"Production data exposure ancestry is unverified: {history['unverified_checkpoints']}")
+    checked = (audit_stage_splits(stages, cases, session_isolation=True, history=history)
+               if audit_requested else {})
     if gate or matrix:
         from tempfile import mkdtemp
         reports = Path(mkdtemp(prefix="dev-eval-", dir=path.parent))
@@ -203,25 +231,44 @@ def run_pipeline(path, *, on_promotion=None):
         baseline = evaluate_dev(gate, source_dir, source_step, source_meta["checkpoint_id"], reports)
     for stage in stages:
         name, output, step = stage["name"], Path(stage["output_dir"]).resolve(), stage["steps"]
+        kind = stage.get("_stage_kind")
+        if kind == "cold_start" and not source_meta.get("sft_resume"):
+            raise ValueError("Cold Start requires a verified SFT checkpoint")
+        if kind == "context":
+            target = stage["_context_target"]
+            if target <= source_meta["model_config"]["sequence_len"]:
+                raise ValueError("Context Extension must grow the parent context")
         identity = {
             "mode": stage["mode"], "args": stage.get("args", []), "steps": step,
             "output": str(output), "source_id": source_meta["checkpoint_id"],
         }
+        if kind:
+            identity["stage_contract"] = REGISTRY[kind].identity()
         workers = stage.get("processes", 1)
         if workers > 1:
             identity["processes"] = workers
+        data_sha256 = {label: entry[1] for label, entry in checked.get(name, {}).items()}
         if checked:
-            identity["formal_split_protocol"] = 1
+            if data_sha256 != stage.get("expected_data_sha256", data_sha256):
+                raise ValueError(f"{name} data differs from the pinned training views")
+            identity["formal_split_protocol"] = PROTOCOL
+            identity["data_sha256"] = data_sha256
             identity["gates"] = stage["gates"]
         pipeline_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
-        def verify_binding(metadata):
+        def verify_binding(metadata, *, complete=False):
             record = metadata.get("stage_training", {})
             if (record.get("settings", {}).get("pipeline_id") != pipeline_id
                     or record.get("source", {}).get("checkpoint_id") != source_meta["checkpoint_id"]):
                 raise ValueError(f"{name} output does not belong to the requested pipeline stage")
+            if kind:
+                verify_native_identity(kind, record, complete=complete)
+                if kind == "context" and metadata["model_config"]["sequence_len"] != target:
+                    raise ValueError("Context Extension checkpoint has the wrong sequence length")
             if checked and set(record["inputs"]) - {"schedule"} != set(checked[name]):
                 raise ValueError(f"{name} checkpoint inputs do not match the formal split audit")
+            if checked and record["settings"].get("expected_data_sha256") != data_sha256:
+                raise ValueError(f"{name} checkpoint lacks its consumed-data binding")
             for split, identity in record["inputs"].items():
                 if checked and split != "schedule" and checked[name].get(split) != (identity["path"], identity["sha256"]):
                     raise ValueError(f"{name} input {split} differs from the formal split audit")
@@ -237,7 +284,10 @@ def run_pipeline(path, *, on_promotion=None):
         if not final_path.is_file():
             command = [sys.executable, "-m", f"scripts.{ENTRY_POINTS[stage['mode']]}",
                        "--source-dir", str(source_dir), "--source-step", str(source_step),
+                       "--source-checkpoint-id", source_meta["checkpoint_id"],
                        "--output-dir", str(output), "--steps", str(step), "--pipeline-id", pipeline_id]
+            if kind:
+                command.extend(("--stage-kind", kind))
             if output.is_dir() and any(output.glob("meta_*.json")):
                 resume = find_last_step(output, purpose="resume")
                 boundary = _verify_candidate_checkpoint(output, resume, purpose="resume")
@@ -249,10 +299,12 @@ def run_pipeline(path, *, on_promotion=None):
             if workers > 1:
                 command[1:1] = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={workers}"]
                 command.extend(["--parallel", "data"])
+            if checked:
+                command.extend(["--expected-data-sha256", json.dumps(data_sha256, sort_keys=True)])
             subprocess.run(command + stage.get("args", []), check=True)
 
-        metadata = _verify_candidate_checkpoint(output, step, purpose="model")
-        training = verify_binding(metadata)
+        metadata = _verify_candidate_checkpoint(output, step, purpose="model", verify_all_shards=stage["_formal"])
+        training = verify_binding(metadata, complete=True)
         require_retention_evaluation(metadata, name)
         enforce_gates(name, training, stage.get("gates", []))
         if gate:
@@ -267,8 +319,11 @@ def run_pipeline(path, *, on_promotion=None):
                           "gate_status": "passed" if stage.get("gates") or matrix else "not_evaluated",
                           "metrics": training["after"]}), flush=True)
         source_dir, source_step, source_meta = output, step, metadata
-        if on_promotion is not None:
-            on_promotion(dict(name=name, dir=str(output), step=step, checkpoint_id=metadata["checkpoint_id"]))
+        if on_promotion is not None and (stage.get("gates") or gate or matrix):
+            record = dict(name=name, dir=str(output), step=step, checkpoint_id=metadata["checkpoint_id"])
+            if kind:
+                record["stage_contract"] = REGISTRY[kind].identity()
+            on_promotion(record)
 
 
 def main():

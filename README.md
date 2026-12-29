@@ -4,7 +4,7 @@ Nanochat 提供纯文本 Transformer 的分词、预训练、评估、checkpoint
 
 从原始数据训练纯文本模型，请按[纯文本训练流程](docs/text_training.md)运行 Tokenizer、Base、SFT 和 Chat CLI。生产 checkpoint 的发布与恢复规则见[训练状态说明](docs/text_training_checkpoint.md)。小模型可用 `python -m scripts.verify_text_training --device-type=cpu --mode=all` 执行独立验收。
 
-独立音频功能包括语音识别、声音分类和可选的音频条件文本生成。
+九阶段正式训练、分段准入和历史 D32 / MID 入口见[九阶段正式训练入口](docs/nine_stage_training.md)。
 
 训练精度实验分为 FP32、BF16、FP8 和 FP32-TF32 四项。FP8 使用 BF16 激活与 Tensorwise FP8 矩阵乘法；FP32-TF32 保留 FP32 参数和激活，仅允许 CUDA 的 TF32 矩阵计算。新训练不接受 FP16。
 

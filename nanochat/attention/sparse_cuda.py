@@ -6,10 +6,10 @@ import triton.language as tl
 
 @triton.jit
 def _select(Dot, W, Visible, Id, Score, S: tl.constexpr, K: tl.constexpr,
-            N: tl.constexpr, BATCH_MASK: tl.constexpr, ROWS: tl.constexpr = 0):
+            N: tl.constexpr, BATCH_MASK: tl.constexpr):
     row = tl.program_id(0)
     col = tl.arange(0, N)
-    off = (row if BATCH_MASK else row % (ROWS if ROWS else S)) * S
+    off = (row if BATCH_MASK else row % S) * S
     valid = tl.load(Visible + off + col, col < S, other=0).to(tl.int1)
     total = tl.full((N,), 0., tl.float32)
     for h in tl.static_range(4):

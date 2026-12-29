@@ -23,12 +23,12 @@ import torch
 
 from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, JIEBA_DEFAULT_DICTIONARY_SHA256,
-    JIEBA_PRETOKENIZER_V2, MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer,
-    SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION,
-    TOKENIZER_SNAPSHOT_FILENAME, _check_jieba_v2_runtime, _jieba_tokenizer,
-    get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
+    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, JIEBA_DEFAULT_DICTIONARY_SHA256, JIEBA_PRETOKENIZER_V2,
+    RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION, TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
+    _check_jieba_v2_runtime, _jieba_tokenizer, get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
+    tokenizer_artifact_info, tokenizer_behavior,
 )
+from nanochat.tokenizer_config import TokenizerTrainingConfig, read_tokenizer_config
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
 
@@ -316,8 +316,13 @@ def _matching_manifest(directory, policy, identity):
         manifest = read_tokenizer_manifest(directory)
     except FileNotFoundError as error:
         raise ValueError(f"Tokenizer directory already exists without a reusable matching manifest: {directory}") from error
-    if (not isinstance(manifest, dict) or manifest.get("schema_version") != MANIFEST_VERSION
-            or manifest.get("identity_sha256") != identity or manifest.get("sampling_policy") != policy):
+    recorded_policy = manifest.get("sampling_policy")
+    # A matching older manifest binds the same raw pattern, versions and dictionary.
+    legacy = isinstance(recorded_policy, dict) and "tokenizer_behavior" not in recorded_policy
+    expected_policy = {key: value for key, value in policy.items() if key != "tokenizer_behavior"} if legacy else policy
+    expected_identity = canonical_sha256(expected_policy) if legacy else identity
+    if (manifest.get("schema_version") != MANIFEST_VERSION
+            or manifest.get("identity_sha256") != expected_identity or recorded_policy != expected_policy):
         raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
     if manifest.get("encoding_versions") != {
         name: policy[name] for name in ("rustbpe", "tiktoken", "jieba", "regex") if name in policy
@@ -344,29 +349,41 @@ def _matching_manifest(directory, policy, identity):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_dataset_path_argument(parser)
+    parser.add_argument("--config", type=Path, help="YAML run configuration containing a tokenizer mapping")
     parser.add_argument("--dataset-root-id", action="append",
                         help="Portable logical root ID, repeated in --dataset-path order")
-    parser.add_argument("--max-chars", type=int, default=2_000_000_000, help="Maximum training characters (default: 2B)")
-    parser.add_argument("--doc-cap", type=int, default=10_000, help="Maximum characters per document (default: 10,000)")
-    parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE,
-                        help="Vocabulary size (default: %(default)s)")
+    parser.add_argument("--max-chars", type=int, help="Maximum training characters (default: 2B)")
+    parser.add_argument("--doc-cap", type=int, help="Maximum characters per document (default: 10,000)")
+    parser.add_argument("--vocab-size", type=int, help=f"Vocabulary size (default: {DEFAULT_VOCAB_SIZE})")
     parser.add_argument("--instruction-tokens", action="store_true",
                         help="Reserve the final two logical IDs for ISN in a new tokenizer")
+    parser.add_argument("--mode", choices=TOKENIZER_MODES, help="Tokenizer mode (default: bpe)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--jieba", action="store_true", help="Segment with Jieba before regex and BPE")
     mode.add_argument("--character", action="store_true", help="Train a Unicode character vocabulary with UTF-8 byte fallback")
-    parser.add_argument("--seed", type=int, default=42, help="Seed for shuffling and choosing document windows")
+    parser.add_argument("--seed", type=int, help="Seed for shuffling and choosing document windows (default: 42)")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
-    parser.add_argument("--output-dir", type=Path, help="New tokenizer directory (default: NANOCHAT_BASE_DIR/tokenizer)")
+    parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
     parser.add_argument("--retrain", action="store_true", help="Require a new --output-dir")
     parser.add_argument("--verify-sampled-stream", action="store_true",
                         help="Replay the sampler on a reusable tokenizer and verify its recorded input stream")
     args = parser.parse_args(argv)
-    if min(args.max_chars, args.doc_cap, args.vocab_size) <= 0:
-        parser.error("--max-chars, --doc-cap and --vocab-size must be positive")
-    if args.vocab_size > MAX_TOKENIZER_VOCAB_SIZE:
-        parser.error(f"--vocab-size exceeds the supported limit {MAX_TOKENIZER_VOCAB_SIZE}")
+    legacy_mode = "jieba" if args.jieba else "character" if args.character else None
+    try:
+        yaml_settings = read_tokenizer_config(args.config) if args.config else {}
+        configured = TokenizerTrainingConfig.from_mapping(yaml_settings)
+        modes = {mode for mode in (args.mode, legacy_mode, yaml_settings.get("mode")) if mode is not None}
+        if len(modes) > 1:
+            raise ValueError("Conflicting tokenizer mode in --mode, legacy flags or YAML configuration")
+        values = {name: getattr(args, name) if getattr(args, name) is not None else getattr(configured, name)
+                  for name in ("vocab_size", "max_chars", "doc_cap", "seed")}
+        config = TokenizerTrainingConfig(mode=next(iter(modes), configured.mode), **values)
+        if args.instruction_tokens and config.vocab_size < 267:
+            raise ValueError("Tokenizer vocabulary size must be at least 267 with --instruction-tokens")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    vars(args).update(vars(config))
     if (args.quota_field is None) != (args.quotas_json is None):
         parser.error("--quota-field and --quotas-json must be supplied together")
     if args.retrain and args.output_dir is None:
@@ -374,7 +391,7 @@ def main(argv=None):
     if args.retrain and args.verify_sampled_stream:
         parser.error("--retrain and --verify-sampled-stream cannot be used together")
 
-    directory = (args.output_dir or get_tokenizer_dir()).expanduser().resolve()
+    directory = get_tokenizer_dir(args.output_dir)
     print(f"max_chars: {args.max_chars:,}")
     print(f"doc_cap: {args.doc_cap:,}")
     print(f"vocab_size: {args.vocab_size:,}")
@@ -387,9 +404,9 @@ def main(argv=None):
 def _train_or_reuse(args, directory):
     paths, stamps, input_identity = sampling_inputs(args.dataset_path, args.dataset_root_id)
     budgets = quota_budgets(args.quotas_json, args.max_chars)
-    packages = ("tiktoken",) if args.character else ("rustbpe", "tiktoken")
+    packages = ("tiktoken",) if args.mode == "character" else ("rustbpe", "tiktoken")
     encoding_versions = {name: version(name) for name in packages}
-    if args.jieba:
+    if args.mode == "jieba":
         _jieba_tokenizer()  # Fail before version lookup with an actionable missing-dependency error.
         _check_jieba_v2_runtime()
         encoding_versions["jieba"] = version("jieba")
@@ -399,15 +416,16 @@ def _train_or_reuse(args, directory):
         **input_identity,
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
-        "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.character else SPLIT_PATTERN,
+        "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.mode == "character" else SPLIT_PATTERN,
+        "tokenizer_behavior": tokenizer_behavior(args.mode),
         "special_token_registry_version": 2 if args.instruction_tokens else SPECIAL_TOKEN_REGISTRY_VERSION,
         "python_implementation": platform.python_implementation(),
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,
     }
-    if args.character:
+    if args.mode == "character":
         policy["tokenizer_mode"] = CHARACTER_PRETOKENIZER
-    elif args.jieba:
+    elif args.mode == "jieba":
         policy["tokenizer_mode"] = JIEBA_PRETOKENIZER_V2
         policy["jieba_dictionary_sha256"] = JIEBA_DEFAULT_DICTIONARY_SHA256
     identity = canonical_sha256(policy)
@@ -428,8 +446,9 @@ def _train_or_reuse(args, directory):
                     or any(recorded.get(key) != stats[key] for key in ("characters", "documents", "utf8_bytes"))):
                 raise ValueError("Replayed tokenizer sample stream differs from the training manifest")
         _check_shard_stamps(paths, stamps)
-        print(json.dumps({"status": "reused", "directory": str(directory), "identity_sha256": identity,
-                          "sampled_stream_verified": args.verify_sampled_stream}))
+        tokenizer = RustBPETokenizer.from_directory(directory)
+        print(json.dumps({"status": "reused", "directory": str(directory), "identity_sha256": manifest["identity_sha256"],
+                          "sampled_stream_verified": args.verify_sampled_stream, **tokenizer_artifact_info(tokenizer)}))
         return 0
     if args.verify_sampled_stream:
         raise ValueError("--verify-sampled-stream requires an existing reusable tokenizer directory")
@@ -442,7 +461,7 @@ def _train_or_reuse(args, directory):
     # tokenizing the corpus again just to reject empty training data.
     tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts),
                                                      args.vocab_size - (2 if args.instruction_tokens else 0),
-                                                     jieba=args.jieba, character=args.character)
+                                                     mode=args.mode)
     if args.instruction_tokens:
         tokenizer = tokenizer.with_instruction_tokens()
     train_time = time.perf_counter() - started
@@ -489,8 +508,10 @@ def _train_or_reuse(args, directory):
     except BaseException:
         shutil.rmtree(stage)
         raise
+    tokenizer = RustBPETokenizer.from_directory(directory)
     print(json.dumps({"status": "trained", "directory": str(directory), "identity_sha256": identity,
-                      "sampled": sampled, "vocabulary_diagnostics": diagnostics}, ensure_ascii=False))
+                      "sampled": sampled, "vocabulary_diagnostics": diagnostics,
+                      **tokenizer_artifact_info(tokenizer)}, ensure_ascii=False))
     return 0
 
 

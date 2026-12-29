@@ -178,8 +178,10 @@ def validate_resume_state(meta, step, world):
         raise ValueError("misaligned rank state")
     if key == "stage_resume":
         from nanochat.common import portable_precision
+        from nanochat.training_routes.stage_optimizer import validate_stage_optimizer_layout
 
         contract = state["contract"]
+        validate_stage_optimizer_layout(contract, world)
         version = contract["version"]
         # Older writers can omit informational precision fields. Preserve
         # exact equality for those records, and require canonical parity
@@ -208,7 +210,7 @@ def validate_resume_state(meta, step, world):
         _rl(meta, state, step, world)
 
 
-def validate_optimizer_shard(meta, shard):
+def validate_optimizer_shard(meta, shard, *, rank=None):
     """Inspect memory-mapped state without moving optimizer tensors to the GPU."""
     groups = shard.get("param_groups")
     state = shard.get("state")
@@ -228,7 +230,34 @@ def validate_optimizer_shard(meta, shard):
         validate_slot_layout(groups, state, require_initialized=bool(updates))
     else:
         from nanochat.optimizer_state import validate_slot_layout
+        from nanochat.training_routes.stage_optimizer import STAGE_OPTIMIZER_LAYOUT
+
         validate_slot_layout(groups, state, require_initialized=bool(updates))
+        contract = meta["stage_resume"]["contract"]
+        if contract.get("optimizer_state_layout") == STAGE_OPTIMIZER_LAYOUT:
+            info = shard.get("stage_optimizer_shard")
+            if (not isinstance(info, dict) or info.get("layout") != STAGE_OPTIMIZER_LAYOUT
+                    or info.get("world_size") != contract["world_size"]
+                    or type(info.get("rank")) is not int or not 0 <= info["rank"] < info["world_size"]
+                    or (rank is not None and info["rank"] != rank)):
+                raise ValueError("Stage optimizer shard layout or rank does not match the checkpoint")
+            mapping = info.get("param_groups")
+            if not isinstance(mapping, list) or len(mapping) != len(groups):
+                raise ValueError("Stage optimizer shard has an invalid parameter group mapping")
+            names = set()
+            for row, group in zip(mapping, groups, strict=True):
+                if (not isinstance(row, dict) or row.get("kind") != group["kind"]
+                        or row.get("expert_local") is not group.get("expert_local", False)
+                        or row.get("shard_small") is not group.get("shard_small", False)
+                        or not isinstance(row.get("parameters"), list)
+                        or len(row["parameters"]) != len(group["params"])):
+                    raise ValueError("Stage optimizer shard has an invalid parameter group mapping")
+                for name, shape, dtype in row["parameters"]:
+                    if (not isinstance(name, str) or not name or name in names
+                            or not isinstance(shape, tuple) or any(type(n) is not int or n < 1 for n in shape)
+                            or not isinstance(dtype, str)):
+                        raise ValueError("Stage optimizer shard has an invalid parameter mapping")
+                    names.add(name)
         rng = shard["stage_rng"]
         random.Random(0).setstate(rng["sampler"])
         torch.Generator(device="cpu").set_state(rng["cpu"])

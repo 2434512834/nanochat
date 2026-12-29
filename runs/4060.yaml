@@ -2,14 +2,17 @@ data:
   source_dir: /hy-tmp/datasets/LCCC-Base/source
   parquet_output_dir: /hy-tmp/datasets/LCCC-Base/parquet
 tokenizer:
+  mode: jieba
   vocab_size: 13000
   max_chars: 2000000
+  doc_cap: 10000
+  seed: 42
 model:
   depth: 2
   aspect_ratio: 128
   head_dim: 64
   attention: gqa-2
-  attention_backend: fa2
+  attention_backend: sdpa
   ffn_activation: swiglu
   # Optional ffn_align (128), and either ffn_expansion (default 2.76)
   # or ffn_hidden_dim. Omit both to use the common expansion.

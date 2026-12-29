@@ -5,6 +5,7 @@ import codecs
 import hashlib
 import json
 import os
+import pickle
 import re
 import stat
 import threading
@@ -12,6 +13,8 @@ from collections import Counter
 from contextlib import contextmanager
 from functools import cached_property, lru_cache
 from importlib.metadata import version
+from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -96,6 +99,8 @@ JIEBA_DEFAULT_DICTIONARY_SHA256 = "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028
 REGEX_PRETOKENIZER_VERSION = "2025.9.1"
 CHARACTER_PRETOKENIZER = "unicode-character-v1"
 CHARACTER_PATTERN = r"(?s:.)"
+TOKENIZER_MODES = ("bpe", "jieba", "character")
+_PRETOKENIZERS = {"bpe": None, "jieba": JIEBA_PRETOKENIZER_V2, "character": CHARACTER_PRETOKENIZER}
 _JIEBA_V2_PIECES = regex.compile(
     r"\p{Han}+|[\p{L}\p{M}--\p{Han}]+|\p{N}+|\p{P}+|\p{S}+"
     r"|\r\n|\r|\n|[^\S\r\n]+|(?s:.)", regex.V1,
@@ -105,6 +110,26 @@ _JIEBA_V2_PIECES = regex.compile(
 def native_split_pattern(pretokenizer):
     """The split pattern allowed for a native tokenizer mode."""
     return CHARACTER_PATTERN if pretokenizer == CHARACTER_PRETOKENIZER else SPLIT_PATTERN
+
+
+def native_tokenizer_mode(pretokenizer):
+    if pretokenizer in (JIEBA_PRETOKENIZER, JIEBA_PRETOKENIZER_V2):
+        return "jieba"
+    return "character" if pretokenizer == CHARACTER_PRETOKENIZER else "bpe"
+
+
+def tokenizer_behavior(mode):
+    """Identify the versioned rules used for new tokenizer training."""
+    if mode not in TOKENIZER_MODES:
+        raise ValueError(f"Invalid tokenizer mode {mode!r}")
+    pretokenizer = _PRETOKENIZERS[mode]
+    pattern = native_split_pattern(pretokenizer)
+    return {
+        "mode": mode, "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
+        "pretokenizer": pretokenizer, "split_pattern_sha256": hashlib.sha256(pattern.encode("utf-8")).hexdigest(),
+        **({"dictionary_sha256": JIEBA_DEFAULT_DICTIONARY_SHA256, "regex_version": REGEX_PRETOKENIZER_VERSION}
+           if mode == "jieba" else {}),
+    }
 
 
 @lru_cache(maxsize=1)
@@ -121,12 +146,14 @@ def _jieba_tokenizer():
     import jieba
     from importlib.resources import files
 
-    dictionary = files("jieba").joinpath("dict.txt")
-    if hashlib.sha256(dictionary.read_bytes()).hexdigest() != JIEBA_DEFAULT_DICTIONARY_SHA256:
+    dictionary = files("jieba").joinpath("dict.txt").read_bytes()
+    if hashlib.sha256(dictionary).hexdigest() != JIEBA_DEFAULT_DICTIONARY_SHA256:
         raise ValueError("Jieba default dictionary differs from the tokenizer's pinned dictionary")
 
     segmenter = jieba.Tokenizer()
-    segmenter.initialize()
+    # Build the frequency table from the verified bytes.
+    segmenter.FREQ, segmenter.total = segmenter.gen_pfdict(BytesIO(dictionary))
+    segmenter.initialized = True
     return segmenter
 
 
@@ -318,24 +345,41 @@ class RustBPETokenizer:
         return type(self)(enc, _BOS_TOKEN, versions=self.get_encoding_versions(), pretokenizer=self.pretokenizer)
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size, *, jieba=False, character=False):
+    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None, jieba=False, character=False):
         if jieba and character:
             raise ValueError("Jieba and Unicode character modes are mutually exclusive.")
+        legacy_mode = "jieba" if jieba else "character" if character else None
+        if mode is not None and legacy_mode is not None and mode != legacy_mode:
+            raise ValueError("Tokenizer mode conflicts with the legacy mode flag.")
+        mode = mode if mode is not None else legacy_mode or "bpe"
+        if mode not in TOKENIZER_MODES:
+            raise ValueError(f"Invalid tokenizer mode {mode!r}.")
         special_tokens = dict(SPECIAL_TOKEN_IDS_V1)
         if type(vocab_size) is not int or vocab_size > MAX_TOKENIZER_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be an integer at most {MAX_TOKENIZER_VOCAB_SIZE}.")
         vocab_size_no_special = vocab_size - len(special_tokens)
         if vocab_size_no_special < _BYTE_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be at least {_BYTE_VOCAB_SIZE + len(special_tokens)}, got {vocab_size}.")
-        if character:
-            return cls._train_characters(text_iterator, vocab_size_no_special - _BYTE_VOCAB_SIZE)
+        def validated_texts():
+            for text in text_iterator:
+                _validate_text(text)
+                if text:
+                    yield text
+
+        texts = validated_texts()
+        first = next(texts, None)
+        if first is None:
+            raise ValueError("Tokenizer training requires nonempty text.")
+        texts = chain((first,), texts)
+        if mode == "character":
+            return cls._train_characters(texts, vocab_size_no_special - _BYTE_VOCAB_SIZE)
         tokenizer = rustbpe.Tokenizer()
-        pretokenizer = JIEBA_PRETOKENIZER_V2 if jieba else None
-        if jieba:
+        pretokenizer = _PRETOKENIZERS[mode]
+        if mode == "jieba":
             _check_jieba_v2_runtime()
             segmenter = _jieba_tokenizer()
-            text_iterator = (piece for text in text_iterator for piece in _jieba_v2_pieces(text, segmenter))
-        tokenizer.train_from_iterator(text_iterator, vocab_size_no_special, pattern=SPLIT_PATTERN)
+            texts = (piece for text in texts for piece in _jieba_v2_pieces(text, segmenter))
+        tokenizer.train_from_iterator(texts, vocab_size_no_special, pattern=SPLIT_PATTERN)
         # Shift every learned merge by the same amount to reserve the fixed IDs and preserve merge priority.
         mergeable_ranks = {
             bytes(token): rank if rank < _BYTE_VOCAB_SIZE else rank + len(special_tokens)
@@ -349,8 +393,8 @@ class RustBPETokenizer:
             explicit_n_vocab=len(mergeable_ranks) + len(special_tokens),
         )
         versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
-        if jieba:
-            versions["jieba"] = version("jieba")
+        if mode == "jieba":
+            versions.update(jieba=version("jieba"), regex=version("regex"))
         return cls(enc, _BOS_TOKEN, versions=versions, pretokenizer=pretokenizer)
 
     @classmethod
@@ -359,7 +403,6 @@ class RustBPETokenizer:
         # compete for the remaining vocabulary slots.
         counts = Counter()
         for text in texts:
-            _validate_text(text)
             if not text.isascii():
                 counts.update(char for char in text if not char.isascii())
         learned = sorted(counts, key=lambda char: (-counts[char], char))[:capacity]
@@ -373,7 +416,7 @@ class RustBPETokenizer:
     @classmethod
     def from_directory(cls, tokenizer_dir, *, expected_sha256=None):
         """Load a canonical JSON tokenizer, optionally bound to an independent SHA-256."""
-        directory = Path(tokenizer_dir)
+        directory = Path(tokenizer_dir).expanduser().resolve()
         snapshot_path = directory / TOKENIZER_SNAPSHOT_FILENAME
         snapshot = read_tokenizer_snapshot(snapshot_path)
         digest = hashlib.sha256(snapshot).hexdigest()
@@ -385,8 +428,8 @@ class RustBPETokenizer:
         try:
             manifest = read_tokenizer_manifest(directory)
         except FileNotFoundError:
-            pass
-        else:
+            manifest = None
+        if manifest is not None:
             outputs = manifest.get("outputs")
             expected = {"sha256": digest, "size": len(snapshot)}
             if (manifest.get("tokenizer_snapshot_sha256") != digest
@@ -396,7 +439,47 @@ class RustBPETokenizer:
             expected_vocab_size = manifest.get("actual_vocab_size")
             if type(expected_vocab_size) is not int or expected_vocab_size <= 0:
                 raise ValueError("Tokenizer training manifest must declare its actual vocabulary size.")
-        return cls.from_snapshot_bytes(snapshot, versions=versions, expected_vocab_size=expected_vocab_size)
+        tokenizer = cls.from_snapshot_bytes(snapshot, versions=versions, expected_vocab_size=expected_vocab_size)
+        tokenizer._artifact_path = snapshot_path
+        if manifest is not None:
+            tokenizer._check_manifest_artifacts(directory, manifest)
+        return tokenizer
+
+    def _check_manifest_artifacts(self, directory, manifest):
+        policy = manifest.get("sampling_policy")
+        records = manifest["outputs"]
+        if "sampling_policy" in manifest or "identity_sha256" in manifest:
+            if not isinstance(policy, dict):
+                raise ValueError("Invalid tokenizer sampling policy.")
+            identity = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":"),
+                                                 ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+            if identity != manifest.get("identity_sha256"):
+                raise ValueError("Tokenizer training manifest sampling identity differs.")
+            behavior = policy.get("tokenizer_behavior")
+            if (("tokenizer_behavior" in policy and behavior != tokenizer_behavior(native_tokenizer_mode(self.pretokenizer)))
+                    or policy.get("pattern") != self.enc._pat_str
+                    or policy.get("tokenizer_mode") != self.pretokenizer
+                    or policy.get("special_token_registry_version") != self.registry_version
+                    or type(policy.get("vocab_size")) is not int
+                    or not self.get_vocab_size() <= policy["vocab_size"] <= MAX_TOKENIZER_VOCAB_SIZE):
+                raise ValueError("Tokenizer training manifest does not describe the loaded snapshot.")
+            self._target_vocab_size = policy["vocab_size"]
+            if TOKENIZER_BYTES_FILENAME not in records:
+                raise ValueError("Tokenizer training manifest is missing its token_bytes.pt record.")
+        if TOKENIZER_BYTES_FILENAME in records:
+            import torch
+
+            path = directory / TOKENIZER_BYTES_FILENAME
+            data = _read_bounded(path, MAX_TOKENIZER_VOCAB_SIZE * 8 + 65_536)
+            if records[TOKENIZER_BYTES_FILENAME] != {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}:
+                raise ValueError(f"Tokenizer byte weights do not match the training manifest: {path}")
+            try:
+                lengths = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+            except (EOFError, OSError, RuntimeError, ValueError, pickle.UnpicklingError) as error:
+                raise ValueError(f"Invalid tokenizer byte weights: {path}") from error
+            if (not isinstance(lengths, torch.Tensor) or lengths.dtype != torch.int32
+                    or not torch.equal(lengths, get_token_bytes(tokenizer=self))):
+                raise ValueError(f"Tokenizer byte weights differ from the bound vocabulary: {path}")
 
     @cached_property
     def _snapshot_bytes(self) -> bytes:
@@ -639,12 +722,28 @@ class RustBPETokenizer:
         directory = Path(tokenizer_dir)
         directory.mkdir(parents=True, exist_ok=True)
         snapshot_path = directory / TOKENIZER_SNAPSHOT_FILENAME
+        snapshot = self.to_snapshot_bytes()
+
+        def check_existing():
+            if snapshot_path.is_symlink() or read_tokenizer_snapshot(snapshot_path) != snapshot:
+                raise ValueError(f"Refusing to overwrite a published tokenizer: {snapshot_path}")
+            self.from_directory(directory)
+
+        if snapshot_path.exists() or snapshot_path.is_symlink():
+            check_existing()
+            return
+        if any((directory / name).exists() or (directory / name).is_symlink()
+               for name in (TOKENIZER_MANIFEST_FILENAME, TOKENIZER_BYTES_FILENAME)):
+            raise ValueError(f"Refusing to publish into an incomplete tokenizer directory: {directory}")
         staged = None
         try:
             with NamedTemporaryFile(dir=directory, prefix=".tokenizer-", delete=False) as stream:
                 staged = Path(stream.name)
-                stream.write(self.to_snapshot_bytes())
-            os.replace(staged, snapshot_path)
+                stream.write(snapshot)
+            try:
+                os.link(staged, snapshot_path)
+            except FileExistsError:
+                check_existing()
         finally:
             if staged is not None:
                 staged.unlink(missing_ok=True)
@@ -708,15 +807,34 @@ def render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assist
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 
-def get_tokenizer():
-    return RustBPETokenizer.from_directory(get_tokenizer_dir(),
-                                           expected_sha256=os.environ.get("NANOCHAT_TOKENIZER_SHA256"))
+def get_tokenizer(tokenizer_dir=None, *, expected_sha256=None):
+    if expected_sha256 is None:
+        expected_sha256 = os.environ.get("NANOCHAT_TOKENIZER_SHA256") or None
+    return RustBPETokenizer.from_directory(get_tokenizer_dir(tokenizer_dir), expected_sha256=expected_sha256)
 
 
-def get_tokenizer_dir():
+def get_tokenizer_dir(tokenizer_dir=None):
     from nanochat.common import get_base_dir
 
-    return Path(os.environ.get("NANOCHAT_TOKENIZER_DIR") or Path(get_base_dir()) / "tokenizer").expanduser().resolve()
+    if tokenizer_dir == "":
+        raise ValueError("An explicit tokenizer directory must be nonempty")
+    selected = tokenizer_dir if tokenizer_dir is not None else os.environ.get("NANOCHAT_TOKENIZER_DIR")
+    return Path(selected or Path(get_base_dir()) / "tokenizer").expanduser().resolve()
+
+
+def tokenizer_artifact_info(tokenizer):
+    path = getattr(tokenizer, "_artifact_path", None)
+    native = tokenizer.registry_version is not None
+    return {
+        "tokenizer_dir": str(path.parent) if path is not None else None,
+        "tokenizer_snapshot": str(path) if path is not None else None,
+        "tokenizer_mode": native_tokenizer_mode(tokenizer.pretokenizer) if native else "external",
+        "pretokenizer": tokenizer.pretokenizer,
+        "target_vocab_size": getattr(tokenizer, "_target_vocab_size", None),
+        "actual_vocab_size": tokenizer.get_vocab_size(),
+        "tokenizer_sha256": tokenizer_sha256(tokenizer) if native else None,
+        "special_token_registry_version": tokenizer.registry_version,
+    }
 
 def get_token_bytes(device="cpu", *, tokenizer=None):
     """Derive BPB byte weights from the active tokenizer, including its special IDs."""

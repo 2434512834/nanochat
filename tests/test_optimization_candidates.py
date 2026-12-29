@@ -92,8 +92,7 @@ def test_qsa_tied_underfilled_and_over_budget_rows_match_causal_oracle(device, s
     args = (torch.zeros(2, n, 4, 8, device=device), torch.zeros(2, n, 8, device=device),
             model.cos[:, :n].expand(2, -1, -1, -1), model.sin[:, :n].expand(2, -1, -1, -1), mask)
     dense = layer._mask(*args)
-    parts = layer._mask(*args, compact=True)
-    ids, bias = [torch.cat(rows, 1) for rows in zip(*parts, strict=True)]
+    ids, bias = layer._mask(*args, compact=True)
     for row, labels in enumerate(docs.tolist()):
         for pos, label in enumerate(labels):
             start = labels.index(label)

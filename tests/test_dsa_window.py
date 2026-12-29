@@ -36,18 +36,23 @@ def test_dsa_sliding_window_excludes_expired_history(device, latent, length, mon
     if latent:
         poisoned.hybrid[0][0][:, :expired] = torch.nan
     layer = model.transformer.h[0].attn
-    attend = layer._attend
+    gather, select = layer._gather, layer._select
     reads = []
 
-    def trace(q, k, v, iq, ik, weights, visible):
-        reads.append((k.size(1), v.size(1), ik.size(1)))
-        return attend(q, k, v, iq, ik, weights, visible)
+    def trace_selection(iq, ik, weights, visible):
+        reads.append(ik.size(1))
+        return select(iq, ik, weights, visible)
 
-    monkeypatch.setattr(layer, "_attend", trace)
+    def trace_gather(q, k, v, ids, scores):
+        reads.extend((k.size(1), v.size(1)))
+        return gather(q, k, v, ids, scores)
+
+    monkeypatch.setattr(layer, "_select", trace_selection)
+    monkeypatch.setattr(layer, "_gather", trace_gather)
     for part in (prompt[:, 8:8 + length], prompt[:, 8 + length:9 + length]):
         expected = model(part, kv_cache=clean)
         actual = model(part, kv_cache=poisoned)
         assert expected.isfinite().all()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert reads[-1] == (part.size(1) + config.short_window,) * 3
+        assert reads[-3:] == [part.size(1) + config.short_window] * 3
     assert k[:, :expired].isnan().all() and v[:, :expired].isposinf().all()

@@ -24,30 +24,42 @@ fi
 python -c 'from scripts.cloud_torch24_compat import probe_runtime; probe_runtime()'
 export NANOCHAT_OFFLINE=1
 export NANOCHAT_BASE_DIR="$work/base"
+export NANOCHAT_TOKENIZER_DIR="$work/base/tokenizer"
 
 revision=f10e2a940db862dd744a4f92faa4c90f58f4c567
 archive="$work/source/LCCC-base-split.zip"
-curl -fL --retry 3 \
-  "https://www.modelscope.cn/datasets/OmniData/LCCC/resolve/$revision/raw/LCCC-base-split.zip" \
-  -o "$archive"
-printf '%s  %s\n' f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886 "$archive" | sha256sum -c -
-for split in train valid test; do
-  unzip -p "$archive" "LCCC-base_${split}.json" > "$work/source/raw/LCCC-base_${split}.json"
-done
-printf '%s  %s\n' f3a6bb3d3f0436bfad341d118b85b8f9e3cd4d71f89445b5824b358172501ffb "$work/source/raw/LCCC-base_train.json" | sha256sum -c -
-printf '%s  %s\n' 9f69063fc36067426ad9f7ac2c50769388065867ddd127e2fbc398df929637f0 "$work/source/raw/LCCC-base_valid.json" | sha256sum -c -
-printf '%s  %s\n' 80e7b6aff91093c1676519e1550265ea70a10fbc9cf3a3a52277176f63b7c79b "$work/source/raw/LCCC-base_test.json" | sha256sum -c -
+raw=${LCCC_SOURCE_DIR:-"$work/source/raw"}
+if [[ -z ${LCCC_SOURCE_DIR:-} ]]; then
+  curl -fL --retry 3 \
+    "https://www.modelscope.cn/datasets/OmniData/LCCC/resolve/$revision/raw/LCCC-base-split.zip" \
+    -o "$archive"
+  printf '%s  %s\n' f5203511cd8d6a608008af0aa290aa516d983abc16aa510471e3c4ee6bca7886 "$archive" | sha256sum -c -
+  for split in train valid test; do
+    unzip -p "$archive" "LCCC-base_${split}.json" > "$raw/LCCC-base_${split}.json"
+  done
+fi
+printf '%s  %s\n' f3a6bb3d3f0436bfad341d118b85b8f9e3cd4d71f89445b5824b358172501ffb "$raw/LCCC-base_train.json" | sha256sum -c -
+printf '%s  %s\n' 9f69063fc36067426ad9f7ac2c50769388065867ddd127e2fbc398df929637f0 "$raw/LCCC-base_valid.json" | sha256sum -c -
+printf '%s  %s\n' 80e7b6aff91093c1676519e1550265ea70a10fbc9cf3a3a52277176f63b7c79b "$raw/LCCC-base_test.json" | sha256sum -c -
 
-python -m data.cli convert --dataset-path "$work/source/raw" \
+python -m data.cli convert --dataset-path "$raw" \
   --output-dir "$work/derived" --preserve-turns --session-isolation
 dataset="$work/derived/lccc_base"
 python -m data.cli verify --dataset-dir "$dataset" --reject-cross-split
 python -m scripts.audit_lccc_derived --dataset-path "$dataset" \
   --output "$work/reports/accepted_quality_scan.json"
 
-python -m scripts.tok_train --dataset-path "$dataset" --vocab-size 16384 \
-  --max-chars 50000000 --doc-cap 10000 --seed 42 \
-  --output-dir "$work/base/tokenizer" --retrain --verify-sampled-stream
+tokenizer_args=(--dataset-path "$dataset" --vocab-size 16384 --mode "${NANOCHAT_LCCC_TOKENIZER_MODE:-bpe}"
+  --max-chars 50000000 --doc-cap 10000 --seed 42 --output-dir "$NANOCHAT_TOKENIZER_DIR")
+python -m scripts.tok_train "${tokenizer_args[@]}" --retrain
+python -m scripts.tok_train "${tokenizer_args[@]}" --verify-sampled-stream
+NANOCHAT_TOKENIZER_SHA256=$(python - "$NANOCHAT_TOKENIZER_DIR" <<'PY'
+import sys
+from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
+print(tokenizer_sha256(RustBPETokenizer.from_directory(sys.argv[1])))
+PY
+)
+export NANOCHAT_TOKENIZER_SHA256
 
 export LCCC_ACCEPT_DATASET="$dataset"
 export LCCC_ACCEPT_BASE="$work/base"

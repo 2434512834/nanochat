@@ -47,7 +47,7 @@ def reward_sources(stages):
             raise ValueError("Expected reward arguments")
         flags = [a.split("=", 1)[0] for a in args]
         if (any(flags.count(key) != 1 for key in ("--kind", "--train", "--validation"))
-                or set(flags) & {"--output", "--source-dir", "--source-step"}):
+                or set(flags) & {"--output", "--source-dir", "--source-step", "--expected-data-sha256"}):
             raise ValueError("Automatic reward training needs unique kind, train and validation options")
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         kinds = ("pair", "outcome") if stage.get("mode") == "dpo" else ("process", "outcome")
@@ -74,7 +74,11 @@ def stage_sources(stage):
     args, _ = parser.parse_known_args(raw)
     yield "train", args.train, False
     yield "validation", args.validation, True
+    seen = {"train", "validation", "replay", "replay_validation", "schedule"}
     for name, path in args.task:
+        if name in seen:
+            raise ValueError(f"Duplicate or reserved dataset label: {name}")
+        seen.add(name)
         yield name, path, False
     if getattr(args, "replay", None):
         yield "replay", args.replay, False
@@ -83,10 +87,16 @@ def stage_sources(stage):
 
 
 def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=(), sft_rows=None,
-                       session_isolation=False, parquet_view=None, repair_train=(), inventory=None):
+                       session_isolation=False, parquet_view=None, repair_train=(), inventory=None, history=None):
     from .session_audit import scan_view
+    from .data_exposure import TEST_ROLES, check_sources, require_test_independence
     if type(session_isolation) is not bool or (parquet_view is not None and not session_isolation):
         raise ValueError("Parquet session checks require session_isolation")
+    historical_sources = history["sources"] if history is not None else ()
+    historical_test, current_test = set(), set()
+    check_sources((source for source in historical_sources if source["data_role"] in TEST_ROLES),
+                  historical_test, train=False)
+    session_isolation = session_isolation or bool(historical_test)
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
     reward_prompts = set(reward_prompts)
     normalized = {bytes.fromhex(key.removeprefix("reward_question:"))
@@ -113,8 +123,17 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
         if cfg:
             plans.add(cfg)
     for validation in (True, False):
+        if not validation:
+            require_test_independence(held_out, current_test | historical_test)
+            held_out.update(current_test)
+            check_sources(historical_sources, held_out, train=True)
+            held_out.update(historical_test)
+            check_sources((source for source in historical_sources if source["data_role"] not in TEST_ROLES),
+                          held_out, train=False)
         if parquet_view is not None:
-            scan_view(parquet_view, held_out, validation, inventory)
+            test_keys = scan_view(parquet_view, held_out, validation, inventory, dev_keys=dev_keys)
+            if validation:
+                current_test.update(test_keys)
         if not validation:
             repair = SplitGuard("dpo", held_out=held_out, reward=check_rewards, session_isolation=session_isolation)
             for row in repair_train:
@@ -149,7 +168,8 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
                 continue
             path = Path(path).resolve()
             reward = stage.get("kind") in ("pair", "outcome", "process")
-            guard = SplitGuard(stage["mode"], held_out=held_out, include_documents=True,
+            mode = "dpo" if name == "train" and stage.get("teacher_prompt_source") else stage["mode"]
+            guard = SplitGuard(mode, held_out=held_out, include_documents=True,
                                session_isolation=session_isolation,
                                reward=reward or (validation and check_rewards))
             digest = hashlib.sha256()

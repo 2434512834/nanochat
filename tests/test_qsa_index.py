@@ -83,8 +83,7 @@ def test_compact_tokens_include_only_visible_groups_and_tail(backend, packed):
     k = torch.ones(2, 41, 16, device=device)
     cos = torch.ones(2, 41, 1, 8, device=device)
     with torch.inference_mode():
-        parts = layer._mask(q, k, cos, cos * 0, docs, compact=True, chunk_size=8)
-        ids, bias = (torch.cat(piece, 1) for piece in zip(*parts))
+        ids, bias = layer._mask(q, k, cos, cos * 0, docs, compact=True)
     assert ids.dtype == torch.int32
     for b, cut in enumerate((5, 10)):
         for i in range(41):

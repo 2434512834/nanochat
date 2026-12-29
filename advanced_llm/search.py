@@ -10,7 +10,7 @@ import torch
 from .checkpoint import record
 from .config import load, validate
 from .data import prepare
-from .experiment import run
+from .experiment import require_current_training, run
 
 
 def candidates(base, kv_heads, gdn_every, rotary):
@@ -51,6 +51,8 @@ def main():
     if bool(args.dataset) != bool(args.device):
         parser.error("Provide both dataset and device to train, or neither to export recipes")
     base = load(args.base)
+    if args.dataset is not None:
+        require_current_training(base)
     grid = candidates(base, args.kv_heads, args.gdn_every, args.rotary)
     args.out.mkdir(parents=True, exist_ok=False)
     for tag, recipe in grid.items():

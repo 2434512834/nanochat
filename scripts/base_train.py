@@ -57,7 +57,7 @@ from nanochat.dataset_isolation import admit_base_dataset, dataset_identity, ver
 from nanochat.common import (print0, DummyWandb, print_banner,
                              get_base_dir, autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
-from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, get_token_bytes
+from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, get_token_bytes, tokenizer_artifact_info
 from nanochat.checkpoint_manager import (
     finalize_base_checkpoint,
     load_checkpoint_with_tokenizer,
@@ -145,7 +145,7 @@ if parallel_path is not None:
         parallel_config.prepare(args, cli_supplied, get_base_dir())
     except (OSError, ValueError) as error:
         parser.error(str(error))
-cpu_distributed = args.expert_parallel or parallel_config is not None
+cpu_distributed = args.expert_parallel or parallel_config is not None or args.cpu_data_parallel
 if strict_replay:
     torch.use_deterministic_algorithms(True)
 if args.resume_from_step == -1 and not args.resume:
@@ -187,6 +187,8 @@ if args.total_batch_size not in (None, -1) and args.total_batch_size <= 0:
     parser.error("--total-batch-size must be -1 (automatic) or positive")
 if args.resume_from_step < -1:
     parser.error("--resume-from-step must be -1 or nonnegative")
+if args.resume_from_step >= 0 and args.tokenizer_dir is not None:
+    parser.error("--tokenizer-dir applies to fresh BASE runs; resume loads the bound checkpoint tokenizer")
 if args.num_iterations != -1 and args.num_iterations <= 0:
     parser.error("--num-iterations must be -1 or positive")
 if args.target_flops != -1 and (not math.isfinite(args.target_flops) or args.target_flops <= 0):
@@ -216,8 +218,6 @@ if (args.short_window is not None and not args.resume and args.resume_from_step 
     parser.error("--short-window must be between 1 and the long window")
 if args.resume_from_step == -1 and not args.resume:
     try:
-        if args.mtp_block_attention and not resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth")):
-            parser.error("--mtp-block-attention requires --mtp or a positive --mtp-depth")
         head_layout(args.depth, args.aspect_ratio, args.head_dim,
                     ATTENTION_KV_HEADS.get(args.attention or DEFAULT_TRAIN_ATTENTION))
     except ValueError as error:
@@ -237,6 +237,8 @@ if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS
     parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
 if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
+from nanochat.cpu_profiles import runtime as cpu_runtime
+cpu_execution = cpu_runtime.prepare(args, device_type, parser)
 try:
     launch_world_size = validate_distributed_launch(os.environ, device_type, cpu_distributed=cpu_distributed)
 except ValueError as error:
@@ -269,7 +271,7 @@ def check_offline_resources():
     )
     missing = preflight_offline(
         dataset_paths=offline_dataset_paths,
-        tokenizer_dir=None if args.resume_from_step >= 0 else get_tokenizer_dir(),
+        tokenizer_dir=None if args.resume_from_step >= 0 else get_tokenizer_dir(args.tokenizer_dir),
         model_paths=offline_model_paths, core_eval=False,
         attention_backend=requested_backend, base_dir=offline_base_dir,
     )
@@ -303,7 +305,9 @@ if args.expert_parallel:
         setattr(args, switch, "off")
 from nanochat.training import configure_training_precision
 precision = configure_training_precision(
-    device, args, parser, requested_backend, update_matmul_mode=True)
+    device, args, parser, requested_backend, update_matmul_mode=True, cpu_execution=cpu_execution)
+if cpu_execution is not None:
+    print0(f"CPU execution {json.dumps(cpu_execution.contract(), ensure_ascii=False)}")
 stop_signals = StopSignals()
 stop_signals.install()
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
@@ -374,9 +378,13 @@ if resuming:
         except Exception as error:
             checkpoint_load_error = f"{type(error).__name__}: {error}"
         raise_if_distributed_loader_error(checkpoint_load_error, "BASE checkpoint load failed")
-    saved_parallel = meta_data.get("parallel")
-    if isinstance(saved_parallel, dict) and "recompute" in saved_parallel:
-        saved_parallel = {key: value for key, value in saved_parallel.items() if key != "recompute"}
+    from nanochat.checkpoint_execution import normalize_execution_options, validate_training_execution
+    try:
+        validate_training_execution(meta_data)
+        cpu_runtime.validate_resume(meta_data, cpu_execution)
+        saved_parallel = normalize_execution_options(meta_data.get("parallel"))
+    except ValueError as error:
+        parser.error(str(error))
     if saved_parallel != (parallel_config.contract() if parallel_config is not None else None):
         parser.error("checkpoint requires its original parallel contract and world size")
     if parallel_config is not None:
@@ -407,7 +415,7 @@ if resuming:
         restore_switches(args, saved_user_options, cli_supplied)
     except ValueError as error:
         parser.error(str(error))
-    for option in ("length_warmup", "gap_every", "fim_spm_rate", "mtp_block_attention"):
+    for option in ("length_warmup", "gap_every", "fim_spm_rate"):
         if option in saved_user_options:
             frozen_options += (option,)
         elif getattr(args, option):
@@ -430,7 +438,7 @@ if resuming:
     args.fp32_matmul_mode = saved_mode
     from nanochat.training import configure_training_precision
     precision = configure_training_precision(
-        device, args, parser, requested_backend)
+        device, args, parser, requested_backend, cpu_execution=cpu_execution)
     if args.fp8 and device_type != "cuda":
         parser.error("the resumed --fp8 training policy requires a CUDA device")
     if args.fp8_recipe != "tensorwise":
@@ -478,7 +486,7 @@ if resuming:
             parser.error("--budget-spent-gpu-hours cannot reduce the checkpoint's charged usage")
         args.budget_spent_gpu_hours = max(args.budget_spent_gpu_hours or 0.0, charged_hours)
 else:
-    tokenizer = get_tokenizer()
+    tokenizer = get_tokenizer(args.tokenizer_dir, expected_sha256=args.tokenizer_sha256)
     tokenizer_verified = True
     fingerprint = tokenizer_sha256(tokenizer)
     if distributed:
@@ -486,6 +494,9 @@ else:
         dist.all_gather_object(fingerprints, fingerprint)
         if len(set(fingerprints)) != 1:
             raise ValueError("Training ranks loaded different tokenizers.")
+if args.tokenizer_sha256 is not None and tokenizer_sha256(tokenizer) != args.tokenizer_sha256:
+    parser.error("--tokenizer-sha256 differs from the checkpoint tokenizer")
+print0(f"Tokenizer: {json.dumps(tokenizer_artifact_info(tokenizer), ensure_ascii=False)}")
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 
 try:
@@ -856,7 +867,8 @@ else:
         parser.error("--dsa-top-k requires --attention dsa")
     args.ffn_activation = args.ffn_activation or DEFAULT_FFN_ACTIVATION
     args.model_seed = 42 if args.model_seed is None else args.model_seed
-    args.embedding_precision = args.embedding_precision or "A"
+    cpu_mixed = cpu_execution is not None and precision.dtype == torch.bfloat16
+    args.embedding_precision = args.embedding_precision or ("C" if cpu_mixed else "A")
     args.ffn_align = 128 if args.ffn_align is None else args.ffn_align
 
     # Data order has its own seed. Only model initialization uses this seed.
@@ -907,9 +919,12 @@ if args.residual_gate_probe_every:
 if model.config.mx_qat and args.fp8:
     parser.error("--mx-qat cannot be combined with --fp8")
 check_fp8(gpu_profile, args.fp8, parser)
-preference = gpu_attention.choose(gpu_profile, (prior_policy.get("attention_backend")
-                                  if resuming and explicit_backend in (None, "auto") else explicit_backend),
-                                  model.config, precision.dtype)
+preference = explicit_backend
+if not args.fa2_deterministic:
+    preference = gpu_attention.training_default(gpu_profile, explicit_backend, resuming=resuming)
+if resuming and explicit_backend in (None, "auto"):
+    preference = prior_policy.get("attention_backend")
+preference = gpu_attention.choose(gpu_profile, preference, model.config, precision.dtype)
 requested_backend = training_backend(model.config, device, precision.dtype, preference)
 if args.full_sequence_backend == "standard":
     args.full_sequence_backend = None
@@ -966,6 +981,12 @@ attention_report = configure_training_attention(
     Path(checkpoint_dir), ddp_rank,
 )
 backend = attention_report["selected"]
+if cpu_execution is not None:
+    try:
+        cpu_execution.configure_model(model)
+        cpu_execution.check_model_memory(model, args.device_batch_size, args.max_seq_len)
+    except (RuntimeError, ValueError) as error:
+        parser.error(str(error))
 if args.fa2_deterministic and backend != "fa2":
     parser.error("--fa2-deterministic requires a resolved external FA2 backend")
 print0(f"Attention 预检报告：{json.dumps(attention_report, ensure_ascii=False)}")
@@ -1013,16 +1034,11 @@ if args.mtp and model.mtp_layer is None:
     parser.error("MTP requires a dedicated attention decoder")
 if model.mtp_layer is not None and not args.mtp:
     parser.error("A dedicated MTP decoder requires a positive MTP depth")
-if type(args.mtp_block_attention) is not bool or (args.mtp_block_attention and model.mtp_layer is None):
-    parser.error("--mtp-block-attention requires a dedicated MTP decoder")
-model.mtp_block_attention = args.mtp_block_attention
 if not 0 <= args.mtp_depth < args.max_seq_len or not math.isfinite(args.mtp_weight) or args.mtp_weight < 0:
     parser.error("MTP depth must be below context length and weight finite and nonnegative")
 if model.mtp_layer is not None and args.mtp_weight == 0:
     parser.error("A dedicated MTP decoder requires positive MTP weight")
 user_config = vars(args).copy()  # for logging
-if not args.mtp_block_attention:
-    user_config.pop("mtp_block_attention")
 if not args.fim_spm_rate:
     user_config.pop("fim_spm_rate")
 if parallel_config is not None:
@@ -1135,7 +1151,15 @@ if not graph_reason and (layer_monitor or (length_plan and any(
     parser.error("GAP or non-divisor length warmup requires --cuda-graph=off")
 if args.expert_parallel and not graph_reason:
     parser.error("Expert parallelism requires --cuda-graph=off")
-if args.compile_graph_model:
+if cpu_execution is not None:
+    if args.compile_graph_model:
+        parser.error("--compile-graph-model requires CUDA")
+    if cpu_execution.compile == "inductor":
+        if strict_eager_model or parallel_config is not None or layer_monitor or args.expert_parallel or (
+                orig_model.config.mx_qat or activation_sampling(ops_config)):
+            parser.error("The selected BASE options require eager execution")
+        model = compile_gpt(model, dynamic=False)
+elif args.compile_graph_model:
     if graph_reason:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
@@ -1204,7 +1228,7 @@ if resuming:
     with measure_phase("optimizer_restore"), optimizer_restore_guard("Base", checkpoint_id=meta_data["checkpoint_id"]):
         optimizer_data = load_optimizer_checkpoint(
             meta_data["checkpoint_dir"], meta_data["step"], device, ddp_rank,
-            expected_checkpoint_id=meta_data["checkpoint_id"],
+            expected_checkpoint_id=meta_data["checkpoint_id"], exact_resume=True,
         )
     with optimizer_restore_guard("Base"):
         optimizer.load_state_dict(optimizer_data, require_initialized=meta_data["step"] > 0, synchronize=distributed)
@@ -1319,6 +1343,7 @@ with measure_phase("data_init"):
             max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
             reject_cross_split_duplicates=args.reject_cross_split_duplicates,
             isolation_snapshot=isolation_snapshot,
+            **({"tokenizer_threads": 1} if cpu_execution is not None else {}),
         )
 
     train_loader = None if evaluation_only else make_train_loader(
@@ -1859,6 +1884,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 ),
             },
             "user_config": user_config, # inputs to the training script
+            **({"cpu_execution": cpu_execution.contract()} if cpu_execution is not None else {}),
             "run_identity": run_identity,
             "device_batch_size": args.device_batch_size,
             "max_seq_len": args.max_seq_len,
@@ -2394,6 +2420,8 @@ while True:
     # A cold compiler on restore can specialize the same Muon group
     # differently from a warm process even with identical gradients.
     # Keep strict replay arithmetic independent of that cache history.
+    if cpu_execution is not None:
+        cpu_execution.check_update_memory(device)
     with (torch.profiler.record_function("nanochat.train.optimizer_and_communication")
           if args.train_profile_dir else nullcontext()), (
               torch.compiler.set_stance("force_eager") if strict_replay else nullcontext()):

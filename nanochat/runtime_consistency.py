@@ -19,8 +19,6 @@ class RuntimeSignatureError(RuntimeError):
 def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
     if not isinstance(signature, dict):
         return None, "signature must be a dict"
-    signature = {key: value for key, value in signature.items()
-                 if key not in ("fa2_mode", "fa2_chunk_size")}
     missing = set(_FIELDS) - set(signature)
     fields = _FIELDS
     if "qsa_model_sha256" in signature:

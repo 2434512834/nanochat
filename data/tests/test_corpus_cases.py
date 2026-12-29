@@ -29,7 +29,7 @@ AUDIT_HITS = {
     "dialogue_pair": {
         "odd", "odd_long", "missing_answer", "empty_reply", "invisible_reply", "empty_tail",
         "marker_in_tail", "val_pairs", "test_no_reply", "orphan", "null_role", "object_role",
-        "list_role", "multimodal", "blank", "null_answer", "continued", "final_user",
+        "list_role", "non_string_content", "blank", "null_answer", "continued", "final_user",
     },
     "python_syntax": {"py_bad"},
 }

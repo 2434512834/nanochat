@@ -4,6 +4,7 @@
 set -e
 export SOURCE=${SOURCE:-/mnt/d/data/nanochat/lccc_base}
 export NANOCHAT_BASE_DIR=$(mktemp -d ~/lccc-perf.XXXXXXXX) WANDB_MODE=disabled OMP_NUM_THREADS=1
+export NANOCHAT_TOKENIZER_DIR="$NANOCHAT_BASE_DIR/tokenizer"
 echo $NANOCHAT_BASE_DIR
 python - <<'PY'
 import os,json,pathlib,pyarrow.parquet as pq
@@ -26,7 +27,9 @@ with (r/"source/test.jsonl").open("w") as out:
 config={"datasets":[dict(name="lccc",path="source",row_group_size=1024,split_files={k:k+".jsonl" for k in ["train","val","test"]})]}
 convert_datasets(config,r,r/"converted")
 PY
-python -m scripts.tok_train --dataset-path "$NANOCHAT_BASE_DIR/converted/lccc" --max-chars=3000000 --vocab-size=8192 > "$NANOCHAT_BASE_DIR/tok.log" 2>&1 || { tail -6 "$NANOCHAT_BASE_DIR/tok.log"; exit 1; }
+python -m scripts.tok_train --dataset-path "$NANOCHAT_BASE_DIR/converted/lccc" --mode=jieba --max-chars=3000000 --vocab-size=8192 > "$NANOCHAT_BASE_DIR/tok.log" 2>&1 || { tail -6 "$NANOCHAT_BASE_DIR/tok.log"; exit 1; }
+NANOCHAT_TOKENIZER_SHA256=$(sha256sum "$NANOCHAT_TOKENIZER_DIR/tokenizer.json" | cut -d' ' -f1)
+export NANOCHAT_TOKENIZER_SHA256
 r=$NANOCHAT_BASE_DIR
 function trial {
  export BENCH_STATS="$r/$1.json" TRANSFER=$2

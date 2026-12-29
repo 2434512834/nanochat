@@ -1,4 +1,4 @@
-"""Regression coverage for the workspace bounds used by sparse attention."""
+"""Regression coverage for sparse attention layouts and complete query execution."""
 
 from types import SimpleNamespace
 
@@ -11,7 +11,7 @@ from nanochat.gpu_profiles.graph import graph_blocker
 
 
 @pytest.mark.parametrize("threshold", [0.0, 0.98])
-def test_indexcache_refresh_keeps_shared_gathers_bounded(monkeypatch, threshold):
+def test_indexcache_refresh_preserves_full_query_axis(monkeypatch, threshold):
     model = GPT(GPTConfig(n_layer=2, n_embd=64, n_head=8, n_kv_head=8, sequence_len=129,
                           vocab_size=128, attention_variant="gated-dsa+indexcache",
                           sparse_budget=128, index_refresh_threshold=threshold))
@@ -28,7 +28,7 @@ def test_indexcache_refresh_keeps_shared_gathers_bounded(monkeypatch, threshold)
         monkeypatch.setattr(attn, "_gather", gather)
     ids = torch.randint(128, (1, 129))
     loss = model(ids, ids, document_ids=torch.arange(129)[None] // 43)
-    assert calls == [[64, 64, 1], [64, 64, 1]]
+    assert calls == [[129], [129]]
     loss.backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
     model.configure_attention_backend("cpu", "sdpa")
@@ -37,7 +37,7 @@ def test_indexcache_refresh_keeps_shared_gathers_bounded(monkeypatch, threshold)
 
 
 @pytest.mark.parametrize("length,backend", [(257, "compact"), (521, "compact"), (521, "legacy")])
-def test_packed_qsa_index_workspace(monkeypatch, length, backend):
+def test_packed_qsa_selects_all_queries_and_keeps_document_groups(monkeypatch, length, backend):
     model = GPT(GPTConfig(n_layer=4, n_embd=64, n_head=8, n_kv_head=2, sequence_len=length,
                           vocab_size=128, qsa_budget=128, qsa_attention_backend=backend))
     model.init_weights()
@@ -47,9 +47,10 @@ def test_packed_qsa_index_workspace(monkeypatch, length, backend):
     segments = torch.stack((positions // 9, positions))
     expected = [p for p in range(length - 3) if p % 9 in (0, 4)]
     inspected = []
-    original = layer._compact_parts
+    original = layer._select_compact
 
     def check(iq, keys, first, starts, tail, *rest):
+        assert iq.size(1) == length
         if backend == "compact":
             assert keys.size(1) == first.size(1) == length // 4
             assert first[0, first[0] < length].tolist() == expected
@@ -59,14 +60,14 @@ def test_packed_qsa_index_workspace(monkeypatch, length, backend):
         inspected.append(True)
         return original(iq, keys, first, starts, tail, *rest)
 
-    monkeypatch.setattr(layer, "_compact_parts", check)
+    monkeypatch.setattr(layer, "_select_compact", check)
     x = torch.randn(2, length, 64, requires_grad=True)
     with torch.no_grad():
         layer.c_proj.weight.normal_(std=0.02)
     y = layer(x, (model.cos[:, :length], model.sin[:, :length]), (-1, 0), None,
               document_mask=(positions, segments, -1))
     y.square().mean().backward()
-    assert inspected
+    assert inspected == [True]
     assert x.grad.isfinite().all()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in layer.parameters())
 
@@ -88,7 +89,7 @@ def test_sparse_mqa_gather_workspace_uses_one_physical_kv_head(monkeypatch):
 
     monkeypatch.setattr(layer, "_gather", gather)
     layer(torch.randn(4, 129, 512), (model.cos[:, :129], model.sin[:, :129]), (-1, 0), None)
-    assert observed == [64, 64, 1]
+    assert observed == [129]
 
 
 @pytest.mark.parametrize("length,packed,expected_slots", [

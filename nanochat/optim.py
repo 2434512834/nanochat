@@ -459,6 +459,8 @@ class MuonAdamW(torch.optim.Optimizer):
     optimizer (nanochat does not use DDP) and optimizer states are sharded across ranks
     (ZeRO-2 style). On a single rank, all communication is skipped and the rank owns all
     parameters, so the sharded code paths degenerate to plain full-tensor updates.
+    Locally normalized objectives average gradients. The shared stages use
+    `sum_gradients` for objectives already divided by the global target count.
 
     Design Goals:
     - Launch gradient communication asynchronously, then validate all reduced
@@ -481,12 +483,13 @@ class MuonAdamW(torch.optim.Optimizer):
     process must stop and resume from a committed checkpoint in that case.
 
     AdamW Communication (ZeRO-2 style):
-    - Small params (<1024 elements): all_reduce gradients, update full param on each rank.
-      Optimizer state is replicated but these params are tiny (scalars, biases).
-    - Large params: reduce_scatter gradients so each rank gets 1/N of the grad, update
-      only that slice, then all_gather the updated slices. Optimizer state (exp_avg,
-      exp_avg_sq) is sharded - each rank only stores state for its slice.
-      Requires param.shape[0] divisible by world_size.
+    - ReduceScatter the gradient and AllGather the updated parameter for each
+      sharded tensor. Each rank owns the corresponding moments and FP32 master.
+    - BASE/SFT shard tensors of at least 1024 elements across divisible rows.
+      Shared stages can split a contiguous tensor into equal flat slices when
+      the row count is indivisible, including smaller PPO critic weights.
+    - AllReduce the gradient for replicated tensors, including small
+      parameters and indivisible shared-stage tensors.
 
     Muon Communication (stacked + chunked):
     - All params in a Muon group must have the same shape (caller's responsibility).
@@ -515,6 +518,9 @@ class MuonAdamW(torch.optim.Optimizer):
     def __init__(self, param_groups: list[dict], *, distributed: bool = True):
         super().__init__(param_groups, defaults={})
         self.distributed = distributed
+        # The shared stages normalize losses by the global target count.
+        # BASE/SFT use locally normalized losses and average by default.
+        self.sum_gradients = False
         for group in self.param_groups:
             if group["kind"] == "muon":
                 if type(group["use_bf16"]) is not bool:
@@ -625,7 +631,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 if (grad.layout != torch.strided or grad.shape != p.shape or
                         grad.device != p.device or grad.dtype != p.dtype):
                     local_error = local_error or "Optimizer gradient layout, shape, device or dtype does not match its parameter"
-                if kind == "adamw" and world_size > 1 and p.numel() >= 1024 and p.shape[0] % world_size:
+                if (kind == "adamw" and not self.sum_gradients and world_size > 1
+                        and p.numel() >= 1024 and p.shape[0] % world_size):
                     local_error = local_error or "AdamW sharded parameter first dimension must be divisible by world_size"
                 if kind == "muon" and (p.shape != first.shape or p.dtype != first.dtype or p.device != first.device):
                     local_error = local_error or "Muon group parameters must share shape, dtype and device"
@@ -835,6 +842,8 @@ class MuonAdamW(torch.optim.Optimizer):
             saved_policy = saved_group.get("state_dtype", "param")
             if current_policy != saved_policy:
                 raise ValueError("Optimizer AdamW state dtype policy does not match checkpoint")
+            if current_group.get("shard_small", False) != saved_group.get("shard_small", False):
+                raise ValueError("Optimizer AdamW small-parameter sharding policy does not match checkpoint")
             current_params, saved_ids = current_group["params"], saved_group["params"]
             if len(current_params) != len(saved_ids):
                 raise ValueError("Optimizer parameter group size does not match checkpoint")
@@ -861,10 +870,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 saved_param_state = state_dict["state"].get(saved_id)
                 if not saved_param_state:
                     continue
-                expected_shape = (
-                    (param.shape[0] // world_size, *param.shape[1:])
-                    if world_size > 1 and param.numel() >= 1024 else param.shape
-                )
+                shard_shape = self._adamw_shard_shape(param, current_group, world_size)
+                expected_shape = param.shape if shard_shape is None else shard_shape
                 for key in ("exp_avg", "exp_avg_sq"):
                     value = saved_param_state.get(key)
                     if not isinstance(value, Tensor) or value.shape != expected_shape:
@@ -877,8 +884,9 @@ class MuonAdamW(torch.optim.Optimizer):
                     if saved_param_state["master_dtype"] != param.dtype or not torch.isfinite(master).all():
                         raise ValueError(f"Invalid FP32 master in group {index}, parameter {saved_id}")
                     local = param.detach()
-                    if world_size > 1 and param.numel() >= 1024:
-                        local = local.chunk(world_size)[dist.get_rank()]
+                    if shard_shape is not None:
+                        local = self._adamw_collective_view(local, shard_shape, world_size)
+                        local = local.narrow(0, dist.get_rank() * shard_shape[0], shard_shape[0])
                     if not torch.equal(master.to(local), local):
                         raise ValueError(f"FP32 master differs from model in group {index}, parameter {saved_id}")
                 elif low_precision:
@@ -932,10 +940,29 @@ class MuonAdamW(torch.optim.Optimizer):
 
         return wrapped_state, resolved_muon_policies, preserved_params
 
+    def _adamw_shard_shape(self, param: Tensor, group: dict, world_size: int) -> tuple | None:
+        if world_size == 1 or not param.ndim:
+            return None
+        minimum = world_size if group.get("shard_small", False) else 1024
+        if param.numel() < minimum or (self.sum_gradients and not param.is_contiguous()):
+            return None
+        if param.shape[0] % world_size == 0:
+            return (param.shape[0] // world_size, *param.shape[1:])
+        # A critic row or odd-sized leading axis can have evenly divisible storage.
+        if self.sum_gradients and param.numel() % world_size == 0:
+            return (param.numel() // world_size,)
+        return None
+
+    @staticmethod
+    def _adamw_collective_view(tensor: Tensor, shard_shape: tuple, world_size: int) -> Tensor:
+        return tensor.view(shard_shape[0] * world_size, *shard_shape[1:])
+
+    def _reduction_op(self):
+        return dist.ReduceOp.SUM if self.sum_gradients or dist.get_backend() == "gloo" else dist.ReduceOp.AVG
+
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
         param_infos = {}
-        gloo = world_size > 1 and dist.get_backend() == "gloo"
         for p in group['params']:
             grad = p.grad
             if world_size == 1:
@@ -943,18 +970,17 @@ class MuonAdamW(torch.optim.Optimizer):
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
                 continue
             # Collectives operate in storage order, which may differ across ranks.
-            op = dist.ReduceOp.SUM if gloo else dist.ReduceOp.AVG
             grad = grad.contiguous()
-            if p.numel() < 1024:
-                # Small params: all_reduce (no scatter/gather needed)
-                future = self._waitable(dist.all_reduce(grad, op=op, async_op=True))
+            shard_shape = self._adamw_shard_shape(p, group, world_size)
+            if shard_shape is None:
+                # Replicated parameters need only one gradient collective.
+                future = self._waitable(dist.all_reduce(grad, op=self._reduction_op(), async_op=True))
                 param_infos[p] = dict(future=future, grad_slice=grad, is_small=True)
             else:
-                # Large params: reduce_scatter
-                assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
-                rank_size = grad.shape[0] // world_size
-                grad_slice = torch.empty_like(grad[:rank_size])
-                future = self._waitable(dist.reduce_scatter_tensor(grad_slice, grad, op=op, async_op=True))
+                grad = self._adamw_collective_view(grad, shard_shape, world_size)
+                grad_slice = grad.new_empty(shard_shape)
+                future = self._waitable(dist.reduce_scatter_tensor(
+                    grad_slice, grad, op=self._reduction_op(), async_op=True))
                 param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False, reduce_input=grad)
         return dict(param_infos=param_infos)
 
@@ -982,7 +1008,8 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Reduce_scatter to get this rank's chunk
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        future = self._waitable(dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.SUM if dist.get_backend() == "gloo" else dist.ReduceOp.AVG, async_op=True))
+        future = self._waitable(dist.reduce_scatter_tensor(
+            grad_chunk, stacked_grads, op=self._reduction_op(), async_op=True))
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
 
@@ -998,8 +1025,9 @@ class MuonAdamW(torch.optim.Optimizer):
             if pinfo['is_small']:
                 p_slice = p
             else:
-                rank_size = p.shape[0] // world_size
-                p_slice = p[rank * rank_size:(rank + 1) * rank_size]
+                full = self._adamw_collective_view(p, grad_slice.shape, world_size)
+                rank_size = grad_slice.shape[0]
+                p_slice = full.narrow(0, rank * rank_size, rank_size)
 
             # State init
             if not state:
@@ -1039,7 +1067,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
             # Large params need all_gather
             if not pinfo['is_small']:
-                future = self._waitable(dist.all_gather_into_tensor(p, p_slice, async_op=True))
+                future = self._waitable(dist.all_gather_into_tensor(full, p_slice, async_op=True))
                 gather_list.append(dict(future=future, params=None))
 
     def _compute_muon(self, group: dict, info: dict, gather_list: list, rank: int) -> None:
@@ -1153,7 +1181,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, *, pre_update=None):
         self.last_step_stats = None
         loss = None
         if closure is not None:
@@ -1179,7 +1207,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 if group.get("expert_local"):
                     # Reverse All-to-All summed contributions from all data ranks.
                     info = self._reduce_muon(group, 1)
-                    info["grad_chunk"].div_(world_size)
+                    if not self.sum_gradients:
+                        info["grad_chunk"].div_(world_size)
                     reduce_infos.append(info)
                 else:
                     reduce_infos.append(self._reduce_muon(group, world_size))
@@ -1189,7 +1218,7 @@ class MuonAdamW(torch.optim.Optimizer):
         # Phase 2: finish every reduction and check the actual update inputs.
         # No model parameter or optimizer state has changed at this point.
         self._wait_for_reductions(self.param_groups, reduce_infos)
-        if world_size > 1 and dist.get_backend() == "gloo":
+        if world_size > 1 and not self.sum_gradients and dist.get_backend() == "gloo":
             for group, info in zip(self.param_groups, reduce_infos):
                 if group.get("expert_local"):
                     continue
@@ -1199,6 +1228,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     for item in info["param_infos"].values():
                         item["grad_slice"].div_(world_size)
         stats = self._check_and_clip_reduced_gradients(reduce_infos, rank, world_size)
+        if pre_update is not None:
+            pre_update(stats["global_grad_norm"])
 
         # Phase 3: compute updates and launch gathers.
         gather_list: list[dict] = []

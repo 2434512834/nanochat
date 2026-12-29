@@ -106,6 +106,31 @@ def _assert_identical(actual, reference):
         assert actual == reference
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="CUDA BF16 required")
+def test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed(tmp_path):
+    args, continuous, restarted = _prepare_run(tmp_path, False)
+    args = [arg for arg in args if not arg.startswith("--device-type=")]
+    args += ["--device-type=cuda", "--compute-dtype=bfloat16", "--fp32-matmul-mode=strict"]
+    result = _run(args, continuous)
+    assert result.returncode == 0, result.stdout + result.stderr
+    result = _run(args, restarted, crash=True)
+    assert result.returncode == 75, result.stdout + result.stderr
+    args = [arg for arg in args if not arg.startswith("--model-step=")]
+    result = _run([*args, "--resume", "--resume-step=1"], restarted)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _updates(continuous) == _updates(restarted)
+    checkpoints = Path("chatsft_checkpoints") / "trajectory"
+    for step in (1, 2):
+        candidate, optimizer, metadata, _ = load_checkpoint_with_tokenizer(
+            restarted / checkpoints, step, torch.device("cpu"), load_optimizer=True)
+        reference, reference_optimizer, _, _ = load_checkpoint_with_tokenizer(
+            continuous / checkpoints, step, torch.device("cpu"), load_optimizer=True)
+        assert {group["eps"] for group in optimizer["param_groups"] if group["kind"] == "adamw"} == {1e-8}
+        assert {group["eps"] for group in metadata["sft_resume"]["optimizer_groups"] if group["kind"] == "adamw"} == {1e-8}
+        _assert_identical(candidate, reference)
+        _assert_identical(optimizer, reference_optimizer)
+
+
 def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0):
     tokenizer = make_tokenizer(merges=False)
     config = GPTConfig(

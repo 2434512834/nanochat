@@ -9,53 +9,37 @@ from .selection import stable_indices
 from .sparse_cuda import _select, _selected_backward
 
 
-class TiledSelect(torch.autograd.Function):
-    """Bound score workspace by query rows, save only selected BF16 dot products."""
+class IndexedSelect(torch.autograd.Function):
+    """Select keys for the full query axis and retain only the chosen dot products."""
 
     @staticmethod
-    def forward(ctx, q, keys, weights, documents, window, budget, block):
+    def forward(ctx, q, keys, weights, documents, window, budget):
         b, t, heads, d = q.shape
         pos = torch.arange(t, device=q.device)
-        ids = torch.empty((b, t, budget), device=q.device, dtype=torch.long)
-        scores = torch.empty_like(ids, dtype=torch.float32)
-        counts = torch.empty((b, t, 1), device=q.device, dtype=torch.int32)
-        saved = q.new_empty((b, t, heads, budget))
-        for start in range(0, t, block):
-            end = min(start + block, t)
-            rows = end - start
-            # Keep a fixed number of keys per query even in the first short tile.
-            s = max(budget, end)
-            sl = slice(start, end)
-            visible = pos[:s] <= pos[sl, None]
-            if window >= 0:
-                visible = visible & (pos[:s] >= pos[sl, None] - window)
-            if isinstance(documents, tuple):
-                segments = documents[1]
-                visible = visible & (segments[:, sl, None] == segments[:, None, :s])
-            elif documents is not None:
-                visible = visible & documents[:, 0, sl, :s]
-            counts[:, sl] = visible.sum(-1, keepdim=True, dtype=torch.int32)
-            dots = torch.bmm(q[:, sl].flatten(1, 2), keys[:, :s].transpose(1, 2))
-            dots = dots.view(b, rows, heads, s).mul_(d ** -0.5)
-            w = weights[:, sl]
-            if s <= 4096:
-                chosen = ids.new_empty((b, rows, budget))
-                values = scores.new_empty(chosen.shape)
-                _select[(b*rows,)](dots, w.contiguous(), visible.contiguous(), chosen, values,
-                                   s, budget, triton.next_power_of_2(s), visible.numel() > rows*s,
-                                   ROWS=rows, num_warps=4)
-            else:
-                # Long rows exceed the audited Triton top-k tile. Use the repository's
-                # stable selection only on this bounded tile, without an autograd tape.
-                all_scores = (dots.relu() * w.unsqueeze(-1)).sum(2).float()
-                all_scores.masked_fill_(~visible, -torch.inf)
-                chosen = stable_indices(all_scores, budget).contiguous()
-                values = all_scores.gather(-1, chosen)
-                del all_scores
-            ids[:, sl] = chosen
-            scores[:, sl] = values
-            saved[:, sl] = dots.gather(-1, chosen.unsqueeze(2).expand(-1, -1, heads, -1))
-            del dots
+        visible = pos <= pos[:, None]
+        if window >= 0:
+            visible = visible & (pos >= pos[:, None] - window)
+        if isinstance(documents, tuple):
+            segments = documents[1]
+            visible = visible & (segments[:, :, None] == segments[:, None, :])
+        elif documents is not None:
+            visible = visible & documents[:, 0]
+        counts = visible.expand(b, -1, -1).sum(-1, keepdim=True, dtype=torch.int32)
+
+        dots = torch.bmm(q.flatten(1, 2), keys.transpose(1, 2)).view(b, t, heads, t)
+        dots.mul_(d ** -0.5)
+        if t <= 4096:
+            ids = torch.empty((b, t, budget), device=q.device, dtype=torch.long)
+            scores = torch.empty_like(ids, dtype=torch.float32)
+            _select[(b*t,)](dots, weights, visible.contiguous(), ids, scores,
+                            t, budget, triton.next_power_of_2(t), visible.ndim == 3, num_warps=4)
+        else:
+            # Preserve the stable key order for rows outside the Triton selector's shape range.
+            full_scores = dots.relu().mul_(weights.unsqueeze(-1)).sum(2).float()
+            full_scores.masked_fill_(~visible, -torch.inf)
+            ids = stable_indices(full_scores, budget).contiguous()
+            scores = full_scores.gather(-1, ids)
+        saved = dots.gather(-1, ids.unsqueeze(2).expand(-1, -1, heads, -1))
         ctx.save_for_backward(q, keys, weights, saved, ids)
         return ids, scores, counts
 
@@ -67,7 +51,7 @@ class TiledSelect(torch.autograd.Function):
         dk = torch.zeros_like(keys, dtype=torch.float32)
         _selected_backward[(b*t,)](q, keys, weights, saved, ids, grad.contiguous(), dq, dk, dw,
                                     t, ids.size(-1), d, d ** -0.5, COMPACT=True, num_warps=4)
-        return dq, dk.to(keys.dtype), dw, None, None, None, None
+        return dq, dk.to(keys.dtype), dw, None, None, None
 
 
 @triton.jit
@@ -131,7 +115,7 @@ class _IndexedAttention(torch.autograd.Function):
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, db.sum(2).to(bias.dtype), None, None
 
 
-def _training(layer, q, k, v, iq, ik, weights, window, documents, *, block, warps, stages):
+def _training(layer, q, k, v, iq, ik, weights, window, documents, *, warps, stages):
     if torch.are_deterministic_algorithms_enabled():
         raise ValueError("Indexed DSA uses non-deterministic FP32 atomic accumulation")
     b, t, h, d = q.shape
@@ -142,18 +126,18 @@ def _training(layer, q, k, v, iq, ik, weights, window, documents, *, block, warp
             or layer.top_k not in (32, 64, 128, 256) or not layer.top_k <= t <= 12288
             or b < 1 or h not in (4, 8, 16, 32) or b*t*h*max(d, layer.top_k) >= 2**31):
         raise ValueError("Unsupported indexed DSA device, dtype or shape")
-    ids, scores, counts = TiledSelect.apply(iq.contiguous(), ik.contiguous(), weights.contiguous(),
-                                           documents, window, layer.top_k, block)
+    ids, scores, counts = IndexedSelect.apply(iq.contiguous(), ik.contiguous(), weights.contiguous(),
+                                             documents, window, layer.top_k)
     scores = layer._selection_scores(scores, count=counts)
     bias = layer._selected_bias(scores, q.dtype)
     return _IndexedAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), ids, bias, warps, stages)
 
 
-def indexed_training(block=256, warps=4, stages=2):
+def indexed_training(*, warps=4, stages=2):
     """Install on a DSA instance only for explicit experiments. No global dispatch change."""
-    if block not in (16, 32, 64, 128, 256) or warps not in (2, 4, 8) or stages not in (2, 3, 4, 5):
+    if warps not in (2, 4, 8) or stages not in (2, 3, 4, 5):
         raise ValueError("Unsupported indexed DSA launch configuration")
-    return partial(_training, block=block, warps=warps, stages=stages)
+    return partial(_training, warps=warps, stages=stages)
 
 
 def enable_experiment(model, backend, batch, length):
@@ -175,6 +159,17 @@ def enable_experiment(model, backend, batch, length):
         elif (backend != "experimental-indexed" or layer.head_dim not in (64, 128)
               or layer.n_head not in (4, 8, 16, 32)):
             raise ValueError("Unsupported indexed DSA launch or geometry")
+    if backend == "experimental-indexed":
+        # Check the minimum selector workspace within the available device memory
+        # before installing it. Other model and optimizer allocations are separate.
+        score_bytes = batch * length ** 2 * (9 if length <= 4096 else 18)
+        available = (torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)
+                     - torch.cuda.memory_allocated(device))
+        if score_bytes > available:
+            raise ValueError(
+                f"Full-sequence indexed DSA selector requires at least {score_bytes:,} bytes "
+                f"for batch={batch}, length={length}, with {available:,} device bytes available"
+            )
     for layer in layers:
         if backend == "experimental-indexed":
             layer.indexed_training = indexed_training()

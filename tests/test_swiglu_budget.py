@@ -117,18 +117,23 @@ def test_reasoning_yaml_width(tmp_path):
     assert read_config(path).ffn_hidden_dim == 2048
 
 
-def test_4060_yaml_reader(tmp_path):
+@pytest.mark.parametrize("requested", [None, "auto", "fa2", "fa3"])
+def test_4060_yaml_reader(tmp_path, requested):
     import subprocess
     import sys
     import yaml
     source = Path("runs/4060.sh").read_text(encoding="utf8")
     reader = source[source.index("import yaml"):].split("\nPY\n", 1)[0]
     config = yaml.safe_load(Path("runs/4060.yaml").read_bytes())
+    assert config["model"].pop("attention_backend") == "sdpa"
+    if requested is not None:
+        config["model"]["attention_backend"] = requested
     config["model"].update(ffn_activation="swiglu", ffn_align=64, ffn_expansion="8/3")
     path = tmp_path/"config.yaml"
     path.write_text(yaml.safe_dump(config))
     result = subprocess.check_output([sys.executable, "-c", "import sys\nfrom pathlib import Path\n"+reader,
                                       str(path)], text=True)
+    assert result.splitlines()[11] == (requested or "sdpa")
     assert result.splitlines()[19:] == ["--ffn-expansion=8/3", "--ffn-align=64"]
 
 

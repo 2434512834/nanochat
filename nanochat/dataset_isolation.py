@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pyarrow.parquet as pq
 
-from data.document_identity import DOCUMENT_FIELDS, document_ids
+from data.document_identity import DOCUMENT_COLUMNS, document_ids
 from data.parquet.quality import sha256_file
 from nanochat.dataset import (
     DATASET_SPLITS, _dataset_directories, fingerprint_parquet_files, get_parquet_paths,
@@ -116,7 +116,7 @@ def parquet_documents(path):
 def _parquet_document_records(path):
     with pq.ParquetFile(path) as parquet:
         names = parquet.schema_arrow.names
-        fields = [field for field in ("text", *DOCUMENT_FIELDS) if field in names]
+        fields = [field for field in ("text", *DOCUMENT_COLUMNS) if field in names]
         if "text" not in fields or any(names.count(field) != 1 for field in fields):
             raise ValueError(f"Expected unambiguous Parquet document columns: {path}")
         for batch in parquet.iter_batches(batch_size=4096, columns=fields, use_threads=False):

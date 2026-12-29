@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 from torch.nn.attention.bias import causal_lower_right
-from torch.utils.checkpoint import checkpoint
 
 
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
@@ -31,6 +30,7 @@ class AttentionBackend:
     # A low-level descriptor may express a preference. A name resolved from
     # the CLI/environment carries the stricter user request across calls.
     requested: str | None = field(default=None, compare=False)
+    cpu_attention: str = field(default="reference", compare=False)
 
     def __post_init__(self):
         if type(self.fa2_single_split) is not bool or (
@@ -229,7 +229,7 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
 
 
 def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head,
-                                window_sizes, *, batch_size, sequence_len, report=None):
+                                window_sizes, *, batch_size, sequence_len, packed=False, report=None):
     """Probe the selected training kernel without consuming the training RNG."""
     generator = torch.Generator(device=device).manual_seed(1730)
     for window in dict.fromkeys(window_sizes):
@@ -244,7 +244,11 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
                     for heads in (n_head, n_kv_head, n_kv_head)
                 ]
                 stage = "前向计算"
-                out = flash_attn_func(q, k, v, causal=True, window_size=window, backend=backend)
+                documents = None
+                if packed:
+                    positions = torch.arange(sequence_len, device=device)
+                    documents = positions.div(max(1, sequence_len // 2), rounding_mode="floor").expand(batch_size, -1)
+                out = flash_attn_func(q, k, v, causal=True, window_size=window, backend=backend, document_ids=documents)
                 if out.shape != q.shape or not torch.isfinite(out).all().item():
                     raise RuntimeError("输出形状错误或含有 NaN/Inf")
                 stage = "反向计算"
@@ -252,6 +256,13 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
                 if not all(torch.isfinite(g).all().item() for g in grads):
                     raise RuntimeError("梯度含有 NaN/Inf")
                 del grads, out
+            if packed:
+                if report is not None:
+                    report.setdefault("checks", []).append(dict(
+                        window=list(window), kernel="packed_sdpa", forward=True, backward=True,
+                    ))
+                    report.pop("current_window")
+                continue
             with torch.no_grad():
                 stage = "KV 缓存预填充"
                 # A one-token context has room for prefill only.
@@ -287,7 +298,7 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
             raise RuntimeError(
                 f"Attention 后端 {backend.name} 在 {device} 的{stage}{reason}，"
                 f"批量={batch_size}，序列长度={sequence_len}，Q/KV 头数={n_head}/{n_kv_head}，"
-                f"头维度={head_dim}，类型={dtype}，窗口={window}。原始错误：{error}"
+                f"头维度={head_dim}，类型={dtype}，窗口={window}，文档隔离={packed}。原始错误：{error}"
             ) from error
 
 
@@ -372,13 +383,8 @@ def _document_attention_mask(positions, same_document, left):
     return (visible & same_document).unsqueeze(1)
 
 
-DOCUMENT_QUERY_BLOCK = 512
-
-
 def packed_document_attention_masks(positions, starts, window_sizes):
-    """Protect packed source boundaries without splitting any visible document prefix."""
-    if positions.numel() > 8192:
-        raise ValueError("Packed documents above 8192 tokens require a backend that supports compact boundaries")
+    """Build complete causal document masks for the requested attention windows."""
     # Count transitions so reused document IDs cannot connect distant segments.
     segments = torch.cumsum(starts, dim=1, dtype=torch.int32)
     same_document = segments[:, :, None] == segments[:, None, :]
@@ -395,47 +401,29 @@ def _cpu_bf16(q, k, v):
     return q.device.type == "cpu" and q.dtype == k.dtype == v.dtype == torch.bfloat16
 
 
-def _document_block(q, k, v, positions, segments, start, end, left, dropout_p):
-    first = max(0, start - left) if left >= 0 else 0
-    rows, columns = positions[start:end, None], positions[None, first:end]
-    visible = columns <= rows
-    if left >= 0:
-        visible &= columns >= rows - left
-    same_document = segments[:, start:end, None] == segments[:, None, first:end]
-    return _training_sdpa(
-        q[:, :, start:end], k[:, :, first:end], v[:, :, first:end],
-        attn_mask=(visible & same_document).unsqueeze(1), enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-    )
+def _cpu_sdpa_inputs(q, k, v, backend, dropout_p):
+    route = backend.cpu_attention if backend is not None else "reference"
+    promote = route != "native-bf16" and _cpu_bf16(q, k, v)
+    if promote:
+        q, k, v = q.float(), k.float(), v.float()
+    if q.device.type == "cpu" and route != "reference" and not dropout_p and q.size(1) != k.size(1):
+        group_size = q.size(1) // k.size(1)
+        k = k.repeat_interleave(group_size, dim=1)
+        v = v.repeat_interleave(group_size, dim=1)
+    return q, k, v, promote
 
 
-def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0):
+def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0, *, backend=None):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     sequence_length = q.size(1)
     if k.size(1) != sequence_length or v.size(1) != sequence_length:
         raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
 
-    promote = _cpu_bf16(q, k, v)
-    if promote:
-        q, k, v = q.float(), k.float(), v.float()
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    if isinstance(mask, tuple):
-        positions, segments, left = mask
-        recompute = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
-        blocks = []
-        for start in range(0, sequence_length, DOCUMENT_QUERY_BLOCK):
-            end = min(start + DOCUMENT_QUERY_BLOCK, sequence_length)
-            args = (q, k, v, positions, segments, start, end, left, dropout_p)
-            # Rebuild each small mask on backward without saving every block.
-            if recompute:
-                block = checkpoint(_document_block, *args, use_reentrant=False, preserve_rng_state=dropout_p > 0)
-            else:
-                block = _document_block(*args)
-            blocks.append(block)
-        output = torch.cat(blocks, dim=2)
-    else:
-        output = _training_sdpa(
-            q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-        )
+    q, k, v, promote = _cpu_sdpa_inputs(q, k, v, backend, dropout_p)
+    output = _training_sdpa(
+        q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
+    )
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
 
@@ -492,11 +480,10 @@ def _causal_gqa_inference(q, k, v, window_size):
 
 def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0, *, training=False):
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    q, k, v, promote = _cpu_sdpa_inputs(q, k, v, backend, dropout_p)
     enable_gqa = _enable_gqa(q, k)
     if backend == TORCH_FA2:
         output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
-    elif _cpu_bf16(q, k, v):
-        output = _sdpa_attention(q.float(), k.float(), v.float(), causal, window_size, enable_gqa, dropout_p).bfloat16()
     elif (causal and enable_gqa and not dropout_p and q.is_cuda
           and q.dtype == k.dtype == v.dtype == torch.bfloat16 and 0 < q.size(2) <= k.size(2)
           # The stabilized eager reader probes SDPA kernel eligibility at
@@ -506,7 +493,7 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0, *, 
         output = _causal_gqa_inference(q, k, v, window_size)
     else:
         output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p, training=training)
-    return output.transpose(1, 2)
+    return (output.bfloat16() if promote else output).transpose(1, 2)
 
 
 def check_cached_attention_backend(backend, query_len, key_len, window_size, causal=True):
@@ -619,7 +606,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
             _document_mask = packed_document_attention_masks(positions, starts, (window_size,))[window_size]
-        return _document_sdpa_attention(q, k, v, _document_mask, dropout_p)
+        return _document_sdpa_attention(q, k, v, _document_mask, dropout_p, backend=backend)
     if backend is None:
         backend = resolve_attention_backend(q.device, q.dtype, q.size(-1))
     if deterministic and (backend.name != "fa2" or backend.implementation is None):

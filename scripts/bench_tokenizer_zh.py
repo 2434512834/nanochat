@@ -15,7 +15,10 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from data.parquet.quality import sha256_file as digest
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN
+from eval.tokenizer_metrics import underfill_reason
+from nanochat.tokenizer import (
+    RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, TOKENIZER_MODES, native_split_pattern, tokenizer_behavior,
+)
 from scripts.tok_train import SAMPLED_TEXT_STREAM_PREFIX
 from tasks.lccc import classify_lccc_turns
 
@@ -154,15 +157,15 @@ def summary(values):
     return {"mean": avg, "sd": sd, "cv": sd / avg}
 
 
-def benchmark(train, val, chats, sizes, runs, warmup):
+def benchmark(train, val, chats, sizes, runs, warmup, *, mode="bpe"):
     results = {}
     for rep in range(runs):
         for size in sizes[::1 if rep % 2 == 0 else -1]:
             start = time.perf_counter()
-            fitted = RustBPETokenizer.train_from_iterator(iter(train), size)
+            fitted = RustBPETokenizer.train_from_iterator(iter(train), size, mode=mode)
             fit_seconds = time.perf_counter() - start
             if fitted.get_vocab_size() != size:
-                raise ValueError(f"Expected {size} entries, fitted {fitted.get_vocab_size()}")
+                raise ValueError(f"Expected {size} entries, fitted {fitted.get_vocab_size()}. {underfill_reason(mode)}")
             snapshot = fitted.to_snapshot_bytes()
             sha = hashlib.sha256(snapshot).hexdigest()
             tok = RustBPETokenizer.from_snapshot_bytes(snapshot, expected_vocab_size=size)
@@ -170,6 +173,7 @@ def benchmark(train, val, chats, sizes, runs, warmup):
                 if fitted.encode(val, num_threads=1) != tok.encode(val, num_threads=1):
                     raise ValueError("Snapshot changed the validation token IDs")
                 results[size] = dict(snapshot_sha256=sha, snapshot_bytes=len(snapshot),
+                                     target_vocab_size=size, actual_vocab_size=tok.get_vocab_size(),
                                      checks=verify(tok, val, chats), runs=[])
             if results[size]["snapshot_sha256"] != sha:
                 raise ValueError("Repeated fits produced different snapshots")
@@ -189,6 +193,7 @@ def main(argv=None):
     parser.add_argument("--sizes", nargs=2, type=int, default=(13_000, 32_768))
     parser.add_argument("--runs", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--mode", choices=TOKENIZER_MODES, default="bpe")
     parser.add_argument("--output", type=Path, required=True, help="New JSON path, never overwritten")
     args = parser.parse_args(argv)
     if (args.runs < 2 or args.runs % 2 or args.sizes[0] == args.sizes[1]
@@ -200,12 +205,14 @@ def main(argv=None):
         parser.error("Train and validation must be distinct files with distinct content")
     train, _, keys, train_info = sample(args.train, args.train_count)
     val, chats, _, val_info = sample(args.val, args.val_count, keys)
-    results = benchmark(train, val, chats, args.sizes, args.runs, args.warmup)
+    results = benchmark(train, val, chats, args.sizes, args.runs, args.warmup, mode=args.mode)
     env = dict(python=platform.python_version(), platform=platform.platform(),
                threads={k: os.getenv(k) for k in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "CUDA_VISIBLE_DEVICES")},
                versions={p: version(p) for p in ("pyarrow", "rustbpe", "tiktoken", "torch")})
+    behavior = tokenizer_behavior(args.mode)
     report = dict(environment=env, train=train_info, validation=val_info, warmup=args.warmup,
-                  order=list(args.sizes), order_policy="alternating", pattern=SPLIT_PATTERN,
+                  order=list(args.sizes), order_policy="alternating", tokenizer_behavior=behavior,
+                  pattern=native_split_pattern(behavior["pretokenizer"]),
                   script_sha256=digest(Path(__file__)), results=results)
     payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)

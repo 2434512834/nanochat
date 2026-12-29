@@ -290,6 +290,129 @@ def test_manifest_does_not_overwrite_duplicate_stage_args(tmp_path):
         read_manifest(plan)
 
 
+def test_audited_training_bytes_are_bound_in_dispatched_child(parent, tmp_path, monkeypatch):
+    from scripts import stage_pipeline
+
+    source, _, _ = parent
+    train, validation, output = (tmp_path / name for name in ("train.jsonl", "val.jsonl", "out"))
+    train.write_bytes(b'{"text":"approved"}\n')
+    validation.write_bytes(b'{"text":"held out"}\n')
+    pins = {label: hashlib.sha256(path.read_bytes()).hexdigest()
+            for label, path in (("train", train), ("validation", validation))}
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(dict(version=1, profile="formal", source=dict(dir=str(source), step=1),
+                                   stages=[dict(name="cpt", mode="cpt", steps=1, output_dir=str(output),
+                                                expected_data_sha256=pins,
+                                                args=["--train", str(train), "--validation", str(validation),
+                                                      "--device=cpu"],
+                                                gates=[dict(split="validation", metric="loss", op="max", value=99)])])))
+
+    def launch(command, **_):
+        train.write_bytes(b'{"text":"mutated"}\n')
+        monkeypatch.setattr(sys, "argv", command[2:])
+        stage_train.main("cpt")
+
+    monkeypatch.setattr(stage_pipeline.subprocess, "run", launch)
+    with pytest.raises(ValueError, match="Stage input train changed after the split audit"):
+        stage_pipeline.run_pipeline(plan)
+    assert not list(output.glob("meta_*.json"))
+
+
+def test_encoder_checks_digest_of_bytes_actually_read(tmp_path):
+    source = tmp_path / "train.jsonl"
+    approved = b'{"text":"approved"}\n'
+    source.write_bytes(approved)
+    assert stage_train.load_examples(source, lambda row: [row], expected_sha256=hashlib.sha256(approved).hexdigest())
+    source.write_bytes(b'{"text":"changed"}\n')
+    with pytest.raises(ValueError, match="changed during loading"):
+        stage_train.load_examples(source, lambda row: [row], expected_sha256=hashlib.sha256(approved).hexdigest())
+
+
+def test_standalone_validation_cannot_use_ancestor_test(parent, tmp_path, monkeypatch):
+    from nanochat.training_routes.data_exposure import PROTOCOL, source_record
+    from nanochat.optim import MuonAdamW
+
+    _, tokenizer, config = parent
+    test, train, validation = (tmp_path / name for name in ("test.jsonl", "train.jsonl", "validation.jsonl"))
+    test.write_bytes(b'{"text":"Frozen test prompt","split":"test"}\n')
+    train.write_bytes(b'{"text":"Native training input"}\n')
+    validation.write_bytes(b'{"text":"Frozen test prompt"}\n')
+    source, output = tmp_path / "verified-source", tmp_path / "out"
+    model = GPT(config)
+    model.init_weights()
+    protected = source_record(test, hashlib.sha256(test.read_bytes()).hexdigest(), "PUBLIC_TEST", "cpt")
+    metadata = dict(bind_model_config(config), local_data_exposure={
+        "protocol": PROTOCOL, "complete": True, "sources": [protected],
+    })
+    save_checkpoint(source, 1, model.state_dict(), None, metadata, tokenizer=tokenizer)
+    monkeypatch.setattr(MuonAdamW, "step", lambda *_a, **_k: pytest.fail("Validation reused Test during training"))
+    monkeypatch.setattr(sys, "argv", ["cpt", "--steps=1", "--source-step=1", f"--source-dir={source}",
+                                      f"--output-dir={output}", f"--train={train}", f"--validation={validation}",
+                                      "--device=cpu"])
+    with pytest.raises(ValueError, match="Reserved Test overlaps validation"):
+        stage_train.main("cpt")
+    assert not list(output.glob("meta_*.json"))
+
+
+@pytest.mark.parametrize("mode", ["cpt", "dpo"])
+def test_stage_rejects_replaced_parent_before_update(parent, tmp_path, monkeypatch, mode):
+    from scripts import stage_pipeline
+    from nanochat.optim import MuonAdamW
+
+    source, tokenizer, config = parent
+    old_id = json.loads((source / "meta_000001.json").read_bytes())["checkpoint_id"]
+    replacement, output = tmp_path / "replacement", tmp_path / "out"
+    other_model = GPT(config)
+    other_model.init_weights()
+    save_checkpoint(replacement, 1, other_model.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+
+    def replace_parent():
+        source.rename(tmp_path / "original")
+        replacement.rename(source)
+
+    def unexpected_update(*args, **kwargs):
+        pytest.fail("The replacement parent reached an optimizer update")
+
+    monkeypatch.setattr(MuonAdamW, "step", unexpected_update)
+    files = []
+    for split in ("train", "validation"):
+        file = tmp_path / f"{split}.jsonl"
+        row = {"text": split} if mode == "cpt" else {"prompt": split, "chosen": "a", "rejected": "b"}
+        file.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        files.extend((f"--{split}", str(file)))
+    options = ["--device=cpu", *files]
+
+    if mode == "cpt":
+        plan = tmp_path / "pipeline.json"
+        plan.write_text(json.dumps({"version": 1, "source": {"dir": str(source), "step": 1, "checkpoint_id": old_id},
+                                    "stages": [{"name": "cpt", "mode": "cpt", "steps": 1,
+                                                "output_dir": str(output), "args": options}]}), encoding="utf-8")
+
+        def launch(command, **kwargs):
+            replace_parent()
+            monkeypatch.setattr(sys, "argv", command[2:])
+            return stage_train.main("cpt")
+
+        monkeypatch.setattr(stage_pipeline.subprocess, "run", launch)
+        with pytest.raises(ValueError, match="Source checkpoint identity differs"):
+            stage_pipeline.run_pipeline(plan)
+        assert not output.exists()
+    else:
+        build = stage_train.build_model
+
+        def load(directory, step, device, phase, **kwargs):
+            if phase == "eval":
+                replace_parent()
+            return build(directory, step, device, phase, **kwargs)
+
+        monkeypatch.setattr(stage_train, "build_model", load)
+        monkeypatch.setattr(sys, "argv", ["chat_dpo", "--steps=1", "--source-step=1", f"--source-dir={source}",
+                                          f"--output-dir={output}", f"--source-checkpoint-id={old_id}", *options])
+        with pytest.raises(ValueError, match="Reference checkpoint identity differs"):
+            stage_train.main("dpo")
+        assert not list(output.glob("meta_*.json")) and not list(output.glob("*.pt"))
+
+
 @pytest.mark.parametrize("phase", [None, [], {}, {"start_step": 1}])
 def test_incomplete_sampling_plan(tmp_path, phase):
     path = tmp_path / "plan"

@@ -1,4 +1,4 @@
-"""Synchronous replicated stage training. Sum gradients weighted by global target count."""
+"""Process groups, shared counters and model partitioning for stage training."""
 import os
 from contextlib import contextmanager
 
@@ -48,6 +48,7 @@ class StageGroup:
 
     @torch.no_grad()
     def sync_gradients(self, model):
+        """Sum full gradients for callers using a replicated optimizer."""
         if self.size > 1:
             private = getattr(model, "expert_parallel", False)
             params = [(name, p) for name, p in model.named_parameters() if p.requires_grad

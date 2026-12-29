@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import torch
 import pytest
 
-from nanochat.checkpoint_manager import save_checkpoint, load_optimizer_checkpoint
+from nanochat.checkpoint_manager import load_checkpoint, save_checkpoint, load_optimizer_checkpoint
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
+from nanochat.training_routes.stage_optimizer import STAGE_OPTIMIZER_LAYOUT
 from scripts import training_cycle as cycle
 from scripts.stage_pipeline import GateRejected
 from test_checkpoint_manager import make_tokenizer, small_config
@@ -28,6 +29,91 @@ def test_verified_teacher(tmp_path, monkeypatch):
                                       "--prompts", str(prompts), "--output", str(targets)])
     kd_generate.main()
     assert json.loads(targets.read_bytes())["response"] == "1+2=3"
+
+
+@pytest.mark.parametrize("prompt,split", [("held prompt", None), ("other prompt", "test")])
+def test_teacher_prompts_are_audited_before_generation(tmp_path, monkeypatch, prompt, split):
+    prompts = tmp_path / "prompts.jsonl"
+    validation = tmp_path / "validation.jsonl"
+    row = {"prompt": prompt}
+    if split is not None:
+        row["split"] = split
+    prompts.write_text(json.dumps(row), encoding="utf-8")
+    validation.write_text('{"prompt":"independent validation","response":"answer","teacher":"local"}\n', encoding="utf-8")
+    stage = dict(mode="distill", args=["--validation", str(validation)],
+                 generate=["--prompts", str(prompts), "--source=teacher", "--source-step=1"])
+    cases = [{"messages": [{"role": "user", "content": "held prompt"}]}]
+    monkeypatch.setattr(cycle, "execute", lambda *args: pytest.fail("teacher launch preceded split audit"))
+    with pytest.raises(ValueError, match="Validation leakage|Forbidden declared split"):
+        cycle.prepare_teacher_targets(tmp_path, [stage], [dict(stage, name="0")], cases, {})
+
+
+def test_teacher_rejects_mutated_prompt_bytes_before_loading_model(tmp_path, monkeypatch):
+    from eval.fixed_scoring import sha256_file
+    from scripts import kd_generate
+
+    prompts = tmp_path / "clean.jsonl"
+    validation = tmp_path / "validation.jsonl"
+    prompts.write_text('{"prompt":"approved training prompt"}\n', encoding="utf-8")
+    validation.write_text('{"prompt":"independent validation","response":"answer","teacher":"local"}\n', encoding="utf-8")
+    stage = dict(mode="distill", args=["--validation", str(validation)],
+                 generate=["--prompts", str(prompts), "--source=teacher", "--source-step=1"])
+    expected = sha256_file(prompts)
+
+    def dispatch(module, args):
+        assert module == "kd_generate"
+        assert args[args.index("--expected-prompts-sha256") + 1] == expected
+        prompts.write_text('{"prompt":"changed after admission"}\n', encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", [module, *args])
+        kd_generate.main()
+
+    monkeypatch.setattr(cycle, "execute", dispatch)
+    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint", lambda *args, **kwargs: {"checkpoint_id": "teacher"})
+    monkeypatch.setattr(kd_generate, "build_model", lambda *args: pytest.fail("mutated prompts reached teacher"))
+    with pytest.raises(ValueError, match="changed after the split audit"):
+        cycle.prepare_teacher_targets(tmp_path, [stage], [dict(stage, name="0")], [], {})
+    assert not (tmp_path / "teacher-0.jsonl").exists()
+
+
+@pytest.mark.parametrize("change", ["prompts", "targets", "checkpoint", "receipt"])
+def test_teacher_generated_targets_require_matching_receipt(tmp_path, monkeypatch, change):
+    prompts = tmp_path / "clean.jsonl"
+    validation = tmp_path / "validation.jsonl"
+    prompts.write_text('{"prompt":"training prompt"}\n', encoding="utf-8")
+    validation.write_text('{"prompt":"independent validation","response":"answer","teacher":"local"}\n', encoding="utf-8")
+    checkpoint = {"checkpoint_id": "teacher"}
+    monkeypatch.setattr(cycle, "_verify_candidate_checkpoint", lambda *args, **kwargs: checkpoint)
+    calls = []
+
+    def dispatch(module, args):
+        calls.append(module)
+        assert args[args.index("--expected-teacher-checkpoint-id") + 1] == "teacher"
+        output = Path(args[args.index("--output") + 1])
+        output.write_text('{"prompt":"training prompt","response":"answer","teacher":"teacher"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(cycle, "execute", dispatch)
+
+    def prepare():
+        stage = dict(mode="distill", args=["--validation", str(validation)],
+                     generate=["--prompts", str(prompts), "--source=teacher", "--source-step=1"])
+        return cycle.prepare_teacher_targets(tmp_path, [stage], [dict(stage, name="0")], [], {})
+
+    first = prepare()
+    assert prepare() == first
+    assert calls == ["kd_generate"]
+    if change == "prompts":
+        prompts.write_text('{"prompt":"different training prompt"}\n', encoding="utf-8")
+    elif change == "targets":
+        (tmp_path / "teacher-0.jsonl").write_text(
+            '{"prompt":"training prompt","response":"different answer","teacher":"teacher"}\n', encoding="utf-8",
+        )
+    elif change == "checkpoint":
+        checkpoint["checkpoint_id"] = "replaced"
+    else:
+        (tmp_path / "teacher-0.source.json").unlink()
+    with pytest.raises(ValueError, match="Cached teacher targets differ"):
+        prepare()
+    assert calls == ["kd_generate"]
 
 
 @pytest.mark.parametrize("status", ["signal_stopped", "budget_stopped", "evaluation_pending", "evaluation_failed"])
@@ -162,7 +248,10 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     import nanochat.tokenizer
     monkeypatch.setattr(nanochat.tokenizer, "get_tokenizer", make_tokenizer)
     monkeypatch.setattr(cycle, "load_suite", lambda *a, **k: ([], "digest"))
-    monkeypatch.setattr(cycle, "audit_stage_splits", lambda *a: None)
+    audited = {"train": ("train.jsonl", "a" * 64), "validation": ("val.jsonl", "b" * 64)}
+    monkeypatch.setattr(cycle, "audit_stage_splits", lambda stages, *a: {
+        item["name"]: audited for item in stages
+    })
     monkeypatch.setattr(cycle, "execute", lambda *a: None)
     monkeypatch.setattr(cycle, "train_direct", lambda *a: None)
     monkeypatch.setattr(cycle, "_verify_candidate_checkpoint",
@@ -170,7 +259,7 @@ def test_skipped_and_best(tmp_path, monkeypatch):
     stages = [{"mode": "tokenizer"}] + [dict(mode=m, steps=1, optional=m == "distill")
         for m in ("base", "cpt", "context", "sft", "distill", "rlvr", "joint", "dpo")]
     stages[3]["args"] = ["--extend-context-to=4096"]
-    stages[7]["args"] = ["--task", "math", "math.jsonl"]
+    stages[7]["args"] = ["--task", "math", "math.jsonl", "--joint-policy"]
     root = tmp_path / "r"
     gates = [dict(suite="s", sha256="digest", min_accuracy=.1, max_drop=.1)]
     scores = iter([.2, .3, .4, .6, .2, .7, .9, .85])
@@ -180,6 +269,7 @@ def test_skipped_and_best(tmp_path, monkeypatch):
         return path
     def native(path):
         spec = json.loads(path.read_bytes())
+        assert spec["stages"][0]["expected_data_sha256"] == {label: data[1] for label, data in audited.items()}
         if path.name == "stage-6.json":
             assert "chatsft_checkpoints" in spec["source"]["dir"]
     best = cycle.run_cycle(dict(stages=stages, evaluations=gates, run_dir=str(root)), native, evaluate, GateRejected)
@@ -282,7 +372,7 @@ def test_cycle_publish_syncs_data_before_rename_and_directory_after(tmp_path, mo
     assert json.loads(path.read_bytes()) == {"status": "completed"}
 
 
-@pytest.mark.parametrize("joint", [False, True, "sharded", "bad_loss", "bad_reward", "bad_joint"])
+@pytest.mark.parametrize("joint", [False, True, "sharded", "bad_loss", "bad_reward", "bad_reward_nan", "bad_joint"])
 def test_parallel_rlvr(tmp_path, joint):
     tok = make_tokenizer()
     config = small_config(tok)
@@ -299,9 +389,12 @@ def test_parallel_rlvr(tmp_path, joint):
     worker = tmp_path / "worker.py"
     worker.write_text("""
 import os
+from pathlib import Path
+import torch
 from nanochat.gpt import GPT
 from test_checkpoint_manager import make_tokenizer
-from scripts.stage_train import main
+from scripts import stage_train
+main = stage_train.main
 tok = make_tokenizer()
 def reply(self, prefix, *a, **kw):
     # One rank gets no signal. Both must take the same update.
@@ -318,7 +411,8 @@ if fault.startswith("bad_"):
         else:
             original = policy.sample_group
             def broken(*args, **kwargs):
-                return [(seq, float("inf"), *rest) for seq, reward, *rest in original(*args, **kwargs)]
+                invalid = float("nan") if fault == "bad_reward_nan" else float("inf")
+                return [(seq, invalid, *rest) for seq, reward, *rest in original(*args, **kwargs)]
             policy.sample_group = broken
     try:
         main("rlvr")
@@ -327,6 +421,16 @@ if fault.startswith("bad_"):
     else:
         raise AssertionError("Rank accepted invalid policy update")
 else:
+    if fault in ("False", "True"):
+        make_optimizer = stage_train.make_optimizer
+        def observe(model, args):
+            optimizer = make_optimizer(model, args)
+            def save_rank_parameters(*_):
+                destination = Path(__file__).with_name("parameters_rank" + os.environ["RANK"] + ".pt")
+                torch.save({name: p.detach() for name, p in model.named_parameters()}, destination)
+            optimizer.register_step_post_hook(save_rank_parameters)
+            return optimizer
+        stage_train.make_optimizer = observe
     main("rlvr")
 """)
     flags = []
@@ -343,7 +447,7 @@ else:
                     "--verifier=mixed", "--group-size=8", "--accumulation-steps=3", "--prefetch-groups=2"],
                    env={**os.environ, "TEST_POLICY_FAULT": str(joint), "OMP_NUM_THREADS":"1", "PYTHONPATH":os.pathsep.join(
                        [str(Path.cwd()), str(Path.cwd() / "tests")])}, check=True, timeout=180)
-    if joint in ("bad_loss", "bad_reward", "bad_joint"):
+    if isinstance(joint, str) and joint.startswith("bad_"):
         assert not list(out.glob("meta_*.json"))
         return
     states = [load_optimizer_checkpoint(out, 1, torch.device("cpu"), rank=r) for r in range(2)]
@@ -357,4 +461,34 @@ else:
         assert len(merged.transformer.h[0].mlp.experts) == 4
         assert len(states[0]["state"]) < len(list(merged.parameters()))
     else:
-        torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)
+        weights = [torch.load(tmp_path / f"parameters_rank{rank}.pt", weights_only=True)
+                   for rank in range(2)]
+        torch.testing.assert_close(weights[0], weights[1], rtol=0, atol=0)
+        checkpoint, _, _ = load_checkpoint(out, 1, torch.device("cpu"), load_optimizer=False)
+        torch.testing.assert_close(weights[0], {key: checkpoint[key] for key in weights[0]}, rtol=0, atol=0)
+        assert any(not torch.equal(p, weights[0][name]) for name, p in model.named_parameters())
+
+        shards = [state["stage_optimizer_shard"] for state in states]
+        for rank, shard in enumerate(shards):
+            assert (shard["layout"], shard["world_size"], shard["rank"]) == (STAGE_OPTIMIZER_LAYOUT, 2, rank)
+        assert states[0]["param_groups"] == states[1]["param_groups"]
+        assert shards[0]["param_groups"] == shards[1]["param_groups"]
+        distinct_adamw = False
+        for group, mapping in zip(states[0]["param_groups"], shards[0]["param_groups"], strict=True):
+            if group["kind"] == "muon":
+                chunks = [(len(group["params"]) + 1) // 2, *mapping["parameters"][0][1]]
+                for state in states:
+                    assert list(state["state"][group["params"][0]]["momentum_buffer"].shape) == chunks
+                continue
+            for index, (name, shape, _) in zip(group["params"], mapping["parameters"], strict=True):
+                a, b = (state["state"][index] for state in states)
+                if weights[0][name].numel() < 1024:
+                    assert a["exp_avg"].shape == b["exp_avg"].shape == shape
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                else:
+                    expected = (shape[0] // 2, *shape[1:])
+                    assert a["exp_avg"].shape == b["exp_avg"].shape == expected
+                    assert a["exp_avg_sq"].shape == b["exp_avg_sq"].shape == expected
+                    assert a["step"] == b["step"] >= 1
+                    distinct_adamw |= not torch.equal(a["exp_avg"], b["exp_avg"])
+        assert distinct_adamw

@@ -71,7 +71,7 @@ def _check_columns(schema, name, path):
         raise ValueError(f"Duplicate expected_behavior column in {path}")
 
 
-def _filter(path, part, name, split, db, excluded, blocked):
+def _filter(path, part, name, split, db, excluded, blocked, test_keys):
     counts = Counter(rows=0, kept=0)
     mask = bytearray()
     column = COLUMNS[name]
@@ -95,7 +95,11 @@ def _filter(path, part, name, split, db, excluded, blocked):
                     keys, signature = _row(name, row[column], row.get("expected_behavior"), counts)
                 except ValueError as exc:
                     raise ValueError(f"{path} row {counts['rows']}: {exc}") from exc
-                if split == "train":
+                if split == "test":
+                    keep = True
+                elif not test_keys.isdisjoint(keys):
+                    raise ValueError(f"Test overlaps {split} data: {path} row {counts['rows']}")
+                elif split == "train":
                     if not excluded.isdisjoint(keys):
                         raise ValueError(f"Development prompt in training data: {path} row {counts['rows']}")
                     keep = db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (signature,)).rowcount
@@ -146,7 +150,7 @@ def _snapshot(source, dest, expected):
     return dest
 
 
-def _prepare_part(work, index, relative, source, expected, name, split, db, excluded, blocked):
+def _prepare_part(work, index, relative, source, expected, name, split, db, excluded, blocked, test_keys):
     part = work / f"{index:08d}"
     binding = [work.name, index, relative]
     if part.exists() or part.is_symlink():
@@ -179,7 +183,7 @@ def _prepare_part(work, index, relative, source, expected, name, split, db, excl
             stage.mkdir()
             if split == "train":
                 source = _snapshot(source, Path(temp) / relative, expected)
-            counts = _filter(source, stage, name, split, db, excluded, blocked)
+            counts = _filter(source, stage, name, split, db, excluded, blocked, test_keys)
             receipt = dict(binding=binding, counts=counts, payload=_part_files(stage))
             _seal(stage / "receipt.json", receipt)
             stage.rename(part)
@@ -187,15 +191,18 @@ def _prepare_part(work, index, relative, source, expected, name, split, db, excl
 
 
 def _build(source, work, temp, shards, excluded, identity):
-    # Only validation keys live in memory. Never trust a persistent SQLite index
+    # Only held-out keys live in memory. Never trust a persistent SQLite index
     # after a crash. Rebuild it from each committed, checksummed key stream.
-    held = set()
+    held, test_keys = set(), set()
     for name, split, path in shards:
-        if split == "val":
+        if split != "train":
             relative = path.relative_to(source).as_posix()
             copy = _snapshot(path, temp / relative, identity["raw"][relative])
             _check_columns(pq.read_schema(copy), name, path)
-            held.update(key for row in identities(copy, name, Counter()) for key in row)
+            target = held if split == "val" else test_keys
+            target.update(key for row in identities(copy, name, Counter()) for key in row)
+    if test_keys & excluded:
+        raise ValueError("Test overlaps model-selection development data")
     blocked = set(excluded)
     stage = temp / "view"
     stage.mkdir()
@@ -214,7 +221,7 @@ def _build(source, work, temp, shards, excluded, identity):
             relative = path.relative_to(source).as_posix()
             current = path if split == "train" else temp / relative
             part, info = _prepare_part(work, index, relative, current, identity["raw"][relative],
-                                       name, split, db, excluded, blocked)
+                                       name, split, db, excluded, blocked, test_keys)
             db.commit()
             reports[relative] = info["counts"]
             stats[f"{name}/{split}"].update(info["counts"])
@@ -227,6 +234,8 @@ def _build(source, work, temp, shards, excluded, identity):
             with (part / "prompts.sha256").open("rb") as keys:
                 for line in keys:
                     digest.update(line)
+                    if split == "test":
+                        continue
                     inventory.update(line)
                     out.write(line)
                     key = bytes.fromhex(line.decode("ascii"))

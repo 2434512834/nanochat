@@ -23,14 +23,14 @@ from .evaluation import cache_probe, evaluate
 from .model import Routed, build
 
 
-def _current_training(recipe):
+def require_current_training(recipe):
     if isinstance(recipe.training, ArchivedTraining):
         raise ValueError("Archived optimizer settings are read-only")
     return recipe.training
 
 
 def make_optimizer(net):
-    t = _current_training(net.recipe)
+    t = require_current_training(net.recipe)
     return net.setup_optimizer(
         unembedding_lr=t.lr, embedding_lr=t.lr, matrix_lr=t.lr,
         scalar_lr=t.lr, weight_decay=t.decay, adamw_weight_decay=t.decay,
@@ -88,7 +88,7 @@ def routing(net, tokens):
 
 
 def step(net, opt, batch, index):
-    m, t = net.recipe.model, net.recipe.training
+    m, t = net.recipe.model, require_current_training(net.recipe)
     if not 0 <= index < t.steps or batch[0].shape != batch[1].shape:
         raise ValueError("Invalid training position or shape")
     left = index * t.accumulation
@@ -200,7 +200,7 @@ def environment(device):
 def run(recipe, root, out, device, *, resume=None, stop_after=None, parent=None, data=None):
     if int(os.getenv("WORLD_SIZE", "1")) != 1 or int(os.getenv("RANK", "0")) != 0:
         raise ValueError("Single rank only")
-    t = _current_training(recipe)
+    t = require_current_training(recipe)
     if (t.stage == "sft") != (parent is not None):
         raise ValueError("Supply --sft-from exactly for SFT recipes")
     end = t.steps if stop_after is None else stop_after
@@ -342,6 +342,8 @@ def main():
     if len(set(names)) != len(names) or (len(names) > 1 and (args.resume or args.sft_from)):
         parser.error("Use unique names and one recipe for resume or SFT")
     recipes = [load(p) for p in args.recipes]
+    for recipe in recipes:
+        require_current_training(recipe)
     args.out.mkdir(parents=True, exist_ok=False)
     data, key = None, None
     for name, recipe in zip(names, recipes):

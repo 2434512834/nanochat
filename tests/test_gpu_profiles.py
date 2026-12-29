@@ -147,3 +147,91 @@ def test_profile_graph_and_gradients():
             assert model.transformer.h[0].mlp.pending_counts.sum().item() == 512
             finish_routing(model)
     assert step.replays == 3 and not step.fallbacks
+
+
+@pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 4060", "NVIDIA GeForce RTX 4060 Ti"])
+@pytest.mark.parametrize("parser", [base_parser, sft_parser])
+def test_fresh_4060_training_defaults_to_sdpa_without_changing_explicit_requests(name, parser):
+    profile = detect.resolve("auto", name, (8, 9))
+    other = detect.resolve("auto", "NVIDIA GeForce RTX 4090", (8, 9))
+    omitted = parser().parse_args([]).attention_backend
+    assert omitted is None
+    assert attention.training_default(profile, omitted, resuming=False) == "sdpa"
+    assert attention.training_default(profile, omitted, resuming=True) is None
+    assert attention.training_default(other, omitted, resuming=False) is None
+    for backend in ("auto", "fa2", "fa3", "sdpa"):
+        requested = parser().parse_args(["--attention-backend", backend]).attention_backend
+        assert attention.training_default(profile, requested, resuming=False) == backend
+        assert attention.training_default(profile, requested, resuming=True) == backend
+
+
+def test_4060_sft_resume_still_uses_the_saved_fa2_backend(tmp_path, monkeypatch):
+    from nanochat.chat_protocol import SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding
+    from nanochat.checkpoint_manager import build_model, save_checkpoint, tokenizer_sha256
+    from nanochat.model_config import bind_model_config
+    from tokenizer_test_helpers import make_tokenizer
+
+    tokenizer = make_tokenizer()
+    config = GPTConfig(n_layer=1, n_head=1, n_kv_head=1, n_embd=32,
+                       sequence_len=16, vocab_size=tokenizer.get_vocab_size(), compute_dtype="float32")
+    model = GPT(config)
+    model.init_weights()
+    metadata = {**bind_model_config(config), "chat_protocol": chat_protocol_record(),
+                "sft_resume": {"format_version": SFT_RESUME_VERSION,
+                               "chat_binding": chat_resume_binding(tokenizer_sha256(tokenizer)),
+                               "config": {"actual_attention_backend": "fa2", "isolate_conversations": 1}}}
+    save_checkpoint(tmp_path, 1, model.state_dict(), None, metadata, tokenizer=tokenizer)
+
+    calls = []
+
+    def observe(model, device, backend, *, packed=False):
+        calls.append((backend, packed))
+        return backend
+
+    monkeypatch.delenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setattr(GPT, "configure_attention_backend", observe)
+    profile = detect.resolve("auto", "NVIDIA GeForce RTX 4060 Ti", (8, 9))
+    for resuming, cli in ((False, []), (True, ["--resume-step=1"]), (True, ["--resume-step=1", "--attention-backend=auto"])):
+        parsed = sft_parser().parse_args(cli)
+        requested = attention.training_default(profile, parsed.attention_backend, resuming=resuming)
+        build_model(tmp_path, 1, torch.device("cpu"), "train", attention_backend=requested,
+                    preserve_sft_backend=resuming, **attention.stage_selector(profile, requested))
+    assert calls == [("sdpa", False), ("fa2", True), ("fa2", True)]
+
+
+def test_native_cpt_uses_and_checkpoints_implicit_4060_backend(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    from nanochat.checkpoint_manager import build_model, save_checkpoint
+    from nanochat.model_config import bind_model_config
+    from scripts import stage_train
+    from tokenizer_test_helpers import make_tokenizer
+
+    tokenizer = make_tokenizer()
+    config = GPTConfig(n_layer=1, n_head=1, n_kv_head=1, n_embd=32,
+                       sequence_len=16, vocab_size=tokenizer.get_vocab_size())
+    parent = GPT(config)
+    parent.init_weights()
+    source = tmp_path / "parent"
+    save_checkpoint(source, 1, parent.state_dict(), None, bind_model_config(config), tokenizer=tokenizer)
+    train, validation, output = (tmp_path / name for name in ("train.jsonl", "val.jsonl", "output"))
+    train.write_text('{"text":"training text"}\n', encoding="utf-8")
+    validation.write_text('{"text":"held out"}\n', encoding="utf-8")
+    profile = detect.resolve("auto", "NVIDIA GeForce RTX 4060 Ti", (8, 9))
+    monkeypatch.setattr(detect, "select", lambda *args: profile)
+    monkeypatch.delenv("NANOCHAT_TRAIN_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setattr(sys, "argv", ["cpt", "--device=cpu", "--steps=1", "--source-step=1",
+                                     "--source-dir", str(source), "--output-dir", str(output),
+                                     "--train", str(train), "--validation", str(validation)])
+    stage_train.main("cpt")
+    metadata = json.loads((output / "meta_000001.json").read_bytes())
+    assert metadata["stage_resume"]["contract"]["attention"] == {
+        "requested": "sdpa", "policy": "sdpa", "reference": None, "extra_teachers": [],
+    }
+    assert "attention_backend" not in metadata["stage_training"]["settings"]
+    model, _, _ = build_model(
+        output, 1, torch.device("cpu"), "train", preserve_stage_backend=True,
+        attention_selector=lambda *_: pytest.fail("resume must select the recorded backend"),
+    )
+    assert model.attention_backend == "sdpa"

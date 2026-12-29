@@ -1,7 +1,7 @@
 """Portable references for causal block routing and hierarchical attention.
 
-The masks implement each mechanism's sparse support. Dense, query-blocked
-matrix products make the same code usable on CPU and CUDA with standard KV.
+The masks implement each mechanism's sparse support over the projected queries.
+These references run on CPU and CUDA with standard KV.
 """
 
 import math
@@ -13,21 +13,6 @@ from torch.nn import functional as F
 from .dense import Linear
 from .reference import ReferenceAttention
 from .selection import stable_indices
-
-
-def _query_blocks(q, visible, attend):
-    # Rebuild score tiles in backward. A single layer does not retain a full
-    # score tensor per head, even when the configured budget spans the prefix.
-    block = 128
-    if q.size(1) <= block:
-        return attend(q, visible, 0).to(q.dtype)
-    outputs = []
-    for start in range(0, q.size(1), block):
-        end = start + block
-        args = (q[:, start:end], visible[:, start:end], start)
-        output = attend(*args)
-        outputs.append(output.to(q.dtype))
-    return torch.cat(outputs, dim=1)
 
 
 def _complete_ends(positions, width):
@@ -51,11 +36,6 @@ def _block_tokens(tensor, positions, ends, width):
     valid = (ends[..., None] < length) & (local_end[..., None] + relative >= 0)
     tokens = _for_keys(tensor, ids.clamp(0, length - 1))
     return tokens.masked_fill(~valid[..., None, None], 0), valid
-
-
-def _query_positions(positions, original_queries, start, length):
-    offset = positions.size(1) - original_queries + start
-    return positions[:, offset:offset + length]
 
 
 def _end_visible(visible, ends):
@@ -133,15 +113,12 @@ class MoBA(ReferenceAttention):
         key_ends = _block_end_per_key(positions, width)
         end_positions = positions.gather(1, ends.clamp_max(k.size(1) - 1))
 
-        def attend(query, valid, start):
-            rows = _query_positions(positions, q.size(1), start, query.size(1))
-            current = _own_block(positions, rows, width)
-            prior = (end_positions[:, None] < rows[..., None] - rows.remainder(width)[..., None])
-            allowed = prior & _end_visible(valid, ends)
-            route = _selected_tokens(_scores(query, means), allowed, ends, key_ends, self.budget - 1)
-            return _attention(query, k, v, valid[:, None] & (current[:, None] | route))
-
-        return _query_blocks(q, visible, attend)
+        rows = positions[:, -q.size(1):]
+        current = _own_block(positions, rows, width)
+        prior = (end_positions[:, None] < rows[..., None] - rows.remainder(width)[..., None])
+        allowed = prior & _end_visible(visible, ends)
+        route = _selected_tokens(_scores(q, means), allowed, ends, key_ends, self.budget - 1)
+        return _attention(q, k, v, visible[:, None] & (current[:, None] | route))
 
 
 class NativeSparseAttention(ReferenceAttention):
@@ -168,21 +145,18 @@ class NativeSparseAttention(ReferenceAttention):
         local_k, local_v = self.local_k(k), self.local_v(v)
         gates = self.branch_gate(x).view(*x.shape[:2], self.n_head, 3).float().sigmoid()
 
-        def attend(query, valid, start):
-            rows = _query_positions(positions, q.size(1), start, query.size(1))
-            allowed = _end_visible(valid, ends)
-            probabilities = _probabilities(_scores(query, compressed_k), allowed[:, None])
-            compression = _read(probabilities, compressed_v)
-            groups = probabilities.unflatten(1, (k.size(2), -1)).sum(dim=2)
-            route = _selected_tokens(groups, allowed, ends, key_ends, self.budget)
-            route = route.repeat_interleave(q.size(2) // k.size(2), dim=1)
-            selection = _attention(query, k, v, valid[:, None] & route)
-            nearby = positions[:, None] >= rows[..., None] - self.local_window
-            local = _attention(query, local_k, local_v, (valid & nearby)[:, None])
-            gc, gs, gl = gates[:, start:start + query.size(1)].split(1, dim=-1)
-            return gc * compression + gs * selection + gl * local
-
-        return _query_blocks(q, visible, attend)
+        rows = positions[:, -q.size(1):]
+        allowed = _end_visible(visible, ends)
+        probabilities = _probabilities(_scores(q, compressed_k), allowed[:, None])
+        compression = _read(probabilities, compressed_v)
+        groups = probabilities.unflatten(1, (k.size(2), -1)).sum(dim=2)
+        route = _selected_tokens(groups, allowed, ends, key_ends, self.budget)
+        route = route.repeat_interleave(q.size(2) // k.size(2), dim=1)
+        selection = _attention(q, k, v, visible[:, None] & route)
+        nearby = positions[:, None] >= rows[..., None] - self.local_window
+        local = _attention(q, local_k, local_v, (visible & nearby)[:, None])
+        gc, gs, gl = gates.split(1, dim=-1)
+        return gc * compression + gs * selection + gl * local
 
 
 class MiniMaxSparseAttention(ReferenceAttention):
@@ -211,24 +185,21 @@ class MiniMaxSparseAttention(ReferenceAttention):
         iv = self.index_v(v)
         group_size = q.size(2) // k.size(2)
 
-        def attend(query, valid, start):
-            rows = _query_positions(positions, q.size(1), start, query.size(1))
-            index_scores = _scores(iq[:, start:start + query.size(1)], ik)
-            block_scores = index_scores.new_full((*index_scores.shape[:-1], count + 1), -torch.inf)
-            block_scores = block_scores.scatter_reduce(
-                -1, slots[:, None, None].expand_as(index_scores),
-                index_scores.masked_fill(~valid[:, None], -torch.inf), reduce="amax",
-            )[..., :count]
-            prior = end_positions[:, None] < rows[..., None] - rows.remainder(width)[..., None]
-            allowed = prior & _end_visible(valid, ends)
-            route = _selected_tokens(block_scores, allowed, ends, key_ends, self.budget - 1)
-            support = valid[:, None] & (_own_block(positions, rows, width)[:, None] | route)
-            main = _attention(query, k, v, support.repeat_interleave(group_size, dim=1))
-            index = _read(_probabilities(index_scores, support), iv)
-            index = _head_expand(index, self.n_head).flatten(-2).to(x.dtype)
-            return main + self.index_output(index).view_as(main)
-
-        return _query_blocks(q, visible, attend)
+        rows = positions[:, -q.size(1):]
+        index_scores = _scores(iq, ik)
+        block_scores = index_scores.new_full((*index_scores.shape[:-1], count + 1), -torch.inf)
+        block_scores = block_scores.scatter_reduce(
+            -1, slots[:, None, None].expand_as(index_scores),
+            index_scores.masked_fill(~visible[:, None], -torch.inf), reduce="amax",
+        )[..., :count]
+        prior = end_positions[:, None] < rows[..., None] - rows.remainder(width)[..., None]
+        allowed = prior & _end_visible(visible, ends)
+        route = _selected_tokens(block_scores, allowed, ends, key_ends, self.budget - 1)
+        support = visible[:, None] & (_own_block(positions, rows, width)[:, None] | route)
+        main = _attention(q, k, v, support.repeat_interleave(group_size, dim=1))
+        index = _read(_probabilities(index_scores, support), iv)
+        index = _head_expand(index, self.n_head).flatten(-2).to(x.dtype)
+        return main + self.index_output(index).view_as(main)
 
 
 class DeepSeekV4Attention(ReferenceAttention):
@@ -256,22 +227,19 @@ class DeepSeekV4Attention(ReferenceAttention):
         pooled = (pool_weights.transpose(-2, -1) * blocks.squeeze(-2)).sum(dim=2).unsqueeze(2)
         all_values = torch.cat((pooled, shared_kv), dim=1)
 
-        def attend(query, valid, start):
-            rows = _query_positions(positions, q.size(1), start, query.size(1))
-            history = _end_visible(valid, ends)
-            pooled_scores = _scores(query, pooled)
-            if not self.heavily_compressed:
-                # The reference uses shared main-query scores for its index;
-                # pooled values still receive gradients via the main softmax.
-                chosen, selected = _select(pooled_scores.relu().sum(dim=1, keepdim=True),
-                                           history, self.budget)
-                history = torch.zeros_like(history).scatter(-1, chosen[:, 0], selected[:, 0])
-            local = valid & (positions[:, None] >= rows[..., None] - self.local_window)
-            support = torch.cat((history, local), dim=-1)[:, None]
-            scores = torch.cat((pooled_scores, _scores(query, shared_kv)), dim=-1)
-            return _read(_probabilities(scores, support), all_values)
-
-        return _query_blocks(q, visible, attend)
+        rows = positions[:, -q.size(1):]
+        history = _end_visible(visible, ends)
+        pooled_scores = _scores(q, pooled)
+        if not self.heavily_compressed:
+            # The reference uses shared main-q scores for its index;
+            # pooled values still receive gradients via the main softmax.
+            chosen, selected = _select(pooled_scores.relu().sum(dim=1, keepdim=True),
+                                       history, self.budget)
+            history = torch.zeros_like(history).scatter(-1, chosen[:, 0], selected[:, 0])
+        local = visible & (positions[:, None] >= rows[..., None] - self.local_window)
+        support = torch.cat((history, local), dim=-1)[:, None]
+        scores = torch.cat((pooled_scores, _scores(q, shared_kv)), dim=-1)
+        return _read(_probabilities(scores, support), all_values)
 
 
 class HierarchicalAttention(ReferenceAttention):
@@ -303,22 +271,19 @@ class HierarchicalAttention(ReferenceAttention):
             bias[left:right] = math.log(width // self.block_size)
             left = right
 
-        def attend(query, valid, start):
-            rows = _query_positions(positions, q.size(1), start, query.size(1))
-            support = [valid & _own_block(positions, rows, self.block_size)]
-            for width, ends, end_positions in levels:
-                block_id = rows.div(width, rounding_mode="floor")[..., None]
-                prior_sibling = (block_id.remainder(2) == 1) & (
-                    end_positions[:, None].div(width, rounding_mode="floor") == block_id - 1
-                )
-                present = prior_sibling & _end_visible(valid, ends)
-                if width == self.block_size:
-                    support[0] = support[0] | present
-                else:
-                    support.append(present)
-            return _attention(query, keys, values, torch.cat(support, dim=-1)[:, None], bias)
-
-        return _query_blocks(q, visible, attend)
+        rows = positions[:, -q.size(1):]
+        support = [visible & _own_block(positions, rows, self.block_size)]
+        for width, ends, end_positions in levels:
+            block_id = rows.div(width, rounding_mode="floor")[..., None]
+            prior_sibling = (block_id.remainder(2) == 1) & (
+                end_positions[:, None].div(width, rounding_mode="floor") == block_id - 1
+            )
+            present = prior_sibling & _end_visible(visible, ends)
+            if width == self.block_size:
+                support[0] = support[0] | present
+            else:
+                support.append(present)
+        return _attention(q, keys, values, torch.cat(support, dim=-1)[:, None], bias)
 
 
 CLASSES = {

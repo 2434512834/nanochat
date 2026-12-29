@@ -8,8 +8,10 @@ import pytest
 import torch
 
 from nanochat.checkpoint_manager import save_checkpoint, load_optimizer_checkpoint, build_model
+from nanochat.checkpoint_resume import validate_optimizer_shard
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
+from nanochat.training_routes.stage_optimizer import STAGE_OPTIMIZER_LAYOUT
 from test_checkpoint_manager import make_tokenizer, small_config
 
 
@@ -55,7 +57,17 @@ def test_parallel_cpt(tmp_path, cross_rank):
     cpu = torch.device("cpu")
     _, _, meta = build_model(output, 2, cpu, "eval")
     assert meta["optimizer_ranks"] == [0, 1]
+    assert meta["stage_resume"]["contract"]["optimizer_state_layout"] == STAGE_OPTIMIZER_LAYOUT
     states = [load_optimizer_checkpoint(output, 2, cpu, rank=r) for r in range(2)]
+    with pytest.raises(ValueError, match="shard layout or rank"):
+        validate_optimizer_shard(meta, states[0], rank=1)
+    for rank, state in enumerate(states):
+        shard = state["stage_optimizer_shard"]
+        assert (shard["rank"], shard["world_size"], shard["layout"]) == (rank, 2, STAGE_OPTIMIZER_LAYOUT)
+        for group, mapping in zip(state["param_groups"], shard["param_groups"], strict=True):
+            if group["kind"] == "muon" and not group.get("expert_local"):
+                moment = state["state"][group["params"][0]]["momentum_buffer"]
+                assert moment.shape[0] == (len(mapping["parameters"]) + 1) // 2
     assert states[0]["stage_rng"]["sampler"] != states[1]["stage_rng"]["sampler"]
     if cross_rank == "sharded":
         assert meta["continual"]["updates"] == 2
@@ -73,5 +85,3 @@ def test_parallel_cpt(tmp_path, cross_rank):
         run(command + ["--resume-step=1"])
         restored, _, _ = build_model(output, 2, cpu, "eval")
         torch.testing.assert_close(restored.state_dict(), trained.state_dict(), rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(states[0]["state"], states[1]["state"], rtol=0, atol=0)

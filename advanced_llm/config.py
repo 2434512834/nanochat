@@ -145,13 +145,10 @@ class Recipe:
 def _decode(cls, obj, path):
     if not isinstance(obj, dict):
         raise ValueError(f"{path} must be an object")
-    if cls is Training:
-        if _ARCHIVED_FIELDS.intersection(obj):
-            if not _ARCHIVED_FIELDS <= obj.keys():
-                raise ValueError(f"{path} has incomplete archived optimizer settings")
-            cls = ArchivedChunkedTraining if "loss_chunk" in obj else ArchivedTraining
-        elif "loss_chunk" in obj:
-            obj = {key: value for key, value in obj.items() if key != "loss_chunk"}
+    if cls is Training and (_ARCHIVED_FIELDS.intersection(obj) or "loss_chunk" in obj):
+        if not _ARCHIVED_FIELDS <= obj.keys():
+            raise ValueError(f"{path} has incomplete archived optimizer settings")
+        cls = ArchivedChunkedTraining if "loss_chunk" in obj else ArchivedTraining
     allowed = {f.name: f.type for f in fields(cls)}
     if extra := obj.keys() - allowed.keys():
         raise ValueError(f"{path} unknown keys {sorted(extra)}")

@@ -13,9 +13,10 @@ import time
 from eval.fixed_scoring import sha256_file
 from nanochat.gpu_profiles.ampere_sm80 import DSA_BACKENDS, SM80_DEVICES
 from nanochat.training_ops import admission
+from nanochat.training_ops.formal_registry import FORMAL_ORDER
 from nanochat.training_ops.formal_recipe import admit, compile_window, configure_base, slots
 from nanochat.training_ops.formal_window import (
-    STAGES, TRAIN, Window, approved_source, candidate, export_candidate, read, select,
+    DATA_STAGES, MODEL_STAGES, STAGES, TRAIN, Window, approved_source, candidate, export_candidate, read, select,
 )
 from nanochat.training_ops.runtime import read_config, validate_config
 from nanochat.training_ops.window_budget import policy
@@ -41,7 +42,7 @@ def configuration(args):
     expected = {"format", "template", "device", "run_dir", "data_root", "operations", "budget",
                 "enabled", "actions", "native", "mid_budget", "sft_context", "conditional_embedding",
                 "continual_config", "candidate_selection"}
-    if config.get("format") != "formal-window-v1" or config.keys() - expected:
+    if config.get("format") not in ("formal-window-v1", "formal-window-v2") or config.keys() - expected:
         raise ValueError("Unsupported training window format or fields")
     selected = select(config["enabled"], start=args.start, end=args.end, only=args.only, skip=args.skip)
     if "infer" in selected:
@@ -72,11 +73,11 @@ def configuration(args):
     source = args.checkpoint or args.rollback
     if "base" in selected and source:
         raise ValueError("Fresh BASE cannot take another model. Use --resume or CPT.")
-    if "base" not in selected and any(key in STAGES[11:] for key in selected) and not source:
+    if "base" not in selected and any(key not in DATA_STAGES for key in selected) and not source:
         raise ValueError("Supply --checkpoint or --rollback for this selection")
     if config.get("candidate_selection", "best") not in ("best", "promoted"):
         raise ValueError("Unknown candidate_selection")
-    if config.get("actions", {}).keys() - set(STAGES[:11] + ("evaluate", "infer")):
+    if config.get("actions", {}).keys() - set(DATA_STAGES + ("evaluate", "infer")):
         raise ValueError("Unknown or unsupported auxiliary action")
     if config.get("native", {}).keys() - (set(TRAIN) - {"base", "sft", "mid"}):
         raise ValueError("Unknown native slot")
@@ -89,9 +90,39 @@ def configuration(args):
                   operations=read_config(operations) if isinstance(operations, str) else validate_config(operations),
                   budget=policy(read(config["budget"])),
                   source=approved_source(source) if source else None, rollback=bool(args.rollback))
+    if config["format"] == "formal-window-v2":
+        production_selection(config)
     configure_base(config, getattr(args, "base_microbatch", None),
                    getattr(args, "full_sequence_backend", None), previous)
     return config
+
+
+def production_selection(config):
+    enabled = tuple(key for key in config["enabled"] if key in TRAIN)
+    if enabled != FORMAL_ORDER:
+        raise ValueError("A production window must register the nine stages in production order")
+    selected = [key for key in config["selected"] if key in TRAIN]
+    if not selected:
+        return
+    start = FORMAL_ORDER.index(selected[0])
+    if selected != list(FORMAL_ORDER[start:start + len(selected)]):
+        raise ValueError("A production segment cannot omit an intermediate stage")
+    source = config["source"]
+    if start and (not source or source.get("mode") not in (
+            ("base", "indexer") if start == 1 else (FORMAL_ORDER[start - 1],))):
+        raise ValueError(f"Production {selected[0]} requires promoted {FORMAL_ORDER[start - 1]}")
+    native = config.get("native", {})
+    missing = [f"native.{mode}" for mode in ("distill", "dpo") if mode in selected and not native.get(mode)]
+    operations = config["operations"]
+    if operations.get("experiment", {}).get("fixture"):
+        raise ValueError("A production window requires a non-fixture experiment")
+    for key in ("directory", "sha256"):
+        if not operations.get("tokenizer", {}).get(key):
+            missing.append(f"operations.tokenizer.{key}")
+    if "sft" in selected and not operations.get("sft", {}).get("recipe"):
+        missing.append("operations.sft.recipe")
+    if missing:
+        raise ValueError(f"Missing production asset bindings: {', '.join(missing)}")
 
 
 def invoke(folder, module, argv, *, env=None, timeout=None):
@@ -292,14 +323,17 @@ def run(config, resume, argv):
     selected = config["selected"]
     with window.locked():
         for key in selected:
-            if key in STAGES[:11]:
+            if key in DATA_STAGES:
                 data_action(window, key)
         trained = any(key in TRAIN for key in selected)
         record = config["source"]
         if trained:
             root = window.root / "cycle"
             pending = any(s.split("-")[0] in TRAIN for s in window.state["remaining"])
-            if pending or not (root / "training_candidates.json").exists():
+            journal_path = root / "run_manifest.json"
+            complete = (journal_path.is_file() and read(journal_path)["status"] == "completed"
+                        and (root / "training_candidates.json").is_file())
+            if pending or not complete:
                 window.begin("admission", "admission")
                 spec = compile_window(window)
                 report = admit(window, spec)
@@ -307,11 +341,18 @@ def run(config, resume, argv):
                 training_cycle.run_cycle(spec, run_pipeline, evaluate_dev, GateRejected,
                                          admission=report, launch_args=argv, window=window)
                 finish_reports(root, spec["training_ops"])
+            else:
+                from nanochat.cycle_manifest import CycleManifest
+                journal = CycleManifest(root, root / "plan.json", training_cycle.publish)
+                journal.verify_outputs(include_stages=True)
+                for slot in window.slots:
+                    if slot.split("-")[0] in TRAIN:
+                        window.completed(slot)
             record = approved_source(root / (config.get("candidate_selection", "best") + ".json"))
             if record not in read(root / "training_candidates.json")["candidates"]:
                 raise ValueError("Invalid selection outside the promoted pool")
         for key in selected:
-            if key in STAGES[23:]:
+            if key in MODEL_STAGES:
                 model_action(window, key, record, trained)
     return window.file
 

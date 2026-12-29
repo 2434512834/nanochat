@@ -6,7 +6,8 @@ from pathlib import Path
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, SM80_DEVICES
 from nanochat.local_recipe import digest
 from nanochat.training_ops import admission
-from nanochat.training_ops.formal_window import TRAIN, candidate, read
+from nanochat.training_ops.formal_registry import REGISTRY, canonical, require_parent, validate_native_identity
+from nanochat.training_ops.formal_window import TRAIN, candidate, read, select
 from nanochat.training_ops.window_budget import ledger_limits
 from nanochat.training_routes import session_audit
 from nanochat.training_routes.budgets import _replace, integer, positive, compile_budgets
@@ -31,6 +32,8 @@ def validate_order(spec):
         raise ValueError("A formal window must load a local tokenizer under managed controls")
     if bool(formal["source"]) == ("base" in formal["selected"]):
         raise ValueError("Select BASE for a fresh model or supply a previously promoted checkpoint")
+    if any(key not in TRAIN for key in formal["selected"]) or select(formal["selected"]) != formal["selected"]:
+        raise ValueError("Formal selection does not follow the registered stage order")
     seen = []
     for item in stages[1:]:
         key = item["window_stage"]
@@ -38,6 +41,9 @@ def validate_order(spec):
         if (item["mode"] != expected or item.get("optional") or item.get("processes", 1) != 1
                 or key not in formal["selected"] or expected not in ("base", "indexer", "sft") and not item.get("gates")):
             raise ValueError(f"Invalid formal binding for {key}")
+        if "stage_contract" in item and (canonical(key) not in REGISTRY or item["window_slot"] != key
+                                         or item["stage_contract"] != REGISTRY[canonical(key)].identity()):
+            raise ValueError(f"Invalid registered identity for {key}")
         seen.append(item["window_slot"])
     expected = formal["slots"]
     if "mid_training" in spec and not any(s.startswith("mid-") for s in seen):
@@ -130,6 +136,9 @@ def compile_window(window):
     formal = dict(base_template=deepcopy(base), source=source, context=context,
                   selected=[k for k in selected if k in TRAIN],
                   slots=[k for k in window.slots if k.split("-")[0] in TRAIN])
+    plan = window.root / "cycle" / "plan.json"
+    legacy = (window.resume and plan.is_file() and
+              not any("stage_contract" in stage for stage in read(plan)["stages"]))
     operations = deepcopy(config["operations"])
     if "training_budget" in operations:
         raise ValueError("Use a single training window budget for all stages")
@@ -148,6 +157,8 @@ def compile_window(window):
     for key in formal["selected"]:
         mode = TRAIN[key]
         if key == "mid":
+            if context != formal["context"]:
+                formal["mid_input_context"] = context
             mid = deepcopy(config["mid"])
             admission.bind_mid_sources(mid, operations.get("data_sources", {}))
             mid = mid_train.apply_budget(mid, read(config["mid_budget"]))
@@ -175,8 +186,10 @@ def compile_window(window):
                 raise ValueError("SFT after an imported parent or with controls requires a frozen local recipe")
         else:
             stage = deepcopy(config.get("native", {}).get(key, defaults.get(mode)))
-            if not stage or stage.get("mode", mode) != mode or set(stage) - {
-                    "name", "mode", "steps", "args", "gates", "processes", "qwen4_teacher"}:
+            fields = {"name", "mode", "steps", "args", "gates", "processes", "qwen4_teacher"}
+            if key == "cold_start":
+                fields.add("require_all_skills")
+            if not stage or stage.get("mode", mode) != mode or set(stage) - fields:
                 raise ValueError(f"Provide V2 arguments, steps and validation gates under native.{key}")
             if stage.get("processes", 1) != 1:
                 raise ValueError("Formal windows are single device")
@@ -194,10 +207,20 @@ def compile_window(window):
                     raise ValueError("Preference requires an explicit IPO, SimPO, KTO or ORPO objective")
             if key == "dpo" and "--preference" in flags:
                 raise ValueError("The DPO slot uses the native DPO objective")
-            if "--extend-context-to" in flags:
-                raise ValueError("Use MID to extend context")
             for flag, value in native.items():
                 _replace(stage, flag, value)
+        identity = canonical(key)
+        if identity in REGISTRY:
+            if not legacy:
+                stage["stage_contract"] = REGISTRY[identity].identity()
+            validate_native_identity(identity, stage["args"], production=True)
+        if source and len(spec["stages"]) == 1 and identity in REGISTRY:
+            require_parent(identity, source)
+        if key == "context":
+            target = integer(stage, "extend-context-to")
+            if target <= context:
+                raise ValueError("Context Extension must grow the parent context")
+            context = target
         if integer(stage, "max-seq-len", context) > context:
             raise ValueError(f"{key} exceeds parent context")
         stage.update(window_stage=key, window_slot=key, processes=1)
@@ -266,7 +289,9 @@ def admit(window, spec):
         if session_audit.enabled(spec):
             launch_text.check_inputs(spec, check_parquet=False)
     root = Path(spec["run_dir"])
-    context = mid_train.check_context(spec.get("mid_training", {"stages": []}), args.max_seq_len)
+    context = mid_train.check_context(spec.get("mid_training", {"stages": []}),
+                                     formal.get("mid_input_context", args.max_seq_len))
+    context = max(context, *(integer(item, "extend-context-to", 0) for item in spec["stages"]))
     limits = dict(ops.get("resource_limit", {}))
     limits["reserve_vram_bytes"] = max(limits.get("reserve_vram_bytes", 0), window.budget.get("reserve_vram_bytes") or 0)
     resources = []

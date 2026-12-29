@@ -3,6 +3,13 @@ from functools import partial
 import torch
 
 
+def training_default(profile, requested, *, resuming):
+    """Choose the certified RTX 4060 BF16 training path for an implicit fresh run."""
+    if requested is None and not resuming and profile is not None and profile.name == "4060":
+        return "sdpa"
+    return requested
+
+
 def choose(profile, requested, config, dtype):
     if requested not in (None, "auto"):
         return requested

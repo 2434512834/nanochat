@@ -59,16 +59,29 @@ def test_nonwinner_and_only_candidate_must_be_finite(invalid):
 
 def _payload(group):
     tok = make_tokenizer()
+    config = small_config(tok)
     precision = dict(device="cpu", compute_dtype="float32")
     binding = dict(objective="cpt", settings={"sampler": "hard"})
     contract = dict(version=1, precision=precision, training=binding, world_size=group.size)
     resume = dict(contract=contract, completed=0, rank_states=[{"rank": i} for i in range(group.size)])
-    meta = dict(**bind_model_config(small_config(tok)), precision_policy=precision, step=0,
+    meta = dict(**bind_model_config(config), precision_policy=precision, step=0,
                 stage_training=dict(**binding, before={}), stage_resume=resume)
     weights = checkpoint_weights_fixture(tok)
-    state = dict(param_groups=[dict(kind="adamw", params=[0], lr=.01)], state={},
-                 stage_rng=dict(sampler=random.Random(5 + group.rank).getstate(),
-                                cpu=torch.get_rng_state(), cuda=None))
+    if group.size > 1:
+        from nanochat.common import portable_precision, resolve_precision_policy
+        from nanochat.training_routes.stage_optimizer import STAGE_OPTIMIZER_LAYOUT, optimizer_shard_metadata
+        meta["precision_policy"] = resolve_precision_policy("cpu", "float32").as_dict()
+        contract.update(version=2, optimizer_state_layout=STAGE_OPTIMIZER_LAYOUT,
+                        precision=portable_precision(meta["precision_policy"]))
+        model = GPT(config)
+        model.load_state_dict(weights)
+        optimizer = make_optimizer(model, SimpleNamespace(lr=.01))
+        state = optimizer.state_dict()
+        state["stage_optimizer_shard"] = optimizer_shard_metadata(model, optimizer, group)
+    else:
+        state = dict(param_groups=[dict(kind="adamw", params=[0], lr=.01)], state={})
+    state["stage_rng"] = dict(sampler=random.Random(5 + group.rank).getstate(),
+                              cpu=torch.get_rng_state(), cuda=None)
     return weights, state, meta, tok
 
 

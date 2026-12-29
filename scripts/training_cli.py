@@ -44,8 +44,11 @@ def cli_supplied(name):
 
 
 def _add_common_options(parser):
+    from nanochat.cpu_profiles.runtime import add_options
     from nanochat.gpu_profiles.cli import add_gpu_model
+
     add_gpu_model(parser)
+    add_options(parser)
     parser.add_argument("--continual-config", help="Shared domain replay and regression policy JSON")
     parser.add_argument("--attention-config", type=Path,
                         help="JSON attention composition for a fresh run")
@@ -175,6 +178,8 @@ def base_parser():
     parser.add_argument("--final-lr-frac", type=lr_number, default=0.05,
                         help="last update LR as fraction of peak when a multi-update warmdown is active")
     parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+    parser.add_argument("--tokenizer-dir", help="Tokenizer directory for a fresh BASE run")
+    parser.add_argument("--tokenizer-sha256", help="Expected SHA-256 for the selected or checkpoint-bound tokenizer")
     # Evaluation
     parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
     parser.add_argument("--residual-gate-probe-every", type=int, default=0,
@@ -203,8 +208,6 @@ def base_parser():
                         help="Enable dedicated attention multi-token prediction (one extra horizon by default)")
     parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
-    parser.add_argument("--mtp-block-attention", action="store_true",
-                        help="Use bounded query blocks and recompute packed SDPA masks for MTP")
     fim_options(parser)
     parser.add_argument("--compile-graph-model", action="store_true",
                         help="Compile the Base model before explicit forward/backward CUDA Graph capture")

@@ -98,12 +98,10 @@ def test_continuous_qsa_preserves_visible_tokens(length):
     angles = torch.randn(2, length, 1, 32, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         full = layer._mask(q, k, angles.cos(), angles.sin(), None)
-        compact = layer._mask(q, k, angles.cos(), angles.sin(), None, compact=True)
-        visible = []
-        for ids, bias in compact:
-            counts = torch.zeros((*ids.shape[:2], length), device="cuda", dtype=torch.int32)
-            visible.append(counts.scatter_add_(-1, ids, bias.isfinite().int()) > 0)
-    torch.testing.assert_close(full.isfinite(), torch.cat(visible, dim=1))
+        ids, bias = layer._mask(q, k, angles.cos(), angles.sin(), None, compact=True)
+        counts = torch.zeros(full.shape, device=ids.device, dtype=torch.int32)
+        visible = counts.scatter_add_(-1, ids, bias.isfinite().int()) > 0
+    torch.testing.assert_close(full.isfinite(), visible)
 
 @cuda
 def test_ada_stable_selection():

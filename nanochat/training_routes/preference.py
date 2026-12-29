@@ -3,6 +3,12 @@ import torch.nn.functional as F
 from nanochat.stage_objectives import checked_preference_margin, dpo_loss, paired_logps
 
 
+def _feedback_example(example, desirable):
+    from .agent_examples import StageExample
+
+    return StageExample([example], dict(identity=["kto", desirable], desirable=desirable))
+
+
 def _supervised_spans(targets):
     """Read shifted host labels once, without a CUDA nonzero or a device-to-host copy."""
     start = None
@@ -59,7 +65,6 @@ def batched_preference_loss(model, reference, example, prepared, args, device):
 
 def encode_feedback(row, tokenizer, limit):
     """KTO trains on one labelled completion. Keep earlier assistant turns masked."""
-    from .agent_examples import StageExample
     from .admission import preference_prompt, required_text
 
     label = row.get("desirable")
@@ -73,7 +78,19 @@ def encode_feedback(row, tokenizer, limit):
     if len(tokens) - 1 > limit or tokens[:len(prefix)] != prefix or not any(mask[len(prefix):]):
         raise ValueError("Invalid or overlong KTO completion")
     labels = [t if i >= len(prefix) and mask[i] else -100 for i, t in enumerate(tokens[1:], 1)]
-    return StageExample([(tokens[:-1], labels)], dict(identity=["kto", label], desirable=label))
+    return _feedback_example((tokens[:-1], labels), label)
+
+
+def encode_feedback_validation(row, tokenizer, limit):
+    """Evaluate each label against the KTO decision boundary, even for paired inputs."""
+    from .encoding import encode_row
+
+    if "desirable" in row or "response" in row:
+        yield encode_feedback(row, tokenizer, limit)
+        return
+    pair, = encode_row(row, "dpo", tokenizer, limit, validation=True)
+    for example, desirable in zip(pair, (True, False), strict=True):
+        yield _feedback_example(example, desirable)
 
 
 def _kto_terms(policy, reference, labels):
@@ -88,8 +105,8 @@ def _kto_terms(policy, reference, labels):
 def _kto_result(ratio, kl, desirable, beta):
     # Clamp only the complete detached KL, never individual blocks.
     utility = checked_preference_margin(beta * (ratio - kl.clamp_min(0.)))
-    loss = torch.sigmoid(-utility if desirable else utility)
-    return loss, utility.detach()
+    margin = utility if desirable else -utility
+    return torch.sigmoid(-margin), margin.detach()
 
 
 def kto_feedback(policy, reference, labels, desirable, beta):

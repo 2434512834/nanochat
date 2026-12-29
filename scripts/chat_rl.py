@@ -562,7 +562,7 @@ try:
         if resuming:
             optimizer_state = load_optimizer_checkpoint(
                 meta["checkpoint_dir"], args.resume_from_step, device, ddp_rank, required=True,
-                expected_checkpoint_id=meta["checkpoint_id"],
+                expected_checkpoint_id=meta["checkpoint_id"], exact_resume=True,
             )
     with optimizer_restore_guard("RL"):
         if resuming:

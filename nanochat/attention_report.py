@@ -69,7 +69,7 @@ def profile_attention_call(model, run, *, requested, document_mask=False):
 def hybrid_execution(model):
     attention = qsa_execution(model)
     # Optimized selection cannot fall back to _rank. A completed compact
-    # call has executed the selected index kernel on each query tile.
+    # call has executed the selected index kernel across the query sequence.
     index = {}
     for layer, route in attention.items():
         attn = model.transformer.h[int(layer)].attn
@@ -157,7 +157,9 @@ def configure_training_attention(model, device, requested, batch_size, independe
                     raise ValueError("Triton QSA training requires non-deterministic FP32 atomics")
             training = "gdn+qsa/" + config.qsa_attention_backend
         report.update(training_backend=training, training_backend_evidence=(
-                          "packed_forward_backward" if independent and selected == "fa2" else "configured_path"),
+                          "packed_forward_backward" if independent and (selected == "fa2" or any(
+                              check.get("kernel") == "packed_sdpa" for check in report["checks"]
+                          )) else "configured_path"),
                       status="passed" if report["checks"] else "not_applicable", stage="完成")
     except Exception as error:
         report.update(status="failed", error_type=type(error).__name__, error=str(error))

@@ -104,7 +104,7 @@ def test_real_archive_and_no_text_substitution():
 
 def test_archived_optimizer_metadata_roundtrips_without_enabling_training(tmp_path):
     from advanced_llm.config import validate
-    from advanced_llm.experiment import make_optimizer, run
+    from advanced_llm.experiment import make_optimizer, run, step
 
     recipe = archive()["recipe"]
     decoded = validate(recipe)
@@ -112,6 +112,8 @@ def test_archived_optimizer_metadata_roundtrips_without_enabling_training(tmp_pa
     assert json.loads(json.dumps(asdict(validate(decoded)))) == recipe
     with pytest.raises(ValueError, match="read-only"):
         make_optimizer(SimpleNamespace(recipe=decoded))
+    with pytest.raises(ValueError, match="read-only"):
+        step(SimpleNamespace(recipe=decoded), None, None, 0)
     output = tmp_path / "experiment"
     with pytest.raises(ValueError, match="read-only"):
         run(decoded, tmp_path, output, torch.device("cpu"))
@@ -119,6 +121,27 @@ def test_archived_optimizer_metadata_roundtrips_without_enabling_training(tmp_pa
     recipe["training"]["optimizer"] = "muon"
     with pytest.raises(ValueError, match="archived optimizer settings"):
         validate(recipe)
+
+
+@pytest.mark.parametrize("entrypoint", ["experiment", "search"])
+def test_training_cli_rejects_archive_before_loading_data(entrypoint, tmp_path, monkeypatch):
+    import sys
+
+    from advanced_llm import experiment, search
+
+    module = experiment if entrypoint == "experiment" else search
+    recipe = tmp_path / "archive.json"
+    recipe.write_text(json.dumps(archive()["recipe"]), encoding="utf8")
+    output = tmp_path / "training"
+    argv = [entrypoint, str(recipe), "--dataset", str(tmp_path / "missing-input"),
+            "--out", str(output), "--device", "cpu"]
+    if entrypoint == "search":
+        argv.extend(("--kv-heads", "2", "--gdn-every", "0", "--rotary", "1"))
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(module, "prepare", lambda *args: pytest.fail("Archived data was loaded"))
+    with pytest.raises(ValueError, match="read-only"):
+        module.main()
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(

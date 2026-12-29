@@ -2,8 +2,11 @@ data:
   source_dir: /mnt/d/LLM数据集/LCCC-base-split
   parquet_output_dir: /tmp/nanochat-4060ti-dense-lccc-8d34538
 tokenizer:
+  mode: jieba
   vocab_size: 32768
   max_chars: 12000000
+  doc_cap: 10000
+  seed: 42
 model:
   model_type: dense
   depth: 2

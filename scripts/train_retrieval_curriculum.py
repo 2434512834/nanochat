@@ -22,11 +22,11 @@ DISTRACTORS = 2
 FIXED_SEED = 43
 
 
-def _training_pool(pool, fixed_ids, size, rng):
-    if len(fixed_ids) > size or size > len(pool) - DISTRACTORS - 2:
-        raise ValueError("Training pool must fit the fixed examples and leave independent tokens")
-    return sorted(fixed_ids | set(rng.sample([token for token in pool if token not in fixed_ids],
-                                            size - len(fixed_ids))))
+def _training_pool(pool, reserved_ids, size, rng):
+    candidates = [token for token in pool if token not in reserved_ids]
+    if not DISTRACTORS + 2 <= size <= len(candidates) - DISTRACTORS - 2:
+        raise ValueError("Training pool must fit each case and leave independent tokens outside the fixed probes")
+    return sorted(rng.sample(candidates, size))
 
 
 def main(argv=None):
@@ -57,13 +57,16 @@ def main(argv=None):
     keys, values = pool[::2], pool[1::2]
     fixed = _cases(background, LENGTH, DEPTHS, FIXED_SEED, keys, values, DISTRACTORS, 3)
     rng = random.Random(args.seed)
-    training_keys = _training_pool(keys, {row[1] for case in fixed for row in case["records"]}, args.pool_size, rng)
-    training_values = _training_pool(values, {row[2] for case in fixed for row in case["records"]}, args.pool_size, rng)
+    fixed_keys = {row[1] for case in fixed for row in case["records"]} | {case["alternate_key"] for case in fixed}
+    fixed_values = {row[2] for case in fixed for row in case["records"]} | {case["alternate_value"] for case in fixed}
+    training_keys = _training_pool(keys, fixed_keys, args.pool_size, rng)
+    training_values = _training_pool(values, fixed_values, args.pool_size, rng)
     marker = tokenizer.get_bos_token_id()
     baseline = _evaluate(model, background, fixed, LENGTH, marker, device)
     training = {"parent_checkpoint_id": meta["checkpoint_id"], "tokenizer_sha256": tokenizer_sha256(tokenizer),
                 "used_keys": training_keys, "used_values": training_values, "steps": args.steps,
                 "seed": args.seed, "training_background": identity, "length": LENGTH, "fixed_seed": FIXED_SEED,
+                "reserved_fixed_keys": sorted(fixed_keys), "reserved_fixed_values": sorted(fixed_values),
                 "distractors": DISTRACTORS, "warmup_depths": NEAR_DEPTHS, "training_depths": DEPTHS,
                 "warmup_updates": args.steps // 4, "batch_size": args.batch_size, "learning_rate": args.lr}
     (args.work / "plan.json").write_text(json.dumps(training, indent=2) + "\n", encoding="utf-8")
@@ -74,11 +77,10 @@ def main(argv=None):
     model.train()
     with torch.compiler.set_stance("force_eager"), (args.work / "updates.jsonl").open("x", encoding="utf-8") as log:
         for step in range(args.steps):
-            repeated = fixed if step % 4 == 0 else []
             depths = NEAR_DEPTHS if step < training["warmup_updates"] else DEPTHS
             case_seed = rng.getrandbits(63)
-            cases = repeated + _cases(background, LENGTH, depths, case_seed, training_keys, training_values,
-                                      DISTRACTORS, args.batch_size - len(repeated))
+            cases = _cases(background, LENGTH, depths, case_seed, training_keys, training_values,
+                           DISTRACTORS, args.batch_size)
             rows = [_input(background, LENGTH, case, marker, device) for case in cases]
             inputs = torch.stack([tokens for tokens, _, _ in rows])
             targets = torch.full_like(inputs, -1)
@@ -91,7 +93,7 @@ def main(argv=None):
             optimizer.step()
             row = {"step": step + 1, "case_seed": case_seed, "loss": float(loss.detach()),
                    "global_grad_norm": optimizer.last_step_stats["global_grad_norm"],
-                   "fixed_cases": len(repeated), "supervised_targets": len(cases)}
+                   "fixed_cases": 0, "supervised_targets": len(cases)}
             log.write(json.dumps(row, allow_nan=False) + "\n")
             if step % 32 == 0:
                 log.flush()

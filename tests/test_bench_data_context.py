@@ -1,5 +1,6 @@
 from argparse import Namespace
 import json
+import random
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -12,6 +13,7 @@ from nanochat.model_config import bind_model_config
 from scripts.accept_real_cpt_cache import main as verify_real_cpt_cache
 from scripts.accept_real_long_context import _coverage
 from scripts.bench_data_context import _cases, _input, real_recall_probe, recall_probe
+from scripts.train_retrieval_curriculum import _training_pool
 from tokenizer_test_helpers import make_tokenizer
 
 
@@ -98,9 +100,28 @@ def test_real_checkpoint_short_gate_preserves_failure_and_does_not_run_longer(tm
     assert report["passed"] is False
     with pytest.raises(ValueError, match="length 128"):
         next(results)
+    args.test_background_parquet = val
+    with pytest.raises(ValueError, match="must differ from both fixed and held-out"):
+        next(real_recall_probe(args))
+    args.test_background_parquet = tmp_path / "test.parquet"
+    pq.write_table(pa.table({"text": ["a distant orchard. " * 100]}), args.test_background_parquet)
+    independent = next(real_recall_probe(args))
+    assert independent["independent_background"]["text_sha256"] not in {
+        independent["fixed_background"]["text_sha256"], independent["held_out_background"]["text_sha256"],
+    }
+    assert independent["minimum_accuracy"] == 0.9
     args.checkpoint_id = "some-other-checkpoint"
     with pytest.raises(ValueError, match="Checkpoint ID"):
         next(real_recall_probe(args))
+
+
+def test_curriculum_training_pool_excludes_fixed_probe_tokens():
+    tokens = list(range(28))
+    reserved = {1, 9, 16, 18}
+    trained = _training_pool(tokens, reserved, 16, random.Random(42))
+    assert len(set(trained)) == 16 and not (reserved & set(trained))
+    with pytest.raises(ValueError, match="leave independent tokens"):
+        _training_pool(tokens, reserved, 23, random.Random(42))
 
 
 def test_successful_source_coverage_counts_reused_offsets_across_epochs():

@@ -78,12 +78,11 @@ def test_indexed_matches_fp32_repeated_slots_and_empty_rows(h, d, n):
 
 
 @cuda
-@pytest.mark.parametrize("block", [16, 32, 64, 128, 256])
-def test_selector_tiles_exact_ids_masks_and_gradients(block):
-    from nanochat.attention.indexed_train import TiledSelect
+@pytest.mark.parametrize("t", [64, 97, 131, 271, 419])
+def test_full_sequence_selector_exact_ids_masks_and_gradients(t):
+    from nanochat.attention.indexed_train import IndexedSelect
     torch.manual_seed(753)
     _, layer = model("cuda")
-    t = 271
     iq, ik, w = [torch.randn(2, t, *shape, device="cuda", dtype=torch.bfloat16,
                               requires_grad=True) for shape in [(4, 32), (32,), (4,)]]
     with torch.no_grad():
@@ -93,7 +92,7 @@ def test_selector_tiles_exact_ids_masks_and_gradients(block):
     visible = ((pos <= pos[:, None]) & (pos >= pos[:, None] - 61)
                & (segments[:, :, None] == segments[:, None]))
     ref_ids, ref = layer._select(iq, ik, w, visible)
-    ids, selected, counts = TiledSelect.apply(iq, ik, w, (pos, segments, 61), 61, 32, block)
+    ids, selected, counts = IndexedSelect.apply(iq, ik, w, (pos, segments, 61), 61, 32)
     got = layer._selection_scores(selected, count=counts)
     assert torch.equal(ids, ref_ids) and torch.equal(got, ref)
     assert torch.equal(counts, visible.sum(-1, keepdim=True))
@@ -112,7 +111,7 @@ def test_indexed_full_gpt_isolated_gradients_and_reject_deterministic():
     x = torch.randint(512, (2, 258), device="cuda")
     tokens = x[:, :-1]
     docs = torch.arange(257, device="cuda").expand(2, -1) // 91 % 2
-    layer.indexed_training = indexed_training(128)
+    layer.indexed_training = indexed_training()
     before = net(tokens, document_ids=docs)
     altered = tokens.clone()
     altered[:, :91] = 0
@@ -123,7 +122,7 @@ def test_indexed_full_gpt_isolated_gradients_and_reject_deterministic():
     for proj in (layer.index_q, layer.index_k, layer.index_weight, layer.c_q, layer.c_k, layer.c_v):
         assert proj.weight.grad.isfinite().all() and proj.weight.grad.count_nonzero()
     with pytest.raises(ValueError, match="launch"):
-        indexed_training(65)
+        indexed_training(warps=3)
     with pytest.raises(ValueError, match="Unsupported"):
         net(tokens[:, :1])
     old, warn = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
@@ -176,19 +175,19 @@ def test_masked_kv_not_loaded_and_zero_visible_rows_are_finite():
 
 @cuda
 def test_long_selector_matches_reference_across_both_sort_boundaries():
-    from nanochat.attention.indexed_train import TiledSelect
+    from nanochat.attention.indexed_train import IndexedSelect
     torch.manual_seed(101)
     _, layer = model("cuda")
     t = 8211
     pos = torch.arange(t, device="cuda")
-    # Check the last Triton tile, both stable selection algorithms and a partial tile.
+    # Sample rows around both algorithm cutoffs, including the final query.
     rows = pos[[0, 31, 4095, 4096, 4097, 8191, 8192, 8209, 8210]]
     segments = (pos // 4097)[None]
     q, k, w = (torch.randn(1, t, *s, device="cuda", dtype=torch.bfloat16, requires_grad=True)
                for s in ((4, 32), (32,), (4,)))
     with torch.no_grad():
         w[:, 8192].zero_()
-    ids, scores, counts = TiledSelect.apply(q, k, w, (pos, segments, -1), -1, 32, 256)
+    ids, scores, counts = IndexedSelect.apply(q, k, w, (pos, segments, -1), -1, 32)
     visible = (pos <= rows[:, None]) & (segments[:, rows, None] == segments[:, None, :])
     dense = layer._scores(q[:, rows], k, w[:, rows], visible)
     expected = dense.argsort(dim=-1, descending=True, stable=True)[..., :32]

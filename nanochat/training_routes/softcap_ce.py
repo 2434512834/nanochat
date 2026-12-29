@@ -6,7 +6,7 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _loss(X, T, Loss, Grad, V: tl.constexpr, P: tl.constexpr, B: tl.constexpr, RECOMPUTE: tl.constexpr):
+def _loss(X, T, Loss, Grad, V: tl.constexpr, P: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0)
     target = tl.load(T + row)
     c = tl.arange(0, B)
@@ -21,33 +21,8 @@ def _loss(X, T, Loss, Grad, V: tl.constexpr, P: tl.constexpr, B: tl.constexpr, R
     e = tl.exp(z - chosen)
     rest = tl.sum(tl.where(c == target, 0., e), 0)
     tl.store(Loss + row, tl.where(target == -1, 0., libdevice.log1p(rest)))
-    if RECOMPUTE:
-        # Save the row's two FP32 statistics instead of a full FP32 gradient.
-        tl.store(Grad + 2 * row, chosen)
-        tl.store(Grad + 2 * row + 1, rest)
-    else:
-        grad = (tl.where(c == target, -rest, e) / (1. + rest)) * (1. - a * a)
-        tl.store(Grad + i, tl.where(target == -1, 0., grad), c < V)
-
-
-@triton.jit
-def _recompute(X, T, Stats, Scale, Out, Stride, V: tl.constexpr, P: tl.constexpr, B: tl.constexpr):
-    row = tl.program_id(0)
-    c = tl.arange(0, B)
-    i = row * P + c
-    target = tl.load(T + row)
-    chosen = tl.load(Stats + 2 * row)
-    rest = tl.load(Stats + 2 * row + 1)
-    scale = tl.load(Scale + row * Stride)
-    x = tl.load(X + i, c < V, 0.).to(tl.float32)
-    a = libdevice.tanh(x / 15.)
-    # Match the forward row layout, including the partially masked final tile,
-    # so the compiler contracts the same multiply-subtract operations.
-    z = tl.where(c < V, 15. * a, -float("inf"))
-    e = tl.exp(z - chosen)
     grad = (tl.where(c == target, -rest, e) / (1. + rest)) * (1. - a * a)
-    grad = tl.where(target == -1, 0., grad)
-    tl.store(Out + i, tl.where(c < V, grad * scale, 0.), c < P)
+    tl.store(Grad + i, tl.where(target == -1, 0., grad), c < V)
 
 
 @triton.jit
@@ -89,41 +64,19 @@ class _SoftcapCE(torch.autograd.Function):
     def forward(ctx, logits, targets, v):
         n, padded = logits.shape
         loss = logits.new_empty(n, dtype=torch.float32)
-        # If padding fills the entire block, a masked forward and an unmasked
-        # output can use different FP32 contraction patterns. Keep the saved
-        # gradient for those layouts and for unaligned / multi-block rows.
-        ctx.recompute = (
-            logits.dtype == torch.bfloat16 and 8 <= v <= 16384
-            and v % 8 == padded % 8 == 0
-            and (v == padded or padded < triton.next_power_of_2(v))
-        )
-        grad = logits.new_empty((n, 2 if ctx.recompute else v), dtype=torch.float32)
+        grad = logits.new_empty((n, v), dtype=torch.float32)
         with torch.cuda.device(logits.device):
             if v > 16384:
                 _large_loss[(n,)](logits, targets, loss, grad, v, padded, 4096, num_warps=4)
             else:
-                _loss[(n,)](logits, targets, loss, grad, v, padded, triton.next_power_of_2(v),
-                            ctx.recompute, num_warps=8)
-        if ctx.recompute:
-            ctx.save_for_backward(logits, targets, grad)
-            ctx.v = v
-        else:
-            ctx.save_for_backward(grad)
+                _loss[(n,)](logits, targets, loss, grad, v, padded, triton.next_power_of_2(v), num_warps=8)
+        ctx.save_for_backward(grad)
         ctx.dtype = logits.dtype
         ctx.padded = padded
         return loss
 
     @staticmethod
     def backward(ctx, upstream):
-        if ctx.recompute:
-            logits, targets, stats = ctx.saved_tensors
-            dx = torch.empty_like(logits)
-            with torch.cuda.device(logits.device):
-                _recompute[(logits.size(0),)](
-                    logits, targets, stats, upstream, dx, upstream.stride(0),
-                    ctx.v, ctx.padded, triton.next_power_of_2(ctx.v), num_warps=8,
-                )
-            return dx, None, None
         grad, = ctx.saved_tensors
         n, v = grad.shape
         dx = grad.new_empty((n, ctx.padded), dtype=ctx.dtype)

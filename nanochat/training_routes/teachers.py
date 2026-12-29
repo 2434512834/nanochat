@@ -62,10 +62,11 @@ class TeacherMixture:
         return mixture.mul_(self.temperature)
 
 
-def load_mixture(args, primary, tokenizer, device, precision):
+def load_mixture(args, primary, tokenizer, device, precision, *, attention_backend=None):
     teachers = [(primary, 1.0)]
     records = []
     seen = {(args.teacher_dir.resolve(), args.teacher_step)}
+    backend = attention_backend or args.attention_backend or "auto"
     for directory, step, weight in args.extra_teacher:
         path, step, weight = Path(directory).resolve(), int(step), float(weight)
         if not math.isfinite(weight) or weight <= 0 or step < 0:
@@ -73,7 +74,9 @@ def load_mixture(args, primary, tokenizer, device, precision):
         if path == args.output_dir.resolve() or (path, step) in seen:
             raise ValueError("Duplicate teacher or teacher in output directory")
         seen.add((path, step))
-        model, tok, meta = build_model(path, step, device, "eval", attention_backend=args.attention_backend or "auto", precision_policy=precision)
+        model, tok, meta = build_model(
+            path, step, device, "eval", attention_backend=backend, precision_policy=precision,
+        )
         if (tokenizer_sha256(tok) != tokenizer_sha256(tokenizer)
                 or model.config.vocab_size != primary.config.vocab_size):
             raise ValueError("Teacher vocabulary or tokenizer differs")

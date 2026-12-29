@@ -103,7 +103,7 @@ def test_12k_batch_rejected(capsys):
 def _recipe(root, context=128):
     tokenizer = make_tokenizer()
     for split in ("train", "dev"):
-        rows = [dict(task="qa", domain="zh", difficulty=i % 2, document_id=i, messages=[
+        rows = [dict(task="qa", domain="zh", difficulty=i % 2, document_id=f"{split}-{i}", messages=[
             dict(role="user", content=f"{split}-question-{i}"), dict(role="assistant", content="answer" * 10)])
                 for i in range(4)]
         (root / f"{split}.jsonl").write_text("".join(json.dumps(row)+"\n" for row in rows))

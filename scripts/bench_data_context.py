@@ -206,9 +206,16 @@ def real_recall_probe(args):
     held_background, held_identity = _background(args.held_out_parquet, tokenizer)
     if fixed_identity["text_sha256"] == held_identity["text_sha256"]:
         raise ValueError("Fixed and held-out backgrounds require distinct documents")
+    test_path = getattr(args, "test_background_parquet", None)
+    independent_background, independent_identity = held_background, held_identity
+    if test_path is not None:
+        independent_background, independent_identity = _background(test_path, tokenizer)
+        if independent_identity["text_sha256"] in {fixed_identity["text_sha256"], held_identity["text_sha256"]}:
+            raise ValueError("Independent test background must differ from both fixed and held-out documents")
     previous_training = meta.get("retrieval_training", {})
-    if previous_training.get("training_background", {}).get("text_sha256") == held_identity["text_sha256"]:
-        raise ValueError("Held-out background occurs in this checkpoint's retrieval training")
+    training_background = previous_training.get("training_background", {}).get("text_sha256")
+    if training_background in {held_identity["text_sha256"], independent_identity["text_sha256"]}:
+        raise ValueError("Held-out or independent test background occurs in this checkpoint's retrieval training")
     pool = _token_pool(tokenizer)
     keys, values = pool[::2], pool[1::2]
     if min(len(keys), len(values)) < args.distractors + len(args.depths) + 2:
@@ -249,17 +256,18 @@ def real_recall_probe(args):
                              args.distractors, 3)
         held_cases = _cases(held_background, length, args.depths, args.held_out_seed, eval_keys, eval_values,
                             args.distractors, 3)
-        independent_cases = _cases(held_background, length, args.depths, args.sample_seed, eval_keys, eval_values,
+        independent_cases = _cases(independent_background, length, args.depths, args.sample_seed, eval_keys, eval_values,
                                    args.distractors, args.samples)
         fixed = _evaluate(model, fixed_background, fixed_cases, length, marker, device,
                           controls if length == first else ())
         held = _evaluate(model, held_background, held_cases, length, marker, device)
-        independent = _evaluate(model, held_background, independent_cases, length, marker, device)
+        independent = _evaluate(model, independent_background, independent_cases, length, marker, device)
         passed = (fixed["hits"] == held["hits"] == 3 and independent["accuracy"] >= args.min_accuracy)
         yield {"length": length, "checkpoint_id": meta["checkpoint_id"], "checkpoint_step": meta["step"],
                "parent_checkpoint_id": original_id if training else None, "checkpoint_model_config": meta["model_config"],
                "model_config_sha256": meta["model_config_sha256"], "tokenizer_sha256": tokenizer_sha256(tokenizer),
                "fixed_background": fixed_identity, "held_out_background": held_identity,
+               "independent_background": independent_identity,
                "fixed_seed": args.fixed_seed, "held_out_seed": args.held_out_seed,
                "sample_seed": args.sample_seed, "fixed_hits": fixed["hits"], "held_out_hits": held["hits"],
                "fixed": fixed, "held_out": held, "independent": independent,
@@ -368,6 +376,7 @@ def main(argv=None):
     parser.add_argument("--tokenizer", type=Path, help="Require this tokenizer snapshot or directory to match")
     parser.add_argument("--background-parquet", type=Path, help="Fixed probe document")
     parser.add_argument("--held-out-parquet", type=Path, help="Independent probe document")
+    parser.add_argument("--test-background-parquet", type=Path, help="Distinct document for the extra independent test cases")
     parser.add_argument("--attention-backend", default="sdpa")
     parser.add_argument("--compute-dtype", choices=("float32", "bfloat16"))
     parser.add_argument("--fixed-seed", type=int, default=43)
@@ -403,7 +412,8 @@ def main(argv=None):
         results = real_recall_probe(args)
     else:
         if (args.checkpoint_step is not None or args.background_parquet is not None
-                or args.held_out_parquet is not None or args.memorize_work is not None or args.device != "cuda"):
+                or args.held_out_parquet is not None or args.test_background_parquet is not None
+                or args.memorize_work is not None or args.device != "cuda"):
             parser.error("Synthetic benchmark uses CUDA. Retrieval requires --checkpoint-dir.")
         results = (benchmark(length, torch.device("cuda"), packed=args.packed) for length in args.lengths)
     for result in results:

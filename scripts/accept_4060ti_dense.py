@@ -300,16 +300,24 @@ def run(args):
         raise SystemExit("GPU or data preflight failed. See status.json.")
 
     def tokenizer():
-        policy = config["tokenizer"]
-        call("tokenizer", "scripts.tok_train", ["--dataset-path", data,
-             f"--max-chars={policy['max_chars']}", f"--vocab-size={policy['vocab_size']}"])
-        from nanochat.tokenizer import RustBPETokenizer
+        from nanochat.tokenizer import get_tokenizer, native_tokenizer_mode, tokenizer_artifact_info
+        from nanochat.tokenizer_config import TokenizerTrainingConfig
+
+        policy = TokenizerTrainingConfig.from_mapping(config["tokenizer"])
         directory = root / "tokenizer"
-        first, second = (RustBPETokenizer.from_directory(directory) for _ in range(2))
+        call("tokenizer", "scripts.tok_train", ["--dataset-path", data, "--config", args.config.resolve(),
+                                               "--output-dir", directory])
+        first = get_tokenizer(directory)
+        sha = tokenizer_sha256(first)
+        second = get_tokenizer(directory, expected_sha256=sha)
         prompts = ["你好，今天怎么样？", "LCCC-BASE", "123"]
-        if first.get_vocab_size() != policy["vocab_size"] or first.encode(prompts) != second.encode(prompts):
+        if (first.get_vocab_size() != policy.vocab_size
+                or native_tokenizer_mode(first.pretokenizer) != policy.mode
+                or first.encode(prompts) != second.encode(prompts)):
             raise ValueError("Tokenizer vocabulary or reload mismatch")
-        return dict(status="PASS", vocabulary=first.get_vocab_size(), sha256=tokenizer_sha256(first),
+        env.update(NANOCHAT_TOKENIZER_DIR=str(directory), NANOCHAT_TOKENIZER_SHA256=sha)
+        return dict(status="PASS", vocabulary=first.get_vocab_size(), sha256=sha,
+                    tokenizer=tokenizer_artifact_info(first),
                     files={name: digest(directory / name) for name in ("tokenizer.json", "token_bytes.pt")})
 
     if not attempt("tokenizer", tokenizer):

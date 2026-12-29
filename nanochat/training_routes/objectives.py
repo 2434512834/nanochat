@@ -71,13 +71,15 @@ def make_objective(mode, model, reference, args, device):
             if batch_pairs:
                 return batched_preference_loss(model, reference, example, prepared, args, device)
             if args.preference == "kto":
-                # Training is unary. Held-out pairs use both utilities to measure strict wins.
+                # Stage evaluation scores each signed feedback unit separately.
                 signs = (example.info["desirable"],) if len(example) == 1 else (True, False)
                 results = []
                 for i, ((ids, targets), positive) in enumerate(zip(example, signs, strict=True)):
                     x, y = (prepared[i] if prepared is not None else
                             (torch.tensor([ids], device=device), torch.tensor([targets], device=device)))
-                    start = next(j for j, label in enumerate(targets) if label != -100) if args.skip_prompt_logits else 0
+                    start = next((j for j, label in enumerate(targets) if label != -100), None) if args.skip_prompt_logits else 0
+                    if start is None:
+                        raise ValueError("KTO example has no supervised targets")
                     def project(net):
                         return net._project_logits(net(x, logits_mode="hidden")[:, start:]) if start else net(x)
                     with torch.no_grad():
@@ -86,7 +88,7 @@ def make_objective(mode, model, reference, args, device):
                 if len(results) == 1:
                     return results[0]
                 good, bad = results
-                return (good[0] + bad[0]) * .5, good[1] - bad[1]
+                return (good[0] + bad[0]) * .5, good[1] + bad[1]
             scores, baseline = [], []
             for i, (ids, targets) in enumerate(example):
                 if prepared is None:

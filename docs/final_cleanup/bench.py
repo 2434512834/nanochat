@@ -73,7 +73,7 @@ def main():
     m.configure_attention_backend(DEVICE, "sdpa")
     args = base_parser().parse_args(["--gpu-model=a800", "--device-batch-size=2", "--cuda-graph=off",
                                      "--compile-projection=off", "--compile-rmsnorm=off", "--fused-ce=off",
-                                     "--independent-documents", "--recompute=off"])
+                                     "--independent-documents"])
     profile = detect.select(args, DEVICE, parser)
     config = runtime.configure(m, args, DEVICE, False, profile)
     assert not config["graph"] and not config["fused_ce"] and config["expert_layers"] == 0

@@ -25,13 +25,15 @@ def write_shard(root, split, texts, name="part-001.parquet"):
 
 
 @pytest.mark.parametrize("train_document", ["book-1", "book-2"])
-def test_split_audit_checks_lineage_across_distinct_texts(tmp_path, train_document):
+@pytest.mark.parametrize("nested", [False, True])
+def test_split_audit_checks_lineage_across_distinct_texts(tmp_path, train_document, nested):
     for split, text, field, document in (
         ("train", "first chapter", "source_document_id", train_document),
         ("val", "held out chapter", "document_id", "book-1"),
     ):
         path = write_shard(tmp_path, split, [text])
-        pq.write_table(pa.table({"text": [text], field: [document]}), path)
+        identity = {"agent_metadata": [{field: document}]} if nested else {field: [document]}
+        pq.write_table(pa.table({"text": [text], **identity}), path)
 
     report = audit_split_isolation(tmp_path)
     assert report["complete"]

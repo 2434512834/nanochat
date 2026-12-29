@@ -105,7 +105,8 @@ import yaml
 from nanochat.gpt import FFN_ACTIVATIONS
 from nanochat.ffn import resolve_ffn_width
 from nanochat.flash_attention import ATTENTION_BACKENDS
-from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
+from nanochat.tokenizer_config import TokenizerTrainingConfig
+from nanochat.training_config import head_layout
 
 path = Path(sys.argv[1])
 try:
@@ -116,7 +117,8 @@ try:
     paths = (data["source_dir"], data["parquet_output_dir"])
     if any(not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value for value in paths):
         raise ValueError("dataset paths must be nonempty, single-line strings")
-    sizes = (tokenizer.get("vocab_size", DEFAULT_VOCAB_SIZE), tokenizer["max_chars"], model["depth"],
+    tokenizer = TokenizerTrainingConfig.from_mapping(tokenizer)
+    sizes = (tokenizer.vocab_size, tokenizer.max_chars, model["depth"],
              model["aspect_ratio"], model["head_dim"], model["context"], evaluation["tokens"])
     if any(type(value) is not int or value <= 0 for value in sizes):
         raise ValueError("token and model sizes must be positive integers")
@@ -134,7 +136,7 @@ try:
                       hidden=model.get("ffn_hidden_dim"), align=model.get("ffn_align", 128))
     ffn_args = [f"--{key.replace('_','-')}={model[key]}"
                 for key in ("ffn_expansion", "ffn_hidden_dim", "ffn_align") if model.get(key) is not None]
-    backend = model.get("attention_backend", "fa2")
+    backend = model.get("attention_backend", "sdpa")
     if backend not in ATTENTION_BACKENDS:
         raise ValueError(f"unknown attention backend: {backend!r}")
     isolate = model.get("independent_documents", True)
@@ -278,7 +280,24 @@ sft_checkpoint_dir="$NANOCHAT_BASE_DIR/chatsft_checkpoints/$model_tag"
 if [[ -d $base_checkpoint_dir || -d $sft_checkpoint_dir ]]; then
     [[ -f $config_file && -f $NANOCHAT_BASE_DIR/tokenizer.sha256 ]] || fail 'Checkpoints exist but their run settings or tokenizer checksum is missing.'
 fi
-tokenizer_pattern_hash=$("$python" -c 'from hashlib import sha256; from nanochat.tokenizer import SPLIT_PATTERN; print(sha256(SPLIT_PATTERN.encode()).hexdigest())')
+tokenizer_policies=$("$python" - "$run_yaml" <<'PY'
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import sys
+
+from nanochat.tokenizer import SPLIT_PATTERN, tokenizer_behavior
+from nanochat.tokenizer_config import TokenizerTrainingConfig
+
+policy = TokenizerTrainingConfig.from_yaml(sys.argv[1])
+identity = dict(asdict(policy), behavior=tokenizer_behavior(policy.mode))
+print(sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest())
+print(sha256(SPLIT_PATTERN.encode()).hexdigest()
+      if (policy.mode, policy.doc_cap, policy.seed) == ("bpe", 10000, 42) else "none")
+PY
+)
+mapfile -t tokenizer_identity <<<"$tokenizer_policies"
+tokenizer_policy_hash=${tokenizer_identity[0]} tokenizer_legacy_hash=${tokenizer_identity[1]}
 source_sha=$("$python" -c 'from nanochat.run_identity import source_fingerprint; print(source_fingerprint(".")["sha256"])')
 dependency_sha=$(sha256sum uv.lock | cut -d' ' -f1)
 suite=${NANOCHAT_4060_EVAL_SUITE:-eval/zh_capability_dev_v1.jsonl}
@@ -327,7 +346,7 @@ settings=$(printf '%s\n' "$parquet_dir" "$dataset_hash" "d$depth/aspect$aspect_r
     "documents-isolate-$isolate/reset-positions-0" \
     "sft-eval-every-$sft_eval_every/min-examples-$sft_min_examples/min-targets-$sft_min_targets/min-task-examples-$sft_min_task_examples/patience-$sft_early_stop_patience" \
     "sft-sparse-lm-head-$sft_sparse_capacity" \
-    "tokenizer-pattern-$tokenizer_pattern_hash" \
+    "tokenizer-policy-$tokenizer_policy_hash" \
     "tokenizer-$vocab_size/$tokenizer_max_chars" "base-$base_steps/sft-$sft_steps" "suite-$suite_sha" \
     "split-audit-$split_audit_sha" \
     "dependency-$dependency_sha" "budget-${NANOCHAT_GPU_BUDGET_HOURS:-none}" \
@@ -346,21 +365,29 @@ if [[ $convert_config_sha != none ]]; then
     settings+=$'\n'"convert-config-$convert_config_sha"
 fi
 if [[ -f $config_file ]]; then
-    [[ $(<"$config_file") == "$settings" ]] || fail 'Dataset or run settings changed. Set NANOCHAT_4060_RUN_DIR to a new directory.'
+    previous_settings=$(<"$config_file")
+    legacy_settings=${settings/tokenizer-policy-$tokenizer_policy_hash/tokenizer-pattern-$tokenizer_legacy_hash}
+    if [[ $previous_settings != "$settings" && ( $tokenizer_legacy_hash == none || $previous_settings != "$legacy_settings" ) ]]; then
+        fail 'Dataset or run settings changed. Set NANOCHAT_4060_RUN_DIR to a new directory.'
+    fi
 else
     printf '%s\n' "$settings" >"$config_file.tmp"
     mv -- "$config_file.tmp" "$config_file"
 fi
 
-tokenizer_dir="$NANOCHAT_BASE_DIR/tokenizer"
+tokenizer_dir=$("$python" -c 'from nanochat.tokenizer import get_tokenizer_dir; print(get_tokenizer_dir())')
+export NANOCHAT_TOKENIZER_DIR="$tokenizer_dir"
+tokenizer_args=(--config "$run_yaml" --dataset-path "$parquet_dir" --output-dir "$tokenizer_dir")
 if [[ -f $NANOCHAT_BASE_DIR/tokenizer.sha256 ]]; then
     stage 'Reuse the verified tokenizer'
     [[ -f $tokenizer_dir/tokenizer.json ]] || fail 'This run uses a historical tokenizer. Migrate its trusted artifact into a new run directory.'
     grep -q '  tokenizer.json$' "$NANOCHAT_BASE_DIR/tokenizer.sha256" || fail 'The saved tokenizer checksum must bind tokenizer.json.'
-    (cd -- "$tokenizer_dir" && sha256sum --check --status ../tokenizer.sha256) || fail 'The saved tokenizer changed or is incomplete.'
+    (cd -- "$tokenizer_dir" && sha256sum --check --status "$NANOCHAT_BASE_DIR/tokenizer.sha256") ||
+        fail 'The saved tokenizer changed or is incomplete.'
+    "$python" -m scripts.tok_train "${tokenizer_args[@]}"
 else
     stage 'Train the LCCC tokenizer'
-    "$python" -m scripts.tok_train --dataset-path "$parquet_dir" --max-chars="$tokenizer_max_chars" --vocab-size="$vocab_size"
+    "$python" -m scripts.tok_train "${tokenizer_args[@]}"
     (cd -- "$tokenizer_dir" && sha256sum tokenizer.json token_bytes.pt) >"$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp"
     mv -- "$NANOCHAT_BASE_DIR/tokenizer.sha256.tmp" "$NANOCHAT_BASE_DIR/tokenizer.sha256"
 fi
@@ -368,25 +395,26 @@ if [[ $profile == formal ]]; then
     "$python" -m scripts.pretraining_audit --dataset "$parquet_dir" --tokenizer "$tokenizer_dir" \
         --context "$context" --check-lccc-splits --output "$NANOCHAT_BASE_DIR/pretraining-audit.json"
 fi
-if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
-    stage 'Evaluate the tokenizer'
-    "$python" -m eval.tok_eval --dataset-path "$parquet_dir"
-    touch -- "$NANOCHAT_BASE_DIR/tokenizer-eval.done"
-fi
-
 settings_sha=$(sha256sum "$config_file" | cut -d' ' -f1)
-tokenizer_sha=$("$python" - "$vocab_size" <<'PY'
+tokenizer_sha=$("$python" - "$vocab_size" "$tokenizer_dir" <<'PY'
 import sys
 from nanochat.tokenizer import get_tokenizer
 from nanochat.checkpoint_manager import tokenizer_sha256
 
-tokenizer = get_tokenizer()
+tokenizer = get_tokenizer(sys.argv[2])
 if tokenizer.get_vocab_size() != int(sys.argv[1]):
     raise SystemExit(f"Expected vocabulary {sys.argv[1]}, trained {tokenizer.get_vocab_size()}. "
                      "Check corpus diversity and tokenizer.max_chars before starting a new run.")
 print(tokenizer_sha256(tokenizer))
 PY
 )
+export NANOCHAT_TOKENIZER_SHA256="$tokenizer_sha"
+if [[ ! -f $NANOCHAT_BASE_DIR/tokenizer-eval.done ]]; then
+    stage 'Evaluate the tokenizer'
+    "$python" -m eval.tok_eval --only-ours --splits val --dataset-path "$parquet_dir" \
+        --tokenizer-dir "$tokenizer_dir" --tokenizer-sha256 "$tokenizer_sha"
+    touch -- "$NANOCHAT_BASE_DIR/tokenizer-eval.done"
+fi
 run_id=$("$python" -m scripts.campaign init --run-dir "$NANOCHAT_BASE_DIR" \
     --mode="${NANOCHAT_4060_MODE:-auto}" --model-tag="$model_tag" \
     --base-steps="$base_steps" --sft-steps="$sft_steps" \

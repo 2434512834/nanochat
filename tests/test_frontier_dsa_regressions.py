@@ -72,10 +72,10 @@ def test_full_dsa_compacts_saved_indices_preserving_ties_masks_and_gradients():
 @pytest.mark.parametrize("training,grad_enabled,rows,keys", [
     (False, True, 96, 96), (True, False, 96, 96), (True, True, 64, 64), (True, True, 64, 128),
 ])
-def test_dsa_avoids_extra_index_copy_for_eval_and_chunks(training, grad_enabled, rows, keys):
+def test_dsa_compacts_indices_only_when_saved_for_backward(training, grad_enabled, rows, keys):
     layer = _model().transformer.h[0].attn.train(training)
     layer.full_sequence_backend = "torch"
-    # Supply a sliced permutation and check that the original view is passed through.
+    # Supply a sliced permutation. Copy it only when gather saves it for backward.
     indices = torch.arange(keys).expand(1, rows, keys)[..., :layer.top_k]
     iq = torch.rand(1, rows, layer.index_heads, layer.index_dim, requires_grad=True)
     ik = torch.rand(1, keys, layer.index_dim)
@@ -83,7 +83,12 @@ def test_dsa_avoids_extra_index_copy_for_eval_and_chunks(training, grad_enabled,
     visible = torch.ones(rows, keys, dtype=torch.bool)
     with torch.set_grad_enabled(grad_enabled), patch("nanochat.attention.dsa.stable_indices", return_value=indices):
         ids, _ = layer._candidates(iq, ik, weights, visible)
-    assert ids is indices
+    assert torch.equal(ids, indices)
+    if grad_enabled:
+        assert ids.is_contiguous()
+        assert ids.untyped_storage().nbytes() == ids.numel() * ids.element_size()
+    else:
+        assert ids is indices
 
 
 @pytest.mark.parametrize("batch,heads,t,full", [
@@ -102,11 +107,11 @@ def test_dsa_dispatch_at_each_independent_limit(batch, heads, t, full):
         pass
 
     def inspect(iq, ik, weights, visible):
-        # Intercept the first real tile before materializing quadratic score tensors.
-        n = t if full else 64
-        assert iq.shape[:3] == (batch, n, heads)
-        assert ik.size(1) == n
-        assert visible.shape[-2:] == (n, n)
+        # The backend cutoff must never change the input presented to the selector.
+        assert layer.use_full_sequence(batch, t) is full
+        assert iq.shape[:3] == (batch, t, heads)
+        assert ik.size(1) == t
+        assert visible.shape[-2:] == (t, t)
         assert visible[..., 0, 0].all() and not visible[..., 0, 1].any()
         assert visible[..., -1, -1].all()
         raise Selected
@@ -134,10 +139,9 @@ def _step(model, optimizer, tokens, targets, docs):
     with _count_gathers(layer) as calls:
         loss = model(tokens, targets=targets, document_ids=docs)
         assert torch.isfinite(loss)
-        assert calls == [(64, i) for i in range(64, 4097, 64)] + [(1, 4097)]
+        assert calls == [(4097, 4097)]
         loss.backward()
-    # Recompute must revisit the last one-row tile as well as every full tile.
-    assert sorted(calls[65:]) == sorted(calls[:65])
+    assert calls == [(4097, 4097)]
     grads = {key: p.grad.clone() for key, p in model.named_parameters() if p.requires_grad}
     assert all(g.isfinite().all() for g in grads.values())
     norm = math.sqrt(math.fsum(g.double().square().sum().item() for g in grads.values()))
@@ -171,7 +175,7 @@ def test_long_dsa_four_muon_updates_agree_with_forced_gather():
     opts = [m.setup_optimizer() for m in (reference, model)]
     for opt in opts:
         opt.set_gradient_policy(0.1)
-    # Breaks straddle the 64-token tile boundary. Include a partial last tile.
+    # Include document breaks and the last partial packed document.
     docs = (torch.arange(4097) // 75)[None]
     for _ in range(4):
         x = torch.randint(64, (1, 4098))

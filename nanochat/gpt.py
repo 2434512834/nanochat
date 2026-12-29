@@ -226,7 +226,6 @@ class _WeightRevision:
 
 class GPT(ModelStats, nn.Module):
     block_type = Block
-    # Recorded separately because old SFT runs chunked only the dense fallback.
 
     def __init__(self, config, pad_vocab_size_to=64):
         """
@@ -363,7 +362,20 @@ class GPT(ModelStats, nn.Module):
                 report=report,
             )
         self._attention_backend = backend
+        if packed and preflight_batch_size is not None:
+            self.preflight_packed_sdpa(device, preflight_batch_size, report=report)
         return self._attention_backend.name
+
+    def preflight_packed_sdpa(self, device, batch_size, *, sequence_len=None, report=None):
+        if (torch.device(device).type != "cuda" or self._attention_backend != SDPA
+                or not any(type(block.attn) is CausalSelfAttention for block in self.transformer.h)):
+            return
+        preflight_attention_backend(
+            self._attention_backend, device, self.compute_dtype, self.config.attention_head_dim,
+            self.config.n_head, self.config.n_kv_head, self.window_sizes, batch_size=batch_size,
+            sequence_len=self.config.sequence_len if sequence_len is None else sequence_len, packed=True,
+            report=report,
+        )
 
     @torch.no_grad()
     def init_weights(self):
@@ -654,7 +666,8 @@ class GPT(ModelStats, nn.Module):
                 kind='muon', params=group_params, lr=matrix_lr,
                 block_rows=block_rows,
                 momentum=0.95, ns_steps=muon_ns_steps, beta2=0.9, weight_decay=weight_decay,
-                use_bf16=self.compute_dtype == torch.bfloat16 and not precise_dsa,
+                use_bf16=(self.compute_dtype == torch.bfloat16 and not precise_dsa
+                          and not getattr(self, "cpu_fp32_optimizer", False)),
             ))
 
         if getattr(self, "expert_parallel", False):
@@ -763,7 +776,7 @@ class GPT(ModelStats, nn.Module):
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None,
-                control_level=None, media_embeddings=None):
+                control_level=None):
         B, T = idx.size()
         if self.control_embedding is None and control_level is not None:
             raise ValueError("control_level requires a conditional embedding checkpoint")
@@ -914,15 +927,6 @@ class GPT(ModelStats, nn.Module):
         x = x.to(self.compute_dtype) # ensure activations use the configured compute dtype
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
-        if media_embeddings is not None:
-            if (T0 or document_ids is not None or self.ngram is not None
-                    or media_embeddings.ndim != 3 or media_embeddings.size(0) != B
-                    or media_embeddings.size(2) != x.size(2) or media_embeddings.device != idx.device
-                    or not media_embeddings.is_floating_point()
-                    or not 0 < media_embeddings.size(1) < T - 1):
-                raise ValueError("Media slots require one unpacked prefill with matching floating features")
-            end = 1 + media_embeddings.size(1)
-            x = torch.cat((x[:, :1], media_embeddings.to(x.dtype), x[:, end:]), dim=1)
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
         if self.config.text_profile != "qwen4":
             x = normalize(x)

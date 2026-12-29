@@ -38,6 +38,8 @@ def _normalized_messages(messages, *, collapse_whitespace=True):
 
 
 def _overlap_signatures(row, record, source):
+    from data.document_identity import document_ids
+
     ids, mask, _, _ = record
     signatures = {"rendered": ids}
     diagnostics = {"supervised_targets": [token for token, target in zip(ids, mask) if target]}
@@ -46,8 +48,10 @@ def _overlap_signatures(row, record, source):
         signatures["conversation"] = messages
         signatures["raw_conversation"] = row["messages"]
         signatures["unicode_conversation"] = _normalized_messages(row["messages"], collapse_whitespace=False)
-        diagnostics["prompt"] = [message for message in messages if message[0] != "assistant"]
-        for key in (*SESSION_FIELDS, "group_id", "parent_id", "sample_id"):
+        prompt = [message for message in messages if message[0] != "assistant"]
+        if prompt:
+            signatures["prompt"] = prompt
+        for key in (*SESSION_FIELDS, "group_id", "family_id", "semantic_cluster", "parent_id", "sample_id"):
             if key == "sample_id" and source.get("sample_id_is_ordinal"):
                 continue
             if row.get(key) is not None:
@@ -56,7 +60,14 @@ def _overlap_signatures(row, record, source):
             signatures["source_location"] = [row["source_file"], row["source_position"]]
     if "source_identity" in source:
         signatures["source_identity"] = source["source_identity"]
-    return signatures, diagnostics
+    identities = list(signatures.items())
+    if isinstance(row, dict) and row.get("messages"):
+        # A single supervised user turn can leak even when the rest of the conversation differs.
+        identities.extend(("prompt_turn", text) for text in dict.fromkeys(
+            _json(content) for role, content in messages if role == "user"
+        ))
+        identities.extend(("document", value) for value in dict.fromkeys(document_ids(row)))
+    return identities, diagnostics
 
 
 def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None, *, exclude_train=False):
@@ -82,12 +93,12 @@ def reject_rendered_overlap(train, validation, rank=0, world_size=1, test=None, 
             source = packer.source_info(index)
             signatures, diagnostics = _overlap_signatures(row, record, source)
             duplicate = False
-            for key, payload in (signatures | diagnostics).items():
+            for key, payload in [*signatures, *diagnostics.items()]:
                 signature = (key, hashlib.sha256(_json(payload).encode()).digest())
                 peer = held_out.get(signature)
                 if peer is not None and peer[0] != split:
                     counts[f"overlap_{key}"] += 1
-                    if key in signatures:
+                    if key not in diagnostics:
                         if split != "train" or not exclude_train:
                             raise ValueError(f"rendered SFT overlap ({key}): {split}[{index}] "
                                              f"and {peer[0]}[{peer[1]}]")
@@ -128,11 +139,11 @@ def audit_sft_splits(train, validation, test, root, binding, *, exclude_train=Fa
     repo = Path(__file__).resolve().parents[1]
     identity = {
         **binding,
-        "version": 3,
+        "version": 4,
         "exclude_train": exclude_train,
         "source": source_fingerprint(repo)["sha256"],
         "data_helpers": {name: _sha256_file(repo / "data" / name)
-                         for name in ("session_identity.py", "text_signals.py")},
+                         for name in ("document_identity.py", "session_identity.py", "text_signals.py")},
         "python": list(sys.version_info[:3]),
         "dependencies": {name: version(name) for name in ("pyarrow", "rustbpe", "tiktoken")},
         "splits": [packer.data_binding for packer in (train, validation, test) if packer is not None],
@@ -162,57 +173,216 @@ def verify_lccc_rendered_overlap(train, validation, test, root, binding):
     return reused
 
 
-def audit_shared_base_source(base_identity, dataset_root, heldout):
-    """Audit held-out LCCC text against byte-bound Base Train from the same source."""
-    from nanochat.dataset_isolation import checked_sha256, parquet_documents, scan_split_rows
+def _stage_training_dialogues(path):
+    from nanochat.training_routes.admission import (
+        distill_messages, parse_training_row, preference_prompt, preference_trajectories, rlvr_messages,
+    )
+
+    def dialogue(messages):
+        texts = []
+        prefixes = []
+        for message in messages:
+            content = message["content"]
+            if isinstance(content, list):
+                content = "\n".join(part["text"] for part in content)
+            texts.append(content)
+            if message["role"] == "assistant":
+                prefixes.append("\n".join(texts))
+        full = "\n".join(texts)
+        return (full,), tuple(prefix for prefix in prefixes if prefix != full)
+
+    with Path(path).open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = parse_training_row(line)
+            if "text" in row:
+                yield (row["text"],), ()
+            elif "chosen" in row:
+                prompt = preference_prompt(row["prompt"])
+                answers = (preference_trajectories(row) if isinstance(row["chosen"], list) else
+                           ([{"role": "assistant", "content": row[key]}] for key in ("chosen", "rejected")))
+                for answer in answers:
+                    yield dialogue([*prompt, *answer])
+            elif "teacher" in row or "messages" in row:
+                yield dialogue(distill_messages(row))
+            else:
+                yield dialogue(rlvr_messages(row))
+
+
+def audit_sft_parent_source(metadata, dataset_root, heldout):
+    """Verify declared ancestor checkpoints and include their actual training inputs."""
+    from nanochat.checkpoint_manager import _verify_candidate_checkpoint
+    from nanochat.checkpoint_selection import _run_manifest
+
+    base_identity = None
+    stage_shards = []
+    ancestors = set()
+    unavailable = False
+    directory = metadata.get("checkpoint_dir")
+    while metadata:
+        checkpoint_id = metadata.get("checkpoint_id")
+        if checkpoint_id in ancestors:
+            raise ValueError("Cycle in SFT initialization checkpoint ancestry")
+        if checkpoint_id:
+            ancestors.add(checkpoint_id)
+        if metadata.get("training_data_identity"):
+            base_identity = metadata["training_data_identity"]
+        if stage := metadata.get("stage_training"):
+            # The scheduled weights are not a corpus. Neither validation view is used for training.
+            stage_shards.extend(item for name, item in stage.get("inputs", {}).items()
+                                if name not in {"validation", "replay_validation", "schedule"})
+            continual = stage.get("settings", {}).get("continual_contract", {})
+            stage_shards.extend(domain["train"] for domain in continual.get("files", {}).values()
+                                if "train" in domain)
+            source = stage.get("source")
+        elif provenance := metadata.get("provenance"):
+            config = provenance.get("config", {})
+            hashes = provenance.get("data_sha256", {})
+            for key in ("train", "replay"):
+                if path := config.get(key):
+                    if path not in hashes:
+                        raise ValueError(f"Missing SFT ancestor training data hash: {path}")
+                    stage_shards.append({"path": path, "sha256": hashes[path]})
+            source = dict(provenance.get("source_checkpoint", {}),
+                          checkpoint_dir=config.get("source"), step=config.get("source_step"),
+                          checkpoint_id=provenance.get("source_checkpoint_id"))
+            if not any(value is not None for value in source.values()):
+                source = None
+        elif metadata.get("sft_resume"):
+            # Older SFT checkpoints only bind an aggregate data hash, not a
+            # per-shard inventory. Their checkpoint parent is still auditable.
+            unavailable = True
+            source = None
+            if directory and metadata.get("run_identity"):
+                manifest = _run_manifest(Path(directory), "sft", metadata)
+                source = manifest["source_checkpoint"]
+                if source["checkpoint_id"] != metadata.get("source_checkpoint_id"):
+                    raise ValueError("SFT ancestor run record differs from its checkpoint")
+        else:
+            source = None
+        if source is None:
+            break
+        path, step, expected = (source.get(key) for key in ("checkpoint_dir", "step", "checkpoint_id"))
+        if not isinstance(path, str) or not path or type(step) is not int or step < 0 or not expected:
+            raise ValueError("Incomplete SFT initialization checkpoint ancestry")
+        if expected in ancestors:
+            raise ValueError("Cycle in SFT initialization checkpoint ancestry")
+        directory = Path(path).resolve()
+        try:
+            metadata = _verify_candidate_checkpoint(directory, step, purpose="model")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ValueError(f"Cannot verify SFT ancestor checkpoint: {directory} at step {step}") from error
+        if metadata.get("checkpoint_id") != expected:
+            raise ValueError(f"SFT ancestor checkpoint ID differs at {directory} step {step}")
+
+    audit = audit_shared_base_source(base_identity, dataset_root, heldout, stage_shards=stage_shards)
+    if unavailable and audit["status"] == "passed":
+        audit["status"] = "ancestor_source_unavailable"
+    return audit
+
+
+def audit_shared_base_source(base_identity, dataset_root, heldout, *, stage_shards=()):
+    """Compare held-out conversations against the checkpoint's actual Train inputs."""
+    from nanochat.dataset_isolation import _continual_documents, checked_sha256, document_fingerprints
     import pyarrow.parquet as pq
 
-    if not isinstance(base_identity, dict) or not base_identity.get("shards"):
+    base_identity = base_identity if isinstance(base_identity, dict) else {}
+    base_shards = [row for row in base_identity.get("shards", ()) if row["split"] == "train"]
+    base_paths = {str(Path(row["path"]).resolve()) for row in base_shards}
+    train = {}
+    for row in (*base_shards, *stage_shards):
+        path = str(Path(row["path"]).resolve())
+        expected = row["sha256"]
+        if path in train and train[path] != expected:
+            raise ValueError(f"Conflicting checkpoint-bound training data hashes: {path}")
+        train[path] = expected
+    stage_paths = train.keys() - base_paths
+    if not train:
         return {"status": "base_source_unavailable"}
-    dataset_root = Path(dataset_root).resolve()
-    train = [row for row in base_identity["shards"] if row["split"] == "train"]
-    train_digests = {row["sha256"] for row in train}
+    train_digests = set(train.values())
+    versions = {}
+
+    def check_file(path):
+        try:
+            return checked_sha256(path)
+        except OSError as error:
+            raise ValueError(f"SFT dataset {dataset_root} cannot verify checkpoint-bound data: {path}") from error
+
     heldout = {str(Path(path).resolve()): split for split, paths in heldout.items() for path in paths}
     for path in heldout:
-        digest, _ = checked_sha256(path)
-        if digest in train_digests:
+        versions[path] = check_file(path)
+        if versions[path][0] in train_digests:
             raise ValueError(f"SFT held-out shard was in Base Train: {path}")
-    shared_train = [row.copy() for row in train if Path(row["path"]).resolve().is_relative_to(dataset_root)]
-    if not shared_train:
-        return {"status": "no_shared_local_source_detected"}
+    for path, expected in train.items():
+        versions[path] = check_file(path)
+        if versions[path][0] != expected:
+            raise ValueError(f"Base Train data differs from the parent checkpoint: {path}")
 
     def documents(path):
-        if path not in heldout:
-            yield from parquet_documents(path)
+        if path not in heldout and path in stage_paths:
+            yield from _stage_training_dialogues(path)
+            return
+        if (path not in heldout and base_identity.get("document_view") == "parquet-and-continual-v1"
+                and Path(path).suffix.lower() != ".parquet"):
+            for record in _continual_documents(path):
+                yield (record.text,), ()
             return
         with pq.ParquetFile(path) as parquet:
-            columns = ["turns"] + (["text"] if "text" in parquet.schema_arrow.names else [])
+            names = parquet.schema_arrow.names
+            columns = [name for name in ("text", "turns") if name in names]
+            if not columns or any(names.count(name) != 1 for name in columns):
+                raise ValueError(f"Expected unambiguous Parquet conversation columns: {path}")
             for batch in parquet.iter_batches(columns=columns, batch_size=1024):
                 for row in batch.to_pylist():
-                    turns = row["turns"]
+                    turns = row.get("turns")
+                    full = (row.get("text"),)
                     if isinstance(turns, list) and all(isinstance(turn, str) for turn in turns):
-                        # Also compare complete prefixes so a dangling user turn
-                        # cannot conceal a previously seen prompt/reply sample.
-                        for stop in range(2, len(turns) + 1, 2):
-                            yield "\n".join(turns[:stop])
-                    if isinstance(row.get("text"), str):
-                        yield row["text"]
+                        complete = len(turns) // 2 * 2
+                        full = (*full, "\n".join(turns[:complete]))
+                        prefixes = tuple("\n".join(turns[:end]) for end in range(2, complete, 2))
+                    else:
+                        prefixes = ()
+                    yield full, prefixes
 
-    inventory = [*shared_train, *({"path": path, "split": split, "source": "sft"}
-                                   for path, split in heldout.items())]
-    before = {row["path"]: checked_sha256(row["path"]) for row in shared_train}
-    if any(before[row["path"]][0] != row["sha256"] for row in shared_train):
-        raise ValueError("Shared Base Train data differs from the parent checkpoint")
-    scan_split_rows(inventory, documents)
-    for row in shared_train:
-        if checked_sha256(row["path"]) != before[row["path"]]:
-            raise ValueError("Shared Base Train data changed during SFT admission")
-        if duplicate := row.get("first_duplicate"):
-            raise ValueError(f"SFT held-out text matches Base Train: {row['path']} row {duplicate['row']} "
-                             f"and {duplicate['other_path']}")
-    return {"status": "passed", "base_train_shards": len(shared_train),
-            "base_train_documents": sum(row["counts"]["documents"] for row in shared_train),
-            "sft_heldout_shards": len(heldout)}
+    def canonical(texts):
+        for text in dict.fromkeys(texts):
+            if fingerprints := document_fingerprints(text):
+                yield fingerprints[-1]
+
+    full_heldout, prefix_heldout = {}, {}
+    for path, split in heldout.items():
+        for row, (full, prefixes) in enumerate(documents(path)):
+            for index, texts in ((full_heldout, full), (prefix_heldout, prefixes)):
+                for fingerprint in canonical(texts):
+                    index.setdefault(fingerprint, (path, row, split))
+
+    train_rows = Counter()
+    for path in train:
+        for row, (full, prefixes) in enumerate(documents(path)):
+            train_rows[path in stage_paths] += 1
+            # A complete held-out conversation may appear in a longer Train
+            # dialogue, but a common opening alone does not identify two dialogues.
+            for fingerprint in canonical(full):
+                match = full_heldout.get(fingerprint) or prefix_heldout.get(fingerprint)
+                if match:
+                    break
+            else:
+                match = next((full_heldout[key] for key in canonical(prefixes) if key in full_heldout), None)
+            if match:
+                other_path, other_row, split = match
+                source = "ancestor stage Train" if path in stage_paths else "Base Train"
+                raise ValueError(f"SFT held-out text matches {source}: {path} row {row} "
+                                 f"and {other_path} row {other_row} ({split})")
+    for path, identity in versions.items():
+        if check_file(path) != identity:
+            raise ValueError(f"Checkpoint-bound data changed during SFT admission: {path}")
+    audit = {"status": "passed" if base_paths else "base_source_unavailable",
+             "base_train_shards": len(base_paths), "base_train_documents": train_rows[False],
+             "sft_heldout_shards": len(heldout)}
+    if stage_paths:
+        audit.update(stage_train_shards=len(stage_paths), stage_train_documents=train_rows[True])
+    return audit
 
 
 ADMISSION_VERSION = 2

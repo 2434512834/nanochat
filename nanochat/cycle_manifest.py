@@ -94,6 +94,8 @@ class CycleManifest:
     def start(self, key, mode, inputs):
         key = str(key)
         row = self.state["stages"].get(key, {})
+        if row.get("status") in ("running", "completed", "skipped") or row.get("mode", mode) != mode:
+            raise ValueError(f"Invalid start transition for cycle stage {key}")
         fingerprint = digest(inputs)
         if row.get("inputs_sha256", fingerprint) != fingerprint:
             raise ValueError(f"Cycle stage {key} inputs changed")
@@ -106,7 +108,10 @@ class CycleManifest:
         self.save()
 
     def evaluating(self, key, checkpoint):
-        self.state["stages"][str(key)].update(checkpoint=checkpoint, evaluation={"status": "running"})
+        row = self.state["stages"][str(key)]
+        if row["status"] != "running" or row.get("evaluation", {}).get("status") == "running":
+            raise ValueError(f"Invalid evaluation transition for cycle stage {key}")
+        row.update(checkpoint=checkpoint, evaluation={"status": "running"})
         self.save()
 
     def finish(self, paths):
@@ -141,6 +146,11 @@ class CycleManifest:
 
     def commit(self, key, *, artifacts=(), status="completed", **fields):
         row = self.state["stages"][str(key)]
+        if row["status"] != "running" or status not in ("completed", "skipped"):
+            raise ValueError(f"Invalid commit transition for cycle stage {key}")
+        if str(key).isdecimal() and str(key) != "0" and status == "completed" and (
+                fields.get("evaluation") != {"status": "completed", "passed": True} or not fields.get("checkpoint")):
+            raise ValueError(f"Cycle stage {key} needs a checkpoint and completed passing evaluation")
         if status == "skipped" and "evaluation" in row and "evaluation" not in fields:
             fields["evaluation"] = {"status": "skipped"}
         row.update(status=status, artifacts=self.artifacts(artifacts), **fields)

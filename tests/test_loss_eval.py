@@ -99,7 +99,8 @@ def test_bpb_fails_all_ranks_for_remote_nonfinite_loss():
         calls += 1
         output[:] = [status, status]
         if calls == 3:
-            output[1] = (status[0], "ValueError: BPB evaluation has NaN or Inf at a scored target position")
+            output[1] = (status[0], "ValueError: BPB evaluation has NaN or Inf at a scored target position",
+                         *status[2:])
 
     with patch("eval.loss_eval.dist.is_initialized", return_value=True), \
          patch("eval.loss_eval.dist.get_world_size", return_value=2), \
@@ -334,6 +335,30 @@ def _distributed_eval_failure_worker(rank, directory, store_uri, mode):
         )
     finally:
         dist.destroy_process_group()
+
+
+def _distributed_bpb_option_worker(rank, directory, store_uri, option):
+    dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=15))
+    try:
+        x = torch.tensor([[0]])
+        y = torch.tensor([[1]])
+        batches = [(x, y, {"batch_metrics": {"documents_started": 1}}, torch.zeros_like(x))]
+        with pytest.raises(ValueError, match="ranks disagree on evaluation options") as error:
+            evaluate_bpb(_RankLossModel(rank, False), batches, 1, torch.tensor([0, 1]),
+                         return_details=(option != "details" or rank == 1),
+                         context_bos_id=rank if option == "context" else None)
+        (Path(directory) / f"bpb_option_rank_{rank}.txt").write_text(str(error.value), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("option", ["details", "context"])
+def test_two_rank_bpb_rejects_different_evaluation_options(tmp_path, option):
+    mp.spawn(_distributed_bpb_option_worker,
+             args=(str(tmp_path), (tmp_path / "gloo_bpb_options").as_uri(), option), nprocs=2, join=True)
+    errors = [(tmp_path / f"bpb_option_rank_{rank}.txt").read_text(encoding="utf-8") for rank in range(2)]
+    assert errors[0] == errors[1]
 
 
 @pytest.mark.parametrize("mode,expected", [

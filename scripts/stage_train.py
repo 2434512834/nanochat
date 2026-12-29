@@ -13,10 +13,14 @@ import random
 import time
 
 import torch
+from data.parquet.quality import sha256_file
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.parallel import StageGroup
-from nanochat.training_routes.stage_optimizer import make_optimizer
+from nanochat.training_routes.stage_optimizer import (
+    STAGE_OPTIMIZER_LAYOUT, make_optimizer, optimizer_shard_metadata, prepare_stage_update,
+    validate_stage_optimizer_layout,
+)
 from nanochat.training_routes.context_extension import extension_config, apply_extension, check_extension_data
 from nanochat.training_routes.fim import FillMiddle, MARKERS, transform_for_source
 from nanochat.training_routes.overlap import ValidationOverlap
@@ -39,7 +43,7 @@ from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
 
 
-def load_examples(path, encode, *, storage=None):
+def load_examples(path, encode, *, storage=None, expected_sha256=None):
     digest = hashlib.sha256()
     teachers = {}
     examples = [] if storage is None else DiskExamples(storage)
@@ -55,6 +59,8 @@ def load_examples(path, encode, *, storage=None):
                         teachers[teacher] = teachers.get(teacher, 0) + 1
                 except (KeyError, ValueError, TypeError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error
+    if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+        raise ValueError(f"Stage input changed during loading after the split audit: {path}")
     if not examples:
         raise ValueError(f"{path}: no usable training examples")
     identity = {"path": str(path.resolve()), "sha256": digest.hexdigest()}
@@ -104,6 +110,7 @@ def main(mode):
         parser.add_argument("--quant-config", type=Path, default=argparse.SUPPRESS)
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--source-step", type=int, required=True)
+    parser.add_argument("--source-checkpoint-id", help="Require this exact parent checkpoint ID")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--train", type=Path, required=True)
     parser.add_argument("--validation", type=Path, required=True)
@@ -127,6 +134,11 @@ def main(mode):
         parser.add_argument("--require-full-length", action="store_true", default=argparse.SUPPRESS,
                             help="Require a full-length CPT example even when no extension is needed")
     parser.add_argument("--pipeline-id", help=argparse.SUPPRESS)
+    from nanochat.training_ops.formal_registry import NATIVE, REGISTRY
+    parser.add_argument("--stage-kind", choices=tuple(k for k in NATIVE if k in REGISTRY and NATIVE[k] == mode),
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--expected-data-sha256", type=parse_training_row, default=argparse.SUPPRESS,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--max-seq-len", type=int)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
@@ -280,14 +292,35 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     minimum_lr = min(step_lr(1), step_lr(args.steps))
     check_stage_lr(args.lr, minimum_lr)
     budget_guard = stage_budget(args, group.size)
-    load_split = partial(load_examples, storage=resources if args.example_storage == "disk" else None)
+    expected_inputs = getattr(args, "expected_data_sha256", None)
+    data_paths = {"train": args.train, "validation": args.validation, **dict(args.task)}
+    if mode == "cpt":
+        data_paths.update((name, getattr(args, name)) for name in ("replay", "replay_validation")
+                          if getattr(args, name) is not None)
+    if expected_inputs is not None:
+        if args.data_guard == "off":
+            raise ValueError("Audited stage inputs require data isolation")
+        if expected_inputs.keys() != data_paths.keys():
+            raise ValueError("Stage input labels differ from the split audit")
+        for label, path in data_paths.items():
+            if sha256_file(path) != expected_inputs[label]:
+                raise ValueError(f"Stage input {label} changed after the split audit: {path}")
+
+    def load_split(name, encode):
+        return load_examples(Path(data_paths[name]), encode,
+                             storage=resources if args.example_storage == "disk" else None,
+                             expected_sha256=expected_inputs[name] if expected_inputs is not None else None)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed + group.rank)
     device = group.device
     precision = resolve_precision_policy(device, args.compute_dtype)
     from nanochat.gpu_profiles import detect, attention as gpu_attention
     gpu_profile = detect.select(args, device, parser)
-    backend_selection = gpu_attention.stage_selector(gpu_profile, args.attention_backend)
+    # The source is inspected for identity and configuration during a resume.
+    # Its optional runtime backend is independent of the restored training policy.
+    source_backend = gpu_attention.training_default(gpu_profile, args.attention_backend, resuming=False)
+    requested_backend = source_backend if args.resume_step is None else args.attention_backend
+    backend_selection = gpu_attention.stage_selector(gpu_profile, requested_backend)
     ep = getattr(args, "expert_parallel", False)
     if ep and (getattr(args,"on_policy_fraction",0) or (mode == "dpo" and getattr(args,"online_reward",None))):
         parser.error("Expert parallel preference/distillation stages require offline examples")
@@ -298,9 +331,12 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         parser.error("--expert-parallel requires torchrun --parallel data without other sharding")
     ep_args = {"expert_group": group} if ep else {}
     model, tokenizer, source = build_model(
-        args.source_dir, args.source_step, device, "train", **ep_args, **backend_selection,
-        attention_backend=args.attention_backend, precision_policy=precision, allow_precision_change=True,
+        args.source_dir, args.source_step, device, "train", **ep_args,
+        **gpu_attention.stage_selector(gpu_profile, source_backend), attention_backend=source_backend,
+        precision_policy=precision, allow_precision_change=True,
     )
+    if args.source_checkpoint_id is not None and source.get("checkpoint_id") != args.source_checkpoint_id:
+        raise ValueError("Source checkpoint identity differs from the selected stage parent")
     mx_qat = getattr(args, "mx_qat", False)
     if mx_qat and not model.config.mx_qat:
         from dataclasses import replace
@@ -320,8 +356,12 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         del model
         model, resumed_tokenizer, resume_meta = build_model(
             args.output_dir, args.resume_step, device, "train", **ep_args, **backend_selection,
-            attention_backend=args.attention_backend, precision_policy=precision,
+            attention_backend=requested_backend, precision_policy=precision, preserve_stage_backend=True,
         )
+        saved_attention = resume_meta.get("stage_resume", {}).get("contract", {}).get("attention")
+        if saved_attention is not None and requested_backend is None:
+            requested_backend = saved_attention["requested"]
+            backend_selection = gpu_attention.stage_selector(gpu_profile, requested_backend)
         if selected_run:
             from nanochat.run_manager import validate_selected_checkpoint
             with optimizer_restore_guard("DPO checkpoint selection"):
@@ -333,6 +373,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     if mx_qat and not model.config.mx_qat:
         raise ValueError("Resume checkpoint does not use MX quantization")
     reference, reference_meta = None, None
+    reference_backend = None
+    extra_backends = []
     extra_records = []
     cross_tokenizer = getattr(args, "cross_tokenizer", False)
     conditioned = mode == "distill" and (args.self_distill or args.teacher_route)
@@ -352,8 +394,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                            else (args.teacher_dir, args.teacher_step))
         reference, reference_tokenizer, reference_meta = build_model(
             directory, step, device, "eval", **backend_selection,
-            attention_backend=args.attention_backend, precision_policy=precision,
+            attention_backend=requested_backend, precision_policy=precision,
         )
+        reference_backend = reference.attention_backend
+        if mode in ("dpo", "rlvr") and reference_meta.get("checkpoint_id") != source.get("checkpoint_id"):
+            raise ValueError("Reference checkpoint identity differs from the loaded stage parent")
         same_tokenizer = tokenizer_sha256(reference_tokenizer) == tokenizer_sha256(tokenizer)
         if not same_tokenizer and not cross_tokenizer:
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")
@@ -366,7 +411,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 parser.error("--cross-tokenizer requires two different tokenizer snapshots")
             reference = ByteTeacher(reference, reference_tokenizer, tokenizer, device)
         elif getattr(args, "extra_teacher", None):
-            reference, extra_records = load_mixture(args, reference, tokenizer, device, precision)
+            reference, extra_records = load_mixture(
+                args, reference, tokenizer, device, precision, attention_backend=requested_backend,
+            )
+            extra_backends = [teacher.attention_backend for teacher, _ in reference.teachers[1:]]
             capacity = min(capacity, reference.capacity)
         else:
             capacity = min(capacity, reference.config.sequence_len)
@@ -383,7 +431,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                if mode == "cpt" and args.reject_overlap_tokens else None)
 
     student_fraction = getattr(args, "on_policy_fraction", 0.)
-    guard = (SplitGuard(mode, include_documents=True)
+    guard = (SplitGuard(mode, include_documents=True, session_isolation=args.data_guard != "off")
              if args.continual_config or args.data_guard != "off" or reward_path or student_fraction
              or conditioned or cross_tokenizer or mode == "rlvr" else None)
     document_guard = SplitGuard(mode, documents_only=True) if mode == "distill" and guard is None else None
@@ -450,7 +498,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         encode_document = None
         cache_dir = getattr(args, "tokenized_cache_dir", None)
         if cache_dir is not None:
-            from data.parquet.quality import sha256_file
             from nanochat.tokenized_cache import TokenizedCache
 
             sources = [args.train, args.validation, args.replay, args.replay_validation,
@@ -529,31 +576,77 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             return windows.encode(row, split, tokenizer, overlap, True)
         if mode == "rlvr":
             return encode_verified(row, validation=True)
+        if mode == "dpo" and args.preference == "kto":
+            from nanochat.training_routes.preference import encode_feedback_validation
+
+            return encode_feedback_validation(row, tokenizer, limit)
         return encode_text(row, split, validation=True)
 
-    val, val_identity = load_split(args.validation, encode_validation)
+    val, val_identity = load_split("validation", encode_validation)
     replay, replay_val = None, None
     if mode == "cpt" and args.replay_validation:
-        replay_val, replay_identity = load_split(args.replay_validation, partial(encode_validation, split="replay_validation"))
+        replay_val, replay_identity = load_split("replay_validation", partial(encode_validation, split="replay_validation"))
     if overlap and not overlap.held_out:
         parser.error("Overlap width exceeds all validation documents")
+    from nanochat.training_routes.data_exposure import (
+        PROTOCOL, TEST_ROLES, TRAIN_ROLES, checkpoint_history, check_sources, native_record,
+        require_test_independence, source_record,
+    )
+
+    history = checkpoint_history(source) if guard and args.data_guard != "off" else None
+    auxiliary_sources = []
+    auxiliary_known = True
+    protected_test = set()
+    if history is not None:
+        teachers = [meta for meta in [reference_meta, *(meta for meta, _ in extra_records)]
+                    if meta is not None and meta.get("checkpoint_id") != source["checkpoint_id"]]
+        for teacher in teachers:
+            exposure = checkpoint_history(teacher)
+            auxiliary_known &= not exposure["unverified_checkpoints"]
+            for item in exposure["sources"]:
+                role = "TEACHER_TRAIN" if item["data_role"] in TRAIN_ROLES else item["data_role"]
+                auxiliary_sources.append(source_record(item["path"], item["sha256"], role, item["mode"],
+                                                       representation=item["representation"]))
+        if reward_path:
+            exposure = head.get("data_exposure", {})
+            auxiliary_known &= exposure.get("protocol") == PROTOCOL
+            auxiliary_sources.extend(exposure.get("sources", ()))
+        history["sources"].extend(auxiliary_sources)
+        check_sources((item for item in history["sources"] if item["data_role"] in TEST_ROLES),
+                      protected_test, train=False)
+        require_test_independence(guard.held_out, protected_test)
+        check_sources(history["sources"], guard.held_out, train=True)
+        guard.held_out.update(protected_test)
+        check_sources((item for item in history["sources"] if item["data_role"] not in TEST_ROLES),
+                      guard.held_out, train=False)
     from nanochat.training_routes.continual import create
     continual = create(args.continual_config, model, tokenizer, mode, source, resume_meta,
                        guard.held_out if guard else None)
     if continual:
         check_stage_lr(args.lr, minimum_lr * continual.decay**continual.retries)
-    train, train_identity = load_split(args.train, encode)
+        continual_sources = []
+        for domain in continual.contract["files"].values():
+            for split, item in domain.items():
+                role = "REPLAY_TRAIN" if split == "train" else "STAGE_VALIDATION"
+                continual_sources.append(source_record(item["path"], item["sha256"], role, "cpt"))
+        if protected_test:
+            continual_selection = set()
+            check_sources(continual_sources, continual_selection, train=False)
+            require_test_independence(continual_selection, protected_test)
+        auxiliary_sources.extend(continual_sources)
+        auxiliary_known &= (continual.contract.get("teacher") or {}).get("checkpoint_id", source["checkpoint_id"]) == source["checkpoint_id"]
+    train, train_identity = load_split("train", encode)
     if mode == "cpt" and args.selection_manifest is not None:
         from nanochat.corpus.difference import bind_selection
         train_identity["selection"] = bind_selection(
             args.selection_manifest, train_identity, val_identity, windows.stats["train"], tokenizer_sha256(tokenizer))
     inputs = {"train": train_identity, "validation": val_identity}
     datasets = {"train": train}
-    for name, path in args.task:
-        datasets[name], inputs[name] = load_split(Path(path), partial(encode, split=name))
+    for name, _ in args.task:
+        datasets[name], inputs[name] = load_split(name, partial(encode, split=name))
     if mode == "cpt":
         if args.replay:
-            replay, inputs["replay"] = load_split(args.replay, partial(encode, split="replay"))
+            replay, inputs["replay"] = load_split("replay", partial(encode, split="replay"))
             datasets["replay"] = replay
         if args.replay_validation:
             inputs["replay_validation"] = replay_identity
@@ -634,6 +727,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         return identity
 
     settings = stage_settings(args)
+    # The resolved parent already has its own entry in the resume contract.
+    settings.pop("source_checkpoint_id", None)
+    if mode == "dpo" and args.preference == "kto":
+        settings["preference_validation_version"] = 2
     if mode == "rlvr" and scorer is not None and not args.joint_policy:
         settings["verifier_signal_version"] = 2
     if token_means:
@@ -658,6 +755,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                and args.advantage not in ("gspo", "ppo", "dapo"))
         if changed_temperature or (evidence is not None and plain_sequence_objective):
             settings["policy_objective_version"] = 3
+        elif args.advantage == "ppo" and args.group_size > 1:
+            settings["policy_objective_version"] = 4
         elif args.advantage in ("gspo", "ppo") or args.overlong_buffer:
             settings["policy_objective_version"] = 2
     if conditioned or cross_tokenizer:
@@ -685,6 +784,13 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         "settings": settings,
         "optimizer": "Muon+AdamW",
     }
+    local_exposure = {"protocol": PROTOCOL,
+                      "complete": args.data_guard != "off" and auxiliary_known,
+                      "sources": [native_record(name, row["path"], row["sha256"], mode)
+                                  for name, row in inputs.items() if name != "schedule"] + auxiliary_sources}
+    if hasattr(args, "stage_kind"):
+        from nanochat.training_ops.formal_registry import REGISTRY
+        binding["stage_identity"] = REGISTRY[args.stage_kind].identity()
     if mode != "cpt":
         from scripts.chat_rl_state import stage_provenance
         binding["chat_binding"] = chat_resume_binding(tokenizer_sha256(tokenizer))
@@ -694,12 +800,15 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         "version": 2,
         "training": binding,
         "precision": portable_precision(precision.as_dict()),
+        "attention": {"requested": requested_backend, "policy": model.attention_backend,
+                      "reference": reference_backend, "extra_teachers": extra_backends},
         "torch_version": str(torch.__version__),
         "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "cpu_threads": torch.get_num_threads(),
     }
     if group.size > 1:
         contract["world_size"] = group.size
+        contract["optimizer_state_layout"] = STAGE_OPTIMIZER_LAYOUT
         group.check_contract({**contract, "budget_enabled": budget_guard is not None,
                               "checkpoint_preflight": args.checkpoint_preflight})
     from nanochat.training_routes.parallel import shard_ffns, checkpoint_weights
@@ -732,6 +841,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         from nanochat.training_routes.actor_critic import ActorCritic
         trainable = actor_critic = ActorCritic(model, device)
     optimizer = make_optimizer(trainable, args)
+    shard_metadata = optimizer_shard_metadata(trainable, optimizer, group) if group.size > 1 else None
     for block in model.transformer.h:
         if hasattr(block.mlp, 'monitor'):
             block.mlp.monitor = True
@@ -778,23 +888,30 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 from nanochat.training_routes.stage_options import rollout_resume_settings
                 previous_settings = rollout_resume_settings(settings, saved)
                 expected = dict(contract, training=dict(binding, settings=previous_settings))
-            saved_contract = resume.get("contract")
-            if isinstance(saved_contract, dict) and saved_contract.get("version") == 1:
-                saved_contract = dict(saved_contract, version=2,
-                                      precision=portable_precision(saved_contract["precision"]))
+            from nanochat.checkpoint_execution import normalize_stage_contract, validate_training_execution
+            validate_training_execution(resume_meta)
+            saved_contract = normalize_stage_contract(resume.get("contract"))
+            validate_stage_optimizer_layout(saved_contract, group.size)
+            if isinstance(saved_contract, dict) and "attention" not in saved_contract:
+                expected = {key: value for key, value in expected.items() if key != "attention"}
             if isinstance(saved_contract, dict):
                 training = saved_contract.get("training")
                 if isinstance(training, dict) and isinstance(training.get("settings"), dict):
-                    saved_contract = dict(saved_contract, training=dict(training))
-                    saved_contract["training"]["settings"] = dict(training["settings"])
-                    for key in ("recompute", "loss_chunk_size", "kd_chunk_size", "rlvr_loss_chunk_size"):
-                        saved_contract["training"]["settings"].pop(key, None)
+                    if (expected_inputs is None and args.data_guard == "reject"
+                            and "data_guard" not in training["settings"]):
+                        # Legacy standalone checkpoints omitted the old "off" default.
+                        # The new preflight can reject leakage without changing accepted examples.
+                        checked_settings = dict(expected["training"]["settings"])
+                        checked_settings.pop("data_guard", None)
+                        expected = dict(expected, training=dict(expected["training"], settings=checked_settings))
             if saved_contract != expected or resume.get("completed") != completed:
                 raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
             state = load_optimizer_checkpoint(
                 args.output_dir, completed, torch.device("cpu"), rank=group.rank,
-                expected_checkpoint_id=resume_meta["checkpoint_id"],
+                expected_checkpoint_id=resume_meta["checkpoint_id"], exact_resume=True,
             )
+            if shard_metadata is not None and state.pop("stage_optimizer_shard", None) != shard_metadata:
+                raise ValueError("Stage optimizer shard rank or parameter mapping differs from the checkpoint")
             rng_state = state.pop("stage_rng")
             if quant_schedule:
                 quant_schedule.restore(state.pop("quantization"), completed)
@@ -821,7 +938,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     raise ValueError("CPT budget counters inconsistent with completed updates")
                 exposure = Exposure(limit, counters, domain_supervision=args.audit_domain_supervision,
                                     primary=primary_exposure)
-            optimizer.load_state_dict(state)
+            optimizer.load_state_dict(state, require_initialized=completed > 0)
             rng.setstate(rng_state["sampler"])
             if fair:
                 fair.restore(rng_state["fair"])
@@ -835,7 +952,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             # Neither fewer ties nor a larger raw margin implies better retention.
             diagnostics = {"preference_margin", "preference_tie_rate", "preference_win_rate",
                            "preference_count", "preference_decisive_count"}
-            retention = {split: {k: v for k, v in values.items() if k not in diagnostics}
+            retention = {split: {k: v for k, v in values.items()
+                                 if k not in diagnostics and not k.startswith("kto_")}
                          for split, values in before.items()}
         print(json.dumps({"before": before}), flush=True)
 
@@ -919,6 +1037,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             "precision_policy": precision.as_dict(),
             "step": update,
             "stage_training": {**binding, "before": before, "after": metrics},
+            "local_data_exposure": local_exposure,
             "stage_resume": {"contract": contract, "completed": update,
                              "rank_states": [{"rank": i} for i in range(group.size)]},
         }
@@ -933,6 +1052,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             if provenance:
                 metadata["stage_training"]["rl_provenance"] = provenance
         state = optimizer.state_dict()
+        if shard_metadata is not None:
+            state["stage_optimizer_shard"] = shard_metadata
         if quant_schedule:
             state["quantization"] = quant_schedule.state()
         if evidence:
@@ -1157,21 +1278,19 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                         for param in block.mlp.experts.parameters():
                             if param.grad is None:
                                 param.grad = torch.zeros_like(param)
-                group.sync_gradients(trainable)
-                if ep:
-                    from nanochat.training_routes.parallel import clip_expert_gradients
-                    gradient_norm = clip_expert_gradients(model, 1.)
-                else:
-                    gradient_norm = torch.nn.utils.clip_grad_norm_(trainable.parameters(), 1.0, error_if_nonfinite=True)
+                def check_gradient(gradient_norm):
                     if evidence:
                         evidence.before_step(model, gradient_norm, step_lr(update), examples, sampled_splits)
-                if (mode == "rlvr" and (args.advantage in ("ppo", "gspo") or args.overlong_buffer)
-                        and gradient_norm == 0):
-                    raise ValueError("No policy gradient, refusing a zero-signal update")
-                if (conditioned or cross_tokenizer) and gradient_norm == 0:
-                    raise ValueError("No distillation gradient; refusing a zero-signal update")
+                    if (mode == "rlvr" and (args.advantage in ("ppo", "gspo") or args.overlong_buffer)
+                            and gradient_norm == 0):
+                        raise ValueError("No policy gradient, refusing a zero-signal update")
+                    if (conditioned or cross_tokenizer) and gradient_norm == 0:
+                        raise ValueError("No distillation gradient; refusing a zero-signal update")
+                step_options = prepare_stage_update(trainable, group, check_gradient)
                 candidate = {}
                 if continual:
+                    if actor_critic is not None:
+                        step_options["trainable"] = trainable
                     def additional_gate():
                         # Check against a copy. Rejected attempts must never tighten the baseline.
                         from nanochat.training_routes.joint import check_retention
@@ -1181,11 +1300,11 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     due = args.retention_every and (
                         update % args.retention_every == 0 or update == args.steps
                         or (args.save_every and update % args.save_every == 0))
-                    continual.step(optimizer, extra=additional_gate if due else None)
+                    continual.step(optimizer, extra=additional_gate if due else None, **step_options)
                     if due:
                         retention = candidate["best"]
                 else:
-                    optimizer.step()
+                    optimizer.step(**step_options)
                 if mode == "rlvr" and joint and args.joint_rollout_audit:
                     for report in metrics["tasks"].values():
                         report["successful_updates"] = args.policy_epochs if report["active_groups"] else 0

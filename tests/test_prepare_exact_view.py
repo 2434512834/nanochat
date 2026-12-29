@@ -66,6 +66,20 @@ def test_compatible_inventory_retains_answers_and_first_source(inputs, tmp_path)
     assert all(str(root) in stage["args"][0] for stage in spec["stages"])
 
 
+@pytest.mark.parametrize("prepare", [prepare_view, exact.prepare_exact_view])
+def test_test_shards_are_bound_but_stay_out_of_training_inventory(inputs, prepare):
+    source, cache, cases = inputs
+    test_path = source / "base/test/public.parquet"
+    write(test_path, ["never exposed"], "text")
+    root, manifest = prepare(source, cache, cases)
+    assert manifest["shards"]["base/test/public.parquet"] == hashlib.sha256(test_path.read_bytes()).hexdigest()
+    assert manifest["stats"]["base/test"]["kept"] == 1
+    assert prompt_key("never exposed").hex().encode() not in (root / "training.sha256").read_bytes().splitlines()
+    write(test_path, ["  A　b"], "text")
+    with pytest.raises(ValueError, match="Test overlaps"):
+        prepare(source, cache, cases)
+
+
 def test_real_exit_then_resume_skips_completed_parts(inputs, tmp_path, monkeypatch):
     source, cache, cases = inputs
     child = """

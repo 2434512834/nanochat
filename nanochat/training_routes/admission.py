@@ -233,8 +233,12 @@ class SplitGuard:
         self.session_isolation = session_isolation
         self.documents_only = documents_only
 
-    def check(self, row, validation):
-        validate_declared_split(row, validation)
+    def check(self, row, validation, *, test=False):
+        if test:
+            if not validation or row.get("split", "test") not in ("test", "sealed_test", "ood"):
+                raise ValueError("Test identity must belong to a held-out Test partition")
+        else:
+            validate_declared_split(row, validation)
         keys = {("document", value) for value in document_ids(row)}
         if self.documents_only:
             self._register(keys, validation)
@@ -242,10 +246,10 @@ class SplitGuard:
         messages = None
         agent = row.get("agent_metadata")
         if agent is not None:
-            expected = "dev" if validation else "train"
-            if (not isinstance(agent, dict) or agent.get("split") != expected
-                    or row.get("split", expected) != expected):
-                raise ValueError(f"Agent examples must belong to {expected}, never test")
+            allowed = ("test", "sealed_test", "ood") if test else ("dev",) if validation else ("train",)
+            declared = agent.get("split") if isinstance(agent, dict) else None
+            if declared not in allowed or row.get("split", declared) != declared:
+                raise ValueError(f"Agent examples with split {declared!r} must belong to {', '.join(allowed)}")
             for field in ("sample_id", "group_id", "parent_id", "semantic_cluster", "counterfactual_group"):
                 value = agent.get(field)
                 if value is not None:
@@ -265,7 +269,7 @@ class SplitGuard:
                 keys.add(("reward_question", reward_question_key(row["text"])))
         if self.mode != "cpt":
             if self.mode == "rlvr":
-                if row.get("split") == "test" or (not validation and row.get("split", "train") != "train"):
+                if (not test and row.get("split") == "test") or (not validation and row.get("split", "train") != "train"):
                     raise ValueError("Forbidden RLVR split")
                 messages = rlvr_messages(row)
             else:

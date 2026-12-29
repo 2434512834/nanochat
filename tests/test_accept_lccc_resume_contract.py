@@ -1,10 +1,12 @@
 """Acceptance evidence must reject incomplete and corrupt model or optimizer state."""
 
+import json
+
 import pytest
 import torch
 
 from scripts.accept_lccc_resume import compare_state, compare_values
-from scripts.accept_lccc_resume_43m import _read_trace
+from scripts.accept_lccc_resume_43m import _read_trace, _replay_training_policy
 
 
 def test_report_has_exact_paths_for_missing_shape_and_dtype():
@@ -54,3 +56,56 @@ def test_trace_rejects_missing_repeated_update_and_missing_runtime(tmp_path):
     trace.write_text('{"event": "update", "step": 2}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="Interpreter verification"):
         _read_trace(trace, range(2, 3))
+
+
+@pytest.mark.parametrize(("left", "right", "path"), [
+    ({"rng": [0, 1]}, {"rng": [1, 0]}, "rng[0]"),
+    ({"packed": ["first", "second"]}, {"packed": ["second", "first"]}, "packed[0]"),
+    ({"optimizer": {"muon": torch.zeros(1)}}, {"optimizer": {"muon": torch.ones(1)}}, "optimizer.muon"),
+    ({"weight": torch.zeros(1)}, {"weight": torch.ones(1)}, "weight"),
+    ({}, {"extra": True}, "extra"),
+])
+def test_compare_rejects_changes_to_trajectory_fields(left, right, path):
+    result = compare_state(left, right)
+    assert not result["bitwise_equal"]
+    assert path in {row["path"] for row in result["mismatches"]}
+
+
+@pytest.mark.parametrize("mutation", ["missing_mask", "wrong_lr", "nonfinite_norm", "invalid_target_count"])
+def test_trace_validates_live_batch_and_optimizer_observations(tmp_path, mutation):
+    trace = tmp_path / "trace.jsonl"
+    row = {"event": "update", "step": 1, "nominal_tokens": 4096, "valid_targets": 100,
+           "loss_nats_sum": 400.0, "loss_per_target": 4.0, "lr_multiplier": .1, "learning_rates": [.01, .002],
+           "batch": {key: "a" * 64 for key in ("input_sha256", "target_sha256", "document_id_sha256", "target_mask_sha256")},
+           "packed_references_sha256": "b" * 64,
+           "optimizer": {"statistics": {"clipped": True, "global_grad_norm": 1.1, "clip_coefficient": .9},
+                         "groups": [{"kind": "adamw", "lr": .01}, {"kind": "muon", "lr": .002}]}}
+
+    def write():
+        trace.write_text('{"event": "runtime", "pid": 42}\n' + json.dumps(row) + "\n", encoding="utf-8")
+
+    write()
+    assert _read_trace(trace, range(1, 2))[2] == [row]
+    if mutation == "missing_mask":
+        del row["batch"]["target_mask_sha256"]
+    elif mutation == "wrong_lr":
+        row["learning_rates"][0] = .019
+    elif mutation == "nonfinite_norm":
+        row["optimizer"]["statistics"]["global_grad_norm"] = float("inf")
+    else:
+        row["valid_targets"] = 4097
+    write()
+    with pytest.raises(ValueError, match="Malformed committed update"):
+        _read_trace(trace, range(1, 2))
+
+
+def test_resume_policy_preserves_preflight_decisions_and_ignores_report_location():
+    original = {"attention_backend": "sdpa", "attention_preflight": {
+        "timestamp": "2026-12-29T12:00:00Z", "file": "rank0-original.json", "resolved_backend": "sdpa", "fallback_count": 0,
+    }}
+    restored = {**original, "attention_preflight": {**original["attention_preflight"],
+                                                   "timestamp": "2026-12-29T12:05:00Z", "file": "rank0-restore.json"}}
+    assert compare_state(_replay_training_policy(original), _replay_training_policy(restored))["bitwise_equal"]
+    for key, value in (("resolved_backend", "fa2"), ("fallback_count", 1)):
+        changed = {**restored, "attention_preflight": {**restored["attention_preflight"], key: value}}
+        assert not compare_state(_replay_training_policy(original), _replay_training_policy(changed))["bitwise_equal"]

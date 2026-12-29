@@ -7,7 +7,7 @@
 {"case":"null_role","messages":[{"role":null,"content":"不明发言人"},{"role":"assistant","content":"收到。"}]}
 {"case":"object_role","messages":[{"role":{"name":"访客"},"content":"角色类型异常"},{"role":"assistant","content":"收到。"}]}
 {"case":"list_role","messages":[{"role":["user"],"content":"角色列表"},{"role":"assistant","content":"收到。"}]}
-{"case":"multimodal","messages":[{"role":"user","content":[{"type":"image","url":"local:test"}]},{"role":"assistant","content":"请补充文字描述。"}]}
+{"case":"non_string_content","messages":[{"role":"user","content":["错误地使用了列表"]},{"role":"assistant","content":"请补充文字描述。"}]}
 {"case":"blank","question":"留空吗？","answer":"\u200b"}
 {"case":"null_answer","question":"回复还未生成","answer":null}
 {"case":"continued","messages":[{"role":"user","content":"第一次发言"},{"role":"user","content":"第二次发言"},{"role":"assistant","content":"收到。"}]}

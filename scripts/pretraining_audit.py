@@ -6,11 +6,12 @@ import json
 import math
 from pathlib import Path
 import random
+import sys
 
 import pyarrow.parquet as pq
 
 from data.parquet.quality import sha256_file, verify_manifest
-from nanochat.tokenizer import RustBPETokenizer
+from nanochat.tokenizer import get_tokenizer, tokenizer_artifact_info
 
 
 def reconcile(manifest):
@@ -96,13 +97,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
+    parser.add_argument("--tokenizer-sha256", help="Independently trusted tokenizer snapshot SHA-256")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--context", type=int, required=True)
     parser.add_argument("--sample-size", type=int, default=256)
     parser.add_argument("--check-lccc-splits", action="store_true")
     args = parser.parse_args()
-    tokenizer = RustBPETokenizer.from_directory(args.tokenizer)
+    tokenizer = get_tokenizer(args.tokenizer, expected_sha256=args.tokenizer_sha256)
     report = audit(args.dataset, tokenizer, args.context, args.sample_size)
+    # Artifact location is runtime context. Keep the saved audit identity portable.
+    print(json.dumps(tokenizer_artifact_info(tokenizer), ensure_ascii=False), file=sys.stderr)
     if args.check_lccc_splits:
         check_lccc_splits(args.dataset, tokenizer, args.context)
         report["rendered_split_check"] = "train-val-test-v1"

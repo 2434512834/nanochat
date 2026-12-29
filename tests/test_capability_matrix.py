@@ -132,7 +132,7 @@ def test_cycle_rejects_regression(tmp_path, monkeypatch):
 
     monkeypatch.setattr(nanochat.tokenizer, "get_tokenizer", make_tokenizer)
     monkeypatch.setattr(cycle, "load_suite", lambda *a, **k: ([], "digest"))
-    monkeypatch.setattr(cycle, "audit_stage_splits", lambda *a: None)
+    monkeypatch.setattr(cycle, "audit_stage_splits", lambda stages, *_: {stage["name"]: {} for stage in stages})
     monkeypatch.setattr(cycle, "execute", lambda *a: None)
     monkeypatch.setattr(cycle, "train_direct", lambda *a: None)
     monkeypatch.setattr(

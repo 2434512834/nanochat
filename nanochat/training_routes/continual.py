@@ -12,6 +12,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from nanochat.checkpoint_execution import normalize_execution_options
+
 from .admission import SplitGuard, parse_training_row
 from .decay import scaled_lr
 from .encoding import encode_row
@@ -94,7 +96,8 @@ class Continual:
         from nanochat.checkpoint_manager import build_model, tokenizer_sha256
         self.model, self.stage = model, stage
         cfg = parse_training_row(Path(path).read_bytes())
-        cfg.pop("replay_chunk_size", None)
+        if "replay_chunk_size" in cfg:
+            raise ValueError("Continual training config contains the retired replay_chunk_size option")
         self.domains = cfg["domains"]
         self.coverage = cfg.get("coverage_window", 0)
         if type(self.coverage) is not int or (self.coverage and self.coverage < len(self.domains)):
@@ -179,9 +182,8 @@ class Continual:
             self.contract["teacher"] = dict(dir=str(Path(source["dir"]).resolve()),step=source["step"],
                                             checkpoint_id=meta["checkpoint_id"])
         saved_contract = saved["contract"] if saved else None
-        if saved_contract and "replay_chunk_size" in saved_contract.get("config", {}):
-            saved_contract = dict(saved_contract, config=dict(saved_contract["config"]))
-            saved_contract["config"].pop("replay_chunk_size")
+        if saved_contract and isinstance(saved_contract.get("config"), dict):
+            saved_contract = dict(saved_contract, config=normalize_execution_options(saved_contract["config"]))
         if saved and saved_contract != self.contract:
             raise ValueError("Continual config, data or teacher changed on resume")
         if dist.is_initialized():
@@ -312,11 +314,12 @@ class Continual:
         loss = loss*(self.ratio/divisor)
         loss.backward()
 
-    def step(self, optimizer, extra=None):
+    def step(self, optimizer, extra=None, *, pre_update=None, trainable=None):
         from nanochat.checkpoint_manager import optimizer_restore_guard
         from .experts import SparseExperts, finish_routing
         layers = [m for m in self.model.modules() if isinstance(m,SparseExperts)]
-        params = list(self.model.parameters())
+        trainable = self.model if trainable is None else trainable
+        params = list(trainable.parameters())
         rates = [g["lr"] for g in optimizer.param_groups]
         for rate in rates:
             if rate and self.decay**self.retries == 0:
@@ -324,12 +327,15 @@ class Continual:
             scaled_lr(rate, self.decay**self.retries)
         # Serialize independent copies, including optimizer moments and local pre-reduction gradients.
         backup = io.BytesIO()
-        torch.save((self.model.state_dict(), optimizer.state_dict(), [p.grad for p in params],
+        torch.save((trainable.state_dict(), optimizer.state_dict(), [p.grad for p in params],
                     [m.pending_counts for m in layers]), backup)
         for attempt in range(self.retries+1):
             for group,lr in zip(optimizer.param_groups,rates):
                 group["lr"] = lr*self.decay**attempt
-            optimizer.step()
+            if pre_update is None:
+                optimizer.step()
+            else:
+                optimizer.step(pre_update=pre_update)
             if layers:
                 finish_routing(self.model)
             metrics = self.evaluate()
@@ -359,7 +365,7 @@ class Continual:
             with optimizer_restore_guard("Continual rollback"):
                 backup.seek(0)
                 weights, state, grads, pending = torch.load(backup, weights_only=True)
-                self.model.load_state_dict(weights)
+                trainable.load_state_dict(weights)
                 optimizer.load_state_dict(state)
                 for p, grad in zip(params, grads, strict=True):
                     p.grad = grad

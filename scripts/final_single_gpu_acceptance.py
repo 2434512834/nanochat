@@ -23,9 +23,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL = 2
 BASE_TAG = "lccc-base-1000-obfd-run3"
 HISTORICAL_TOKENIZER_SHA256 = "1cc33265e9b2c944cb4ad2e32e868fb6d58c098e71a37e742e2db8a0da86b7d6"
+HISTORICAL_TORCH = "2.4.0+cu121"
+HISTORICAL_CUDA = "12.1"
+HISTORICAL_GPU = "geforce rtx 3090"
 LM_HEAD_FP32_BOUNDS = {"weight_gradient": 1e-6, "input_gradient": .005}
 LONG_LENGTHS = (8192, 32768, 131072, 524288, 1048576)
 RETRIEVAL_LENGTHS = (128, 512, 2048, *LONG_LENGTHS)
+TRAJECTORY_BOUNDS = {"loss": .02, "logits": .02, "gradients": .02, "grad_norm": .02,
+                     "delta": .075, "adam_variance": .05}
+SFT_EPSILON_TEST = "test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed"
+RESUME43_METRICS = {"full": "continuous_100_metrics.jsonl", "crash": "interrupted_50_metrics.jsonl",
+                    "resume": "resumed_50_metrics.jsonl"}
+RESUME43_REPORTS = ("resume43m_config.json", "checkpoint_manifest.json", "checkpoint_comparison.json",
+                   "next_batch_comparison.json", "determinism_comparison.json", "run_execution.json")
 STAGE_DEPS = {
     "environment": (),
     "collect": (),
@@ -184,7 +194,7 @@ def potential_resume(path):
     return path.is_dir() and any(path.glob("meta_*.json"))
 
 
-def checkpoint(dest, tag, step, *, final=True, verify_files=True):
+def checkpoint(dest, tag, step, *, final=True, verify_files=True, stat=file_record):
     directory = dest / "base_checkpoints" / tag
     meta = directory / f"meta_{step:06d}.json"
     data = read_json(meta)
@@ -206,10 +216,10 @@ def checkpoint(dest, tag, step, *, final=True, verify_files=True):
         manifest = data["checkpoint_manifest"]
         binary = [path for path in files if path.suffix == ".pt"]
         expected = [{"path": path.name, "size": status["bytes"], "sha256": status["sha256"]}
-                    for path in binary if (status := file_record(path))]
+                    for path in binary if (status := stat(path))]
         require(manifest == {"version": 2, "files": expected}
                 and all(row["size"] > 0 for row in expected), "Checkpoint weights or optimizer failed manifest verification")
-        require(file_record(files[-1])["sha256"] == data["tokenizer"]["sha256"]
+        require(stat(files[-1])["sha256"] == data["tokenizer"]["sha256"]
                 and isinstance(read_json(files[-1]), dict), "Checkpoint Tokenizer digest or schema differs")
     return data, files
 
@@ -251,6 +261,7 @@ def read_junit(path, *, require_executed=False):
             and not any(case.find("error") is not None or case.find("failure") is not None for case in cases)
             and sum(case.find("skipped") is not None for case in cases) == counts["skipped"]
             and counts["errors"] == counts["failures"] == 0, f"Invalid test result: {path}")
+    require(counts["skipped"] < counts["tests"], "All collected tests were skipped")
     if require_executed:
         require(counts["skipped"] == 0, "Required numerical tests were skipped")
     return counts
@@ -272,6 +283,37 @@ def require_evaluation(value, meta, split, step):
             f"{split} is not a complete evaluation of the frozen checkpoint")
     return {key: value[key] for key in ("checkpoint_id", "valid_targets", "scored_bytes", "bpb",
                                         "cross_entropy", "perplexity", "loss_nats_sum")}
+
+
+def validate_bf16_trajectories(junit):
+    reports = [json.loads(prop.attrib["value"]) for prop in ElementTree.parse(junit).iter("property")
+               if prop.get("name") == "bf16_three_way"]
+    digest(reports)
+    require(len(reports) == 3 and {(row["phase"], row["kv_heads"]) for row in reports} ==
+            {("base", 2), ("sft", 2), ("sft", 1)}, "Missing BASE/SFT MHA/GQA BF16 trajectories")
+    results = []
+    for row in reports:
+        require(row["query_heads"] == 2 and row["bounds"] == TRAJECTORY_BOUNDS and row["replayed_steps"] == [3, 4]
+                and [metric["step"] for metric in row["steps"]] == [1, 2, 3, 4], "Invalid BF16 trajectory contract")
+        for metric in row["steps"]:
+            require(type(metric["valid_targets"]) is int and metric["valid_targets"] > 0
+                    and isinstance(metric["gradient_dtypes"], list) and bool(metric["gradient_dtypes"])
+                    and set(metric["gradient_dtypes"]) <= {"torch.float32", "torch.bfloat16"}
+                    and finite_number(metric["clip"]) and 0 < metric["clip"] <= 1
+                    and set(metric["comparisons"]) == {"B_vs_A", "C_vs_B", "C_vs_A"}, "Invalid BF16 trajectory update")
+            for comparisons in metric["comparisons"].values():
+                require(comparisons.keys() == {*TRAJECTORY_BOUNDS, "optimizer_state", "weights"},
+                        "Incomplete BF16 trajectory metrics")
+                for name, error in comparisons.items():
+                    require(error["nan"] == error["inf"] == 0 and all(
+                        finite_number(error[field]) and error[field] >= 0 for field in ("max_abs", "mean_abs")),
+                        "Nonfinite BF16 trajectory metrics")
+                    if metric["step"] == 1 and name in TRAJECTORY_BOUNDS:
+                        require(finite_number(error["relative_l2"]) and 0 <= error["relative_l2"] < TRAJECTORY_BOUNDS[name],
+                                f"BF16 trajectory exceeds the frozen {name} limit")
+        results.append({"phase": row["phase"], "kv_heads": row["kv_heads"], "updates": 4,
+                        "replayed_steps": row["replayed_steps"]})
+    return results
 
 
 def worker(argv):
@@ -311,7 +353,7 @@ def worker(argv):
         details["sdpa_dtype"] = str(dtype)
         details["probe"] = "finite_forward_and_nonzero_finite_backward"
     elif task == "tokenizer":
-        from nanochat.tokenizer import RustBPETokenizer
+        from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
         directory, expected = arguments
         tokenizer = RustBPETokenizer.from_directory(directory)
         vocab = tokenizer.get_vocab_size()
@@ -319,7 +361,9 @@ def worker(argv):
         texts = ["中文分词，English 123！", "空格\t换行\n", "emoji🙂𠮷 unicode café"]
         for value in texts:
             require(tokenizer.decode(tokenizer.encode(value)) == value, f"Tokenizer round trip changed {value!r}")
-        details = {"actual_vocab": vocab, "directory": directory, "probes": len(texts)}
+        details = {"actual_vocab": vocab, "directory": directory, "probes": len(texts),
+                   "snapshot_sha256": file_record(Path(directory) / "tokenizer.json")["sha256"],
+                   "tokenizer_sha256": tokenizer_sha256(tokenizer)}
     elif task == "checkpoint":
         from nanochat.checkpoint_manager import _verify_candidate_checkpoint
         directory, step = arguments
@@ -338,10 +382,12 @@ def discover(python, compat_dir, cuda):
     env.update(PYTHONPATH=str(ROOT), CUDA_VISIBLE_DEVICES=cuda, NANOCHAT_OFFLINE="1", HF_HUB_OFFLINE="1",
                WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     probe_code = ("import importlib.metadata,json,sys,torch; "
+                  "devices=torch.cuda.device_count(); properties=torch.cuda.get_device_properties(0) if devices else None; "
                   "print(json.dumps({'torch':torch.__version__,'torch_file':torch.__file__,"
                   "'python':sys.executable,'packages':sorted((d.metadata['Name'],d.version) "
                   "for d in importlib.metadata.distributions() if d.metadata['Name']),"
-                  "'cuda':torch.version.cuda,'gpu':torch.cuda.get_device_name() if torch.cuda.is_available() else None}))")
+                  "'cuda':torch.version.cuda,'gpu':properties.name if properties else None,"
+                  "'cuda_device_count':devices,'gpu_memory_bytes':properties.total_memory if properties else None}))")
     result = subprocess.run([python, "-c", probe_code], cwd=ROOT, env=env, text=True, capture_output=True)
     if result.returncode != 0:
         raise StageFailure(f"Cannot import Torch under {python}: {result.stderr.strip()}", result.returncode)
@@ -354,6 +400,21 @@ def discover(python, compat_dir, cuda):
     else:
         runtime["compatibility"] = None
     return env, runtime
+
+
+def require_historical_base(runtime, plan, dataset):
+    gpu = (runtime.get("gpu") or "").casefold().removeprefix("nvidia ")
+    memory = runtime.get("gpu_memory_bytes")
+    require(runtime.get("torch") == HISTORICAL_TORCH and runtime.get("cuda") == HISTORICAL_CUDA
+            and runtime.get("compatibility") and runtime.get("cuda_device_count") == 1
+            and gpu == HISTORICAL_GPU and type(memory) is int and memory >= 23 * (1 << 30),
+            "Formal Run3 requires one RTX 3090 24 GB and Torch 2.4.0+cu121 with the CUDA 12.1 adapter")
+    require(plan is not None, "Formal Run3 requires the archival plan with a frozen dataset inventory SHA-256")
+    plan_record = read_json(plan)
+    profile = plan_record.get("formal_run3") if isinstance(plan_record, dict) else None
+    original_dataset = profile.get("dataset_inventory_sha256") if isinstance(profile, dict) else None
+    require(token_id(original_dataset, 64) and original_dataset == dataset["sha256"],
+            "Formal Run3 dataset inventory differs from the archival plan SHA-256")
 
 
 class Runner:
@@ -370,8 +431,10 @@ class Runner:
     def stage_inputs(self, stage):
         args = self.args
         host = stage in HOST_STAGES
+        host_runtime = {key: value for key, value in self.runtime.items()
+                        if key not in {"cuda_device_count", "gpu_memory_bytes"}}
         bound = {"protocol": PROTOCOL, "source_sha256": self.source["sha256"],
-                 "runtime": {**self.runtime, "gpu": None} if host else self.runtime,
+                 "runtime": {**host_runtime, "gpu": None} if host else self.runtime,
                  "device": "cpu" if host else args.device, "qualification": args.qualification,
                  "expected_gpu": None if host else args.expected_gpu,
                  "cuda_visible_devices": "" if host or args.device == "cpu" else args.cuda_visible_devices}
@@ -397,8 +460,7 @@ class Runner:
         if stage in ("base", "packing", "resume43"):
             require(args.device == "cuda", f"{stage} needs the CUDA acceptance profile")
             if args.qualification == "formal":
-                require(bool(self.runtime.get("cuda") and self.runtime.get("gpu")),
-                        "Formal training requires a recorded CUDA runtime and GPU")
+                require_historical_base(self.runtime, args.plan, bound["dataset"])
             bound["model_config"] = self.base_options()
             bound["external_plan"] = (
                 {"path": str(args.plan), **file_record(args.plan)} if args.plan else None
@@ -437,7 +499,7 @@ class Runner:
                 f"Archived terminal receipt differs for {stage}")
         return record
 
-    def validate_receipt(self, stage, record, inputs):
+    def validate_receipt(self, stage, record, inputs, *, stored_verdict=True):
         require(record.get("protocol") == PROTOCOL and record.get("stage") == stage
                 and record.get("status") == "passed" and type(record.get("exit_code")) is int
                 and record["exit_code"] == 0 and record.get("inputs_sha256") == digest(inputs)
@@ -447,7 +509,7 @@ class Runner:
                 and record.get("binding") == self.stage_binding(inputs), f"Missing evidence provenance for {stage}")
         commands = record.get("commands")
         require(isinstance(commands, list) and bool(commands), f"Missing commands for {stage}")
-        require(all(isinstance(command.get("argv"), list) and command["argv"][0] == self.python
+        require(all(isinstance(command.get("argv"), list) and command["argv"] and command["argv"][0] == self.python
                     and command.get("started_at") <= command.get("finished_at")
                     and type(command.get("exit_code")) is int and command["exit_code"] == 0
                     and "superseded" not in command and not command.get("error") for command in commands),
@@ -463,8 +525,10 @@ class Runner:
         require(len({command["log"] for command in commands}) == len(commands)
                 and all(command["log"] in files and (not command.get("stdout") or command["stdout"] in files)
                         for command in commands), f"Missing original log for {stage}")
-        require(record.get("verdict") == self.validate_artifacts(stage, attempt, inputs, files),
+        verdict = self.validate_artifacts(stage, attempt, inputs, files)
+        require(not stored_verdict or record.get("verdict") == verdict,
                 f"Stored verdict differs from the original evidence for {stage}")
+        return verdict
 
     def stage_binding(self, inputs):
         runtime = inputs["runtime"]
@@ -476,6 +540,253 @@ class Runner:
                 "dataset_sha256": inputs.get("dataset", inputs.get("long_dataset", {})).get("sha256"),
                 "tokenizer_sha256": inputs.get("tokenizer", {}).get("files", {}).get("tokenizer.json", {}).get("sha256"),
                 "input_checkpoint_id": inputs.get("input_checkpoint_id")}
+
+    def validate_artifacts(self, stage, dest, inputs, files):
+        def tracked(path):
+            require(str(path.relative_to(self.work)) in files, f"Missing required evidence for {stage}: {path.name}")
+            return path
+
+        def evidence(name):
+            return read_json(tracked(dest / name))
+
+        def check_checkpoint(root, tag, step, *, final=True):
+            def recorded_file(path):
+                return files[str(tracked(path).relative_to(self.work))]
+
+            metadata, paths = checkpoint(root, tag, step, final=final, stat=recorded_file)
+            for path in paths:
+                tracked(path)
+            if "tokenizer" in inputs:
+                require(metadata["tokenizer"]["sha256"] == self.stage_binding(inputs)["tokenizer_sha256"],
+                        "Checkpoint Tokenizer differs from admitted snapshot")
+            if "dataset" in inputs:
+                dataset = Path(inputs["dataset"]["path"])
+                shards = metadata["training_data_identity"]["shards"]
+                recorded = {}
+                for shard in shards:
+                    name = Path(shard["path"]).relative_to(dataset).as_posix()
+                    require(name not in recorded, "Duplicate bound checkpoint dataset shard")
+                    recorded[name] = shard["sha256"]
+                require(recorded == {name: entry["sha256"] for name, entry in inputs["dataset"]["files"].items()
+                                     if name.endswith(".parquet")}, "Checkpoint dataset shards differ from the admitted bytes")
+            return metadata
+
+        if stage == "environment":
+            report = evidence("environment.json")
+            require(report["device"] == inputs["device"] and report["gpu"] == inputs["runtime"].get("gpu")
+                    and report["python_executable"] == self.python and report["cuda"] == inputs["runtime"].get("cuda")
+                    and report["runtime"]["torch_version"] == inputs["runtime"].get("torch")
+                    and report["sdpa_dtype"] == ("torch.bfloat16" if inputs["device"] == "cuda" else "torch.float32")
+                    and report["probe"] == "finite_forward_and_nonzero_finite_backward", "Invalid runtime probe")
+            return {"device": report["device"], "gpu": report["gpu"], "sdpa_dtype": report["sdpa_dtype"]}
+        if stage == "collect":
+            report = evidence("collection.json")
+            nodes = report["nodeids"]
+            require(isinstance(nodes, list) and type(report["tests"]) is int and len(nodes) == report["tests"] > 0
+                    and len(nodes) == len(set(nodes)) and all(re.match(r"^[^ :]+\.py::.+", node) for node in nodes),
+                    "Invalid pytest collection schema or node counts")
+            return {"tests": report["tests"]}
+        if stage == "data":
+            report = evidence("data_validation.json")
+            counts = {}
+            for split in ("train", "val", "test"):
+                row = report["splits"][split]
+                require(type(row["rows"]) is int and row["rows"] > 0 and all(type(row[key]) is int and row[key] == 0
+                            for key in ("empty_text_rows", "whitespace_only_rows", "invalid_text_rows", "invalid_turn_rows")),
+                        f"{split} failed accepted Parquet data checks")
+                counts[split] = row["rows"]
+            return {"rows": counts}
+        if stage == "tokenizer":
+            report = evidence("tokenizer_validation.json")
+            require(report["directory"] == inputs["tokenizer"]["path"]
+                    and report["snapshot_sha256"] == self.stage_binding(inputs)["tokenizer_sha256"]
+                    and token_id(report["tokenizer_sha256"], 64) and report["probes"] == 3
+                    and report["actual_vocab"] == inputs["expected_vocab"], "Invalid Tokenizer identity or round trips")
+            return {"actual_vocab": report["actual_vocab"], "tokenizer_sha256": report["tokenizer_sha256"]}
+        if stage in ("numerics", "numerics-backends"):
+            scope = evidence("numerics_scope.json")
+            name = "bf16_tests.xml" if stage == "numerics" else "bf16_backend_tests.xml"
+            junit = tracked(dest / name)
+            counts = read_junit(junit, require_executed=True)
+            require(scope["pytest"]["counts"] == counts and isinstance(scope["pytest"]["targets"], list)
+                    and bool(scope["pytest"]["targets"]), "Invalid numerical test scope or counts")
+            result = {"scope": scope["scope"], "pytest": counts}
+            if stage == "numerics":
+                report = evidence("bf16_numerics.json")
+                require_lm_head_reference(report)
+                require(report["gpu"] == inputs["runtime"].get("gpu")
+                        and report["torch_version"] == inputs["runtime"].get("torch")
+                        and scope["lm_head_quantized_fp32_relative_l2_upper_bound"] == LM_HEAD_FP32_BOUNDS
+                        and report["gradient_dtypes"] == {"dx": "torch.bfloat16", "dw": "torch.float32"},
+                        "Missing current CUDA numerical identity, frozen limits or gradient dtypes")
+                result["whole_model_trajectories"] = validate_bf16_trajectories(junit)
+                require(any(case.get("name") == SFT_EPSILON_TEST
+                            for case in ElementTree.parse(junit).iter("testcase")),
+                        "Missing native BF16 SFT optimizer epsilon and restart test")
+                result["lm_head_relative_l2"] = {key: report[f"{key}_vs_quantized_fp32"]["relative_l2"]
+                                                 for key in ("dx", "dw")}
+            return result
+        if stage == "regression":
+            return {"pytest": read_junit(tracked(dest / "regression.xml"))}
+        if stage == "resume43":
+            root = dest / "trajectory"
+            report = read_json(tracked(root / "comparison.json"))
+            require(report["comparison_protocol"] == 3 and report["planned_updates"] == 100
+                    and report["interruption_step"] == 50 and report["bitwise_equal"] is True
+                    and report["within_tolerance"] is True and report["tokenizer_same"] is True
+                    and set(report["runs"]) == {"full", "crash", "resume"}
+                    and all(report["runs"][name]["exit_code"] == rc for name, rc in
+                            (("full", 0), ("crash", 75), ("resume", 0))), "43M exact restart gate did not pass")
+            require(read_json(tracked(root / "checkpoint_comparison.json")) == report, "43M comparison artifacts disagree")
+            execution = read_json(tracked(root / "run_execution.json"))
+            plan = read_json(tracked(root / "resume43m_config.json"))
+            runtime = report["runtime"]
+            pids = {row["pid"] for row in report["runs"].values() if type(row["pid"]) is int and row["pid"] > 0}
+            require(execution["runs"] == report["runs"] and execution["plan"] == plan and len(pids) == 3
+                    and report["model_state_elements"] == 43_253_760 and report["optimizer_tensor_count"] > 0
+                    and plan["protocol"] == 3 and plan["steps"] == 100 and plan["interrupt_step"] == 50
+                    and plan["dataset_path"] == inputs["dataset"]["path"]
+                    and plan["tokenizer_snapshot_sha256"] == self.stage_binding(inputs)["tokenizer_sha256"]
+                    and plan["runtime"] == runtime and runtime["device"] == "cuda"
+                    and runtime["gpu"]["name"] == inputs["runtime"]["gpu"]
+                    and runtime["torch_version"] == inputs["runtime"]["torch"]
+                    and runtime["cuda_build"] == inputs["runtime"]["cuda"]
+                    and {"--device-type=cuda", "--training-mode=single", "--compute-dtype=bfloat16"} <= set(plan["command_arguments"]),
+                    "43M execution runtime, inputs or process identities differ")
+            all_metrics = {}
+            for name, steps in (("full", range(1, 101)), ("crash", range(1, 51)), ("resume", range(51, 101))):
+                outcome = report["runs"][name]
+                log = tracked(root / f"{name}.log")
+                trace = tracked(root / f"{name}.trace.jsonl")
+                require(files[str(log.relative_to(self.work))]["sha256"] == outcome["log_sha256"]
+                        and files[str(trace.relative_to(self.work))]["sha256"] == outcome["trace_sha256"],
+                        f"43M {name} process evidence changed")
+                rows = list(jsonl(trace))
+                metrics = [row for row in rows if row["event"] == "update"]
+                require(metrics == list(jsonl(tracked(root / RESUME43_METRICS[name])))
+                        and [row["step"] for row in metrics] == list(steps)
+                        and rows[0]["event"] == "runtime" and rows[0]["pid"] == outcome["pid"]
+                        and all(rows[0][key] == value for key, value in runtime.items()), f"43M {name} trace differs from its run")
+                for row in metrics:
+                    stats = row["optimizer"]["statistics"]
+                    require(type(row["step"]) is int and row["nominal_tokens"] == 4096
+                            and type(row["valid_targets"]) is int and 0 < row["valid_targets"] <= 4096
+                            and all(token_id(value, 64) for value in (*row["batch"].values(), row["packed_references_sha256"]))
+                            and {"adamw", "muon"} == {group["kind"] for group in row["optimizer"]["groups"]}
+                            and len(row["learning_rates"]) > 0
+                            and all(finite_number(value) for value in (*row["learning_rates"], row["lr_multiplier"],
+                                                                      row["loss_per_target"], row["loss_nats_sum"],
+                                                                      stats["global_grad_norm"], stats["clip_coefficient"])),
+                            f"Malformed 43M update evidence at step {row['step']}")
+                source, = (row for row in rows if row["event"] == "source")
+                manifest = tracked(Path(source["manifest_path"]))
+                require(source["source_fingerprint"] == plan["source_fingerprint"] == report["source_fingerprint"]
+                        and files[str(manifest.relative_to(self.work))]["sha256"] == source["manifest_sha256"],
+                        f"43M {name} source evidence changed")
+                all_metrics[name] = metrics
+            require(all_metrics["full"] == all_metrics["crash"] + all_metrics["resume"]
+                    and all_metrics["full"][-1]["lr_multiplier"] == .05, "43M continuous and restarted updates differ")
+            manifests = read_json(tracked(root / "checkpoint_manifest.json"))
+            require(manifests["final"] == report["checkpoint_identities"], "43M final checkpoint manifests disagree")
+            for key, step in (("final", 100), ("boundary", 50)):
+                for identity, name in zip(manifests[key], ("full", "resumed"), strict=True):
+                    case = root / name
+                    metadata = check_checkpoint(case, report["model_tag"], step, final=(step == 100))
+                    meta_path = case / "base_checkpoints" / report["model_tag"] / f"meta_{step:06d}.json"
+                    require(identity == {"step": step, "checkpoint_id": metadata["checkpoint_id"],
+                                         "metadata_sha256": files[str(meta_path.relative_to(self.work))]["sha256"],
+                                         "manifest": metadata["checkpoint_manifest"]},
+                            "43M checkpoint identity differs from committed bytes")
+            interrupted = manifests["boundary"][1]
+            require(report["runs"]["crash"]["checkpoint"] == interrupted
+                    and evidence("interrupted_checkpoint.json") == {"step": 50, "checkpoint_id": interrupted["checkpoint_id"]},
+                    "43M interrupted checkpoint differs from the original process boundary")
+            determinism = read_json(tracked(root / "determinism_comparison.json"))
+            next_batch = read_json(tracked(root / "next_batch_comparison.json"))
+            require(determinism["bitwise_equal"] is True and determinism["criterion"] == "bitwise"
+                    and determinism["boundary"] == report["boundary_comparison"]
+                    and determinism["final"] == report["comparison"]
+                    and len(next_batch["subsequent_batches"]) == 3
+                    and all(row["batch_equal"] is True and row["document_references_equal"] is True
+                            for row in next_batch["subsequent_batches"]), "43M determinism or resumed next batch gate failed")
+            return {"updates": 100, "comparison_protocol": 3, "gpu": runtime["gpu"]["name"],
+                    "checkpoint_ids": [row["checkpoint_id"] for row in manifests["final"]],
+                    "interruption_checkpoint_id": interrupted["checkpoint_id"], "bitwise_equal": True}
+        if stage in ("base", "packing"):
+            cases = (("run", BASE_TAG, 1000, "obfd"),) if stage == "base" else (
+                ("fifo_bestfit", "pair-fifo_bestfit", 16, "fifo_bestfit"), ("obfd", "pair-obfd", 16, "obfd"))
+            results = {}
+            for name, tag, steps, policy in cases:
+                root = dest / name
+                plan = read_json(tracked(root / "acceptance_plan.json"))
+                require(plan["inputs"] == inputs and plan["planned_updates"] == steps and plan["tag"] == tag
+                        and plan["packing"] == policy, "Training plan or configuration differs")
+                metadata = check_checkpoint(root, tag, steps)
+                require(read_json(tracked(root / "training_config.json")) == metadata, "Stored training configuration differs")
+                records, logs = updates(root, tag, steps)
+                for log in logs:
+                    tracked(log)
+                metrics = [self.work / path for path in files if Path(path).parent == root.relative_to(self.work)
+                           and re.fullmatch(r"metrics(?:-[0-9a-f]{32})?\.jsonl", Path(path).name)]
+                require(len(metrics) == 1 and list(jsonl(metrics[0])) == records, "Training metrics differ from committed updates")
+                proofs = [self.work / path for path in files if Path(path).parent == root.relative_to(self.work)
+                          and re.fullmatch(r"verified_[0-9a-f]{32}\.json", Path(path).name)]
+                require(len(proofs) == 1 and read_json(proofs[0]) == {"step": steps, "checkpoint_id": metadata["checkpoint_id"]},
+                        "Training checkpoint verification differs")
+                results[name] = {"updates": steps, "checkpoint_id": metadata["checkpoint_id"],
+                                 "last_lr_multiplier": records[-1]["lr_multiplier"]}
+                if stage == "base":
+                    results[name]["intermediate_checkpoint_ids"] = [
+                        check_checkpoint(root, tag, step, final=False)["checkpoint_id"] for step in (250, 500, 750)]
+            if stage == "packing":
+                comparison = evidence("packing_comparison.json")
+                require(set(comparison) == set(results) and all(
+                    row["measured_updates"] == 13 and all(finite_number(row[key]) and row[key] > 0 for key in
+                    ("nominal_tokens_per_second", "valid_targets_per_second", "cpu_step_seconds"))
+                    for row in comparison.values()), "Invalid paired packing metrics")
+                return {"runs": results, "comparison": comparison}
+            return results
+        if stage == "evaluate":
+            base = self.verify("base")
+            root = self.attempt_path("base", base["attempt"]) / "run"
+            meta, _ = checkpoint(root, BASE_TAG, 1000, verify_files=False)
+            require(meta["checkpoint_id"] == inputs["input_checkpoint_id"], "Evaluation checkpoint changed")
+            return {split: require_evaluation(evidence(f"{split}_metrics.json"), meta, split, 1000)
+                    for split in ("val", "test")}
+        if stage == "long":
+            for length in LONG_LENGTHS:
+                case = dest / "long" / str(length)
+                report = evidence(f"long/{length}/result.json")
+                steps = 3 if length == LONG_LENGTHS[-1] else 2
+                require(report["coverage"]["longest_contiguous_supervised_tokens"] == length
+                        and report["comparison"]["bitwise_equal"] is True
+                        and [row["step"] for row in report["updates"]] == list(range(1, steps + 1))
+                        and report["checkpoint_step"] == steps, f"Invalid long context result at {length}")
+                jobs = report["jobs"]
+                require({name: job["exit_code"] for name, job in jobs.items()} ==
+                        {"full": 0, "interrupted": 75, "restart": 0},
+                        f"Missing successful long-context process exits at {length}")
+                for job in jobs.values():
+                    log = Path(job["log"])
+                    require(log.is_relative_to(case) and files[str(tracked(log).relative_to(self.work))]["sha256"] ==
+                            job["log_sha256"], f"Original subprocess log changed at {length}")
+                tag = "long-context"
+                full = check_checkpoint(case / "full", tag, steps)
+                resumed = check_checkpoint(case / "resumed", tag, steps)
+                check_checkpoint(case / "resumed", tag, 1, final=False)
+                require(report["checkpoint_dir"] == str(case / "full" / "base_checkpoints" / tag)
+                        and report["checkpoint_id"] == full["checkpoint_id"]
+                        and report["comparison"]["checkpoint_ids"] == [full["checkpoint_id"], resumed["checkpoint_id"]]
+                        and all(meta["model_config"]["sequence_len"] == length for meta in (full, resumed)),
+                        f"Long-context checkpoint identities differ at {length}")
+            return {"lengths": list(LONG_LENGTHS)}
+        if stage == "retrieval":
+            rows = list(jsonl(tracked(dest / "retrieval_results.jsonl")))
+            require([row["length"] for row in rows] == list(RETRIEVAL_LENGTHS)
+                    and all(row["passed"] is True and row["fixed_hits"] == row["held_out_hits"] == 3
+                            and row["independent"]["accuracy"] >= .9 for row in rows), "Invalid retrieval evidence")
+            return {"lengths": list(RETRIEVAL_LENGTHS)}
+        raise ValueError(f"Unknown stage: {stage}")
 
     def attempt_path(self, stage, attempt):
         require(isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt), "Invalid stage attempt ID")
@@ -501,7 +812,18 @@ class Runner:
                 else:
                     print(f"[acceptance] reusing {stage}", flush=True)
                     return
-        restart = (stage == "base" and prior and prior.get("inputs") == inputs and prior.get("status") != "passed"
+            if prior.get("status") == "running" and prior.get("run_id") == self.run_id:
+                attempt = self.attempt_path(stage, prior["attempt"])
+                archived = attempt / f"receipt-{prior['receipt_id']}.json"
+                if archived.is_file():
+                    prior = read_json(archived)
+                else:
+                    prior.update(status="interrupted", error="Previous runner ended before publishing a terminal receipt",
+                                 finished_at=now())
+                    publish_json(archived, prior, exclusive=True)
+        restart = (stage == "base" and prior and prior.get("protocol") == PROTOCOL
+                   and prior.get("run_id") == self.run_id
+                   and prior.get("inputs") == inputs and prior.get("status") in ("failed", "interrupted")
                    and potential_resume(self.attempt_path(stage, prior["attempt"]) / "run" / "base_checkpoints" / BASE_TAG))
         attempt_id = prior["attempt"] if restart else uuid4().hex
         dest = self.attempt_path(stage, attempt_id)
@@ -562,9 +884,8 @@ class Runner:
             record["artifacts"] = {str(item.relative_to(self.work)): file_record(item) for item in sorted(artifacts)}
             require(source_state()["sha256"] == self.source["sha256"], "Candidate source changed during the stage")
             require(self.stage_inputs(stage) == inputs, "Stage inputs changed during execution")
-            record["verdict"] = self.validate_artifacts(stage, dest, inputs, record["artifacts"])
             record.update(status="passed", exit_code=0, finished_at=now())
-            self.validate_receipt(stage, record, inputs)
+            record["verdict"] = self.validate_receipt(stage, record, inputs, stored_verdict=False)
             if stage == "environment":
                 publish_json(self.work / "environment.json", read_json(dest / "environment.json"))
         except BaseException as error:
@@ -598,12 +919,9 @@ class Runner:
                 raise interruption from error
 
     def base_options(self):
-        # The Torch 2.4 adapter emulates FP32-output BF16 matmul using FP32 inputs.
-        # TF32 on those calls would change accumulation and the measured trajectory.
-        mode = (["--fp32-matmul-mode=strict"]
-                if self.args.qualification == "formal" or self.runtime.get("compatibility") is not None else [])
+        # Match the 43M replay and numerical reference with TF32 disabled.
         return ["--device-type=cuda", "--training-mode=single", "--compute-dtype=bfloat16", "--attention-backend=sdpa",
-                *mode,
+                "--fp32-matmul-mode=strict",
                 "--depth=8", "--aspect-ratio=64", "--head-dim=64", "--attention=mha", "--text-profile=plain",
                 "--max-seq-len=1024", "--ffn-hidden-dim=1472", "--ffn-align=64",
                 "--device-batch-size=4", "--total-batch-size=4096", "--independent-documents",
@@ -666,6 +984,8 @@ class Runner:
                 f"{autoregressive}::test_sparse_head_preserves_three_adamw_updates",
                 f"{autoregressive}::test_decoder_first_update_and_adam_moments_match[sparse]",
                 f"{autoregressive}::test_saturated_softcap_keeps_positive_loss",
+                "tests/test_delta_chunk.py::test_cuda_bf16_chunk_against_fp32_scan",
+                f"tests/test_sft_trajectory.py::{SFT_EPSILON_TEST}",
                 "tests/test_text_training_reference.py",
                 "tests/test_optimizer_numeric_audit.py",
                 "tests/test_training_config.py::test_base_lr_reaches_final_fraction_at_horizon",
@@ -726,17 +1046,28 @@ class Runner:
             module("scripts.accept_lccc_resume_43m", "--dataset-path", args.dataset,
                    "--tokenizer-dir", args.tokenizer, "--work", root, "--compat", "auto")
             result = read_json(root / "comparison.json")
-            require(result["planned_updates"] == 100 and result["interruption_step"] == 50
+            require(result["comparison_protocol"] == 3 and result["planned_updates"] == 100
+                    and result["interruption_step"] == 50
                     and result["bitwise_equal"] is True and
                     {name: row["exit_code"] for name, row in result["runs"].items()} ==
                     {"full": 0, "crash": 75, "resume": 0}, "43M exact restart gate did not pass")
-            artifacts = [root / "comparison.json", *(root / f"{name}.log" for name in ("full", "crash", "resume"))]
+            artifacts = [root / filename for filename in ("comparison.json", *RESUME43_REPORTS, *RESUME43_METRICS.values())]
+            artifacts.extend(
+                root / f"{name}{suffix}" for name in ("full", "crash", "resume") for suffix in (".log", ".trace.jsonl"))
+            for name in ("full", "crash", "resume"):
+                source, = (row for row in jsonl(root / f"{name}.trace.jsonl") if row["event"] == "source")
+                source_manifest = Path(source["manifest_path"]).resolve()
+                require(source_manifest.is_relative_to(root), "43M process manifest escapes its attempt")
+                artifacts.append(source_manifest)
             for label in ("full", "resumed"):
-                _, files = checkpoint(root / label, result["model_tag"], 100)
+                _, files = checkpoint(root / label, result["model_tag"], 100, verify_files=False)
                 artifacts.extend(files)
             interrupted = root / "resumed" / "base_checkpoints" / result["model_tag"]
             verified = probe("checkpoint", dest / "interrupted_checkpoint.json", interrupted, 50)
-            artifacts.extend((verified, *interrupted.glob("*000050.*"), *interrupted.glob("*000050_rank0.pt")))
+            artifacts.append(verified)
+            for label in ("full", "resumed"):
+                _, boundary_files = checkpoint(root / label, result["model_tag"], 50, final=False, verify_files=False)
+                artifacts.extend(boundary_files)
             return artifacts
         if stage in ("base", "packing"):
             if stage == "base":
@@ -763,7 +1094,7 @@ class Runner:
         if stage == "evaluate":
             prior = self.verify("base")
             root = self.attempt_path("base", prior["attempt"]) / "run"
-            meta, _ = checkpoint(root, BASE_TAG, 1000)
+            meta, _ = checkpoint(root, BASE_TAG, 1000, verify_files=False)
             files = []
             for split in ("val", "test"):
                 output = dest / f"{split}_metrics.json"
@@ -771,20 +1102,7 @@ class Runner:
                        "--step", 1000, "--checkpoint-id", meta["checkpoint_id"],
                        "--dataset-path", args.dataset, "--split", split, "--device", args.device,
                        "--attention-backend", "sdpa", "--batch-size", 4, "--require-final", "--output", output)
-                value = read_json(output)
-                expected_shards = [{"path": row["path"], "sha256": row["sha256"]}
-                                   for row in meta["training_data_identity"]["shards"] if row["split"] == split]
-                require(value["protocol"] == "base-full-split-v1" and value["step"] == 1000
-                        and value["checkpoint_id"] == meta["checkpoint_id"] and value["split"] == split
-                        and value["tokenizer_sha256"] == meta["tokenizer"]["sha256"]
-                        and bool(expected_shards) and value["split_shards"] == expected_shards
-                        and re.fullmatch(r"[0-9a-f]{64}", value["data_fingerprint_sha256"])
-                        and (split != "val" or value["data_fingerprint_sha256"] == meta["validation_data_fingerprint"])
-                        and value["split_exhausted"] is True and value["valid_targets"] > 0
-                        and value["scored_bytes"] > 0
-                        and all(finite_number(value[key]) and value[key] >= 0
-                                for key in ("bpb", "cross_entropy", "perplexity", "loss_nats_sum")),
-                        f"{split} is not a complete evaluation of the frozen checkpoint")
+                require_evaluation(read_json(output), meta, split, 1000)
                 files.append(output)
             return files
         if stage == "long":
@@ -860,12 +1178,16 @@ class Runner:
                 "NANOCHAT_BASE_DIR": str(root), "NANOCHAT_STRICT_REPLAY": "1", "NANOCHAT_MEASURE_CUDA": "1",
                 "NANOCHAT_ACCEPTANCE_UPDATE_PROBES": "1",
             })
-            metadata, files = checkpoint(root, tag, steps)
+            metadata, files = checkpoint(root, tag, steps, verify_files=False)
         else:
             metadata, files = prior
         result = probe("checkpoint", root / f"verified_{uuid4().hex}.json",
                        root / "base_checkpoints" / tag, steps)
         files.append(result)
+        if tag == BASE_TAG:
+            for step in (250, 500, 750):
+                _, intermediate = checkpoint(root, tag, step, final=False, verify_files=False)
+                files.extend(intermediate)
         rows, logs = updates(root, tag, steps)
         state = metadata["dataloader"]["states"][0]
         expected = "obfd_window_v1" if policy == "obfd" else "fifo_bestfit_v1"
@@ -875,10 +1197,9 @@ class Runner:
                 and metadata["training_policy"]["attention_backend"] == "sdpa"
                 and metadata["training_policy"]["independent_documents"] is True
                 and not any(row["compiled"] for row in rows), "Run did not use eager BF16 document-isolated SDPA")
-        if "--fp32-matmul-mode=strict" in cmd:
-            precision = metadata["precision_policy"]
-            require(precision["fp32_matmul_mode"] == "strict" and precision["tf32_enabled"] is False,
-                    "Effective FP32 matmul mode differs from the compatibility plan")
+        precision = metadata["precision_policy"]
+        require(precision["fp32_matmul_mode"] == "strict" and precision["tf32_enabled"] is False,
+                "Effective FP32 matmul mode differs from the acceptance plan")
         model = metadata["model_config"]
         expected = {"n_layer": 8, "n_embd": 512, "n_head": 8, "n_kv_head": 8, "sequence_len": 1024,
                     "ffn_hidden_dim": 1472, "text_profile": "plain", "vocab_size": self.args.expected_vocab}
@@ -947,7 +1268,7 @@ def parse_args(argv):
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--cuda-visible-devices", default="0", help="Single CUDA device selector")
     parser.add_argument("--qualification", choices=("formal", "functional"), default="formal",
-                        help="formal requires the archived tokenizer and RTX 3090 Torch 2.4.0+cu121 for Run3")
+                        help="formal BASE requires the archived Run3 runtime, tokenizer and dataset inventory")
     parser.add_argument("--expected-gpu", help="Optional GPU name substring checked by environment stage")
     parser.add_argument("--expected-vocab", type=int, default=16384)
     parser.add_argument("--stage", required=True, action="append", choices=STAGE_DEPS)

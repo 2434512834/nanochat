@@ -60,6 +60,7 @@ def data():
         {"training": {"lr": float("inf")}},
         {"training": {"world_size": 2}},
         {"training": {"stage": "sft"}},
+        {"training": {"loss_chunk": 1024}},
         {"training": {"lr": float("nan")}},
         {"evaluation": {"long_tasks": True}},
         {"evaluation": {"max_new_tokens": 512}},

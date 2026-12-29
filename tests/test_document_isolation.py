@@ -72,3 +72,56 @@ def test_recipe_and_quality_share_nested_sources():
                          for split, row in (("train", train), ("dev", dev))])
     assert report["status"] == "BLOCKED"
     assert report["leakage"]["document"] == 1
+
+
+@pytest.mark.parametrize("role,split", [("PRETRAIN_TRAIN", "train"), ("PUBLIC_TEST", "test")])
+def test_native_audit_enforces_bidirectional_checkpoint_exposure(tmp_path, role, split):
+    from nanochat.dataset_isolation import checked_sha256
+    from nanochat.training_routes.data_exposure import source_record
+
+    train, validation, historical = (tmp_path / name for name in ("train", "validation", "historical"))
+    train.write_text(json.dumps(dict(text="current train", source_document_id="book-a")), encoding="utf-8")
+    validation.write_text(json.dumps(dict(text="current validation", source_document_id="book-b")), encoding="utf-8")
+    historical.write_text(json.dumps(dict(text="other content", split=split,
+                                          document_id="book-b" if role == "PRETRAIN_TRAIN" else "book-a")),
+                          encoding="utf-8")
+    source = source_record(historical, checked_sha256(historical)[0], role, "cpt")
+    stage = dict(name="cpt", mode="cpt", args=["--train", str(train), "--validation", str(validation)])
+    with pytest.raises(ValueError, match="Validation leakage.*document"):
+        audit_stage_splits([stage], session_isolation=True, history={"sources": [source]})
+
+
+@pytest.mark.parametrize("origin", ["parquet_view", "history"])
+@pytest.mark.parametrize("consumer", ["validation", "development"])
+def test_evaluation_keeps_verified_test_out_of_model_selection(tmp_path, origin, consumer):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from nanochat.dataset_isolation import checked_sha256
+    from nanochat.training_routes.data_exposure import source_record
+    from scripts.text_inventory import prepare_view
+
+    source = tmp_path / "input"
+    for split in ("train", "val", "test"):
+        path = source / "base" / split / "source.parquet"
+        path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"text": [f"BASE {split} text"], "document_id": [split]}), path)
+    root, view = prepare_view(source, tmp_path / "cache", [], base_only=True)
+    test_path = root / "base/test/source.parquet"
+    if origin == "parquet_view":
+        audit_input = dict(view, directory=str(root))
+    else:
+        audit_input = {"sources": [source_record(test_path, checked_sha256(test_path)[0], "PUBLIC_TEST", "cpt",
+                                                 representation="base_parquet")]}
+
+    train, validation = tmp_path / "train.jsonl", tmp_path / "validation.jsonl"
+    train.write_text(json.dumps({"text": "Native training data"}), encoding="utf8")
+    validation.write_text(json.dumps({"text": "Native validation data", "source_document_id": "test"}),
+                          encoding="utf8")
+    stage = dict(name="cpt", mode="cpt", args=["--train", str(train), "--validation", str(validation)])
+    if consumer == "validation":
+        stages, cases = [stage], []
+    else:
+        stages, cases = [], [dict(_chat("Development question"), source_document_id="test")]
+    with pytest.raises(ValueError, match="Reserved Test overlaps validation or model-selection development.*document"):
+        audit_stage_splits(stages, cases, session_isolation=True, **{origin: audit_input})

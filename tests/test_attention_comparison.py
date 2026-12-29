@@ -237,6 +237,6 @@ def test_indexcache_direct_gradients(monkeypatch, latent):
 
     monkeypatch.setattr(dsa.DeepSeekSparseAttention, "_gather", record)
     actual = train()
-    assert [[width for layer, width in calls if layer == i] for i in range(4)] == [[64, 15]] * 4
+    assert calls == [(i, ids.size(1)) for i in range(len(model.transformer.h))]
     assert actual[1]["transformer.h.0.attn.index_q.weight"].norm() > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
