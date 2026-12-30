@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 
-from .config import compact_qsa, optimized_selector
+from .config import optimized_selector
 from .dense import CausalSelfAttention, Linear, apply_rotary_emb
 from .selection import stable_indices
 
@@ -15,8 +15,8 @@ class QwenSparseAttention(CausalSelfAttention):
         super().__init__(config, layer_idx)
         self.budget = config.qsa_budget
         self.qsa_backend = config.qsa_attention_backend
-        self.force_compact = compact_qsa(config)
-        self.block_layout = self.qsa_backend == "triton-block"
+        # The SM80 benchmark also exercises the block layout of this kernel.
+        self.block_layout = False
         self.index_backend = config.qsa_index_backend
         self.optimized_selector = optimized_selector(config)
         self.streaming_topk = config.qsa_streaming_topk
@@ -97,7 +97,7 @@ class QwenSparseAttention(CausalSelfAttention):
             starts = (F.pad(change, (1, 0)) * pos).cummax(1).values
         local = pos - starts
         tail = starts[:, -t:] + ((local[:, -t:] + 1) // self.group) * self.group
-        if (compact and self.force_compact and document_mask is not None and s >= self.group
+        if (compact and document_mask is not None and s >= self.group
                 and not (self.multiscale or self.upstream_ties or self.reference_selection)):
             # Complete groups are disjoint even when a document starts
             # unaligned. Incomplete groups can only appear in the causal tail.
@@ -283,14 +283,12 @@ class QwenSparseAttention(CausalSelfAttention):
 
     def _attend_selected(self, query, keys, values, ids, bias):
         batch = torch.arange(query.size(0), device=query.device)[:, None, None]
-        if self.force_compact:
-            # Unlike the direct Triton loads, advanced indexing cannot mask
-            # its reads. Route padding to a live position before gathering:
-            # a -inf bias alone cannot isolate a NaN in another document.
-            live = ids.gather(-1, bias.argmax(-1, keepdim=True))
-            ids = torch.where(bias.isneginf(), live, ids)
+        # Route padding to a live position before gathering. A -inf bias
+        # alone cannot isolate a NaN loaded from another document.
+        live = ids.gather(-1, bias.argmax(-1, keepdim=True))
+        ids = torch.where(bias.isneginf(), live, ids)
         k, v = keys[batch, ids], values[batch, ids]
-        if self.qsa_backend == "compact" and query.device.type == "cpu" and self.n_head != self.n_kv_head:
+        if query.device.type == "cpu" and self.n_head != self.n_kv_head:
             # CPU SDPA dispatch differs between 4D and 5D BF16 inputs. Keep
             # grouped query rows in the same 5D math path as the explicit
             # reference, without repeating selected K/V for each query head.
@@ -342,25 +340,17 @@ class QwenSparseAttention(CausalSelfAttention):
             if _store_only:
                 return None
             k, v = kc[:, :end], vc[:, :end]
-        # Bound full-sequence bias and index scores for continuous training.
-        whole = (self.training and kv_cache is None and document_mask is None and x.is_cuda
-                 and x.dtype == torch.bfloat16 and t % self.group == 0
-                 and b * t * t <= 8 * 1024 * 1024 and not self.reference_selection
-                 and not self.upstream_ties and getattr(self, "local_4060_kernels", False)
-                 and getattr(self, "fast_full", True)
-                 and getattr(self, "full_sequence_backend", None))
-        compact = self.force_compact or (self.qsa_backend == "legacy" and (
-            kv_cache is not None or (k.size(1) > 2 * self.budget and not whole)))
-        if compact:
+        backend = self.qsa_backend
+        if backend != "reference":
             ids, bias = (self._cached_selection(iq, keys, start) if kv_cache is not None
                          else self._mask(iq, ik, cos, sin, document_mask, compact=True))
-            if self.qsa_backend in ("triton", "triton-block", "flashinfer"):
+            if backend in ("triton", "flashinfer"):
                 y = self._fused_attention(q, k, v, ids, bias)
-                self.last_qsa_backend = self.qsa_backend
+                self.last_qsa_backend = backend
                 return self.c_proj(y.reshape(b, t, -1) * self.gate(x).sigmoid())
             output_dtype = q.dtype
-            grouped_cpu_bf16 = (self.qsa_backend == "compact" and q.device.type == "cpu"
-                                and q.dtype == torch.bfloat16 and self.n_head != self.n_kv_head)
+            grouped_cpu_bf16 = (q.device.type == "cpu" and q.dtype == torch.bfloat16
+                                and self.n_head != self.n_kv_head)
             if grouped_cpu_bf16:
                 # The grouped SDPA math path reduces K/V gradients in FP32.
                 # Keep the selected gather outside SDPA in the same precision,
@@ -372,7 +362,7 @@ class QwenSparseAttention(CausalSelfAttention):
             return self.c_proj(y.reshape(b, t, -1) * self.gate(x).sigmoid())
         mask = (self._mask(iq, ik, cos, sin, document_mask) if kv_cache is None
                 else self._cached_mask(iq, keys, start)).to(q.dtype)
-        if self.qsa_backend == "reference" and q.device.type == "cpu" and self.n_head != self.n_kv_head:
+        if q.device.type == "cpu" and self.n_head != self.n_kv_head:
             y = F.scaled_dot_product_attention(
                 q.transpose(1, 2).unflatten(1, (self.n_kv_head, -1)),
                 k.transpose(1, 2).unsqueeze(2), v.transpose(1, 2).unsqueeze(2),

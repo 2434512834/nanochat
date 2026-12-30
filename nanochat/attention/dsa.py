@@ -83,8 +83,7 @@ class DeepSeekSparseAttention(CausalSelfAttention):
                 and self.top_k in (32, 64, 128) and self.top_k <= iq.size(1) <= 4096
                 and not torch.are_deterministic_algorithms_enabled()):
             from .sparse_cuda import SelectDSA
-            return SelectDSA.apply(iq.contiguous(), ik.contiguous(), weights.contiguous(), visible, self.top_k,
-                                   self.training and getattr(self, "compact_selector", False))
+            return SelectDSA.apply(iq.contiguous(), ik.contiguous(), weights.contiguous(), visible, self.top_k, False)
         scores = self._scores(iq, ik, weights, visible)
         # Stable ties ensure future padding cannot change earlier selections.
         # Gather and scatter save their indices for backward. A sliced argsort

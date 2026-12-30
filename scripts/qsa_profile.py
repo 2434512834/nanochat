@@ -128,7 +128,7 @@ def profile_qsa(layer, x, cos_sin):
             raise FloatingPointError("Nonfinite QSA output or gradient during profiling")
         result = _kernel_times(trace.events(), x.device)
         counts = result["kernel_counts"]
-        if layer.last_qsa_backend in ("triton", "triton-block") and counts.get("_qsa_indexed", 0) < 2:
+        if layer.last_qsa_backend == "triton" and counts.get("_qsa_indexed", 0) < 2:
             raise RuntimeError("QSA trace did not observe indexed Triton forward and backward")
         if layer.index_backend == "triton" and not counts.get("_score_topk"):
             raise RuntimeError("QSA trace did not observe the requested Triton score + Top-K kernel")

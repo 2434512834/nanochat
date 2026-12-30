@@ -1,4 +1,4 @@
-"""Overfit one admitted LCCC BASE batch using the production GPT forward path."""
+"""Overfit one admitted BASE batch using the production GPT forward path."""
 
 import argparse
 import json
@@ -74,7 +74,8 @@ def main(argv=None):
             raise ValueError("Nonfinite overfit gradient")
         optimizer.step()
     result = {
-        "source": "one accepted real LCCC train batch",
+        "source": "one audited real-text train batch",
+        "dataset_path": str(args.dataset_path),
         "device": str(device), "attention_backend": backend,
         "model_parameters": sum(p.numel() for p in model.parameters()),
         "batch_shape": list(inputs.shape), "valid_targets": valid_targets,

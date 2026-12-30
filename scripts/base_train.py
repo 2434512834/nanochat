@@ -93,8 +93,10 @@ from nanochat.training_routes.decay import (
     base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
 )
 from nanochat.training_routes.update_watch import watch_updates
-from scripts.training_cli import cli_supplied, base_parser
-from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, RECURRENT, REFERENCE, VARIANTS
+from scripts.training_cli import FULL_SEQUENCE_BACKENDS, cli_supplied, base_parser
+from nanochat.attention.config import (
+    ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, DSA_TRAIN_BACKENDS, RECURRENT, REFERENCE, VARIANTS,
+)
 from nanochat.attention.fa2_train import GraphedTrainStep, training_backend
 from nanochat.gpu_profiles import attention as gpu_attention, detect, memory, runtime
 from nanochat.gpu_profiles.precision import check_fp8
@@ -894,6 +896,7 @@ if resuming:
     if (cli_supplied("qsa_attention_backend")
             and args.qsa_attention_backend != model.config.qsa_attention_backend):
         parser.error("--qsa-attention-backend conflicts with the checkpoint architecture")
+    args.qsa_attention_backend = model.config.qsa_attention_backend
 
 if args.native_ablation is not None:
     from nanochat.experiments.native_ablation import freeze_component
@@ -931,18 +934,38 @@ if args.dsa_backend is not None:
         parser.error("--dsa-backend requires --attention=dsa")
     if cli_supplied("full_sequence_backend"):
         parser.error("--dsa-backend cannot be combined with --full-sequence-backend")
-    # The indexed kernel retains its checkpoint policy name so existing
-    # interrupted runs resume with exactly the same execution contract.
-    args.full_sequence_backend = "experimental-indexed" if args.dsa_backend == "indexed" else None
+if args.attention == "dsa":
+    saved_dsa_backend = prior_policy.get("dsa_backend")
+    if resuming:
+        if saved_dsa_backend not in DSA_TRAIN_BACKENDS:
+            parser.error("DSA resume requires a checkpoint with a supported dsa_backend")
+        if args.dsa_backend is not None and args.dsa_backend != saved_dsa_backend:
+            parser.error("--dsa-backend conflicts with the checkpoint training policy")
+        args.dsa_backend = saved_dsa_backend
+    else:
+        args.dsa_backend = args.dsa_backend or "compact"
 if args.full_sequence_backend == "standard":
     args.full_sequence_backend = None
 for option in ("full_sequence_backend", "fa2_deterministic"):
     if option in prior_policy:
-        supplied = (cli_supplied(option) or (option == "full_sequence_backend" and args.dsa_backend is not None)
-                    or (option == "fa2_deterministic" and args.fa2_deterministic is not None))
+        supplied = cli_supplied(option) or (option == "fa2_deterministic" and args.fa2_deterministic is not None)
         if supplied and prior_policy[option] != getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint training policy")
         setattr(args, option, prior_policy[option])
+if args.full_sequence_backend is not None and args.full_sequence_backend not in FULL_SEQUENCE_BACKENDS:
+    parser.error("Checkpoint contains an unsupported full_sequence_backend")
+if args.dsa_backend == "indexed":
+    if (model.config.dsa_index_pattern or model.config.dsa_mla or device.type != "cuda"
+            or precision.dtype != torch.bfloat16 or distributed or args.fp8 or args.length_warmup
+            or args.cuda_graph != "off" or args.compile_graph_model or args.full_sequence_backend is not None
+            or requested_backend != "sdpa" or torch.are_deterministic_algorithms_enabled()):
+        parser.error("Indexed DSA requires plain DSA, single CUDA BF16, SDPA, fixed length, "
+                     "--cuda-graph=off, and no strict replay, FP8 or whole-sequence backend")
+    from nanochat.attention.indexed_train import enable_indexed_training
+    try:
+        enable_indexed_training(model, args.device_batch_size, args.max_seq_len)
+    except ValueError as error:
+        parser.error(str(error))
 if args.fa2_deterministic and (requested_backend not in ("auto", "fa2")
                                or args.attention not in ("mha", "mqa", "gqa-2", "gqa-4")):
     parser.error("--fa2-deterministic requires FA2 with MHA, MQA or GQA")
@@ -960,18 +983,6 @@ if (not resuming and not cli_supplied("full_sequence_backend")
 if args.full_sequence_backend:
     if args.attention not in (*VARIANTS, "gdn+qsa", "dsa") or args.attention in ("swa-gqa", *REFERENCE):
         parser.error("--full-sequence-backend requires recurrent or sparse attention")
-    if args.full_sequence_backend in ("experimental-indexed", "experimental-compact"):
-        if (args.attention != "dsa" or model.config.dsa_index_pattern or model.config.dsa_mla
-                or device.type != "cuda" or precision.dtype != torch.bfloat16 or distributed
-                or args.fp8 or args.length_warmup or args.cuda_graph != "off" or args.compile_graph_model
-                or requested_backend != "sdpa" or torch.are_deterministic_algorithms_enabled()):
-            parser.error("Experimental DSA requires plain DSA, single CUDA BF16, SDPA, --cuda-graph=off, "
-                         "fixed length and no strict replay, FP8 or graph compilation")
-        from nanochat.attention.indexed_train import enable_experiment
-        try:
-            enable_experiment(model, args.full_sequence_backend, args.device_batch_size, args.max_seq_len)
-        except ValueError as error:
-            parser.error(str(error))
     if args.full_sequence_backend == "fla":
         if args.attention not in (*RECURRENT, "gdn+qsa") or device.type != "cuda" or precision.dtype != torch.bfloat16:
             parser.error("FLA requires a recurrent model with CUDA BF16")
@@ -1069,6 +1080,7 @@ validate_runtime_signature({
     "attention_backend": backend,
     "fa2_deterministic": bool(args.fa2_deterministic),
     "full_sequence_backend": args.full_sequence_backend,
+    **({"dsa_backend": args.dsa_backend} if args.dsa_backend else {}),
     "fp8_recipe": args.fp8_recipe if args.fp8 else None,
 }, world_size=ddp_world_size, label="Base runtime")
 if device_type == "cuda":
@@ -1148,6 +1160,7 @@ except ValueError as error:
 if args.attention == "dsa" and not model.config.dsa_index_pattern:
     # Shape policy for plain DSA. Length warmup can use shorter sequences.
     dsa = model.transformer.h[0].attn
+    gpu_report["dsa_backend"] = args.dsa_backend
     gpu_report["full_sequence_backend"] = dsa.full_sequence_backend or "standard"
     gpu_report["dsa_full_at_max_len"] = (not hasattr(dsa, "indexed_training")
                                          and dsa.use_full_sequence(args.device_batch_size, args.max_seq_len))
@@ -1922,6 +1935,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "attention_backend": backend,
                 "fa2_deterministic": bool(args.fa2_deterministic),
                 "full_sequence_backend": args.full_sequence_backend,
+                **({"dsa_backend": args.dsa_backend} if args.dsa_backend else {}),
                 "attention_preflight": attention_report,
                 "max_grad_norm": args.max_grad_norm,
                 "independent_documents": args.independent_documents,

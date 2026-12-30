@@ -1,12 +1,10 @@
 """Attention choices, head counts, and layer layouts for the experiment runs."""
 
-QSA_BACKENDS = ("reference", "compact", "triton", "flashinfer")
-QSA_TRAIN_BACKENDS = QSA_BACKENDS[:-1]
-# Bound checkpoints may still name earlier implementations. Do not expose
-# these names in new command lines or change their saved model hashes.
-_QSA_CHECKPOINT_BACKENDS = (*QSA_BACKENDS, "legacy", "triton-block")
+QSA_TRAIN_BACKENDS = ("reference", "compact", "triton")
+QSA_BACKENDS = (*QSA_TRAIN_BACKENDS, "flashinfer")
+DSA_TRAIN_BACKENDS = ("compact", "indexed")
 QSA_INDEX_BACKENDS = ("legacy", "tiled", "triton")
-QSA_DEFAULTS = dict(qsa_attention_backend="legacy", qsa_index_backend="legacy",
+QSA_DEFAULTS = dict(qsa_attention_backend="compact", qsa_index_backend="legacy",
                     qsa_index_tile=512, qsa_streaming_topk=False, qsa_selected_backward=False,
                     qsa_compact_indices=False, qsa_index_reuse=False, qsa_paged_cache=False,
                     qsa_dynamic_rope=False)
@@ -16,11 +14,6 @@ def optimized_selector(c):
     return c.qsa_index_backend != "legacy" or c.qsa_streaming_topk or c.qsa_selected_backward
 
 
-def compact_qsa(c):
-    return (c.qsa_attention_backend not in ("legacy", "reference") or optimized_selector(c)
-            or c.qsa_index_reuse or c.qsa_compact_indices)
-
-
 def validate_qsa_options(c):
     for key, default in QSA_DEFAULTS.items():
         value = getattr(c, key)
@@ -28,9 +21,10 @@ def validate_qsa_options(c):
             raise ValueError(f"{key} must be {type(default).__name__}")
         if value != default and c.qsa_budget is None:
             raise ValueError(f"{key} requires GDN+QSA")
-    if c.qsa_attention_backend not in _QSA_CHECKPOINT_BACKENDS or c.qsa_index_backend not in QSA_INDEX_BACKENDS:
+    if c.qsa_attention_backend not in QSA_BACKENDS or c.qsa_index_backend not in QSA_INDEX_BACKENDS:
         raise ValueError("Unknown QSA attention or index backend")
-    if c.qsa_attention_backend == "reference" and compact_qsa(c):
+    if c.qsa_attention_backend == "reference" and (
+            optimized_selector(c) or c.qsa_index_reuse or c.qsa_compact_indices):
         raise ValueError("QSA reference uses the original dense selector and mask")
     if c.qsa_index_tile < 1 or (c.qsa_index_tile != 512 and not (
             c.qsa_index_backend == "tiled" or c.qsa_streaming_topk)):

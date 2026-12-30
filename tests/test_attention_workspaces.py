@@ -36,10 +36,10 @@ def test_indexcache_refresh_preserves_full_query_axis(monkeypatch, threshold):
     assert "dynamic IndexCache refresh" in graph_blocker(model, args, torch.device("cuda"), False)
 
 
-@pytest.mark.parametrize("length,backend", [(257, "compact"), (521, "compact"), (521, "legacy")])
-def test_packed_qsa_selects_all_queries_and_keeps_document_groups(monkeypatch, length, backend):
+@pytest.mark.parametrize("length", [257, 521])
+def test_packed_qsa_selects_all_queries_and_keeps_document_groups(monkeypatch, length):
     model = GPT(GPTConfig(n_layer=4, n_embd=64, n_head=8, n_kv_head=2, sequence_len=length,
-                          vocab_size=128, qsa_budget=128, qsa_attention_backend=backend))
+                          vocab_size=128, qsa_budget=128))
     model.init_weights()
     layer = model.transformer.h[3].attn
     positions = torch.arange(length)
@@ -51,12 +51,9 @@ def test_packed_qsa_selects_all_queries_and_keeps_document_groups(monkeypatch, l
 
     def check(iq, keys, first, starts, tail, *rest):
         assert iq.size(1) == length
-        if backend == "compact":
-            assert keys.size(1) == first.size(1) == length // 4
-            assert first[0, first[0] < length].tolist() == expected
-            assert (first[1] == length).all()
-        else:
-            assert keys.size(1) == first.size(1) == length
+        assert keys.size(1) == first.size(1) == length // 4
+        assert first[0, first[0] < length].tolist() == expected
+        assert (first[1] == length).all()
         inspected.append(True)
         return original(iq, keys, first, starts, tail, *rest)
 

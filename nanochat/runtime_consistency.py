@@ -6,6 +6,8 @@ import json
 
 import torch.distributed as dist
 
+from nanochat.attention.config import DSA_TRAIN_BACKENDS
+
 
 _FIELDS = (
     "compute_dtype", "strict_fp32", "tf32_enabled", "attention_backend", "fp8_recipe",
@@ -30,6 +32,10 @@ def _checked_signature(signature: dict) -> tuple[dict | None, str | None]:
         if type(signature["conditional_embedding"]) is not bool:
             return None, "conditional_embedding must be a bool"
         fields += ("conditional_embedding",)
+    if "dsa_backend" in signature:
+        if signature["dsa_backend"] not in DSA_TRAIN_BACKENDS:
+            return None, "invalid dsa_backend"
+        fields += ("dsa_backend",)
     execution = ("full_sequence_backend",)
     if "fa2_deterministic" in signature:
         if type(signature["fa2_deterministic"]) is not bool:

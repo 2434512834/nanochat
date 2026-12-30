@@ -140,38 +140,27 @@ def indexed_training(*, warps=4, stages=2):
     return partial(_training, warps=warps, stages=stages)
 
 
-def enable_experiment(model, backend, batch, length):
-    """Validate every layer before activating the explicitly selected BASE experiment."""
+def enable_indexed_training(model, batch, length):
+    """Validate every layer before installing the Indexed training kernel."""
     device = next(model.parameters()).device
     if (device.type != "cuda" or torch.cuda.get_device_capability(device) not in ((8, 0), (8, 9))
             or model.compute_dtype != torch.bfloat16 or torch.are_deterministic_algorithms_enabled()):
-        raise ValueError("Experimental DSA requires non-deterministic BF16 on SM80 or SM89")
+        raise ValueError("Indexed DSA requires non-deterministic BF16 on SM80 or SM89")
     layers = [block.attn for block in model.transformer.h]
     for layer in layers:
         if (layer.reuse or layer.latent_projection or (layer.index_heads, layer.index_dim) != (4, 32)
                 or not layer.top_k <= length <= 12288 or layer.top_k not in (32, 64, 128, 256)
-                or layer.n_kv_head != layer.n_head):
-            raise ValueError("Unsupported DSA experiment shape or selector")
-        if backend == "experimental-compact":
-            if (length > 4096 or batch * length**2 * layer.index_heads > 2**26
-                    or layer.top_k == 256 or not getattr(layer, "fast_full", True)):
-                raise ValueError("Compact DSA requires the full Triton selector")
-        elif (backend != "experimental-indexed" or layer.head_dim not in (64, 128)
-              or layer.n_head not in (4, 8, 16, 32)):
-            raise ValueError("Unsupported indexed DSA launch or geometry")
-    if backend == "experimental-indexed":
-        # Check the minimum selector workspace within the available device memory
-        # before installing it. Other model and optimizer allocations are separate.
-        score_bytes = batch * length ** 2 * (9 if length <= 4096 else 18)
-        available = (torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)
-                     - torch.cuda.memory_allocated(device))
-        if score_bytes > available:
-            raise ValueError(
-                f"Full-sequence indexed DSA selector requires at least {score_bytes:,} bytes "
-                f"for batch={batch}, length={length}, with {available:,} device bytes available"
-            )
+                or layer.n_kv_head != layer.n_head or layer.head_dim not in (64, 128)
+                or layer.n_head not in (4, 8, 16, 32)):
+            raise ValueError("Unsupported indexed DSA shape or selector")
+    # The selector needs this workspace in addition to model and optimizer storage.
+    score_bytes = batch * length ** 2 * (9 if length <= 4096 else 18)
+    available = (torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device)
+                 - torch.cuda.memory_allocated(device))
+    if score_bytes > available:
+        raise ValueError(
+            f"Full-sequence indexed DSA selector requires at least {score_bytes:,} bytes "
+            f"for batch={batch}, length={length}, with {available:,} device bytes available"
+        )
     for layer in layers:
-        if backend == "experimental-indexed":
-            layer.indexed_training = indexed_training()
-        else:
-            layer.compact_selector = True
+        layer.indexed_training = indexed_training()

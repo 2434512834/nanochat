@@ -53,7 +53,7 @@ def _token_pool(tokenizer):
     return pool
 
 
-def _case(positions, identities, length, depth, keys, values, distractors):
+def _case(positions, identities, length, depth, keys, values, distractors, allowed_pairs=None):
     target_offset = min(int(length * depth), length - 5)
     available = range(0, length - 4, 3)
     # Grid locations are disjoint from one another. Omit those intersecting
@@ -65,8 +65,22 @@ def _case(positions, identities, length, depth, keys, values, distractors):
         location = positions.choice(available)
         if location not in zones and abs(location - target_offset) >= 3:
             zones.append(location)
-    selected_keys = identities.sample(keys, distractors + 2)
-    selected_values = identities.sample(values, distractors + 2)
+    if allowed_pairs is None:
+        selected_keys = identities.sample(keys, distractors + 2)
+        selected_values = identities.sample(values, distractors + 2)
+    else:
+        pairs = []
+        remaining = list(allowed_pairs)
+        for _ in range(distractors + 1):
+            key, value = identities.choice(remaining)
+            pairs.append((key, value))
+            remaining = [(k, v) for k, v in remaining if k != key and v != value]
+        selected_keys, selected_values = map(list, zip(*pairs, strict=True))
+        key, value = pairs[0]
+        selected_keys.append(identities.choice([k for k, v in allowed_pairs
+                                               if v == value and k not in selected_keys]))
+        selected_values.append(identities.choice([v for k, v in allowed_pairs
+                                                 if k == key and v not in selected_values]))
     records = [[position, key, value] for position, key, value in
                zip([target_offset, *zones], selected_keys[:-1], selected_values[:-1], strict=True)]
     return {"depth": depth, "target_offset": target_offset, "key": selected_keys[0],
@@ -93,14 +107,15 @@ def _input(background, length, case, marker, device, control=None):
     return tokens, key, expected
 
 
-def _cases(background, length, depths, seed, keys, values, distractors, samples):
+def _cases(background, length, depths, seed, keys, values, distractors, samples, *, allowed_pairs=None):
     if len(background) < length:
         raise ValueError(f"Background has {len(background)} tokens, shorter than requested {length}")
     identities = random.Random(seed)
     positions = random.Random(f"positions:{seed}")
     cases = []
     for index in range(samples):
-        case = _case(positions, identities, length, depths[index % len(depths)], keys, values, distractors)
+        case = _case(positions, identities, length, depths[index % len(depths)],
+                     keys, values, distractors, allowed_pairs)
         case["background_offset"] = positions.randrange(len(background) - length + 1)
         cases.append(case)
     return cases
@@ -250,6 +265,17 @@ def real_recall_probe(args):
                                                  attention_backend=args.attention_backend,
                                                  precision_policy=precision)
     model.eval()
+    pair_plan = previous_training.get("pair_protocol")
+    same_pool_test = None
+    if pair_plan == 1:
+        from scripts.train_retrieval_curriculum import pair_partitions, pair_hash
+        if training is not None or test_path is None:
+            raise ValueError("Frozen retrieval acceptance requires an independent test background")
+        splits = pair_partitions(previous_training["used_keys"], previous_training["used_values"],
+                                 previous_training["pair_seed"])
+        if {name: pair_hash(pairs) for name, pairs in splits.items()} != previous_training["pair_hashes"]:
+            raise ValueError("Retrieval checkpoint pair partition differs from its training plan")
+        same_pool_test = splits["test"]
     for length in args.lengths:
         model.context_policy.check_sequence_len(length, model=model, purpose="keyed retrieval")
         fixed_cases = _cases(fixed_background, length, args.depths, args.fixed_seed, keys, values,
@@ -261,8 +287,28 @@ def real_recall_probe(args):
         fixed = _evaluate(model, fixed_background, fixed_cases, length, marker, device,
                           controls if length == first else ())
         held = _evaluate(model, held_background, held_cases, length, marker, device)
-        independent = _evaluate(model, independent_background, independent_cases, length, marker, device)
+        independent = _evaluate(model, independent_background, independent_cases, length, marker, device,
+                                controls if same_pool_test is not None else ())
         passed = (fixed["hits"] == held["hits"] == 3 and independent["accuracy"] >= args.min_accuracy)
+        extra = {}
+        if same_pool_test is not None:
+            cases = _cases(independent_background, length, args.depths, args.sample_seed,
+                           previous_training["used_keys"], previous_training["used_values"],
+                           args.distractors, args.samples, allowed_pairs=same_pool_test)
+            same_pool = _evaluate(model, independent_background, cases, length, marker, device, controls)
+            results = independent["controls"] + same_pool["controls"]
+            by_control = {
+                name: [row for row in results if row["control"] == name]
+                for name in controls
+            }
+            accuracy = {name: sum(row["correct"] for row in rows) / len(rows)
+                        for name, rows in by_control.items() if name != "removed_target"}
+            removed = by_control["removed_target"]
+            residual = sum(row["expected"] == row["predicted"] for row in removed) / len(removed)
+            passed = (passed and same_pool["accuracy"] >= args.min_accuracy
+                      and all(value >= args.min_accuracy for value in accuracy.values()) and residual <= .10)
+            extra = dict(same_pool_unseen_pairs=same_pool, counterfactual_accuracy=accuracy,
+                         removed_target_old_answer_rate=residual)
         yield {"length": length, "checkpoint_id": meta["checkpoint_id"], "checkpoint_step": meta["step"],
                "parent_checkpoint_id": original_id if training else None, "checkpoint_model_config": meta["model_config"],
                "model_config_sha256": meta["model_config_sha256"], "tokenizer_sha256": tokenizer_sha256(tokenizer),
@@ -275,7 +321,7 @@ def real_recall_probe(args):
                "memorization_training": training if length == first else None,
                "attention_backend": model.attention_backend,
                "recurrent_backends": [getattr(block.attn, "last_gdn_backend", None) for block in model.transformer.h],
-               "passed": passed}
+               "passed": passed, **extra}
         if not passed:
             raise ValueError(f"Frozen checkpoint did not meet keyed retrieval criteria at length {length}")
 

@@ -31,23 +31,22 @@ def _cache(m, batch=2):
                    m.get_device(), m.compute_dtype, **m.kv_cache_options())
 
 
-def test_historical_binding_and_strict_load():
-    # Captured under schema 1, relu2, and the historical automatic layout.
-    legacy = replace(_config(), ffn_activation="relu2", ffn_hidden_dim=None,
-                     attention_layout="auto", attention_last_readout="auto")
-    doc = bind_model_config(legacy, schema_version=1)
-    assert not QSA_DEFAULTS.keys() & doc["model_config"].keys()
-    assert doc["model_config_sha256"] == "8a8680fab7a6c5c011584c6037b39944e527e4ce764a1e594a6d5431e585db5b"
-    assert parse_model_config(doc, require_digest=True) == legacy
+def test_qsa_binding_requires_explicit_supported_backend():
+    config = _config()
+    doc = bind_model_config(config)
+    assert doc["model_config"]["qsa_attention_backend"] == "compact"
+    assert parse_model_config(doc, require_digest=True) == config
     tampered = {**doc, "model_config": {**doc["model_config"], "qsa_budget": 8}}
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         parse_model_config(tampered, require_digest=True)
-    old = GPT(parse_model_config(doc, require_digest=True))
-    changed = _model(ffn_activation="relu2", ffn_hidden_dim=None,
-                     attention_layout="auto", attention_last_readout="auto",
-                     qsa_attention_backend="compact", qsa_dynamic_rope=True)
-    old.load_state_dict(changed.state_dict(), strict=True)
-    assert parse_model_config(bind_model_config(changed.config), require_digest=True) == changed.config
+    values = doc["model_config"]
+    for retired_backend in ("legacy", "triton-block"):
+        values["qsa_attention_backend"] = retired_backend
+        with pytest.raises(ValueError, match="Unknown QSA attention"):
+            parse_model_config(doc, require_digest=True)
+    del values["qsa_attention_backend"]
+    with pytest.raises(ValueError, match="missing GPTConfig fields:.*qsa_attention_backend"):
+        parse_model_config(doc, require_digest=True)
 
 
 def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(monkeypatch, tmp_path):
@@ -57,7 +56,7 @@ def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(mo
 
     tokenizer = make_tokenizer()
     model = _model(vocab_size=tokenizer.get_vocab_size())
-    meta = dict(bind_model_config(model.config), checkpoint_id="old-qsa",
+    meta = dict(bind_model_config(model.config), checkpoint_id="test-qsa",
                 context_policy=dict(runtime_max_len=100, validated_context_len=100, validation_record={}))
     monkeypatch.setattr(manager, "get_base_dir", lambda: tmp_path)
     checkpoint_dir = tmp_path / "base_checkpoints" / "test"
@@ -125,7 +124,7 @@ def test_reject_incompatible_qsa(options):
         GPT(_config(**options))
 
 
-@pytest.mark.parametrize("backend", ["flashinfer", "triton", "triton-block"])
+@pytest.mark.parametrize("backend", ["flashinfer", "triton"])
 def test_no_silent_backend_substitution(backend):
     m = _model(qsa_attention_backend=backend)
     with pytest.raises(ValueError, match="CUDA"):
@@ -165,11 +164,15 @@ def test_dynamic_rope_uneven_chunks_and_boundaries(backend):
     assert qsa_execution(m) == {"3": backend}
 
 
-@pytest.mark.parametrize("backend", ["compact", "triton", "triton-block"])
+@pytest.mark.parametrize("backend,block_layout", [
+    pytest.param("compact", False, id="compact"),
+    pytest.param("triton", False, id="triton"),
+    pytest.param("triton", True, id="triton-blocks"),
+])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("reference_graph", [False, True])
-def test_full_qsa_model(monkeypatch, backend, dtype, reference_graph):
-    cuda = backend.startswith("triton")
+def test_full_qsa_model(monkeypatch, backend, block_layout, dtype, reference_graph):
+    cuda = backend == "triton"
     if cuda and (not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8):
         pytest.skip("Requires SM80+")
     device = "cuda" if cuda else "cpu"
@@ -181,6 +184,7 @@ def test_full_qsa_model(monkeypatch, backend, dtype, reference_graph):
                   qsa_index_backend="triton" if cuda else "tiled", qsa_index_tile=16,
                   qsa_selected_backward=True, qsa_compact_indices=True,
                   qsa_index_reuse=True, qsa_streaming_topk=True)
+    fast.transformer.h[3].attn.block_layout = block_layout
     fast.load_state_dict(ref.state_dict())
     x = torch.randint(32, (2, 67), device=device)
     pos = torch.arange(67, device=device)

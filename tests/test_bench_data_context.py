@@ -13,7 +13,7 @@ from nanochat.model_config import bind_model_config
 from scripts.accept_real_cpt_cache import main as verify_real_cpt_cache
 from scripts.accept_real_long_context import _coverage
 from scripts.bench_data_context import _cases, _input, real_recall_probe, recall_probe
-from scripts.train_retrieval_curriculum import _training_pool
+from scripts.train_retrieval_curriculum import _training_pool, pair_hash, pair_partitions
 from tokenizer_test_helpers import make_tokenizer
 
 
@@ -70,6 +70,25 @@ def test_retrieval_preserves_case_identity_across_lengths_and_correct_controls()
             [marker, case["key"], case["expected"]] if control == "switch_query" else
             [marker, key, value]
         )
+
+
+def test_retrieval_dynamic_pairs_respect_fold_for_targets_distractors_and_controls():
+    keys, values = list(range(48)), list(range(48, 96))
+    splits = pair_partitions(keys, values, 68)
+    assert len({pair_hash(part) for part in splits.values()}) == 3
+    assert len(set().union(*splits.values())) == sum(map(len, splits.values())) == len(keys) * len(values)
+    background = torch.arange(2048)
+    for name, pairs in splits.items():
+        make = lambda seed: _cases(background, 128, (.1, .5, .9), seed, keys, values, 2, 30,
+                                   allowed_pairs=pairs)
+        samples = make(94)
+        assert samples == make(94) and samples != make(95)
+        assert len({case["background_offset"] for case in samples}) > 1
+        allowed = set(pairs)
+        for case in samples:
+            assert {(key, value) for _, key, value in case["records"]} <= allowed, name
+            assert (case["key"], case["alternate_value"]) in allowed
+            assert (case["alternate_key"], case["expected"]) in allowed
 
 
 def test_real_checkpoint_short_gate_preserves_failure_and_does_not_run_longer(tmp_path):

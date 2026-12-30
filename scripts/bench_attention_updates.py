@@ -55,7 +55,7 @@ def benchmark(args):
         attention_variant=name if name in VARIANTS else None,
         dsa_top_k=128 if name == "dsa" else None,
         qsa_budget=128 if name == "gdn+qsa" else None,
-        qsa_attention_backend=args.qsa if name == "gdn+qsa" else "legacy", sparse_budget=128,
+        qsa_attention_backend=args.qsa if name == "gdn+qsa" else "compact", sparse_budget=128,
         index_refresh_threshold=args.refresh,
     )
     torch.manual_seed(1234)
@@ -71,8 +71,8 @@ def benchmark(args):
     for block in model.transformer.h:
         block.attn.full_sequence_backend = None if args.full == "standard" else args.full
     if name == "dsa" and args.dsa == "indexed":
-        from nanochat.attention.indexed_train import enable_experiment
-        enable_experiment(model, "experimental-indexed", b, t)
+        from nanochat.attention.indexed_train import enable_indexed_training
+        enable_indexed_training(model, b, t)
     optim = mixed_optimizer(model, lr=3e-4)
 
     gen = torch.Generator().manual_seed(1024)

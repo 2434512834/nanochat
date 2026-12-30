@@ -1,4 +1,4 @@
-"""Record real LCCC BASE batches with the persistent token cache in separate processes."""
+"""Record audited BASE batches with the persistent token cache in separate processes."""
 
 import argparse
 import hashlib
@@ -33,10 +33,13 @@ def main(argv=None):
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--packing-policy", choices=("obfd", "fifo_bestfit"), default="obfd")
     parser.add_argument("--resume-state", type=Path, required=True)
+    parser.add_argument("--batches", type=int, default=4, help="Number of batches in each uninterrupted run")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.output.exists():
         parser.error(f"Output already exists: {args.output}")
+    if args.batches < 4:
+        parser.error("--batches must be at least 4")
     if args.mode == "miss" and any(args.cache_dir.glob("*.sqlite3")):
         parser.error("miss mode requires an empty cache directory")
     if args.mode in ("hit", "resume") and not any(args.cache_dir.glob("*.sqlite3")):
@@ -57,7 +60,7 @@ def main(argv=None):
     )
     rows = []
     try:
-        for index in range(2 if args.mode == "resume" else 4):
+        for index in range(2 if args.mode == "resume" else args.batches):
             x, y, batch_state, document_ids = next(loader)
             algorithm = batch_state["config"]["packing_algorithm"]
             if args.packing_policy == "obfd" and (algorithm, batch_state["version"]) != ("obfd_window_v1", 3):

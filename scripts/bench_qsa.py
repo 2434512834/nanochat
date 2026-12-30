@@ -18,7 +18,7 @@ from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 
-ATTENTION = dict(qsa_attention_backend="triton-block")
+ATTENTION = dict(qsa_attention_backend="triton")
 INDEX = dict(qsa_index_backend="triton", qsa_streaming_topk=True, qsa_index_tile=1024,
              qsa_compact_indices=True, qsa_selected_backward=True, qsa_index_reuse=True)
 CACHE = dict(qsa_paged_cache=True, qsa_dynamic_rope=True)
@@ -42,6 +42,8 @@ def make_model(group, length, seed):
         block.attn.full_sequence_backend = "fla"
         # Exercise the selector gradient from the first diagnostic update.
         torch.nn.init.normal_(block.attn.c_proj.weight, std=.02)
+    if cfg.qsa_attention_backend == "triton":
+        model.transformer.h[-1].attn.block_layout = True
     return model
 
 
@@ -54,7 +56,6 @@ def cache_for(model, capacity):
 def checked_backend(model, gdn="fla"):
     routes = hybrid_execution(model)
     expected = model.config.qsa_attention_backend
-    expected = "compact" if expected == "legacy" else expected
     if (routes["attention"] != {"3": expected}
             or routes["index"] != {"3": model.config.qsa_index_backend}
             or routes["gdn"] != dict.fromkeys(("0", "1", "2"), gdn)):

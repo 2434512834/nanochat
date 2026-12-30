@@ -137,17 +137,13 @@ def test_indexed_full_gpt_isolated_gradients_and_reject_deterministic():
 
 @cuda
 def test_compact_selector_keeps_only_selected_dots_and_preserves_gradients():
-    from nanochat.attention.indexed_train import enable_experiment
+    from nanochat.attention.sparse_cuda import SelectDSA
     torch.manual_seed(1)
-    net, layer = model("cuda")
     q, k, w = (torch.randn(2, 257, *s, device="cuda", dtype=torch.bfloat16, requires_grad=True)
                for s in ((4, 32), (32,), (4,)))
     mask = torch.ones((257, 257), device="cuda", dtype=torch.bool).tril()
-    indices, full = layer._candidates(q, k, w, mask)
-    with pytest.raises(ValueError, match="full Triton"):
-        enable_experiment(net, "experimental-compact", 2, 4096)
-    enable_experiment(net, "experimental-compact", 2, 257)
-    ids, compact = layer._candidates(q, k, w, mask)
+    indices, full = SelectDSA.apply(q, k, w, mask, 32, False)
+    ids, compact = SelectDSA.apply(q, k, w, mask, 32, True)
     assert torch.equal(indices, ids) and torch.equal(full, compact)
     assert compact.grad_fn.saved_tensors[3].shape == (2, 257, 4, 32)
     seed = torch.randn_like(full).masked_fill(~full.isfinite(), 0)

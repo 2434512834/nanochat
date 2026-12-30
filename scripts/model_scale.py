@@ -13,10 +13,6 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # The fixed D12 MHA reference must not inherit variant-only options.
     extensions = {key: getattr(args, key, default) for key, default in DEFAULTS.items()}
-    # Keep the stored legacy default for non-QSA models, while new QSA runs
-    # select the general compact implementation unless the user chooses one.
-    if extensions["qsa_attention_backend"] is None:
-        extensions["qsa_attention_backend"] = "compact" if attention == "gdn+qsa" else "legacy"
     extensions["experts"], extensions["expert_top_k"], extensions["shared_expert"] = resolve_expert_options(
         getattr(args, "moe", False) or getattr(args, "model_type", None) == "moe",
         getattr(args, "experts", None), getattr(args, "expert_top_k", None), getattr(args, "shared_expert", None))

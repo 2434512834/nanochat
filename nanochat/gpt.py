@@ -27,7 +27,7 @@ from nanochat.model_stats import ModelStats
 from nanochat.residual import StreamGate
 from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
-from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes, compact_qsa
+from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes
 from nanochat.attention.csa2 import CompressedSparseAttention
 from nanochat.attention.hybrids import GatedDSA, GatedDeltaProduct, GatedMLA, KimiDeltaAttention, SparseMQA
 from nanochat.attention.fa2_train import packed_offsets
@@ -892,7 +892,7 @@ class GPT(ModelStats, nn.Module):
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
             if (self.config.attention_variant == "gdn"
-                    or (self.config.qsa_budget is not None and compact_qsa(self.config))):
+                    or (self.config.qsa_budget is not None and self.config.qsa_attention_backend != "reference")):
                 # Both GDN and QSA consume segment boundaries directly. Reused
                 # document labels must never connect disjoint packed segments.
                 segments = torch.cumsum(starts, 1, dtype=torch.int32)

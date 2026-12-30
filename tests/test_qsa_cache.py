@@ -191,12 +191,14 @@ def test_distinct_requests_cannot_race_shared_rotary_tables():
 def test_triton_block_decode_crosses_token_index_and_rotary_pages():
     from nanochat.attention_report import qsa_execution
 
-    fused = dict(qsa_attention_backend="triton-block", qsa_index_backend="triton",
+    fused = dict(qsa_attention_backend="triton", qsa_index_backend="triton",
                  qsa_streaming_topk=True, qsa_index_tile=16, qsa_index_reuse=True,
                  qsa_compact_indices=True)
     reference = _model(False, "cuda", "bfloat16", qsa_attention_backend="reference")
     fixed = _model(False, "cuda", "bfloat16", **fused)
     dynamic = _model(True, "cuda", "bfloat16", qsa_dynamic_rope=True, **fused)
+    for model in (fixed, dynamic):
+        model.transformer.h[3].attn.block_layout = True
     a, b, c = (_cache(model, batch=2) for model in (reference, fixed, dynamic))
     widths = [1, 2, 1, 122, 1, 1, 1, 2, 1, 1]
     ids = torch.randint(256, (2, sum(widths)), device="cuda")
@@ -217,7 +219,7 @@ def test_triton_block_decode_crosses_token_index_and_rotary_pages():
             assert c.qsa_pages.index[3].size(1) == 32
     assert dynamic.cos.size(1) == c.qsa_pages.capacity == 256
     assert c.qsa_pages.index[3].size(1) == 64 and c.hybrid[3][0].size(1) == 33
-    assert qsa_execution(dynamic) == {"3": "triton-block"}
+    assert qsa_execution(dynamic) == {"3": "triton"}
     for table, full in ((dynamic.cos, fixed.cos), (dynamic.sin, fixed.sin)):
         torch.testing.assert_close(table, full[:, :256], rtol=0, atol=0)
 

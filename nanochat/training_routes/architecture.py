@@ -60,6 +60,7 @@ def architecture_options(parser):
     parser.add_argument("--qsa-rope-dim", type=int)
     parser.add_argument("--qsa-kv-heads", type=int)
     parser.add_argument("--qsa-attention-backend", choices=QSA_TRAIN_BACKENDS,
+                        default=QSA_DEFAULTS["qsa_attention_backend"],
                         help="QSA training: reference, compact (default), or Triton. FlashInfer is inference only.")
     parser.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS, default="legacy",
                         help="triton fuses score reduction, visibility and stable Top-K after the dot products")

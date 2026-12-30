@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from nanochat.attention.config import (
-    ATTENTION_CHOICES, DEFAULT_TRAIN_ATTENTION as DEFAULT_TRAIN_ATTENTION,
+    ATTENTION_CHOICES, DSA_TRAIN_BACKENDS, DEFAULT_TRAIN_ATTENTION as DEFAULT_TRAIN_ATTENTION,
     GQA_KV_HEADS as GQA_KV_HEADS, VENDORS,
 )
 from nanochat.dataset import add_dataset_path_argument
@@ -18,6 +18,8 @@ from nanochat.training_generation import add_training_generation
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.fim import fim_options
 from nanochat.training_routes.decay import lr_number
+
+FULL_SEQUENCE_BACKENDS = ("standard", "torch", "fla")
 
 def validate_base_lr(args, steps, rates):
     """Validate the discrete updates, including peaks between two optimizer steps."""
@@ -85,11 +87,11 @@ def base_parser():
     add_optimizations(parser)
     parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
                         help="Require deterministic backward on full FA2")
-    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla"),
+    parser.add_argument("--full-sequence-backend", choices=FULL_SEQUENCE_BACKENDS,
                         help="Select standard or whole-sequence execution. Fresh continuous BF16 "
                              "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
                         "FLA requires fla-core. Resume inherits the checkpoint policy.")
-    parser.add_argument("--dsa-backend", choices=("compact", "indexed"),
+    parser.add_argument("--dsa-backend", choices=DSA_TRAIN_BACKENDS,
                         help="DSA training: compact gather (default) or experimental indexed CUDA kernel")
     add_dataset_path_argument(parser)
     # Runtime

@@ -94,7 +94,7 @@ class GPTConfig:
     conditional_embedding: bool = False
     attention_block_size: int = 16
     tpa_rank: int = 2
-    qsa_attention_backend: str = "legacy"
+    qsa_attention_backend: str = "compact"
     qsa_index_backend: str = "legacy"
     qsa_index_tile: int = 512
     qsa_streaming_topk: bool = False
@@ -233,6 +233,7 @@ def model_config_document(config, *, allow_legacy_float16=False, schema_version=
     for key, default in DEFAULTS.items():
         if (values[key] == default and key not in
                 ("attention_layout", "attention_last_readout", "attention_readout_stride")
+                and not (key == "qsa_attention_backend" and config.qsa_budget is not None)
                 and not (key == "shared_expert" and schema_version >= 2)):
             del values[key]
     if (schema_version == 1 and config.attention_layout == config.attention_last_readout == "auto"
@@ -296,6 +297,8 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
     missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
         "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget",
         "conditional_embedding"}
+    if values.get("qsa_budget") is not None and "qsa_attention_backend" not in values:
+        missing.add("qsa_attention_backend")
     if values.get("dsa_top_k") is not None or values.get("attention_variant") in _DSA_VARIANTS:
         if "dsa_backward" not in values:
             missing.add("dsa_backward")

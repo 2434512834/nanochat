@@ -1012,7 +1012,7 @@ class Runner:
                 "tests/test_delta_chunk.py::test_cuda_bf16_chunk_against_fp32_scan",
                 "tests/test_qsa_triton.py::test_indexed_and_block_gradients_against_fp32",
                 "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-triton]",
-                "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-triton-block]",
+                "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-triton-blocks]",
             ]
             module("pytest", "-q", "-o", "junit_family=legacy", "--junitxml", junit, *targets)
             counts = read_junit(junit, require_executed=True)

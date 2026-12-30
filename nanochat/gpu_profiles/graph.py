@@ -71,6 +71,7 @@ class GraphedTrainStep:
         self.inactive = set()
         self.outputs = []
         self.offset_count = None
+        self.offsets = None
         if single_backward:
             self.trainable = tuple(p for p in model.parameters() if p.requires_grad)
         self.graph = None
@@ -94,6 +95,16 @@ class GraphedTrainStep:
             self.inactive = {p for p in self.model.parameters() if p.requires_grad and p.grad is None}
         return total
 
+    def _static_packed_offsets(self, offsets, token_count):
+        # FA2 accepts repeated terminal offsets. Dynamo must see the same
+        # capacity during warmup and capture, regardless of the document mix.
+        capacity = token_count + 1
+        if self.offsets is None or self.offsets.numel() != capacity:
+            self.offsets = offsets.new_empty(capacity)
+        self.offsets.fill_(token_count)
+        self.offsets[:offsets.numel()].copy_(offsets)
+        return self.offsets
+
     def __call__(self, x, y, divisor, documents=None):
         if self.single_backward and any(p.grad is not None for p in self.trainable):
             raise RuntimeError("Single-backward replay requires zero_grad(set_to_none=True) before each call")
@@ -110,6 +121,9 @@ class GraphedTrainStep:
                 self.offset_count = offsets.numel()
                 options["_packed_offsets"] = offsets
         if self.warmups < 3:
+            warmup_options = options
+            if "_packed_offsets" in options:
+                warmup_options = {**options, "_packed_offsets": self._static_packed_offsets(offsets, documents.numel())}
             current = torch.cuda.current_stream()
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
@@ -122,12 +136,12 @@ class GraphedTrainStep:
                         try:
                             for _ in range(3):
                                 self.model.zero_grad(set_to_none=True)
-                                self._warmup(x, y, divisor, options)
+                                self._warmup(x, y, divisor, warmup_options)
                         finally:
                             for p, grad in saved:
                                 p.grad = grad
                 else:
-                    total = self._warmup(x, y, divisor, options)
+                    total = self._warmup(x, y, divisor, warmup_options)
             current.wait_stream(self.stream)
             if not self.isolated_warmup:
                 return total
@@ -137,12 +151,7 @@ class GraphedTrainStep:
             if documents is not None:
                 options["document_ids"] = self.documents
             if "_packed_offsets" in options:
-                # At most one segment per position, plus the terminal offset.
-                # Static capacity is independent of the warmup document mix.
-                capacity = documents.numel() + 1
-                self.offsets = offsets.new_full((capacity,), documents.numel())
-                self.offsets[:len(offsets)].copy_(offsets)
-                options["_packed_offsets"] = self.offsets
+                options["_packed_offsets"] = self._static_packed_offsets(offsets, documents.numel())
             for layer in self.model.modules():
                 if isinstance(layer, SparseExperts) and (layer.monitor or layer.bias_rate):
                     if layer.pending_counts is None:

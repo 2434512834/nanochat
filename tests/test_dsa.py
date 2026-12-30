@@ -83,8 +83,8 @@ def test_isolated_sft_matches_standalone_logits_gradients_and_update(device, mon
         return logits, loss.detach(), grads, updates
 
     with monkeypatch.context() as positions:
-        positions.setattr(model, "cos", model.cos[:, 4:])
-        positions.setattr(model, "sin", model.sin[:, 4:])
+        positions.setitem(model._buffers, "cos", model.cos[:, 4:])
+        positions.setitem(model._buffers, "sin", model.sin[:, 4:])
         expected = run([])
     for prefix in ([0, 3, 4, 5], [0, 12, 13, 14]):
         torch.testing.assert_close(run(prefix), expected, atol=1e-6, rtol=1e-6)

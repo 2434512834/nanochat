@@ -1,0 +1,17 @@
+seed: 42
+split_ratios:
+  train: 0.90
+  val: 0.05
+  test: 0.05
+rows_per_shard: 50000
+row_group_size: 1024
+duplicate_policy: drop
+
+datasets:
+  - name: wikipedia_zh
+    path: wiki_canonical
+    format: jsonl
+    record_type: text
+    text_columns: [text]
+    document_id_field: doc_id
+    domain: general

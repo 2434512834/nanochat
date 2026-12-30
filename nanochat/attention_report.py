@@ -149,7 +149,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
             report["gdn_requested"] = getattr(model.transformer.h[0].attn, "full_sequence_backend", None)
             if config.qsa_attention_backend == "flashinfer":
                 raise ValueError("FlashInfer QSA is inference only")
-            fused = config.qsa_attention_backend.startswith("triton")
+            fused = config.qsa_attention_backend == "triton"
             if fused or config.qsa_index_backend == "triton":
                 if device.type != "cuda" or not report["triton_version"]:
                     raise ValueError("Triton QSA requires CUDA and Triton")
