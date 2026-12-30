@@ -120,6 +120,8 @@ class QuantizationConfig:
             self.granularity != "block" or self.calibration_method != "minmax"
         ):
             raise ValueError("MX requires 32-wide E8M0 blocks")
+        if self.qat_enabled and self.activation_dtype == "mx_fp8":
+            raise ValueError("MXFP8 activation simulation is inference-only")
         if self.activation_dtype == "mx_fp8" and self.weight_dtype != "mx_fp4":
             raise ValueError("MX weights required")
         if self.method == "gptq" and (
@@ -142,8 +144,6 @@ class QuantizationConfig:
             or self.calibration_method != "minmax"
         ):
             raise ValueError("Unsupported QAT combination")
-        if self.qat_enabled and self.activation_dtype == "mx_fp8":
-            raise ValueError("MXFP8 activation simulation is inference-only")
 
         if (
             self.qat_enabled

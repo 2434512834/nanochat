@@ -36,7 +36,7 @@ def example(tmp_path, *, device="cpu", micro=None, backend=None, resume=False, t
 def test_registered_order_and_explicit_selection():
     from nanochat.training_ops.formal_registry import FORMAL_ORDER
 
-    assert len(STAGES) == 31
+    assert len(STAGES) == 30
     assert select(list(reversed(FORMAL_ORDER))) == list(FORMAL_ORDER)
     assert select(["align", "base", "mid", "dpo", "agent_sft"], start="mid", end="dpo",
                   skip=["agent_sft"]) == ["mid", "align", "dpo"]
