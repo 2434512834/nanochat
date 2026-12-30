@@ -3,7 +3,6 @@ import pytest
 import torch
 
 from nanochat.gpu_profiles.graph import GraphedTrainStep
-from nanochat.reasoning.instruction_sampling import GraphSample
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -36,33 +35,6 @@ def _eager(model, x, y, divisor):
 
 def _exact(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_live_inference_sampler_preserves_training_graph_capture():
-    transitions = torch.zeros(4, 8, device="cuda", dtype=torch.uint8)
-    sampler = GraphSample(transitions)
-    rng = torch.cuda.get_rng_state()
-    with torch.inference_mode():
-        logits = torch.arange(4, device="cuda", dtype=torch.float32)
-        state = torch.tensor([0, 0, 1, 1, 8, 7], device="cuda")
-        token, updated, status = sampler(logits, transitions, state)
-        assert token.item() == 3 and status.item() == 7 and updated[1].item() == 1
-    _exact(torch.cuda.get_rng_state(), rng)
-
-    reference, model = _Regression(), _Regression()
-    training = GraphedTrainStep(model, {}, single_backward=True)
-    for i in range(4):
-        reference.zero_grad(set_to_none=True)
-        model.zero_grad(set_to_none=True)
-        x, y = _batch(i)
-        _exact(training(x, y, 32), _eager(reference, x, y, 32))
-        _exact(model.weight.grad, reference.weight.grad)
-    assert training.replays == 1
-
-    with torch.inference_mode():
-        token, _, _ = sampler(logits.flip(0), transitions, state)
-        assert token.item() == 0
-    _exact(torch.cuda.get_rng_state(), rng)
 
 
 def test_single_backward_fresh_gradients_after_updates_and_fallbacks():

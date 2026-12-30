@@ -3,7 +3,7 @@
 set -euo pipefail
 case ${1:-} in
     a100|a800) gpu=$1; shift ;;
-    *) echo "Usage: bash runs/ampere.sh {a100|a800} [launch options]" >&2; exit 2 ;;
+    *) echo "Usage: bash runs/a100a800.sh {a100|a800} [launch options]" >&2; exit 2 ;;
 esac
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export NANOCHAT_OFFLINE=1 HF_HUB_OFFLINE=1 WANDB_MODE=disabled

@@ -1,21 +1,40 @@
+"""Check that ordinary CUDA inference graphs and training graphs can coexist."""
 import gc
 
 import pytest
 import torch
 
 from nanochat.gpu_profiles.graph import GraphedTrainStep
-from nanochat.reasoning.instruction_sampling import GraphSample
+from nanochat.gpu_profiles.inference_graph import InferenceCUDAGraph
 from tests.test_graph_single import _Regression, _batch, _eager, _exact
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
 
 
+class _ArgmaxGraph:
+    def __init__(self, logits):
+        self.input = torch.empty_like(logits)
+        self.input.copy_(logits)
+        stream = torch.cuda.current_stream(logits.device)
+        capture_stream = torch.cuda.Stream(device=logits.device)
+        capture_stream.wait_stream(stream)
+        with torch.cuda.stream(capture_stream), torch.no_grad():
+            self.input.argmax()
+        self.graph = InferenceCUDAGraph()
+        with torch.cuda.graph(self.graph, stream=capture_stream), torch.no_grad():
+            self.output = self.input.argmax()
+        stream.wait_stream(capture_stream)
+
+    def __call__(self, logits):
+        self.input.copy_(logits)
+        self.graph.replay()
+        return self.output
+
+
 @pytest.mark.parametrize("inference_first", [True, False])
 def test_live_graphs_recapture_and_restore_rng(inference_first):
-    transitions = torch.zeros(4, 8, device="cuda", dtype=torch.uint8)
     logits = torch.arange(4, device="cuda").float()
-    state = torch.tensor([0, 0, 1, 1, 8, 7], device="cuda")
-    samplers = [GraphSample(transitions) for _ in range(2)]
+    samplers = [_ArgmaxGraph(logits) for _ in range(2)]
     models = [_Regression() for _ in range(2)]
     training = [GraphedTrainStep(m, {}, single_backward=True) for m in models]
     ref = _Regression()
@@ -23,7 +42,7 @@ def test_live_graphs_recapture_and_restore_rng(inference_first):
     def inference():
         with torch.inference_mode():
             for sampler in samplers:
-                assert sampler(logits, transitions, state)[0].item() == 3
+                assert sampler(logits).item() == 3
 
     def train():
         for model, step in zip(models, training):
@@ -42,7 +61,7 @@ def test_live_graphs_recapture_and_restore_rng(inference_first):
     inference()
     samplers.clear()
     gc.collect()
-    samplers.append(GraphSample(transitions))
+    samplers.append(_ArgmaxGraph(logits))
     inference()
     train()
     _exact(torch.cuda.get_rng_state(), rng)

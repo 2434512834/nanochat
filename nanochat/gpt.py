@@ -1,15 +1,8 @@
-"""
-GPT model (rewrite, a lot simpler)
-Notable features:
-- rotary embeddings (and no positional embeddings)
-- QK norm
-- untied weights for token embedding and lm_head
-- relu^2 activation in MLP
-- norm after token embedding
-- no learnable params in rmsnorm
-- no bias in linear layers
-- Group-Query Attention (GQA) support for more efficient inference
-- FlashAttention and SDPA backends
+"""定义 GPT 模型、Transformer 层和前向计算。
+
+输入 token 先经过词嵌入和 Transformer 层，再投影为词表 logits。
+训练时还会计算目标 token 的损失；推理时可复用 KV cache。
+注意力后端、FFN 形式和其他可选结构由模型配置决定。
 """
 
 import logging
@@ -23,7 +16,7 @@ import torch.nn.functional as F
 from nanochat.common import print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
 from nanochat.flash_attention import (
     flash_attn as flash_attn, resolve_attention_backend, preflight_attention_backend,
-    SDPA, check_cached_attention_backend, packed_document_attention_masks,
+    SDPA, SDPA_AUTO, NATIVE_SDPA, check_cached_attention_backend, packed_document_attention_masks,
 )
 from nanochat.attention.dense import CausalSelfAttention, Linear, apply_rotary_emb as apply_rotary_emb
 from nanochat.attention.mla import MultiHeadLatentAttention
@@ -355,7 +348,8 @@ class GPT(ModelStats, nn.Module):
                 report["fa2_single_split"] = True
         if report is not None:
             report.update(selected=backend.name, stage="预检")
-        if preflight_batch_size is not None and backend.name in ("fa2", "fa3", "fa2-torch"):
+        if preflight_batch_size is not None and backend.name in (
+                "fa2", "fa3", "fa4", "fa2-torch", "sdpa-flash", "sdpa-efficient", "sdpa-fa2"):
             preflight_attention_backend(
                 backend, device, self.cos.dtype, head_dim, self.config.n_head, self.config.n_kv_head,
                 self.window_sizes, batch_size=preflight_batch_size, sequence_len=self.config.sequence_len,
@@ -367,7 +361,7 @@ class GPT(ModelStats, nn.Module):
         return self._attention_backend.name
 
     def preflight_packed_sdpa(self, device, batch_size, *, sequence_len=None, report=None):
-        if (torch.device(device).type != "cuda" or self._attention_backend != SDPA
+        if (torch.device(device).type != "cuda" or self._attention_backend not in NATIVE_SDPA
                 or not any(type(block.attn) is CausalSelfAttention for block in self.transformer.h)):
             return
         preflight_attention_backend(
@@ -777,6 +771,7 @@ class GPT(ModelStats, nn.Module):
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
                 router_balance=0.0, router_z_loss=0.0, _packed_offsets=None,
                 control_level=None):
+        """执行模型前向传播；targets 只用于训练，kv_cache 只用于推理。"""
         B, T = idx.size()
         if self.control_embedding is None and control_level is not None:
             raise ValueError("control_level requires a conditional embedding checkpoint")
@@ -982,7 +977,8 @@ class GPT(ModelStats, nn.Module):
             # Cross-layer selections in shared expire with this forward.
             if (logits_mode == "none" and i == self.config.n_layer - 1
                     and not self.training and torch.is_inference_mode_enabled()
-                    and attention_backend == SDPA and path is None and _can_store_final_kv(block)):
+                    and attention_backend.name.startswith("sdpa") and path is None
+                    and _can_store_final_kv(block)):
                 kwargs = {} if shared is None else {"shared": shared}
                 block.attn(norm(x), cos_sin, window_size, kv_cache, attention_backend,
                            _validated_pos=T0, _store_only=True, **kwargs)

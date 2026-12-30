@@ -6,7 +6,7 @@ import subprocess
 import torch
 
 from scripts.optimization_experiments import (
-    assess_memory_margin, preflight_command, preflight_with_auto_fallback,
+    assess_memory_margin, preflight_command, preflight_selected_backend,
     recommended_preflight_trial, run_isolated_preflight,
 )
 from scripts.optimization_experiments import main as experiments_main
@@ -29,7 +29,7 @@ def test_tightest_rank_controls_batch_admission():
     assert result["required_reserve_mib"] == 1200
 
 
-def test_auto_runtime_failure_retries_sdpa_in_a_new_launch():
+def test_auto_runtime_failure_preserves_selected_backend():
     launched = []
 
     def runner(spec, *, world_size, timeout_seconds):
@@ -41,14 +41,14 @@ def test_auto_runtime_failure_retries_sdpa_in_a_new_launch():
         return {"status": "ok", "kind": None, "process_pid": launched[-1][1],
                 "rank_reports": [success(0)]}
 
-    report = preflight_with_auto_fallback(
+    report = preflight_selected_backend(
         {"attention_backend": "auto", "batch_size": 2},
         world_size=1, timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
         runner=runner,
     )
-    assert launched == [("auto", 100), ("sdpa", 101)]
-    assert report["status"] == "ok" and report["memory_margin"]["admitted"]
-    assert report["selected_backend"] == "sdpa"
+    assert launched == [("auto", 100)]
+    assert report["status"] == "error" and not report["memory_margin"]["admitted"]
+    assert report["selected_backend"] == "fa3"
 
 
 def test_explicit_backend_and_oom_never_retry_in_same_process():
@@ -61,7 +61,7 @@ def test_explicit_backend_and_oom_never_retry_in_same_process():
                                   "stage": "warmup_update", "resolved_backend": "fa3"}]}
 
     for backend in ("auto", "fa3"):
-        report = preflight_with_auto_fallback(
+        report = preflight_selected_backend(
             {"attention_backend": backend, "batch_size": 8}, world_size=1,
             timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
             runner=runner,
@@ -70,7 +70,7 @@ def test_explicit_backend_and_oom_never_retry_in_same_process():
     assert calls == ["auto", "fa3"]
 
 
-def test_attention_probe_oom_retries_sdpa_only_in_new_worker():
+def test_attention_probe_oom_does_not_change_backend():
     launches = []
 
     def runner(spec, *, world_size, timeout_seconds):
@@ -82,14 +82,14 @@ def test_attention_probe_oom_retries_sdpa_only_in_new_worker():
         return {"status": "ok", "kind": None, "process_pid": 102,
                 "rank_reports": [success(0)]}
 
-    report = preflight_with_auto_fallback(
+    report = preflight_selected_backend(
         {"attention_backend": "auto", "batch_size": 1}, world_size=1,
         timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,
         runner=runner,
     )
-    assert launches == ["auto", "sdpa"]
-    assert [attempt["process_pid"] for attempt in report["attempts"]] == [101, 102]
-    assert report["selected_backend"] == "sdpa"
+    assert launches == ["auto"]
+    assert [attempt["process_pid"] for attempt in report["attempts"]] == [101]
+    assert report["selected_backend"] is None
 
 
 def test_mixed_rank_backends_are_not_admitted():
@@ -98,7 +98,7 @@ def test_mixed_rank_backends_are_not_admitted():
         rank1 = {**success(1), "resolved_backend": "fa2"}
         return {"status": "ok", "kind": None, "rank_reports": [rank0, rank1]}
 
-    report = preflight_with_auto_fallback(
+    report = preflight_selected_backend(
         {"attention_backend": "sdpa", "batch_size": 2}, world_size=2,
         timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1, runner=runner,
     )
@@ -113,7 +113,7 @@ def test_independent_documents_report_effective_segmented_sdpa():
                 "effective_training_backend": "segmented_sdpa"}
         return {"status": "ok", "kind": None, "rank_reports": [rank]}
 
-    report = preflight_with_auto_fallback(
+    report = preflight_selected_backend(
         {"attention_backend": "auto", "batch_size": 1,
          "independent_documents": True}, world_size=1,
         timeout_seconds=10, reserve_mib=100, reserve_fraction=0.1,

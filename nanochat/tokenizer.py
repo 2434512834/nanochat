@@ -1,4 +1,7 @@
-"""Native byte BPE and Unicode character tokenizers, with tiktoken encoding."""
+"""提供字节 BPE、Unicode 字符和 tiktoken 分词实现。
+
+这里负责文本与 token ID 的双向转换，以及分词器文件的读取和校验。
+"""
 
 import base64
 import codecs

@@ -315,30 +315,14 @@ def performance_gate(rows, policy):
 def main():
     offline()
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["validate", "bench", "batch", "isn-bench"])
+    p.add_argument("action", choices=["validate", "bench", "batch"])
     p.add_argument("--config", required=True)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--input", type=Path)
     p.add_argument("--scale", choices=["smoke", "standard", "full"], default="smoke")
-    p.add_argument("--prompt", default="请把ABC复制给我")
-    p.add_argument("--max-understanding-tokens", type=int, default=32)
-    p.add_argument("--max-execution-tokens", type=int, default=32)
     a = p.parse_args()
     c = config(a.config)
     engine, info = load(c["model"], c["device"])
-    if a.action == "isn-bench":
-        from experiments.eval_instruction_normalization import bench
-        from nanochat.reasoning.gpu_two_stage import InstructionRuntime
-        if c["repeats"] < 10 or engine.model.get_device().type != "cuda":
-            raise ValueError("ISN benchmarking needs CUDA and at least ten repeats")
-        results = {}
-        for name in ("two-pass-reference", "two-pass-gpu-resident"):
-            runtime = InstructionRuntime(engine, name)
-            results[name] = bench(lambda observe=None: runtime.generate(
-                a.prompt, max_understanding_tokens=a.max_understanding_tokens,
-                max_execution_tokens=a.max_execution_tokens, observe=observe), c["repeats"])
-        atomic(a.output, dict(model=info, prompt=a.prompt, repeats=c["repeats"], modes=results))
-        return
     if a.action == "batch":
         if a.output.exists():
             raise FileExistsError(a.output)

@@ -38,8 +38,9 @@ def graph_blocker(model, args, device, distributed):
     if device.type != "cuda" or distributed or args.fp8 or args.continual_config:
         return "requires single GPU without FP8 or continual training"
     cfg = model.config
-    if model.attention_backend not in ("sdpa", "fa2", "fa3"):
-        return "requires FA2, FA3 or SDPA"
+    if model.attention_backend not in ("sdpa", "sdpa-auto", "sdpa-math", "sdpa-flash",
+                                       "sdpa-efficient", "sdpa-fa2", "fa2", "fa3"):
+        return "requires FA2, FA3 or a supported SDPA backend"
     if getattr(cfg, "index_refresh_threshold", None) is not None:
         return "dynamic IndexCache refresh uses variable-size selection; use --cuda-graph off"
     if cfg.attention_variant or cfg.dsa_top_k or cfg.qsa_budget:

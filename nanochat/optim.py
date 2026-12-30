@@ -1,9 +1,7 @@
-"""
-A nice and efficient mixed AdamW/Muon Combined Optimizer.
-Usually the embeddings and scalars go into AdamW, and the matrix parameters go into Muon.
-The same class handles both single GPU and distributed training: when there is no
-multi-rank process group, the communication ops are simply skipped and every rank
-(i.e. the only rank) owns all of the parameters.
+"""实现 AdamW 与 Muon 组合优化器。
+
+嵌入和标量参数通常由 AdamW 更新，矩阵参数由 Muon 更新。单卡和分布式
+训练共用同一实现；未初始化多进程通信组时，跳过通信操作。
 
 Adapted from: https://github.com/KellerJordan/modded-nanogpt
 Further contributions from @karpathy and @chrisjmccormick.

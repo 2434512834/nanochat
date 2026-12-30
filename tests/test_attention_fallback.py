@@ -663,16 +663,11 @@ def mock_flash_loaders(monkeypatch):
     return implementations, calls
 
 
-@pytest.mark.parametrize("dtype, expected", [(torch.bfloat16, "fa3")])
-def test_auto_selects_once_and_never_retries(mock_flash_loaders, dtype, expected):
-    implementations, calls = mock_flash_loaders
-    selected = resolve_attention_backend("cuda:0", dtype, 128, "auto")
-    assert selected.implementation is implementations.pop(expected)
-    assert calls == [expected]
-    calls.clear()
-    with pytest.raises(RuntimeError, match=f"{expected}.*找不到兼容"):
-        resolve_attention_backend("cuda:0", dtype, 128, expected)
-    assert calls == [expected]
+def test_auto_uses_pytorch_without_loading_extensions(mock_flash_loaders):
+    _, calls = mock_flash_loaders
+    selected = resolve_attention_backend("cuda:0", torch.bfloat16, 128, "auto")
+    assert selected.name == "sdpa-auto"
+    assert calls == []
 
 
 def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_loaders, monkeypatch):
@@ -680,6 +675,7 @@ def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_load
 
     _, calls = mock_flash_loaders
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test GPU")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
 
     def missing(device):
         calls.append("fa3")
@@ -692,7 +688,7 @@ def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_load
     )
     model.configure_attention_backend = GPT.configure_attention_backend.__get__(model)
     with pytest.raises(RuntimeError, match="加载内核失败.*missing extension"):
-        configure_training_attention(model, torch.device("cuda"), "auto", 2, False, tmp_path, 1)
+        configure_training_attention(model, torch.device("cuda"), "fa3", 2, False, tmp_path, 1)
     assert calls == ["fa3"]
     path, = (tmp_path / "attention_preflight").glob("rank1-*.json")
     report = json.loads(path.read_text(encoding="utf-8"))
@@ -722,8 +718,10 @@ def test_environment_backend(monkeypatch, mock_flash_loaders):
 
 
 @pytest.mark.parametrize("name", ["fa2", "fa3"])
-def test_explicit_unavailable_backend_raises(mock_flash_loaders, name):
+def test_explicit_unavailable_backend_raises(mock_flash_loaders, monkeypatch, name):
     implementations, calls = mock_flash_loaders
+    if name == "fa3":
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     implementations.pop(name)
     with pytest.raises(RuntimeError, match=f"(?i){name}"):
         resolve_attention_backend("cuda:0", torch.bfloat16, 128, requested=name)
@@ -741,8 +739,9 @@ def test_unsupported_dtype_rejects_explicit_fa2(mock_flash_loaders):
     (torch.float32, 128, "unsupported dtype"),
     (torch.bfloat16, 130, "divisible by 8"),
 ])
-def test_fa3_rejects_unsupported_inputs_before_loading(mock_flash_loaders, dtype, head_dim, reason):
+def test_fa3_rejects_unsupported_inputs_before_loading(mock_flash_loaders, monkeypatch, dtype, head_dim, reason):
     _, calls = mock_flash_loaders
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     with pytest.raises(RuntimeError, match=reason):
         resolve_attention_backend("cuda:0", dtype, head_dim, requested="fa3")
     assert calls == []
@@ -751,6 +750,7 @@ def test_fa3_rejects_unsupported_inputs_before_loading(mock_flash_loaders, dtype
 def test_sdpa_and_cpu_paths_skip_flash_loaders(mock_flash_loaders):
     _, calls = mock_flash_loaders
     assert resolve_attention_backend("cuda:0", torch.bfloat16, 128, requested="sdpa").name == "sdpa"
+    assert resolve_attention_backend("cuda:0", torch.bfloat16, 128, requested="auto").name == "sdpa-auto"
     assert resolve_attention_backend("cpu", torch.float32, 128).name == "sdpa"
     with pytest.raises(RuntimeError, match="requires a CUDA device"):
         resolve_attention_backend("cpu", torch.bfloat16, 128, requested="fa2")
@@ -783,7 +783,7 @@ if __name__ == "__main__":
     (RuntimeError("CUDA error: device-side assert triggered"), "设备端断言失败"),
     (AssertionError("CUDA unavailable"), "无法读取 GPU 计算能力"),
 ])
-def test_auto_capability_failure_stops_selection(mock_flash_loaders, monkeypatch, error, reason):
+def test_explicit_capability_failure_stops_selection(mock_flash_loaders, monkeypatch, error, reason):
     _, calls = mock_flash_loaders
 
     def fail(device):
@@ -791,15 +791,16 @@ def test_auto_capability_failure_stops_selection(mock_flash_loaders, monkeypatch
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", fail)
     with pytest.raises(RuntimeError, match=reason) as exc:
-        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "auto")
+        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "fa2")
     assert exc.value.__cause__ is error
     assert "cuda:0" in str(exc.value)
     assert str(error) in str(exc.value)
     assert calls == []
 
 
-def test_auto_does_not_retry_after_cuda_fault(mock_flash_loaders, monkeypatch):
+def test_explicit_fa3_does_not_retry_after_cuda_fault(mock_flash_loaders, monkeypatch):
     _, calls = mock_flash_loaders
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
 
     def fail(device):
         try:
@@ -809,5 +810,5 @@ def test_auto_does_not_retry_after_cuda_fault(mock_flash_loaders, monkeypatch):
 
     monkeypatch.setattr(fa_module, "_load_flash_attention_3", fail)
     with pytest.raises(RuntimeError, match="fa3"):
-        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "auto")
+        resolve_attention_backend("cuda:0", torch.bfloat16, 64, "fa3")
     assert calls == []

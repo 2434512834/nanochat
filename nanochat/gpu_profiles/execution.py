@@ -2,6 +2,9 @@ from .graph import graph_blocker
 
 
 def configure(model, args, device, distributed, *, reason=None):
+    if getattr(args, "compile_graph_model", False) and (
+            args.compile_projection == "on" or args.compile_rmsnorm == "on"):
+        raise ValueError("Full model compile cannot be combined with local projection/rmsnorm compile")
     if reason is None:
         reason = graph_blocker(model, args, device, distributed)
     if reason and args.cuda_graph == "on":

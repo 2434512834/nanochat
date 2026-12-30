@@ -1,3 +1,5 @@
+"""确定训练和推理注意力后端；显式选择永远优先于硬件默认值。"""
+
 from functools import partial
 
 import torch
@@ -11,13 +13,18 @@ def training_default(profile, requested, *, resuming):
 
 
 def choose(profile, requested, config, dtype):
-    if requested not in (None, "auto"):
+    if requested is not None:
         return requested
     if config.attention_variant or config.dsa_top_k or config.qsa_budget:
         return "sdpa"
-    if profile and (profile.attention == "sdpa" or dtype != torch.bfloat16):
+    if dtype != torch.bfloat16:
         return "sdpa"
-    return "auto"
+    # A100/A800 use external FA2 as their high-performance baseline. The H100
+    # profile similarly opts into FA3. Other cards use native SDPA dispatch
+    # unless their profile explicitly names SDPA as the baseline.
+    if profile is not None and profile.name in ("a100a800", "h100"):
+        return profile.attention
+    return "sdpa" if profile is not None and profile.attention == "sdpa" else "auto"
 
 
 def stage_selector(profile, requested):

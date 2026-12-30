@@ -1,14 +1,9 @@
-"""
-Train model. From root directory of the project, run as:
+"""纯文本模型的基础训练入口。
 
-python -m scripts.base_train
-
-or distributed as:
-
-torchrun --nproc_per_node=8 -m scripts.base_train
-
-If you are only on CPU/Macbook, you'll want to train a much much smaller LLM. Example:
-python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 --eval-tokens=512 --core-metric-every=-1 --total-batch-size=512 --num-iterations=20
+从项目根目录运行 ``python -m scripts.base_train``；分布式训练使用
+``torchrun --nproc_per_node=8 -m scripts.base_train``。
+本文件按参数解析、数据准备、模型与优化器初始化、训练循环、评估和
+checkpoint 保存的顺序组织。小模型 CPU 验收命令见 README。
 """
 
 import os
@@ -306,6 +301,8 @@ if args.expert_parallel:
 from nanochat.training import configure_training_precision
 precision = configure_training_precision(
     device, args, parser, requested_backend, update_matmul_mode=True, cpu_execution=cpu_execution)
+compile_options = None
+compile_model = False
 if cpu_execution is not None:
     print0(f"CPU execution {json.dumps(cpu_execution.contract(), ensure_ascii=False)}")
 stop_signals = StopSignals()
@@ -1124,6 +1121,12 @@ if strict_eager_model:
     # Apply to nested compiled functions as well as the training model wrapper.
     torch.compiler.set_stance("force_eager")
     print0("Strict replay: eager model execution")
+if args.compile_graph_model:
+    # Full-model compile already covers these operators. Keep outer graph capture.
+    for name in ("compile_projection", "compile_rmsnorm"):
+        if getattr(args, name) == "on":
+            parser.error(f"--{name.replace('_', '-')}=on duplicates --compile-graph-model")
+        setattr(args, name, "off")
 try:
     gpu_report = runtime.configure(model, args, device, distributed, gpu_profile,
                                    remaining_microsteps=remaining_microsteps,
@@ -1158,15 +1161,26 @@ if cpu_execution is not None:
         if strict_eager_model or parallel_config is not None or layer_monitor or args.expert_parallel or (
                 orig_model.config.mx_qat or activation_sampling(ops_config)):
             parser.error("The selected BASE options require eager execution")
-        model = compile_gpt(model, dynamic=False)
+        compile_model = True
 elif args.compile_graph_model:
     if graph_reason:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
-    model = compile_gpt(model, dynamic=False, options={"triton.cudagraphs": False})
+    compile_model = True
+    compile_options = {"triton.cudagraphs": False}
 elif (not strict_eager_model and parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
       and not orig_model.config.mx_qat and not activation_sampling(ops_config)):
-    model = compile_gpt(model, dynamic=False)
+    compile_model = True
+if compile_model:
+    # One full-model compilation entry; explicit CUDA Graph owns capture.
+    model = compile_gpt(model, dynamic=False, options=compile_options)
+gpu_report["compile_mode"] = (
+    "compile_graph" if compile_model and not graph_reason
+    else "compile_only" if compile_model
+    else "graph_only" if not graph_reason
+    else "eager"
+)
+print0(f"Execution mode: {gpu_report['compile_mode']}")
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("entry,family", [
-    ("ampere", "a100"), ("ampere", "a800"), ("3090", "3090"),
+    ("a100a800", "a100"), ("a100a800", "a800"), ("3090", "3090"),
     ("4060_full", "rtx"), ("4060", "rtx"),
 ])
 def test_shell_ablation_does_not_start_default_training(entry, family, tmp_path):
@@ -25,7 +25,7 @@ def test_shell_ablation_does_not_start_default_training(entry, family, tmp_path)
     env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner), "NANOCHAT_4060_PROFILE": "formal"}
     args = ["ablation", "my grid.json", "--output", "experiment dir", "--estimate"]
     script = str(ROOT / "runs" / (entry + ".sh"))
-    card = [family] if entry == "ampere" else []
+    card = [family] if entry == "a100a800" else []
     result = subprocess.run(["bash", script, *card, *args], env=env, cwd=tmp_path,
                             capture_output=True, text=True, check=True)
     assert result.stdout.splitlines() == ["-m", "scripts.launch_text", family, *args]
@@ -40,7 +40,7 @@ def test_shared_ampere_shell_dispatch(gpu, tmp_path):
     runner = tmp_path / "show-args"
     runner.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
     runner.chmod(0o755)
-    script = ROOT / "runs" / "ampere.sh"
+    script = ROOT / "runs" / "a100a800.sh"
     env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner)}
     result = subprocess.run(["bash", str(script), gpu, "--plan"], env=env,
                             capture_output=True, text=True, check=True)
@@ -119,12 +119,12 @@ def test_stage_promotion_override_is_bound_to_plan(tmp_path, capsys):
 
 @pytest.mark.parametrize("entry,gpu", [
     ("4060_full", "4060"), ("4060_full", "4090"), ("4060_full", "5090"),
-    ("ampere", "a100"), ("ampere", "a800"),
+    ("a100a800", "a100"), ("a100a800", "a800"),
 ])
 def test_shell_plan(tmp_path, entry, gpu):
     directory = tmp_path / "a run"
     result = subprocess.run(
-        ["bash", str(ROOT / "runs" / (entry + ".sh")), *([gpu] if entry == "ampere" else []),
+        ["bash", str(ROOT / "runs" / (entry + ".sh")), *([gpu] if entry == "a100a800" else []),
          "--plan", "--run-dir", str(directory),
          "--gpu-model", gpu, "--distill", "training file", "val", "8",
          "--dpo", "chosen", "other", "4"],
@@ -209,7 +209,7 @@ def test_single_gpu_shell_mask(tmp_path, entry, mask, expected):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     if mask is not None:
         env["CUDA_VISIBLE_DEVICES"] = mask
-    result = subprocess.run(["bash", str(ROOT / "runs" / "ampere.sh"), entry],
+    result = subprocess.run(["bash", str(ROOT / "runs" / "a100a800.sh"), entry],
                             env=env, capture_output=True, text=True, check=True)
     assert result.stdout == expected
 

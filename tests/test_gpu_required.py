@@ -1,4 +1,5 @@
 from dataclasses import fields, replace
+from argparse import Namespace
 
 import pytest
 import torch
@@ -18,9 +19,8 @@ def test_cli_uses_profile_or_explicit_boolean(item):
     for key in detect.MODELS:
         profile = detect.lookup(key)
         _, switches = policy.resolve(parser.parse_args([]), profile, 4)
-        disabled = key in {"a100", "a800"} and item.name in {
-            "cuda_graph", "compile_projection", "compile_rmsnorm", "fused_ce",
-        }
+        disabled = (item.name in {"compile_projection", "compile_rmsnorm"}
+                    or key in {"a100", "a800"} and item.name in {"cuda_graph", "fused_ce"})
         assert switches[item.name] == ("off" if disabled else "on")
         _, explicit = policy.resolve(parser.parse_args([flag, "on"]), profile, 4)
         assert explicit[item.name] == "on"
@@ -41,6 +41,23 @@ def test_profile_can_disable_and_cli_can_override():
     for flag in ("--moe-fusion=on", "--tune-gemm=on"):
         with pytest.raises(ValueError, match="requires --grouped-gemm"):
             policy.resolve(parser.parse_args(["--grouped-gemm=off", flag]), profile, 4)
+
+
+def test_shared_sm80_defaults_to_compile_only_switches():
+    parser = base_parser()
+    for card in ("a100", "a800"):
+        _, switches = policy.resolve(parser.parse_args([]), detect.lookup(card), 0)
+        assert switches["cuda_graph"] == "off"
+        assert switches["compile_projection"] == "off"
+        assert switches["compile_rmsnorm"] == "off"
+
+
+def test_full_model_compile_rejects_local_compile():
+    from nanochat.gpu_profiles.execution import configure
+
+    args = Namespace(compile_graph_model=True, compile_projection="on", compile_rmsnorm="off")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        configure(object(), args, torch.device("cuda"), False)
 
 
 def test_required_cpu_loss_rejected():

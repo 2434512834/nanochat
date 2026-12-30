@@ -1,4 +1,7 @@
-"""Canonical dense GPT model configurations shared by checkpoint consumers."""
+"""定义 GPT 模型配置并校验架构参数。
+
+这些字段也写入 checkpoint，读取旧模型时需要保持名称和含义兼容。
+"""
 
 import hashlib
 import json

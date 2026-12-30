@@ -280,26 +280,11 @@ def assess_memory_margin(attempt: dict, *, reserve_mib: float,
             "required_reserve_mib": required}
 
 
-def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds: float,
-                                  reserve_mib: float, reserve_fraction: float,
-                                  runner=run_isolated_preflight) -> dict:
-    """Retry a real backend-call failure only in a new process group."""
-    primary = runner(spec, world_size=world_size, timeout_seconds=timeout_seconds)
-    attempts = [primary]
-    failure_stages = {rank.get("stage") for rank in primary["rank_reports"]
-                      if rank.get("status") != "ok"}
-    resolved = {rank.get("resolved_backend") for rank in primary["rank_reports"]
-                if rank.get("resolved_backend")}
-    retryable = (primary["kind"] in {"cuda_runtime", "runtime", "process_exit", "missing_report", "timeout"}
-                 or (primary["kind"] == "oom" and "attention_resolve" in failure_stages))
-    runtime_stage = bool(failure_stages & {"attention_resolve", "compile", "warmup_update", "steady_update"})
-    if (spec["attention_backend"] == "auto" and primary["status"] != "ok" and retryable and
-            (runtime_stage or primary["kind"] in {"process_exit", "missing_report", "timeout"})
-            and resolved != {"sdpa"}):
-        fallback = {**spec, "attention_backend": "sdpa"}
-        attempts.append(runner(fallback, world_size=world_size,
-                               timeout_seconds=timeout_seconds))
-    selected = attempts[-1]
+def preflight_selected_backend(spec: dict, *, world_size: int, timeout_seconds: float,
+                               reserve_mib: float, reserve_fraction: float,
+                               runner=run_isolated_preflight) -> dict:
+    """Probe exactly the backend named by the configuration, once."""
+    selected = runner(spec, world_size=world_size, timeout_seconds=timeout_seconds)
     actual_backends = {rank.get("resolved_backend") for rank in selected["rank_reports"]
                        if rank.get("resolved_backend")}
     effective_backends = {
@@ -321,7 +306,7 @@ def preflight_with_auto_fallback(spec: dict, *, world_size: int, timeout_seconds
             "selected_backend": selected_backend,
             "effective_training_backend": effective_backend,
             "failure_kind": "backend_mismatch" if backend_mismatch else selected.get("kind"),
-            "configuration": spec, "attempts": attempts, "memory_margin": margin}
+            "configuration": spec, "attempts": [selected], "memory_margin": margin}
 
 
 def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
@@ -359,7 +344,7 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
         "precision_policy": precision_policy,
         "max_grad_norm": max_grad_norm,
     }
-    return preflight_with_auto_fallback(
+    return preflight_selected_backend(
         spec, world_size=world_size, timeout_seconds=timeout_seconds,
         reserve_mib=reserve_mib, reserve_fraction=reserve_fraction,
     )

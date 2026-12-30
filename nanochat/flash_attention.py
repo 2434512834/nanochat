@@ -1,4 +1,8 @@
-"""Shared FlashAttention 2, FlashAttention 3, and PyTorch SDPA interface."""
+"""统一选择和调用显式 FA2/FA3/FA4 与 PyTorch SDPA 注意力后端。
+
+默认 auto 仅使用 PyTorch SDPA 自动分派；硬件 Profile 可以指定 FA2 等默认值。
+本模块集中处理后端加载、预检、张量形状及 KV 缓存约定。
+"""
 import logging
 import os
 from nanochat.offline import configure_offline_environment, fa3_repository, fa3_selector, offline_enabled
@@ -6,7 +10,7 @@ from nanochat.offline import configure_offline_environment, fa3_repository, fa3_
 configure_offline_environment()
 
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
@@ -14,11 +18,13 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
-from torch.nn.attention.bias import causal_lower_right
 
 
 BACKEND_ENV = "NANOCHAT_ATTENTION_BACKEND"
-ATTENTION_BACKENDS = ("auto", "fa2", "fa2-torch", "fa3", "sdpa")
+ATTENTION_BACKENDS = (
+    "auto", "sdpa-auto", "sdpa-math", "sdpa-flash", "sdpa-efficient", "sdpa-fa2",
+    "sdpa", "fa2", "fa2-torch", "fa3", "fa4",
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -39,14 +45,21 @@ class AttentionBackend:
 
 
 SDPA = AttentionBackend("sdpa")
+SDPA_AUTO = AttentionBackend("sdpa-auto")
+SDPA_MATH = AttentionBackend("sdpa-math")
+SDPA_FLASH = AttentionBackend("sdpa-flash")
+SDPA_EFFICIENT = AttentionBackend("sdpa-efficient")
+SDPA_FA2 = AttentionBackend("sdpa-fa2")
 TORCH_FA2 = AttentionBackend("fa2-torch")
+NATIVE_SDPA = (SDPA, SDPA_AUTO, SDPA_MATH, SDPA_FLASH, SDPA_EFFICIENT, SDPA_FA2)
+FUSED_SDPA = (SDPA_FLASH, SDPA_FA2)
 
 
 def add_attention_backend_argument(parser, *, training=False):
     env = "NANOCHAT_TRAIN_ATTENTION_BACKEND" if training else BACKEND_ENV
     parser.add_argument(
         "--attention-backend", choices=ATTENTION_BACKENDS,
-        help=f"Attention backend (default: ${env}, or automatic selection)",
+        help=f"Attention backend (default: ${env}, or PyTorch SDPA auto; external FA2/FA3/FA4 require explicit selection)",
     )
 
 
@@ -55,6 +68,11 @@ def _load_flash_attention_2():
     import flash_attn as implementation
 
     return implementation
+
+
+@cache
+def _load_flash_attention_4():
+    return import_module("flash_attn.cute")
 
 
 def _fa3_local_only():
@@ -98,12 +116,17 @@ def _load_flash_attention_3(device):
 
 
 def _check_backend(backend, capability, dtype, head_dim):
-    if capability[0] not in (8, 9):
+    if capability[0] not in (8, 9, 10, 12):
         raise RuntimeError(f"unsupported GPU compute capability {capability[0]}.{capability[1]}")
     if not 0 < head_dim <= 256:
         raise RuntimeError(f"head dimension {head_dim} must be between 1 and 256")
-    if backend == "fa3" and head_dim % 8:
-        raise RuntimeError(f"FA3 requires a head dimension divisible by 8, got {head_dim}")
+    if backend == "fa3":
+        if capability[0] not in (8, 9):
+            raise RuntimeError("FA3 requires an Ampere/Ada or Hopper GPU (compute capability 8.x/9.x)")
+        if head_dim % 8:
+            raise RuntimeError(f"FA3 requires a head dimension divisible by 8, got {head_dim}")
+    if backend == "fa4" and capability[0] not in (9, 10, 12):
+        raise RuntimeError("FA4 requires a Hopper or Blackwell GPU")
     supported_dtypes = (torch.bfloat16,)
     if dtype not in supported_dtypes:
         expected = ", ".join(str(value) for value in supported_dtypes)
@@ -129,36 +152,22 @@ def _record_fallback(candidate, reason, report):
         report["fallback_count"] += 1
 
 
-def _missing_candidate(error, candidate):
-    """Only classified availability failures may advance automatic selection."""
-    if _cuda_failure_reason(error, None) is not None:
-        return False
-    dependency = "kernels" if candidate == "fa3" else "flash_attn"
-    if isinstance(error, ModuleNotFoundError):
-        return error.name == dependency
-    if candidate != "fa3" or not isinstance(error, FileNotFoundError):
-        return False
-    cause = error.__cause__
-    while cause is not None:
-        if _cuda_failure_reason(cause, None) is not None:
-            return False
-        # A kernel lookup can wrap an absent entry. Arbitrary extension
-        # failures must still stop a selection that can fetch online.
-        if not (isinstance(cause, FileNotFoundError) or type(cause).__name__ == "LocalEntryNotFoundError"):
-            return False
-        cause = cause.__cause__
-    return True
-
-
 def _load_backend(backend, device, capability, report):
     if backend == TORCH_FA2.name:
         if not torch.backends.cuda.is_flash_attention_available():
             raise RuntimeError("当前 PyTorch 未编译 CUDA FlashAttention 支持")
         return None
-    implementation = _load_flash_attention_3(device) if backend == "fa3" else _load_flash_attention_2()
+    if backend == "fa4":
+        implementation = _load_flash_attention_4()
+    elif backend == "fa3":
+        implementation = _load_flash_attention_3(device)
+    else:
+        implementation = _load_flash_attention_2()
     if implementation is None:
         raise FileNotFoundError("找不到兼容的内核版本")
-    required_functions = ("flash_attn_func", "flash_attn_with_kvcache")
+    # FA4 currently exposes training kernels but no cache append interface.
+    required_functions = (("flash_attn_func",) if backend == "fa4"
+                          else ("flash_attn_func", "flash_attn_with_kvcache"))
     if not all(callable(getattr(implementation, name, None)) for name in required_functions):
         raise RuntimeError("已安装内核缺少必需的 Attention 接口")
     if report is not None:
@@ -170,7 +179,7 @@ def _load_backend(backend, device, capability, report):
 
 
 def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None, packed=False):
-    """Resolve once before compiling or running the model on its target device."""
+    """Select the requested backend without probing third-party extensions."""
     if requested is None:
         requested = os.environ.get(BACKEND_ENV)
     if requested is None:
@@ -184,10 +193,21 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
     def resolved(name, implementation=None):
         if report is not None:
             report["resolved_backend"] = name
-        return SDPA if name == "sdpa" else AttentionBackend(name, implementation, requested=requested)
+        native = {
+            "sdpa": SDPA, "sdpa-auto": SDPA_AUTO, "sdpa-math": SDPA_MATH,
+            "sdpa-flash": SDPA_FLASH, "sdpa-efficient": SDPA_EFFICIENT,
+            "sdpa-fa2": SDPA_FA2,
+        }
+        if name in native:
+            return native[name]
+        return AttentionBackend(name, implementation, requested=requested)
 
-    if requested == "sdpa":
-        return resolved("sdpa")
+    if requested == "auto":
+        return resolved("sdpa-auto" if torch.device(device).type == "cuda" else "sdpa")
+    if requested.startswith("sdpa"):
+        if torch.device(device).type != "cuda" and requested in ("sdpa-flash", "sdpa-fa2", "sdpa-efficient"):
+            raise RuntimeError(f"Attention backend {requested} requires CUDA")
+        return resolved(requested)
     device = torch.device(device)
     if device.type != "cuda":
         if requested == "auto":
@@ -201,31 +221,17 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
             f"Attention 后端 {requested} 检测设备 {device} 失败，{reason}。原始错误：{error}"
         ) from error
 
-    # Choose before execution. A failed forward/backward is never retried.
-    automatic = requested == "auto"
-    candidates = (requested,)
-    if automatic:
-        candidates = ("fa3", "fa2") if (not packed and dtype == torch.bfloat16
-                                         and head_dim % 8 == 0) else ("fa2",)
-    for backend in candidates:
-        if report is not None:
-            report.update(candidate=backend, capability=list(capability), stage="加载内核")
-        static_check = True
-        try:
-            _check_backend(backend, capability, dtype, head_dim)
-            static_check = False
-            implementation = _load_backend(backend, device, capability, report)
-        except Exception as error:
-            if automatic and ((static_check and isinstance(error, RuntimeError) and head_dim > 0)
-                              or _missing_candidate(error, backend)):
-                _record_fallback(backend, str(error), report)
-                continue
-            reason = _cuda_failure_reason(error, "内核不可用")
-            raise RuntimeError(
-                f"设备 {device} 加载 Attention 后端 {backend} 失败，{reason}。原始错误：{error}"
-            ) from error
-        return resolved(backend, implementation)
-    return resolved("sdpa")
+    if report is not None:
+        report.update(candidate=requested, capability=list(capability), stage="加载内核")
+    try:
+        _check_backend(requested, capability, dtype, head_dim)
+        implementation = _load_backend(requested, device, capability, report)
+    except Exception as error:
+        reason = _cuda_failure_reason(error, "内核不可用")
+        raise RuntimeError(
+            f"设备 {device} 加载 Attention 后端 {requested} 失败，{reason}。原始错误：{error}"
+        ) from error
+    return resolved(requested, implementation)
 
 
 def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_head,
@@ -260,6 +266,14 @@ def preflight_attention_backend(backend, device, dtype, head_dim, n_head, n_kv_h
                 if report is not None:
                     report.setdefault("checks", []).append(dict(
                         window=list(window), kernel="packed_sdpa", forward=True, backward=True,
+                    ))
+                    report.pop("current_window")
+                continue
+            if backend.name == "fa4":
+                # The available FA4 API has no KV-cache append kernel.
+                if report is not None:
+                    report.setdefault("checks", []).append(dict(
+                        window=list(window), forward=True, backward=True, kv_cache="unsupported",
                     ))
                     report.pop("current_window")
                 continue
@@ -314,6 +328,7 @@ def _enable_gqa(q, k):
 
 
 def _training_sdpa(q, k, v, **kwargs):
+    """Use Math for the explicit SDPA reference route during BF16 training."""
     if (q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
             and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)):
         # The math kernel accumulates BF16 probabilities and gradients in
@@ -323,7 +338,24 @@ def _training_sdpa(q, k, v, **kwargs):
     return F.scaled_dot_product_attention(q, k, v, **kwargs)
 
 
-def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0, *, training=False):
+def _selected_sdpa(q, k, v, *, backend=SDPA, training=False, **kwargs):
+    """Pin a requested native kernel; retain legacy Math BF16 training for sdpa."""
+    selected = {
+        SDPA_MATH: SDPBackend.MATH,
+        SDPA_FLASH: SDPBackend.FLASH_ATTENTION,
+        SDPA_FA2: SDPBackend.FLASH_ATTENTION,
+        SDPA_EFFICIENT: SDPBackend.EFFICIENT_ATTENTION,
+    }.get(backend)
+    if selected is not None:
+        with sdpa_kernel(selected):
+            return F.scaled_dot_product_attention(q, k, v, **kwargs)
+    if backend == SDPA and training:
+        return _training_sdpa(q, k, v, **kwargs)
+    return F.scaled_dot_product_attention(q, k, v, **kwargs)
+
+
+def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0, *, backend=SDPA,
+                    training=False):
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
@@ -331,7 +363,7 @@ def _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p=0.0, *, 
     Tq = q.size(2)
     Tk = k.size(2)
     left, right = window_size
-    attention = _training_sdpa if training else F.scaled_dot_product_attention
+    attention = partial(_selected_sdpa, backend=backend, training=training)
 
     # Full bidirectional cross-attention never needs a quadratic mask.
     if not causal and left < 0 and right < 0:
@@ -421,7 +453,8 @@ def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0, *, backend=None):
 
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     q, k, v, promote = _cpu_sdpa_inputs(q, k, v, backend, dropout_p)
-    output = _training_sdpa(
+    attention = partial(_selected_sdpa, backend=backend or SDPA, training=True)
+    output = attention(
         q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
     )
     return (output.bfloat16() if promote else output).transpose(1, 2)
@@ -484,7 +517,7 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0, *, 
     enable_gqa = _enable_gqa(q, k)
     if backend == TORCH_FA2:
         output = _torch_fa2_attention(q, k, v, causal, window_size, enable_gqa, dropout_p)
-    elif (causal and enable_gqa and not dropout_p and q.is_cuda
+    elif (backend in (SDPA, SDPA_AUTO) and causal and enable_gqa and not dropout_p and q.is_cuda
           and q.dtype == k.dtype == v.dtype == torch.bfloat16 and 0 < q.size(2) <= k.size(2)
           # The stabilized eager reader probes SDPA kernel eligibility at
           # runtime. Compiled calls use native SDPA in the graph.
@@ -492,7 +525,8 @@ def _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p=0.0, *, 
           and torch.is_inference_mode_enabled()):
         output = _causal_gqa_inference(q, k, v, window_size)
     else:
-        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p, training=training)
+        output = _sdpa_attention(q, k, v, causal, window_size, enable_gqa, dropout_p,
+                                 backend=backend, training=training)
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
 
@@ -503,6 +537,8 @@ def check_cached_attention_backend(backend, query_len, key_len, window_size, cau
     left, right = window_size
     if isinstance(left, bool) or not isinstance(left, int) or left < -1 or right != 0:
         raise ValueError("Cached attention requires window_size=(left, 0), left >= -1")
+    if backend.name == "fa4":
+        raise RuntimeError("FA4 currently supports training attention only; KV cache is unavailable")
     if backend.name == TORCH_FA2.name and query_len > 1 and 0 <= left < key_len - 1:
         raise RuntimeError("fa2-torch requires full attention for multi-token queries. Use --window-pattern=L.")
 
@@ -590,11 +626,17 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
         if not causal:
             raise ValueError("Document-isolated attention currently requires causal=True.")
         requested = os.environ.get(BACKEND_ENV) if backend is None else backend.requested
-        if requested not in (None, "auto", "sdpa"):
+        if requested not in (None, "auto", "sdpa", "sdpa-auto", "sdpa-math",
+                             "sdpa-flash", "sdpa-efficient", "sdpa-fa2"):
             raise ValueError(f"Attention backend {requested} cannot run this packed input. "
                              "Use SDPA, or the GPT FA2 variable-length route with document offsets.")
-        if backend is not None and backend.name != "sdpa":
+        if backend is not None and backend not in NATIVE_SDPA:
             _record_fallback(backend.name, "packed document layout requires segmented SDPA", None)
+        backend = {
+            "sdpa": SDPA, "sdpa-auto": SDPA_AUTO, "sdpa-math": SDPA_MATH,
+            "sdpa-flash": SDPA_FLASH, "sdpa-efficient": SDPA_EFFICIENT,
+            "sdpa-fa2": SDPA_FA2,
+        }.get(requested, SDPA_AUTO)
         if document_ids is not None:
             if _document_mask is not None:
                 raise ValueError("Supply either document_ids or a prebuilt document mask.")
@@ -623,15 +665,17 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
 
     if _softmax_scale is not None:
         # Dense GQA training uses the same explicit score scale as external FA2.
-        if (backend != SDPA or not causal or q.size(1) != k.size(1)
+        if (backend not in NATIVE_SDPA or not causal or q.size(1) != k.size(1)
                 or 0 <= window_size[0] < k.size(1) - 1):
             raise ValueError("Custom SDPA scaling requires full causal self-attention")
-        return _training_sdpa(
+        return _selected_sdpa(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-            is_causal=True, enable_gqa=q.size(2) != k.size(2), dropout_p=dropout_p, scale=_softmax_scale,
+            backend=backend, training=backend == SDPA, is_causal=True,
+            enable_gqa=q.size(2) != k.size(2), dropout_p=dropout_p, scale=_softmax_scale,
         ).transpose(1, 2)
 
-    return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p, training=True)
+    return _pytorch_attention(q, k, v, causal, window_size, backend, dropout_p,
+                              training=backend == SDPA)
 
 
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
@@ -661,7 +705,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         q, k_cache, v_cache, k, v, cache_seqlens, causal, window_size, backend,
         _validated_pos=_validated_pos,
     )
-    if _store_only and (backend != SDPA or k is None):
+    if _store_only and (backend not in NATIVE_SDPA or k is None):
         raise ValueError("Store-only prefill requires an SDPA cache append")
     if backend.implementation is not None:
         # The external FA2 API accepts num_splits=1 to disable cross-split KV reduction.

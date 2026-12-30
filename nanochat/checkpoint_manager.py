@@ -1,5 +1,7 @@
-"""
-Utilities for saving and loading model/optim/state checkpoints.
+"""保存、验证并加载模型、优化器和训练状态 checkpoint。
+
+保存时先写临时文件并验证，再发布元数据；加载时检查文件完整性与
+模型配置兼容性。发布顺序关系到中断恢复，不能当作普通文件复制处理。
 """
 import errno
 import hashlib

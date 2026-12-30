@@ -1,4 +1,4 @@
-"""ISN supervision and single-turn request framing."""
+"""保留历史 ISN 训练标注、任务权重和特殊 token 映射。"""
 
 from data.text_signals import has_visible_text
 from nanochat.tokenizer import ISN_TOKENS
@@ -10,12 +10,6 @@ def phase_id(tokenizer, phase):
     if not set(ISN_TOKENS) <= tokenizer.get_special_tokens():
         raise ValueError("ISN needs a checkpoint migrated to tokenizer registry v2")
     return tokenizer.encode_special(f"<|{phase}|>")
-
-
-def frame(tokenizer, phase):
-    special = tokenizer.encode_special
-    return ([tokenizer.get_bos_token_id(), phase_id(tokenizer, phase), special("<|user_start|>")],
-            [special("<|user_end|>"), special("<|assistant_start|>")])
 
 
 def validate_annotation(annotation):

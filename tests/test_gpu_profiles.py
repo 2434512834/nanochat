@@ -50,18 +50,19 @@ def test_capture_stream_outlives_graph_without_retaining_model():
 ])
 def test_hardware_policy(name, key, sm, batch, backend, fp8):
     profile = detect.resolve("auto", name, sm)
-    assert profile.name == key and profile.fp8 is fp8 and profile.attention == backend
+    expected_name = "a100a800" if key in ("a100", "a800") else key
+    assert profile.name == expected_name and profile.fp8 is fp8 and profile.attention == backend
     assert detect.resolve(key, name, sm) == profile
     assert base_parser().parse_args(["--gpu-model", key.upper()]).gpu_model == key
     assert memory.select_microbatch(profile, 32768, 1024, 1, 32) == batch
     assert memory.select_microbatch(profile, 3072, 1024, 1, 32) == 1
     cfg = GPTConfig()
-    advisory = "sdpa" if backend == "sdpa" else "auto"
+    advisory = backend if key in ("a100", "a800", "h100") or backend == "sdpa" else "auto"
     assert attention.choose(profile, None, cfg, torch.bfloat16) == advisory
-    assert attention.choose(profile, "auto", cfg, torch.bfloat16) == advisory
+    assert attention.choose(profile, "auto", cfg, torch.bfloat16) == "auto"
     assert attention.choose(profile, "sdpa", cfg, torch.bfloat16) == "sdpa"
     assert attention.choose(profile, "fa2", cfg, torch.bfloat16) == "fa2"
-    assert attention.choose(profile, "auto", cfg, torch.float32) == "sdpa"
+    assert attention.choose(profile, "auto", cfg, torch.float32) == "auto"
 
 
 def test_selection_guards():
@@ -78,11 +79,11 @@ def test_selection_guards():
         detect.resolve("auto", "NVIDIA H100", (8, 0))
 
 
-def test_ampere_profiles_share_operator_policy_but_keep_device_identity():
+def test_ampere_devices_share_one_sm80_profile():
     a100 = detect.lookup("a100")
     a800 = detect.lookup("a800")
-    assert a100.name == "a100" and a800.name == "a800"
-    assert a100.optimizations is a800.optimizations
+    assert a100 is a800
+    assert a100.name == "a100a800"
     assert (a100.sm, a100.microbatch, a100.attention, a100.fp8, a100.tiles) == (
         a800.sm, a800.microbatch, a800.attention, a800.fp8, a800.tiles)
     with pytest.raises(ValueError, match="does not match"):

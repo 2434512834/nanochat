@@ -18,7 +18,7 @@ def test_explicit_local_fa3_requires_cache_and_can_retry_after_repair(monkeypatc
         monkeypatch.setenv(flag, "0")
     monkeypatch.setenv(offline_flag, "1")
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     monkeypatch.setattr(flash_attention, "_load_flash_attention_2", lambda: pytest.fail("unexpected FA2"))
     loader = cache(flash_attention._load_flash_attention_3.__wrapped__)
     monkeypatch.setattr(flash_attention, "_load_flash_attention_3", loader)
@@ -42,5 +42,5 @@ def test_explicit_local_fa3_requires_cache_and_can_retry_after_repair(monkeypatc
     assert isinstance(failure.value.__cause__, FileNotFoundError)
     assert report["candidate"] == "fa3" and report["resolved_backend"] is None
     assert report["fallback_count"] == 0 and loader.cache_info().currsize == 0
-    assert resolve("cuda:0", torch.bfloat16, 64, "auto", report=report).implementation is interface
+    assert resolve("cuda:0", torch.bfloat16, 64, "fa3", report=report).implementation is interface
     assert report["resolved_backend"] == "fa3" and len(calls) == 2

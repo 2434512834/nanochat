@@ -1,14 +1,7 @@
-"""
-Engine for efficient inference of our models.
+"""根据 token ID 序列执行批量生成和采样。
 
-Everything works around token sequences:
-- The user can send token sequences to the engine
-- The engine returns the next token
-
-Notes:
-- The engine knows nothing about tokenization, it's purely token id sequences.
-
-The whole thing is made as efficient as possible.
+Engine 接收已分词的输入，维护每个请求的生成状态，并逐步返回新 token。
+KVCache 保存注意力层的历史状态，以便推理时复用已有计算。
 """
 
 import torch

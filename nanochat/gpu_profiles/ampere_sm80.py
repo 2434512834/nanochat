@@ -15,7 +15,6 @@ SM80_OPTIMIZATIONS = Optimizations(
 )
 
 
-def profile(name):
-    return Profile(name, "Ampere", "production", (8, 0), 16, "fa2", False,
-                   optimizations=SM80_OPTIMIZATIONS,
-                   tiles=((64, 64), (64, 128), (128, 64), (128, 128)))
+PROFILE = Profile("a100a800", "Ampere", "production", (8, 0), 16, "fa2", False,
+                  optimizations=SM80_OPTIMIZATIONS,
+                  tiles=((64, 64), (64, 128), (128, 64), (128, 128)))

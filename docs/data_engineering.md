@@ -83,6 +83,11 @@ three fixed cases, three held-out cases and at least 90% of 30 additional
 independent cases pass. Its metrics are separate from the engineering training
 and replay results.
 
+The later single-GPU Run3 acceptance used the existing 16,384-entry LCCC
+tokenizer snapshot (`1cc33265e9b2c944cb4ad2e32e868fb6d58c098e71a37e742e2db8a0da86b7d6`).
+On Gutenberg ID 100 it produced 4,631,982 consecutive tokens. See
+[Run3 acceptance](final_acceptance.md) for the recorded results and limitations.
+
 The recorded cloud run used an RTX 3090 and a legacy PyTorch 2.4 image with
 compatibility shims for two API calls; project-required PyTorch is 2.9.1.
 The native BPE tokenizer produced 2,133,323 tokens, and the one-layer GDN model

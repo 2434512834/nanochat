@@ -13,8 +13,6 @@ from experiments.instruction_comparison.data import GROUPS, read_split, sha, wri
 from nanochat.checkpoint_manager import build_model
 from nanochat.common import resolve_precision_policy
 from nanochat.engine import Engine
-from nanochat.reasoning.gpu_two_stage import InstructionRuntime
-from nanochat.reasoning.instruction_normalization import frame
 
 
 def training_stats(root, arm, final_step, records, journal):
@@ -85,20 +83,15 @@ def measure(call, device, repeats):
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-        marks = {}
-        def mark(name):
-            if name in ("understand_end", "execute_start"):
-                marks[name] = time.perf_counter()
         cpu, wall = time.process_time(), time.perf_counter()
         if cuda:
             start.record()
-        result = checked(lambda: call(mark))
+        result = checked(call)
         if cuda:
             end.record()
             end.synchronize()
         timings.append(dict(wall_ms=1000*(time.perf_counter()-wall), cpu_ms=1000*(time.process_time()-cpu),
                             gpu_ms=start.elapsed_time(end) if cuda else None,
-                            switch_ms=1000*(marks["execute_start"]-marks["understand_end"]) if len(marks)==2 else None,
                             peak_bytes=torch.cuda.max_memory_allocated(device) if cuda else None,
                             status=result["status"]))
     return timings
@@ -129,72 +122,47 @@ def tokenizer_description(tok):
 def evaluate_arm(args, manifest, splits, arm, stream, train_answers):
     device = torch.device(args.device)
     chunk = getattr(args, "prefill_chunk_size", None)
-    sampler = getattr(args, "ins_sampler", "eager")
-    model,tok,meta = build_model(args.run/arm,args.steps,device,"eval",attention_backend="sdpa",
-                                 precision_policy=resolve_precision_policy(device,manifest.get("compute_dtype","float32")))
+    model, tok, meta = build_model(args.run / arm, args.steps, device, "eval", attention_backend="sdpa",
+                                   precision_policy=resolve_precision_policy(device, manifest.get("compute_dtype", "float32")))
     contract = meta["instruction_comparison"]["contract"]
-    if (contract["manifest"] != sha((args.run/"manifest.json").read_bytes()) or contract["arm"] != arm
+    if (contract["manifest"] != sha((args.run / "manifest.json").read_bytes()) or contract["arm"] != arm
             or contract["steps"] != args.steps):
         raise ValueError("Evaluation requires the frozen experiment's final checkpoint")
-    engine = Engine(model,tok)
-    ref = InstructionRuntime(engine,"two-pass-reference")
-    mode = "two-pass-gpu-resident" if device.type=="cuda" else "two-pass-reference"
-    runtime = InstructionRuntime(engine,mode,sampler=sampler,prefill_chunk_size=chunk) if arm in ("B","C") else None
-    result = []
-    limits = dict(max_understanding_tokens=args.understanding_budget, max_execution_tokens=args.answer_budget)
-    for route in (("direct",) if arm=="A" else ("two_stage",) if arm=="B" else ("direct","two_stage")):
-        two = route=="two_stage"
-        def predict(x, show=False, observe=None):
-            if two:
-                return runtime.generate(x, show_understanding=show, observe=observe, **limits)
-            return direct(engine,x,args.answer_budget,chunk)
-        checked(lambda: predict(next(iter(splits.values()))[0]["input"]))
-        for group, records in splits.items():
-            scores, meanings, oracles, times = [], [], [], []
-            for idx,row in enumerate(records):
-                actual = checked(lambda: predict(row["input"],show=two))
-                correct = actual["status"]=="finished" and actual["content"]==row["answer"]
-                scores.append(correct)
-                oracle = None
-                if two:
-                    meanings.append(actual.get("understanding")==row["understanding"])
-                    p,s = frame(tok,"execute")
-                    def oracle_call():
-                        ids,stop = ref._reference("execute",p+tok.encode(row["understanding"])+s,args.answer_budget,
-                                                  lambda:None,None)
-                        return dict(status=stop, content=tok.decode(ids))
-                    oracle = checked(oracle_call)
-                    oracles.append(oracle["status"]=="eos" and oracle["content"]==row["answer"])
-                timing = measure(lambda observe: predict(row["input"],observe=observe),device,args.repeats)
-                times.extend(timing)
-                stream.write(json.dumps(dict(arm=arm, route=route, checkpoint=meta["checkpoint_id"], group=group,
-                                             source_record=idx, annotation=row, actual=actual, correct=correct,
-                                             answer_seen_in_train=row["answer"] in train_answers,
-                                             oracle=oracle, timing=timing),ensure_ascii=False,allow_nan=False)+"\n")
-            wall = [t["wall_ms"] for t in times]
-            result.append(dict(group=group,arm=arm,route=route,checkpoint=meta["checkpoint_id"],n=len(records),
-                               correct=sum(scores),accuracy=statistics.mean(scores),
-                               **answer_overlap(records, scores, train_answers),
-                               understanding=statistics.mean(meanings) if two else None,
-                               oracle_execution=statistics.mean(oracles) if two else None,
-                               p50_ms=percentile(wall,.5),p95_ms=percentile(wall,.95),
-                               cpu_ms=statistics.mean(t["cpu_ms"] for t in times),
-                               gpu_ms=statistics.mean(t["gpu_ms"] for t in times) if device.type=="cuda" else None,
-                               peak_bytes=max(t["peak_bytes"] for t in times) if device.type=="cuda" else None,
-                               switch_ms=statistics.mean(v) if (v:=[t["switch_ms"] for t in times if t["switch_ms"] is not None]) else None))
-    return result, contract
-
+    engine = Engine(model, tok)
+    predict = lambda question: direct(engine, question, args.answer_budget, chunk)
+    checked(lambda: predict(next(iter(splits.values()))[0]["input"]))
+    results = []
+    for group, records in splits.items():
+        scores, timings = [], []
+        for index, row in enumerate(records):
+            actual = checked(lambda: predict(row["input"]))
+            correct = actual["status"] == "finished" and actual["content"] == row["answer"]
+            scores.append(correct)
+            timing = measure(lambda: predict(row["input"]), device, args.repeats)
+            timings.extend(timing)
+            stream.write(json.dumps(dict(arm=arm, route="direct", checkpoint=meta["checkpoint_id"],
+                                         group=group, source_record=index, annotation=row, actual=actual,
+                                         correct=correct, answer_seen_in_train=row["answer"] in train_answers,
+                                         timing=timing), ensure_ascii=False, allow_nan=False) + "\n")
+        wall = [item["wall_ms"] for item in timings]
+        results.append(dict(group=group, arm=arm, route="direct", checkpoint=meta["checkpoint_id"],
+                            n=len(records), correct=sum(scores), accuracy=statistics.mean(scores),
+                            **answer_overlap(records, scores, train_answers),
+                            p50_ms=percentile(wall, .5), p95_ms=percentile(wall, .95),
+                            cpu_ms=statistics.mean(item["cpu_ms"] for item in timings),
+                            gpu_ms=statistics.mean(item["gpu_ms"] for item in timings) if device.type == "cuda" else None,
+                            peak_bytes=max(item["peak_bytes"] for item in timings) if device.type == "cuda" else None))
+    return results, contract
 
 def evaluate(args):
     destination = getattr(args,"output",None) or args.run/"evaluation"
     if destination.exists():
         raise FileExistsError(destination)
-    if min(args.answer_budget,args.understanding_budget,args.repeats) < 1:
-        raise ValueError("Budgets and timing repeats must be positive")
+    if min(args.answer_budget, args.repeats) < 1:
+        raise ValueError("Answer budget and timing repeats must be positive")
     chunk = getattr(args, "prefill_chunk_size", None)
-    sampler = getattr(args, "ins_sampler", "eager")
-    if chunk is not None and chunk < 1 or args.device != "cuda" and (sampler != "eager" or chunk is not None):
-        raise ValueError("A positive prefill chunk size and CUDA Graph sampling require CUDA")
+    if chunk is not None and chunk < 1:
+        raise ValueError("Prefill chunk size must be positive")
     manifest = json.loads((args.run/"manifest.json").read_text())
     names = ("dev",) if manifest["smoke"] else (
         ("dev", "test") if "workbook" in manifest else ["blind/"+g for g in GROUPS]
@@ -225,16 +193,14 @@ def evaluate(args):
                  "本次只验证开发样例上的运行路径。正式盲测及联合训练的效果仍待验证。" if manifest["smoke"]
                  else "结果分别来自工作簿中冻结的验证集和测试集。两者均未用于分词器训练或梯度更新。" if "workbook" in manifest
                  else "以下结果来自冻结的盲测集，使用最后一次预定更新的权重。新问法组可复用训练中见过的执行输入。",
-                 "", f"种子 {manifest['seed']}，每组 {args.steps} 次更新，每题计时 {args.repeats} 次。设备 {args.device}。"
-                 "耗时测量关闭理解展示和轨迹导出，包含完整请求；标准理解的执行结果仅用于诊断。",
-                 "", "|分组|训练组|路径|答案正确|理解正确率|标准理解执行正确率|P50 / P95 (ms)|CPU (ms)|峰值显存 (MiB)|",
-                 "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+                 "", f"种子 {manifest['seed']}，每组 {args.steps} 次更新，每题计时 {args.repeats} 次。设备 {args.device}。",
+                 "所有组均以原始用户输入直接生成答案。",
+                 "", "|分组|训练组|路径|答案正确|P50 / P95 (ms)|CPU (ms)|峰值显存 (MiB)|",
+                 "|---|---|---|---:|---:|---:|---:|"]
         for r in rows:
-            def pct(key):
-                return "不适用" if r[key] is None else f"{r[key]:.1%}"
             peak = "不适用" if r["peak_bytes"] is None else f"{r['peak_bytes']/2**20:.2f}"
-            lines.append(f"|{r['group']}|{r['arm']}|{r['route']}|{r['correct']}/{r['n']}|{pct('understanding')}|"
-                         f"{pct('oracle_execution')}|{r['p50_ms']:.2f} / {r['p95_ms']:.2f}|{r['cpu_ms']:.2f}|{peak}|")
+            lines.append(f"|{r['group']}|{r['arm']}|{r['route']}|{r['correct']}/{r['n']}|"
+                         f"{r['p50_ms']:.2f} / {r['p95_ms']:.2f}|{r['cpu_ms']:.2f}|{peak}|")
         lines += ["", "## 按训练集是否包含相同答案统计", "",
                   "按完整答案原文匹配，逐行计分。相同答案可能对应不同问法。", "",
                   "|分组|训练组|路径|已见答案正确数 / 题数|未见答案正确数 / 题数|",
@@ -254,11 +220,10 @@ def evaluate(args):
                          f"{s['supervised_targets']}|{s['update_seconds']:.3f}|")
         lines += ["", "## 配对差值", ""]
         for group in splits:
-            a,b,c,d = [r for r in rows if r["group"]==group]
-            for name,x,y in (("C 直接相对 A",c,a),("C 两阶段相对 B",d,b),("同一 C 两阶段相对直接",d,c)):
+            a,b,c = [r for r in rows if r["group"]==group]
+            for name,x,y in (("B 相对 A",b,a),("C 相对 A",c,a),("C 相对 B",c,b)):
                 lines.append(f"- {group}，{name}：答案准确率差 {(x['accuracy']-y['accuracy'])*100:+.1f} 个百分点，"
                              f"P50 耗时差 {x['p50_ms']-y['p50_ms']:+.2f} ms。")
-            lines.append(f"- {group}，C 相对 B 的理解完全匹配率差 {(d['understanding']-b['understanding'])*100:+.1f} 个百分点。")
         if manifest.get("workbook", {}).get("kept_all_rows"):
             lines += ["", "按工作簿原始划分保留每一行。未见答案按完整字符串区分，问法和局部内容仍可能重叠。"]
         elif not manifest["template_ids_complete"]:
@@ -269,8 +234,7 @@ def evaluate(args):
                   "记录数和计算容量分别统计，单种子结果只描述本次数据与配置。"]
         (folder/"报告.md").write_text("\n".join(lines)+"\n",encoding="utf8")
         write_json(folder/"settings.json",dict(contract=contracts[0], answer_budget=args.answer_budget,
-                   understanding_budget=args.understanding_budget,repeats=args.repeats,evaluation_device=args.device,
-                   prefill_chunk_size=chunk, instruction_sampler=sampler,
+                   repeats=args.repeats,evaluation_device=args.device, prefill_chunk_size=chunk,
                    weights={arm: json.loads((args.run/arm/f"meta_{args.steps:06d}.json").read_text())
                             ["instruction_comparison"]["contract"]["weights"] for arm in ("A","B","C")}))
         folder.rename(destination)

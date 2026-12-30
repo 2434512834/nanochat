@@ -75,15 +75,6 @@ def main(argv=None):
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
-    parser.add_argument("--ins-execution-mode", choices=("direct", "two-pass-reference", "two-pass-gpu-resident"),
-                        default="direct")
-    parser.add_argument("--max-understanding-tokens", type=int, default=32)
-    parser.add_argument("--max-execution-tokens", type=int, default=128)
-    parser.add_argument("--ins-total-budget", type=int)
-    parser.add_argument("--ins-timeout", type=float, help="ISN wall-clock timeout in seconds")
-    parser.add_argument("--ins-sampler", choices=("eager", "compile", "cuda-graph"), default="eager")
-    parser.add_argument("--ins-strict-cache", action="store_true", help="Read and check each device KV position on host")
-    parser.add_argument("--show-understanding", type=int, choices=(0, 1), default=0)
     parser.add_argument("--verify-arithmetic", action="store_true",
                         help="Verify explicit integer arithmetic answers and retry one clear mismatch")
     parser.add_argument("--show-reasoning", type=int, choices=(0, 1), default=0,
@@ -115,17 +106,6 @@ def main(argv=None):
 
 
 def run_chat(args, parser):
-    two_pass = args.ins_execution_mode != "direct"
-    if args.ins_sampler != "eager" and args.ins_execution_mode != "two-pass-gpu-resident":
-        parser.error("--ins-sampler requires two-pass-gpu-resident")
-    if not two_pass and (args.show_understanding or args.ins_timeout is not None or args.ins_total_budget is not None):
-        parser.error("Understanding output, ISN timeout and total budget require a two-pass mode")
-    if two_pass and (args.control_level is not None or args.speculative or args.system
-                     or args.answer_mode != "chat" or args.verify_arithmetic or args.prefix_cache_mib
-                     or args.prefill_chunk_size or args.repetition_penalty != 1 or args.tools == "calculator"
-                     or args.enable_tools or args.temperature not in (None, 0) or args.generation_config
-                     or args.max_new_tokens is not None or args.top_p != 1 or args.top_k not in (None, 0)):
-        parser.error("ISN uses independent greedy native requests and dedicated phase budgets")
     overrides = {k: getattr(args, k) for k in QSA_DEFAULTS if getattr(args, k) is not None}
     if args.control_level is not None and (args.speculative or args.verify_arithmetic):
         parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
@@ -181,31 +161,6 @@ def run_chat(args, parser):
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
         options = {"prefix_cache_bytes": args.prefix_cache_mib << 20} if args.prefix_cache_mib else {}
         engine = Engine(model, tokenizer, policy, **options)
-    if two_pass:
-        from nanochat.reasoning.gpu_two_stage import InstructionRuntime
-        runtime = InstructionRuntime(engine, args.ins_execution_mode, sampler=args.ins_sampler,
-                                     strict_cache=args.ins_strict_cache)
-        while True:
-            try:
-                question = args.prompt if one_shot else input("User: ")
-            except (KeyboardInterrupt, EOFError):
-                return 0
-            if not one_shot and question in ("quit", "exit"):
-                return 0
-            try:
-                result = runtime.generate(question, max_understanding_tokens=args.max_understanding_tokens,
-                                          max_execution_tokens=args.max_execution_tokens, timeout=args.ins_timeout,
-                                          total_budget=args.ins_total_budget, show_understanding=args.show_understanding)
-            except ValueError as exc:
-                result = dict(status="failed", content="", error=str(exc))
-            if args.json or result["status"] != "finished":
-                print(json.dumps(result, ensure_ascii=False))
-            else:
-                if args.show_understanding:
-                    print("理解", result["understanding"])
-                print(result["content"])
-            if one_shot:
-                return 0 if result["status"] == "finished" else 3
     # Leave one slot for the assistant ending in both one-shot and interactive CLI requests.
     generation_budget = request_budget(generation.max_new_tokens)
     generation_kwargs = generation.engine_kwargs()

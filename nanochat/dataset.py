@@ -1,4 +1,7 @@
-"""Utilities for reading locally prepared pretraining dataset shards."""
+"""定位并校验本地预训练数据分片。
+
+此模块处理数据集路径和文件身份；批次打包逻辑位于 dataloader.py。
+"""
 
 import os
 import hashlib

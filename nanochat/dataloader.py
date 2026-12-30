@@ -1,9 +1,8 @@
-"""
-Distributed dataloaders for pretraining.
+"""读取预训练文档并构造分布式训练或评估批次。
 
-Each row starts with the oldest buffered document, then packs complete
-documents by best fit. Long documents continue on later rows. Evaluation
-stops after a single pass, padding the final batch as needed.
+默认从缓冲区中最早的文档开始一行，再按最佳适配填入完整文档。
+过长的文档续接到后续行；评估只遍历一次数据，必要时填充最后一批。
+训练恢复所需的数据游标由带状态的加载器返回。
 """
 
 import hashlib

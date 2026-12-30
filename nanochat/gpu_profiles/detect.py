@@ -1,3 +1,5 @@
+"""识别 GPU 型号，并把 A100/A800 映射到同一套 SM80 优化配置。"""
+
 from importlib import import_module
 import re
 import unicodedata
@@ -16,6 +18,10 @@ def normalize(value):
 def lookup(key):
     if key not in MODELS:
         raise ValueError(f"Unknown GPU profile {key}")
+    if key in ("a100", "a800"):
+        # Both names select the same SM80 implementation and FA2 default.
+        from .ampere_sm80 import PROFILE
+        return PROFILE
     return import_module(f"{__package__}.gpu_{key}").PROFILE
 
 
