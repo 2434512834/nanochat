@@ -158,7 +158,8 @@ root, output = map(Path, sys.argv[1:])
 runs = {mode: json.loads((root / f"{mode}.json").read_text())
         for mode in ("off", "miss", "hit", "resume")}
 digests = {mode: [row["sha256"] for row in run["batches"]] for mode, run in runs.items()}
-if not (digests["off"] == digests["miss"] == digests["hit"] and digests["resume"] == digests["off"][3:5]):
+# The saved loader state is the cursor before the unconsumed batch at index 2.
+if not (digests["off"] == digests["miss"] == digests["hit"] and digests["resume"] == digests["off"][2:4]):
     raise ValueError("Cold, hot or resumed packing changed the input, target or document order")
 output.write_text(json.dumps({"bitwise_equal": True, "reports": str(root), "batch_sha256": digests}, indent=2) + "\n")
 PY

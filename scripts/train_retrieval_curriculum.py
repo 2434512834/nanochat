@@ -11,6 +11,7 @@ import torch
 
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.common import resolve_precision_policy
+from nanochat.context_policy import resolve_context_policy
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
@@ -86,6 +87,7 @@ def main(argv=None):
         model = GPT(cfg).to(device)
         model.init_weights()
         model.configure_attention_backend(device, "sdpa")
+        model.context_policy = resolve_context_policy(model.config)
         parent = None
     else:
         model, tokenizer, meta = build_model(args.checkpoint_dir, args.checkpoint_step, device, "eval",
