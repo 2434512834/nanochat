@@ -25,7 +25,7 @@ def audit(dataset, directory):
     tokenizer = RustBPETokenizer.from_directory(directory)
     if tokenizer.get_vocab_size() != 16384:
         raise ValueError("Run 5 requires a vocabulary of 16384")
-    actual_special = {name: tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
+    actual_special = {name: tokenizer.encode_special(name) for name in sorted(tokenizer.get_special_tokens())}
     if actual_special != SPECIAL_TOKEN_IDS_V1:
         raise ValueError("Unexpected special token mapping")
     texts = list(islice(validation_texts(dataset), 4000))
@@ -50,11 +50,14 @@ def audit(dataset, directory):
     cjk = sum(0x4E00 <= ord(ch) <= 0x9FFF for text in texts for ch in text)
     single_bytes = {token for token in set().union(*map(set, encoded))
                     if len(tokenizer.decode_single_token_bytes(token)) == 1}
+    non_ascii_bytes = {token for token in single_bytes if tokenizer.decode_single_token_bytes(token)[0] >= 128}
     return {
         "tokenizer_sha256": tokenizer_sha256(tokenizer), "vocab_size": tokenizer.get_vocab_size(),
         "special_ids": actual_special, "validation": metrics, "probes": probes,
         "cjk_unified_chars_per_token": cjk / metrics["tokens"],
         "single_byte_token_fraction": sum(token in single_bytes for row in encoded for token in row) / metrics["tokens"],
+        "non_ascii_byte_token_fraction": sum(token in non_ascii_bytes for row in encoded
+                                            for token in row) / metrics["tokens"],
         "tokens_per_doc_p50_p90_p99": [percentiles[i] for i in (49, 89, 98)],
         "encode_tokens_per_second": metrics["tokens"] / encode_seconds,
         "decode_tokens_per_second": metrics["tokens"] / decode_seconds,

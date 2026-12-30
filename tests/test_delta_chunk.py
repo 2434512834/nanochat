@@ -41,11 +41,14 @@ def test_chunk_vs_scan(layer, packed, device):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
                     reason="requires native CUDA BF16")
-@pytest.mark.parametrize("layer", [GatedDeltaNet, KimiDeltaAttention])
+@pytest.mark.parametrize("layer,length", [
+    *((GatedDeltaNet, length) for length in (17, 65, 69, 127, 128, 129, 257, 512, 1024)),
+    (KimiDeltaAttention, 69),
+])
 @pytest.mark.parametrize("packed", [True, False])
-def test_cuda_bf16_chunk_against_fp32_scan(layer, packed, record_property):
+def test_cuda_bf16_chunk_against_fp32_scan(layer, length, packed, record_property):
     generator = torch.Generator(device="cuda").manual_seed(91)
-    batch, length, heads, dim = 2, 69, 4, 16
+    batch, heads, dim = 2, 4, 16
     net = layer(GPTConfig(n_head=heads, n_kv_head=heads, n_embd=heads * dim), 0).cuda()
     channels = net.taps.size(0)
 
@@ -59,8 +62,8 @@ def test_cuda_bf16_chunk_against_fp32_scan(layer, packed, record_property):
     keep = None
     if packed:
         keep = torch.ones(batch, length, device="cuda", dtype=torch.bool)
-        keep[0, [3, 16, 31, 48, 67]] = False
-        keep[1, [1, 2, 32, 65]] = False
+        keep[0, [i for i in (3, 16, 31, 48, 67) if i < length]] = False
+        keep[1, [i for i in (1, 2, 32, 65) if i < length]] = False
 
     def evaluate(values, parallel):
         leaves = tuple(tensor.detach().requires_grad_() for tensor in values)

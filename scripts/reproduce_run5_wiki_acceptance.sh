@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
-  echo 'usage: reproduce_run5_wiki_acceptance.sh WORK {data|tokenizer|cache|short|resume|base|eval|retrieval|long-resource|through-base}' >&2
+  echo 'usage: reproduce_run5_wiki_acceptance.sh WORK {source|data|tokenizer|cache|short|resume|base|resume-base|eval|retrieval|long-resource|through-base}' >&2
   exit 2
 fi
 work=$(realpath -m "$1")
@@ -17,11 +17,11 @@ export NANOCHAT_OFFLINE=1
 dataset="$work/derived/wikipedia_zh"
 tokenizer="$work/tokenizer"
 reports="$work/reports"
+if [[ $stage != data && -s "$reports/admitted-dataset.path" ]]; then
+  dataset=$(cat "$reports/admitted-dataset.path")
+fi
 model_tag=wiki-base-1000-run5
 dataset_config="$repo/configs/data/wikipedia_zh.yaml"
-data_cli=(--config "$dataset_config" --dataset-path "$work/source")
-tokenizer_cli=(--dataset-path "$dataset" --vocab-size 16384 --mode bpe
-  --max-chars 50000000 --doc-cap 10000 --seed 42 --output-dir "$tokenizer")
 
 passed() {
   printf '%s\n' PASS > "$reports/$1.status"
@@ -34,19 +34,56 @@ require_pass() {
   fi
 }
 
+download() {
+  local sdk_python=${NANOCHAT_RUN5_MODELSCOPE_PYTHON:-$py}
+  "$sdk_python" - "$work/source/raw" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+destination = Path(sys.argv[1])
+file = destination / "wikipedia-cn-20230720-filtered.jsonl"
+if not file.is_file():
+    from modelscope.hub.snapshot_download import dataset_snapshot_download
+    dataset_snapshot_download("AI-ModelScope/wikipedia-cn-20230720-filtered",
+                              revision="v1", local_dir=str(destination), allow_patterns=[file.name, "README.md"])
+with file.open("rb") as stream:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+if digest != "019a353455d4d4d456461d6d0bc8a1279e33313f84c3021592689a3d0d10d9d5":
+    raise ValueError("Downloaded blob does not match the pinned repository revision")
+file.chmod(0o444)
+PY
+  passed source
+}
+
 data() {
+  local source="$work/source" derived="$work/derived" repeated="$work/derived-repeat"
+  local suffix=""
+  require_pass source
   if [[ ! -s "$work/source/source_manifest.json" ]]; then
     "$py" -m scripts.prepare_run5_wiki --source-dir "$work/source" \
       --raw "$work/source/raw/wikipedia-cn-20230720-filtered.jsonl" > "$reports/source-adapter.json"
   fi
-  "$py" -m data.cli inspect "${data_cli[@]}" --sample-size 1 > "$reports/data_inspect.json"
-  "$py" -m data.cli validate "${data_cli[@]}" > "$reports/data_validate.json"
-  "$py" -m data.cli convert "${data_cli[@]}" --output-dir "$work/derived" --workers 4 \
-    --reuse-existing > "$reports/data_conversion.json"
-  "$py" -m data.cli verify --dataset-dir "$dataset" --reject-cross-split > "$reports/data_verify.json"
-  "$py" -m data.cli convert "${data_cli[@]}" --output-dir "$work/derived-repeat" --workers 1 \
-    --reuse-existing > "$reports/data_conversion_repeat.json"
-  "$py" - "$dataset" "$work/derived-repeat/wikipedia_zh" "$reports" <<'PY'
+  if [[ ${NANOCHAT_RUN5_WIKI_VARIANT:-original} == clean ]]; then
+    source="$work/source-clean"
+    derived="$work/derived-clean"
+    repeated="$work/derived-clean-repeat"
+    suffix="-clean"
+    if [[ ! -s "$source/quarantine.json" ]]; then
+      "$py" -m scripts.quarantine_run5_wiki --dataset "$dataset" \
+        --corpus "$work/source/wiki_canonical/wikipedia-cn-20230720-filtered.jsonl" --output "$source"
+    fi
+  fi
+  dataset="$derived/wikipedia_zh"
+  local data_cli=(--config "$dataset_config" --dataset-path "$source")
+  "$py" -m data.cli inspect "${data_cli[@]}" --sample-size 1 > "$reports/data_inspect$suffix.json"
+  "$py" -m data.cli validate "${data_cli[@]}" > "$reports/data_validate$suffix.json"
+  "$py" -m data.cli convert "${data_cli[@]}" --output-dir "$derived" --workers 4 \
+    --reuse-existing > "$reports/data_conversion$suffix.json"
+  "$py" -m data.cli verify --dataset-dir "$dataset" --reject-cross-split > "$reports/data_verify$suffix.json"
+  "$py" -m data.cli convert "${data_cli[@]}" --output-dir "$repeated" --workers 1 \
+    --reuse-existing > "$reports/data_conversion_repeat$suffix.json"
+  "$py" - "$dataset" "$repeated/wikipedia_zh" "$reports/data_reproducibility$suffix.json" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -58,30 +95,34 @@ def fingerprint(root):
     return {split: {name: sha256_file(root / name) for name in spec["shards"]}
             for split, spec in doc["splits"].items() if spec["rows"] > 0}
 
-primary, repeat, reports = map(Path, sys.argv[1:])
+primary, repeat, output = map(Path, sys.argv[1:])
 first = fingerprint(primary)
 if set(first) != {"train", "val", "test"} or first != fingerprint(repeat):
     raise ValueError("Repeated conversion differs or a split is empty")
-(reports / "data_reproducibility.json").write_text(json.dumps(first, indent=2) + "\n")
+output.write_text(json.dumps(first, indent=2) + "\n")
 PY
   # Limits are resource ceilings. Reaching one fails this stage without certifying the split.
   if [[ ! -s "$dataset/near_duplicate_report.json" ]]; then
     "$py" -m data.cli near-duplicates --dataset-dir "$dataset" --full-scan \
       --max-docs 300000 --max-pairs 10000 --max-chars 2000000 \
       --max-index-postings 22000000 --max-index-shingles 42000000 \
-      --max-candidate-comparisons 250000000 > "$reports/data_duplicates.json"
+      --max-candidate-comparisons 250000000 > "$reports/data_duplicates$suffix.json"
   fi
   local review=()
   if [[ -n ${NANOCHAT_RUN5_NEAR_REVIEW:-} ]]; then
     review=(--review-file "$NANOCHAT_RUN5_NEAR_REVIEW")
   fi
-  "$py" -m data.cli split-audit --dataset-dir "$dataset" "${review[@]}" \
-    --output "$reports/data_split_audit.json"
+  local audit
+  audit=$(mktemp -d "$reports/split-audit.XXXXXX")
+  "$py" -m data.cli split-audit --dataset-dir "$dataset" "${review[@]}" --output "$audit/result.json"
+  printf '%s\n' "$dataset" > "$reports/admitted-dataset.path"
   passed data
 }
 
 train_tokenizer() {
   require_pass data
+  local tokenizer_cli=(--dataset-path "$dataset" --vocab-size 16384 --mode bpe
+    --max-chars 50000000 --doc-cap 10000 --seed 42 --output-dir "$tokenizer")
   if [[ ! -s "$tokenizer/tokenizer.json" ]]; then
     "$py" -m scripts.tok_train "${tokenizer_cli[@]}" --retrain > "$reports/tokenizer-train.log"
   fi
@@ -127,16 +168,23 @@ PY
 }
 
 base_train() {
-  local tag=$1 steps=$2 mode=$3
+  local tag=$1 steps=$2 mode=$3 resume_step=${4:-}
   local warmup=40 save=250 val=100
   if [[ $mode == short ]]; then
     warmup=0; save=0; val=-1
   fi
-  local tokenizer_sha
-  tokenizer_sha=$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tokenizer_sha256"])' \
-    "$reports/tokenizer-quality.json")
+  local tokenizer_sha log="$reports/$tag.log"
+  local checkpoint_args=()
+  if [[ -n "$resume_step" ]]; then
+    checkpoint_args=(--resume-from-step "$resume_step")
+    log="$reports/$tag-resume-$resume_step.log"
+  else
+    tokenizer_sha=$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tokenizer_sha256"])' \
+      "$reports/tokenizer-quality.json")
+    checkpoint_args=(--tokenizer-dir "$tokenizer" --tokenizer-sha256 "$tokenizer_sha")
+  fi
   NANOCHAT_BASE_DIR="$work/base" "$py" -m scripts.base_train \
-    --dataset-path "$dataset" --tokenizer-dir "$tokenizer" --tokenizer-sha256 "$tokenizer_sha" \
+    --dataset-path "$dataset" "${checkpoint_args[@]}" \
     --device-type=cuda --training-mode=single --compute-dtype=bfloat16 --fp32-matmul-mode=strict \
     --attention-backend=sdpa --attention=mha --depth=8 --aspect-ratio=64 --head-dim=64 \
     --ffn-hidden-dim=1472 --ffn-align=64 --ffn-activation=swiglu --text-profile=plain \
@@ -147,7 +195,7 @@ base_train() {
     --warmdown-ratio=.65 --final-lr-frac=.05 --eval-every="$val" --eval-tokens=16384 \
     --save-every="$save" --save-every-seconds=0 --core-metric-every=-1 --sample-every=-1 \
     --cuda-graph=off --compile-projection=off --compile-rmsnorm=off --tune-gemm=off \
-    --grouped-gemm=off --moe-fusion=off --fused-ce=off > "$reports/$tag.log" 2>&1
+    --grouped-gemm=off --moe-fusion=off --fused-ce=off > "$log" 2>&1
 }
 
 short() {
@@ -172,6 +220,13 @@ resume() {
 base() {
   require_pass resume
   base_train "$model_tag" 1000 full
+  passed base
+}
+
+resume_base() {
+  require_pass resume
+  local step=${NANOCHAT_RUN5_RESUME_STEP:?Specify the last committed BASE step}
+  base_train "$model_tag" 1000 full "$step"
   passed base
 }
 
@@ -218,7 +273,7 @@ long_resource() {
     steps=2
     if [[ $length == 1048576 ]]; then steps=3; fi
     local result="$work/long-probe/$length"
-    if [[ -s "$result/result.json" ]]; then
+    if [[ -s "$result/$length/result.json" ]]; then
       "$py" -m scripts.accept_real_long_context --data "$input" --work "$result" --length "$length" \
         --steps "$steps" --compare-resume --device cuda --compute-dtype bfloat16 --verify-existing
     else
@@ -226,19 +281,26 @@ long_resource() {
         --steps "$steps" --compare-resume --device cuda --compute-dtype bfloat16
     fi
   done
+  for length in 8192 32768 131072 524288 1048576; do
+    if [[ ! -s "$work/long-probe/$length/$length/result.json" ]]; then
+      return
+    fi
+  done
   passed long-resource
 }
 
 case "$stage" in
+  source) download ;;
   data) data ;;
   tokenizer) train_tokenizer ;;
   cache) cache ;;
   short) short ;;
   resume) resume ;;
   base) base ;;
+  resume-base) resume_base ;;
   eval) evaluate ;;
   retrieval) retrieval ;;
   long-resource) long_resource ;;
-  through-base) data; train_tokenizer; cache; short; resume; base; evaluate ;;
+  through-base) download; data; train_tokenizer; cache; short; resume; base; evaluate ;;
   *) echo "Unknown Run 5 stage: $stage" >&2; exit 2 ;;
 esac

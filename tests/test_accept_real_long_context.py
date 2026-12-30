@@ -1,32 +1,24 @@
-"""Source and tokenizer identity must survive long-document token-cache hits."""
-
-import json
+"""Bind long-document resource inputs to their admitted source shards."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import torch
-
-from nanochat.tokenizer import RustBPETokenizer
 from scripts import accept_real_long_context as long_run
 
 
-def test_real_document_token_cache_binds_source_and_tokenizer(tmp_path, monkeypatch):
-    monkeypatch.setattr(long_run, "LENGTHS", (8,))
-    text = "The same continuous document contains enough words to cross the test boundary."
-    parquet = tmp_path / "source.parquet"
-    snapshot = tmp_path / "tokenizer.json"
-    work = tmp_path / "cache"
-    pq.write_table(pa.table({"text": [text]}), parquet)
-    tokenizer = RustBPETokenizer.train_from_iterator([text], 320)
-    snapshot.write_bytes(tokenizer.to_snapshot_bytes())
-
-    first, loaded = long_run.prepare_tokens(parquet, work, snapshot)
-    second, _ = long_run.prepare_tokens(parquet, work, snapshot)
-    assert torch.equal(first, second)
-    assert first.tolist() == loaded.encode(text)
-    assert json.loads((work / "token_cache.json").read_text())["tokenizer_sha256"]
-
-    pq.write_table(pa.table({"text": [text + " A changed source."]}), parquet)
-    with pytest.raises(ValueError, match="Source document or tokenizer changed"):
-        long_run.prepare_tokens(parquet, work, snapshot)
+def test_real_document_plan_binds_source_bytes(tmp_path):
+    for split, text in (("train", "A continuous training document."), ("val", "An independent article.")):
+        directory = tmp_path / split
+        directory.mkdir()
+        pq.write_table(pa.table({"text": [text]}), directory / "source.parquet")
+    train = tmp_path / "train/source.parquet"
+    root, first = long_run._dataset_paths(tmp_path)
+    assert root == tmp_path and first == long_run._dataset_paths(None, train)[1]
+    assert first["train"]["sha256"] != first["val"]["sha256"]
+    pq.write_table(pa.table({"text": ["A changed training document."]}), train)
+    _, second = long_run._dataset_paths(tmp_path)
+    assert first["train"]["sha256"] != second["train"]["sha256"]
+    assert first["val"] == second["val"]
+    pq.write_table(pa.table({"text": ["first", "second"]}), train)
+    with pytest.raises(ValueError, match="one source row"):
+        long_run._dataset_paths(tmp_path)

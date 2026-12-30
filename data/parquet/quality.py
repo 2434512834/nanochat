@@ -15,7 +15,7 @@ import random
 import sqlite3
 import tempfile
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
@@ -71,10 +71,10 @@ def _character_shingles(text: str) -> set[str]:
     return {normalized[index:index + 5] for index in range(max(1, len(normalized) - 4))}
 
 
-def _shingle_prefix(shingles: set[str], threshold: float | Fraction) -> list[str]:
+def _shingle_prefix(shingles: set[str], threshold: float | Fraction, order=None) -> list[str]:
     # If Jaccard >= t, the first shared shingle must occur within both
     # globally ordered prefixes of length |S| - ceil(t*|S|) + 1.
-    ordered = sorted(shingles)
+    ordered = sorted(shingles, key=order)
     ratio = threshold if isinstance(threshold, Fraction) else Fraction(str(threshold))
     minimum = (ratio.numerator * len(ordered) + ratio.denominator - 1) // ratio.denominator
     return ordered[:len(ordered) - minimum + 1]
@@ -428,6 +428,27 @@ def near_duplicate_full_scan(
     posting_count = shingle_count = compared = comparisons = candidates = written = 0
     temporary = directory / f".near_duplicate_review.{uuid4().hex}.tmp"
     ratio = Fraction(str(threshold))
+    # Any fixed order gives the same prefix-filter recall. Visit rare held-out
+    # shingles first so common Wikipedia phrases do not flood the candidate set.
+    frequency = Counter()
+    frequency_rows = frequency_entries = 0
+    for split in ("val", "test"):
+        for shard in manifest["splits"][split]["shards"]:
+            with pq.ParquetFile(directory / shard) as parquet:
+                for batch in parquet.iter_batches(batch_size=1024, columns=["text"]):
+                    for text in batch.column(0).to_pylist():
+                        if not isinstance(text, str) or not text or len(text) > max_chars:
+                            raise ValueError("full-scan encountered empty or oversized text")
+                        frequency_rows += 1
+                        shingles = _character_shingles(text)
+                        frequency_entries += len(shingles)
+                        if frequency_rows > max_index_docs or frequency_entries > max_index_shingles:
+                            raise ValueError("full-scan held-out prefix order exceeds the index limits")
+                        frequency.update(shingles)
+
+    def shingle_order(shingle):
+        return frequency[shingle], shingle
+
     try:
         with temporary.open("x", encoding="utf-8") as review_stream:
             for split in ("val", "test", "train"):
@@ -442,7 +463,7 @@ def near_duplicate_full_scan(
                             if not isinstance(text, str) or not text or len(text) > max_chars:
                                 raise ValueError("full-scan encountered empty or oversized text")
                             shingles = _character_shingles(text)
-                            prefix = _shingle_prefix(shingles, ratio)
+                            prefix = _shingle_prefix(shingles, ratio, shingle_order)
                             candidate_ids = set()
                             for shingle in prefix:
                                 candidate_ids.update(postings.get(shingle, ()))
@@ -495,6 +516,7 @@ def near_duplicate_full_scan(
             raise ValueError("full-scan did not cover every manifest row")
         report = {
             "method": FULL_SCAN_METHOD,
+            "prefix_order": "held-out-document-frequency-then-lexical",
             "source_manifest_sha256": sha256_file(manifest_path),
             "threshold": threshold, "max_docs": max_docs, "max_pairs": max_pairs,
             "min_chars": 1, "max_chars": max_chars,
