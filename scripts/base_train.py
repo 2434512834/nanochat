@@ -36,6 +36,7 @@ from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.ffn import DEFAULT_FFN_ACTIVATION
 from nanochat.gpt import GPT
 from nanochat.gpt_compile import compile_gpt
+from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, resolve_execution_args
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.model_config import bind_model_config, legacy_qsa_runtime
@@ -113,6 +114,10 @@ parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
 parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
 args = parse_data_profile(parser, "base")
+try:
+    resolve_execution_args(args, base=True)
+except ValueError as error:
+    parser.error(str(error))
 if args.attention_config is not None and (args.resume or args.resume_from_step >= 0):
     parser.error("--attention-config applies only to fresh runs; resume uses checkpoint attention")
 if args.attention_config is not None:
@@ -303,7 +308,6 @@ if args.expert_parallel:
 from nanochat.training import configure_training_precision
 precision = configure_training_precision(
     device, args, parser, requested_backend, update_matmul_mode=True, cpu_execution=cpu_execution)
-compile_options = None
 compile_model = False
 if cpu_execution is not None:
     print0(f"CPU execution {json.dumps(cpu_execution.contract(), ensure_ascii=False)}")
@@ -412,6 +416,7 @@ if resuming:
     from nanochat.gpu_profiles.policy import restore_switches
     try:
         restore_switches(args, saved_user_options, cli_supplied)
+        resolve_execution_args(args, base=True, saved=saved_user_options)
     except ValueError as error:
         parser.error(str(error))
     for option in ("length_warmup", "gap_every", "fim_spm_rate"):
@@ -1140,13 +1145,13 @@ isolated_length_warmup = (length_plan is not None
 if isolated_length_warmup:
     user_config["graph_length_warmup"] = "isolated-v1"
 if strict_eager_model:
-    if args.compile_graph_model or args.compile_projection == "on" or args.compile_rmsnorm == "on":
+    if args.execution_mode == "compile" or args.compile_graph_model or args.compile_projection == "on" or args.compile_rmsnorm == "on":
         parser.error("Strict replay requires eager model execution. Disable model compilation options.")
     args.compile_projection = args.compile_rmsnorm = "off"
     # Apply to nested compiled functions as well as the training model wrapper.
     torch.compiler.set_stance("force_eager")
     print0("Strict replay: eager model execution")
-if args.compile_graph_model:
+if args.compile_graph_model or args.execution_mode in ("eager", "compile"):
     # Full-model compile already covers these operators. Keep outer graph capture.
     for name in ("compile_projection", "compile_rmsnorm"):
         if getattr(args, name) == "on":
@@ -1180,7 +1185,13 @@ if not graph_reason and (layer_monitor or (length_plan and any(
     parser.error("GAP or non-divisor length warmup requires --cuda-graph=off")
 if args.expert_parallel and not graph_reason:
     parser.error("Expert parallelism requires --cuda-graph=off")
-if cpu_execution is not None:
+if args.execution_mode == "eager":
+    compile_model = False
+elif args.execution_mode == "compile":
+    if strict_eager_model or layer_monitor or args.expert_parallel or activation_sampling(ops_config):
+        parser.error("Compile Only requires a model without eager-only features or expert parallelism")
+    compile_model = True
+elif cpu_execution is not None:
     if args.compile_graph_model:
         parser.error("--compile-graph-model requires CUDA")
     if cpu_execution.compile == "inductor":
@@ -1193,13 +1204,12 @@ elif args.compile_graph_model:
         parser.error(f"--compile-graph-model requires an active CUDA Graph: {graph_reason}")
     # The explicit GraphedTrainStep owns capture and static buffers.
     compile_model = True
-    compile_options = {"triton.cudagraphs": False}
 elif (not strict_eager_model and parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
       and not activation_sampling(ops_config)):
     compile_model = True
 if compile_model:
     # One full-model compilation entry; explicit CUDA Graph owns capture.
-    model = compile_gpt(model, dynamic=False, options=compile_options)
+    model = compile_gpt(model, dynamic=False, options=COMPILE_OPTIONS)
 gpu_report["compile_mode"] = (
     "compile_graph" if compile_model and not graph_reason
     else "compile_only" if compile_model

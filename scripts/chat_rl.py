@@ -153,10 +153,16 @@ parser.add_argument("--rl-active-only", action="store_true",
 from scripts.optimization_profile import add_stage_budget, stage_budget
 add_stage_budget(parser)
 parser.add_argument("--continual-config")
+from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execution, resolve_execution_args
 parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
+add_execution_mode(parser)
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified RL run")
 parser.add_argument("--run-id", help="Select a specific RL run when using --resume")
 args = parser.parse_args()
+try:
+    resolve_execution_args(args)
+except ValueError as error:
+    parser.error(str(error))
 if args.run_id is not None and not args.resume:
     parser.error("--run-id requires --resume")
 if args.resume and cli_supplied("model_step"):
@@ -542,9 +548,12 @@ try:
     # Training loop
 
     # Init the optimizer
-    from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
-    if graph_enabled(args, device, ddp_world_size):
-        enable_training_graphs(model)
+    from nanochat.gpu_profiles.stage_graph import configure_stage_execution
+    saved_execution = saved_rl_resume["config"] if resuming else None
+    resolve_execution_args(args, saved=saved_execution)
+    resolved_mode = configure_stage_execution(model, args, device, ddp_world_size)
+    user_config.update(execution_mode=args.execution_mode, cuda_graph=args.cuda_graph,
+                       model_execution=model_execution(resolved_mode, saved=saved_execution))
     if getattr(model, "control_embedding", None) is not None:
         # The rollout and replay policy both use unconditioned GSM8K prompts.
         model.control_embedding.requires_grad_(False)

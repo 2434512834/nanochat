@@ -128,11 +128,16 @@ def prepare_candidate(prepare, pair):
 
 class Transfer:
     """One CUDA stream per consumer. Model work remains on the caller's stream."""
-    def __init__(self, device):
+    def __init__(self, device, *, slots=None):
         self.device = torch.device(device)
-        enabled = flag("NANOCHAT_PREFETCH_H2D", bool(depth(device)))
+        slots = depth(device) if slots is None else slots
+        explicit = os.getenv("NANOCHAT_PREFETCH_H2D")
+        enabled = bool(slots) if explicit is None else explicit == "1"
+        if explicit not in (None, "0", "1"):
+            raise ValueError("NANOCHAT_PREFETCH_H2D must be 0 or 1")
         self.stream = (torch.cuda.Stream(device=self.device)
                        if self.device.type == "cuda" and enabled else None)
+        self.overlap = bool(slots and self.stream is not None and explicit == "1")
 
     def stage(self, tensors):
         """Stage data that depends on the current policy or replay decision."""
@@ -162,9 +167,9 @@ class Transfer:
 def batches(source, device, *, region=nullcontext, stats=None):
     """Consume in order. Optional stats measure host waits without GPU barriers."""
     device = torch.device(device)
-    transfer = Transfer(device)
     slots = depth(device)
-    overlap = transfer.stream is not None and slots and flag("NANOCHAT_PREFETCH_H2D")
+    transfer = Transfer(device, slots=slots)
+    overlap = transfer.overlap
 
     def uploaded():
         iterator = _ordered(source, slots, device)

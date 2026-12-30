@@ -105,8 +105,11 @@ def run(kind, argv=None, *, check_budget=lambda: None):
         parser.add_argument("--replay")
         parser.add_argument("--replay-ratio", type=float, default=0.)
     parser.add_argument("--continual-config")
+    from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execution, resolve_execution_args
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
+    add_execution_mode(parser)
     a = parser.parse_args(argv)
+    resolve_execution_args(a, argv=argv)
     if (a.source_step < 0 or a.steps < 1 or a.save_every < 0 or not 0 < a.lr < math.inf or
             not 0 <= a.max_bpb_increase < math.inf or
             not 0 <= a.replay_ratio < 1 or bool(a.replay) != bool(a.replay_ratio) or
@@ -192,9 +195,11 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     for param in model.parameters():
         if param.dtype == torch.bfloat16:
             param.data = param.detach().float()
-    from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
-    if graph_enabled(a, device):
-        enable_training_graphs(model)
+    from nanochat.gpu_profiles.stage_graph import configure_stage_execution
+    saved_execution = saved.get("user_config", {}) if a.resume else None
+    resolve_execution_args(a, saved=saved_execution, argv=argv)
+    resolved_mode = configure_stage_execution(model, a, device)
+    execution_record = model_execution(resolved_mode, saved=saved_execution)
     optimizer = model.setup_optimizer(unembedding_lr=a.lr, embedding_lr=a.lr,
                                       matrix_lr=a.lr, scalar_lr=a.lr, weight_decay=0.01,
                                       adamw_weight_decay=0.01)
@@ -208,6 +213,8 @@ def run(kind, argv=None, *, check_budget=lambda: None):
     if continual:
         check_stage_lr(a.lr, minimum_lr * continual.decay**continual.retries)
     metadata = dict(model_config=asdict(model.config), provenance=provenance, baseline=baseline,
+                    user_config=dict(execution_mode=a.execution_mode, cuda_graph=a.cuda_graph,
+                                     model_execution=execution_record),
                     precision_policy=meta["effective_precision_policy"])
     def train_batches():
         for index in range((a.resume or 0) + 1, a.steps + 1):

@@ -105,7 +105,9 @@ def enable_exact_short_backward(model, *, connect_zero_gradients=False):
 
 def main(mode):
     parser = argparse.ArgumentParser(description=f"Run nanochat {mode} from a verified checkpoint", allow_abbrev=False)
+    from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execution, resolve_execution_args
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
+    add_execution_mode(parser)
     if mode in ("cpt", "distill"):
         parser.add_argument("--quant-config", type=Path, default=argparse.SUPPRESS)
     parser.add_argument("--source-dir", type=Path, required=True)
@@ -179,6 +181,10 @@ def main(mode):
         parser.add_argument("--dsa-exact-short-backward", action="store_true", default=argparse.SUPPRESS,
                             help="Omit the DSA index surrogate when all keys fit top-k (single-device response CE)")
     args = parse_routes(parser, mode)
+    try:
+        resolve_execution_args(args)
+    except ValueError as error:
+        parser.error(str(error))
     if mode == "dpo" and args.run_id is not None and not args.resume:
         parser.error("--run-id requires --resume")
     if getattr(args, "dsa_exact_short_backward", False) and (
@@ -717,6 +723,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             identity["model_sha256"] = digest.hexdigest()
         return identity
 
+    saved_execution = resume_meta["stage_training"]["settings"] if resume_meta is not None else None
+    resolve_execution_args(args, saved=saved_execution)
     settings = stage_settings(args)
     # The resolved parent already has its own entry in the resume contract.
     settings.pop("source_checkpoint_id", None)
@@ -817,9 +825,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         for block in model.transformer.h:
             if hasattr(block.mlp, "experts"):
                 block.mlp.cross_rank = True
-    from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
-    if graph_enabled(args, device, group.size):
-        enable_training_graphs(model)
+    from nanochat.gpu_profiles.stage_graph import configure_stage_execution
+    resolved_mode = configure_stage_execution(model, args, device, group.size)
+    execution_record = model_execution(resolved_mode, saved=resume_meta)
     if getattr(model, "mtp_layer", None) is not None:
         # These objectives do not call the auxiliary decoder.
         model.mtp_layer.requires_grad_(False)
@@ -1021,6 +1029,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     def publish(update, metrics, *, probe=False):
         from nanochat.training_routes.decay import base_optimizer_lineage
         metadata = {
+            "model_execution": execution_record,
             **controls.metadata(mark_save=not probe),
             **bind_model_config(model.config),
             **(base_optimizer_lineage(source) if mode == "cpt" else {}),

@@ -35,6 +35,7 @@ import torch
 import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.gpt_compile import compile_gpt
+from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, model_execution, resolve_execution_args
 from nanochat.common import (print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
                              resolve_precision_policy, apply_precision_policy)
@@ -104,6 +105,10 @@ from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 # CLI arguments
 parser = sft_parser()
 args = parse_data_profile(parser, "sft")
+try:
+    resolve_execution_args(args)
+except ValueError as error:
+    parser.error(str(error))
 if args.run_id is not None and not args.resume:
     parser.error("--run-id requires --resume")
 from nanochat.training_ops.runtime import Controls, operations, activation_sampling
@@ -605,23 +610,40 @@ if model.config.position is not None or model.config.qsa_dynamic_rope:
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
-from nanochat.gpu_profiles.stage_graph import enable_training_graphs, graph_enabled
+from nanochat.gpu_profiles.stage_graph import configure_stage_execution, enable_training_graphs, graph_enabled
+saved_execution = (meta.get("user_config") or {}) if resuming else None
+try:
+    resolve_execution_args(args, saved=saved_execution)
+except ValueError as error:
+    parser.error(str(error))
+resolved_mode = "eager"
 if cpu_execution is not None:
     try:
         cpu_execution.configure_model(model)
         cpu_execution.check_model_memory(model, args.device_batch_size, args.max_seq_len)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
-    if cpu_execution.compile == "inductor":
+    if args.execution_mode not in (None, "auto"):
+        resolved_mode = configure_stage_execution(model, args, device, ddp_world_size,
+                                                  eager_required=activation_sampling(ops_config))
+    elif cpu_execution.compile == "inductor":
         if args.expert_parallel or activation_sampling(ops_config):
             parser.error("The selected SFT options require eager execution")
-        model = compile_gpt(model, dynamic=False)
+        model = compile_gpt(model, dynamic=False, options=COMPILE_OPTIONS)
+        resolved_mode = "compile"
+elif args.execution_mode not in (None, "auto"):
+    resolved_mode = configure_stage_execution(model, args, device, ddp_world_size,
+                                              eager_required=activation_sampling(ops_config))
 elif graph_enabled(args, device, ddp_world_size):
     if activation_sampling(ops_config):
         parser.error("Activation sampling requires eager execution with --cuda-graph=off")
     enable_training_graphs(model)
+    resolved_mode = "inductor-graph"
 elif not args.expert_parallel and not activation_sampling(ops_config):
-    model = compile_gpt(model, dynamic=False)
+    model = compile_gpt(model, dynamic=False, options=COMPILE_OPTIONS)
+    resolved_mode = "compile"
+user_config.update(execution_mode=args.execution_mode, cuda_graph=args.cuda_graph,
+                   model_execution=model_execution(resolved_mode, saved=saved_execution))
 # Variable validation shapes need not create new specializations of the training graph.
 sft_eval_model = orig_model if args.sft_eval_trim_padding else model
 num_flops_per_token = model.estimate_flops(sequence_len=args.max_seq_len)

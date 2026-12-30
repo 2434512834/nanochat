@@ -6,11 +6,20 @@ from pathlib import Path
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, SM80_DEVICES
 from nanochat.local_recipe import digest
 from nanochat.training_ops import admission
-from nanochat.training_ops.formal_registry import REGISTRY, canonical, require_parent, validate_native_identity
+from nanochat.training_ops.formal_registry import REGISTRY, canonical, option_values, require_parent, validate_native_identity
 from nanochat.training_ops.formal_window import TRAIN, candidate, read, select
 from nanochat.training_ops.window_budget import ledger_limits
 from nanochat.training_routes import session_audit
 from nanochat.training_routes.budgets import _replace, integer, positive, compile_budgets
+from nanochat.gpu_profiles.execution_mode import keep_plan_execution
+
+
+def _set_stage_runtime(stage, options):
+    has_mode = bool(option_values(stage["args"], "--execution-mode")) or "execution-mode" in options
+    for flag, value in options.items():
+        if flag != "cuda-graph" or not has_mode:
+            _replace(stage, flag, value)
+    keep_plan_execution(stage["args"], legacy_default=False)
 
 
 def slots(config):
@@ -126,8 +135,7 @@ def compile_window(window):
     attention = base_parser().parse_args(base["args"]).attention
     backend = "sdpa" if attention == "dsa" else profile["attention_backend"]
     common = {"compute-dtype": dtype, "attention-backend": backend, "cuda-graph": "off"}
-    for key, value in {**common, "device-type": device}.items():
-        _replace(base, key, value)
+    _set_stage_runtime(base, {**common, "device-type": device})
     source = config["source"]
     if source:
         from nanochat.checkpoint_manager import model_config_from_checkpoint
@@ -164,8 +172,7 @@ def compile_window(window):
             mid = mid_train.apply_budget(mid, read(config["mid_budget"]))
             mid["processes"] = 1
             runtime = {"args": mid.get("runtime_args", [])}
-            for flag, value in native.items():
-                _replace(runtime, flag, value)
+            _set_stage_runtime(runtime, native)
             mid["runtime_args"] = runtime["args"]
             mid_train.require_budget(dict(stages=[base], mid_training=mid))
             context = mid_train.check_context(mid, context)
@@ -176,9 +183,8 @@ def compile_window(window):
         elif key == "sft":
             stage = defaults["sft"]
             length = config.get("sft_context") or context
-            for flag, value in {**common, **template["sft_options"], "device-type": device,
-                                "max-seq-len": length, "device-batch-size": profile["micro_batch"]}.items():
-                _replace(stage, flag, value)
+            _set_stage_runtime(stage, {**common, **template["sft_options"], "device-type": device,
+                                       "max-seq-len": length, "device-batch-size": profile["micro_batch"]})
             recipe = operations.get("sft", {}).get("recipe")
             if recipe:
                 sft_cycle.bind(stage, recipe, conditional_embedding=config.get("conditional_embedding", False))
@@ -207,8 +213,7 @@ def compile_window(window):
                     raise ValueError("Preference requires an explicit IPO, SimPO, KTO or ORPO objective")
             if key == "dpo" and "--preference" in flags:
                 raise ValueError("The DPO slot uses the native DPO objective")
-            for flag, value in native.items():
-                _replace(stage, flag, value)
+            _set_stage_runtime(stage, native)
         identity = canonical(key)
         if identity in REGISTRY:
             if not legacy:

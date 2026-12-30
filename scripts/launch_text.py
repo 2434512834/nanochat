@@ -185,7 +185,9 @@ def build_plan(options, gpu):
     if options.stage_promotion:
         spec["stage_promotion"] = parse_training_row(options.stage_promotion.read_bytes())
     profile = "auto" if options.shared_ampere_plan else gpu
-    common = [f"--gpu-model={profile}", "--cuda-graph=off", f"--attention-backend={launch_attention_backend(options, gpu)}"]
+    execution_mode = getattr(options, "execution_mode", None)
+    execution = f"--execution-mode={execution_mode}" if execution_mode else "--cuda-graph=off"
+    common = [f"--gpu-model={profile}", execution, f"--attention-backend={launch_attention_backend(options, gpu)}"]
     if options.family in SM80_DEVICES and attention == "dsa":
         backend = _dsa_backend(spec["run_dir"], options.full_sequence_backend)
         if backend is not None:
@@ -427,6 +429,8 @@ def main(argv=None):
                         help="JSON checkpoint thresholds for BASE, indexer, CPT or context")
     parser.add_argument("--mid-budget", type=Path, help="Seven-stage supervised token floors and window estimates")
     parser.add_argument("--stage-budgets", type=Path, help="Global input, update or trajectory budgets by stage")
+    parser.add_argument("--execution-mode", choices=("auto", "eager", "compile"),
+                        help="Training model execution mode shared by all selected stages")
     for name in ("base", "mid", "sft"):
         parser.add_argument(f"--{name}-steps", type=int, help="RTX experiment steps per stage")
     parser.add_argument("--prepare", nargs=3, type=Path, metavar=("BASE", "DIALOGUE", "KDCONV"),

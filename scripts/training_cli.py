@@ -15,6 +15,7 @@ from nanochat.model_config import FFN_ACTIVATIONS
 from nanochat.ffn import DEFAULT_FFN_EXPANSION, parse_expansion
 from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
 from nanochat.training_generation import add_training_generation
+from nanochat.gpu_profiles.execution_mode import add_execution_mode
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.fim import fim_options
 from nanochat.training_routes.decay import lr_number
@@ -213,6 +214,7 @@ def base_parser():
     fim_options(parser)
     parser.add_argument("--compile-graph-model", action="store_true",
                         help="Compile the Base model before explicit forward/backward CUDA Graph capture")
+    add_execution_mode(parser)
     parser.add_argument("--keep-python-gc", action="store_true",
                         help="Leave Python GC under the caller's control when hosting multiple Base runs in one process")
     return parser
@@ -223,6 +225,7 @@ def sft_parser():
     parser.add_argument("--resume", action="store_true", help="Recover exactly one verified SFT run")
     parser.add_argument("--run-id", help="Select a specific SFT run when using --resume")
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
+    add_execution_mode(parser)
     parser.add_argument("--expert-parallel", action="store_true", help="Shard MoE experts across torchrun ranks")
     _add_common_options(parser)
     parser.add_argument("--train-profile-dir", help="optional SFT trace directory, one subdirectory per rank")
