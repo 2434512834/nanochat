@@ -104,7 +104,7 @@ parser.add_argument("--device-batch-size", type=int, default=8, help="max batch 
 parser.add_argument("--examples-per-step", type=int, default=None, help="global prompts per update (default: one per rank)")
 parser.add_argument("--num-samples", type=int, default=None, help="samples per prompt (default: one device batch, minimum 2)")
 # Generation
-parser.add_argument("--max-new-tokens", "--rollout-max-new-tokens", type=positive_int, default=256,
+parser.add_argument("--max-new-tokens", type=positive_int, default=256,
                     help="Training rollout budget per sample")
 parser.add_argument("--rollout-context-len", type=positive_int)
 parser.add_argument("--eval-context-len", type=positive_int)
@@ -355,8 +355,7 @@ try:
             if option not in saved_config:
                 raise ValueError(f"RL checkpoint is missing frozen option {option}")
             saved_value = saved_config[option]
-            supplied = cli_supplied(option) or (option == "max_new_tokens" and cli_supplied("rollout_max_new_tokens"))
-            if supplied and getattr(args, option) != saved_value:
+            if cli_supplied(option) and getattr(args, option) != saved_value:
                 parser.error(f"--{option.replace('_', '-')} conflicts with the RL checkpoint")
             setattr(args, option, saved_value)
         for option in ("model_step", "compute_dtype", "strict_fp32", "attention_backend", "adamw_weight_decay"):

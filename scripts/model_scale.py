@@ -17,7 +17,7 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
         getattr(args, "moe", False) or getattr(args, "model_type", None) == "moe",
         getattr(args, "experts", None), getattr(args, "expert_top_k", None), getattr(args, "shared_expert", None))
     activation = args.ffn_activation or DEFAULT_FFN_ACTIVATION
-    extensions["mtp_attention"] = bool(getattr(args, "mtp", False) or getattr(args, "mtp_depth", 0))
+    extensions["mtp_attention"] = getattr(args, "mtp_depth", 0) > 0
     if aspect_ratio is not None and attention == "mha":
         # Preserve the historical reference on every previously valid run.
         # A deep target can have more dense prefix layers than this reference.

@@ -488,7 +488,7 @@ if resuming:
     validate_data_policy()
 
 saved_loss_policy = saved_sft_config.get("loss_policy")
-requested_loss_flags = args.loss_mode is not None or args.answer_loss_weight is not None or args.region_loss_weight
+requested_loss_flags = args.loss_mode is not None or args.region_loss_weight
 try:
     if saved_loss_policy is not None and not requested_loss_flags:
         region_weights = resolve_region_weights(
@@ -500,7 +500,7 @@ try:
         args.loss_mode = saved_loss_policy["mode"]
     else:
         args.loss_mode = args.loss_mode or (saved_loss_policy["mode"] if saved_loss_policy else "uniform")
-        region_weights = resolve_region_weights(args.loss_mode, args.answer_loss_weight, args.region_loss_weight)
+        region_weights = resolve_region_weights(args.loss_mode, overrides=args.region_loss_weight)
 except (KeyError, TypeError, ValueError) as error:
     parser.error(f"Invalid SFT loss policy: {error}")
 loss_policy = {

@@ -207,9 +207,8 @@ def base_parser():
     architecture_options(parser)
     parser.add_argument("--router-balance", type=float, default=0.0)
     parser.add_argument("--router-z-loss", type=float, default=0.0)
-    parser.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=None,
-                        help="Enable dedicated attention multi-token prediction (one extra horizon by default)")
-    parser.add_argument("--mtp-depth", type=int, default=0, help="Extra future token predictions")
+    parser.add_argument("--mtp-depth", type=int, default=0,
+                        help="Extra future token predictions from the dedicated decoder (0 disables MTP)")
     parser.add_argument("--mtp-weight", type=float, default=0.1)
     fim_options(parser)
     parser.add_argument("--compile-graph-model", action="store_true",
@@ -283,7 +282,6 @@ def sft_parser():
                         help="maximum supervised positions per sparse microbatch (0 disables).")
     parser.add_argument("--loss-mode", choices=("uniform", "token_weighted"),
                         help="SFT objective (fresh default: uniform; exact resume inherits the checkpoint)")
-    parser.add_argument("--answer-loss-weight", type=float, help="weight of the final answer in token_weighted mode")
     parser.add_argument("--region-loss-weight", action="append", default=[], metavar="REGION=WEIGHT",
                         help="override one supervised region in token_weighted mode; may be repeated")
     parser.add_argument("--warmup-steps", type=int, default=0, help="number of steps for LR warmup")

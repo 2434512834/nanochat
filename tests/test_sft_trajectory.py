@@ -317,7 +317,7 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path, trim):
     args, root, diagnostic = _prepare_run(tmp_path, False, ("train", "val", "test"))
     if trim:
         args = [*args, "--sft-eval-trim-padding"]
-    result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
+    result = _run(args + ["--loss-mode=token_weighted", "--region-loss-weight=answer=2",
                           "--sft-test-tokens=64"], root)
     assert result.returncode == 0, result.stdout + result.stderr
     saved = root / "chatsft_checkpoints" / "trajectory"
@@ -329,7 +329,7 @@ def test_token_weighted_final_test_scores_region_batches(tmp_path, trim):
         assert report[split]["assistant_end_count"] > 0
         assert "content_token_accuracy" not in report[split]
 
-    result = _run(args + ["--loss-mode=token_weighted", "--answer-loss-weight=2",
+    result = _run(args + ["--loss-mode=token_weighted", "--region-loss-weight=answer=2",
                           "--sft-test-tokens=64", "--sft-content-accuracy"], diagnostic)
     assert result.returncode == 0, result.stdout + result.stderr
     other = diagnostic / "chatsft_checkpoints" / "trajectory"

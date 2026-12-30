@@ -259,7 +259,7 @@ def train(args):
         for asset in ("base_checkpoints", "tokenizer"):
             (arm / asset).symlink_to(base_dir / asset, target_is_directory=True)
         (arm / "sft_admission").symlink_to(shared_admission, target_is_directory=True)
-        mode = () if index == 0 else ("--loss-mode", "token_weighted", "--answer-loss-weight", weight)
+        mode = () if index == 0 else ("--loss-mode=token_weighted", f"--region-loss-weight=answer={weight}")
         run_module(arm, arm / "train.log", "scripts.chat_sft", *common, *mode,
                    "--reasoning-corpus", corpus, "--sft-shuffle-seed", cfg.seed,
                    "--model-step", cfg.base_steps, "--load-optimizer", 0, "--num-iterations", cfg.sft_steps,

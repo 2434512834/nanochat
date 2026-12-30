@@ -85,7 +85,7 @@ def test_weighted_global_split_and_locally_masked_rank_have_expected_gradient():
     logits = torch.randn(2, 3, 8, dtype=torch.float64, requires_grad=True)
     labels = torch.tensor([[-1, 1, 2], [3, 4, -1]])
     regions = torch.tensor([[I, R, A], [A, E, I]])
-    weights = resolve_region_weights("token_weighted", answer_weight=2.0, overrides=["reasoning=0.5"])
+    weights = resolve_region_weights("token_weighted", overrides=["answer=2", "reasoning=0.5"])
     counts = count_target_regions(regions).tolist()
     table = torch.tensor(weights, dtype=logits.dtype)
     flat_losses = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=-1,
@@ -108,9 +108,9 @@ def test_weighted_global_split_and_locally_masked_rank_have_expected_gradient():
     assert metrics["region_weight_sums"]["answer"] == 4.0
     assert metrics["weighted_loss"] == pytest.approx(expected.item())
     with pytest.raises(ValueError, match="positive and finite"):
-        resolve_region_weights("token_weighted", answer_weight=0)
+        resolve_region_weights("token_weighted", overrides=["answer=0"])
     with pytest.raises(ValueError, match="duplicate"):
-        resolve_region_weights("token_weighted", answer_weight=1, overrides=["answer=5"])
+        resolve_region_weights("token_weighted", overrides=["answer=1", "answer=5"])
 
 
 @pytest.mark.parametrize("weight", [1e-300, float(torch.finfo(torch.float32).max)])
@@ -121,7 +121,7 @@ def test_extreme_equal_sft_weights_keep_positive_loss_and_gradients(weight, devi
     targets = torch.tensor([1, 0], device=device)
     regions = torch.tensor([A, A], device=device)
     counts = count_target_regions(regions).tolist()
-    weights = resolve_region_weights("token_weighted", answer_weight=weight)
+    weights = resolve_region_weights("token_weighted", overrides=[f"answer={weight}"])
     coefficients = torch.tensor(coefficients_for_window(counts, weights, 1), device=device)
     loss = (F.cross_entropy(logits, targets, reduction="none") * coefficients[regions]).sum()
     reference = F.cross_entropy(logits.double(), targets)
@@ -143,7 +143,7 @@ def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode):
     inputs = torch.tensor([[1, 2, 3, 4, 5, 6]])
     targets = torch.tensor([[-1, 2, 5, -1, -1, 6]])
     regions = torch.tensor([[I, R, A, I, I, E]])
-    weights = resolve_region_weights(mode, answer_weight=2.0 if mode == "token_weighted" else None)
+    weights = resolve_region_weights(mode, overrides=["answer=2"] if mode == "token_weighted" else ())
     coefficients = torch.tensor(coefficients_for_window(count_target_regions(regions).tolist(), weights, 1))
     dense_losses = model(inputs, targets, loss_reduction="none").view_as(targets)
     dense = (dense_losses * coefficients[regions]).sum()
@@ -171,7 +171,7 @@ def test_regional_eval_keeps_native_metrics_and_reports_missing_regions():
     x = torch.zeros((1, 4), dtype=torch.int32)
     y = torch.tensor([[-1, 1, 2, -1]])
     regions = torch.tensor([[I, A, E, I]])
-    weights = resolve_region_weights("token_weighted", answer_weight=2.0)
+    weights = resolve_region_weights("token_weighted", overrides=["answer=2"])
     args = (Model(), [(x, y, ((0, 0, 2),), None, regions.eq(A), regions)], 1, torch.tensor([1, 1, 0]), 2)
     metric = evaluate_sft_metrics(*args, region_weights=weights)
     assert metric["assistant_end_accuracy"] == 1

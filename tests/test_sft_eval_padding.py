@@ -75,7 +75,7 @@ def _metrics(packed):
     metrics = evaluate_sft_metrics(
         model, [batch], 3, torch.tensor([0, 1, 1, 1, 0]), 4,
         task_for_index=str, task_diagnostics=True, content_accuracy=True,
-        region_weights=resolve_region_weights("token_weighted", answer_weight=2.),
+        region_weights=resolve_region_weights("token_weighted", overrides=["answer=2"]),
         control_codes=[1, 2, 3],
     )
     return metrics, model.shape

@@ -25,7 +25,7 @@ def _build(scale, variant, options, parser):
     flags = [f"--depth={depth}", f"--aspect-ratio={aspect}", f"--head-dim={head}",
              f"--max-seq-len={options.context}", f"--device-batch-size={options.microbatch}",
              f"--total-batch-size={options.batch_tokens}", "--ffn-activation=swiglu", "--ffn-align=128",
-             "--compute-dtype=bfloat16", "--embedding-precision=C", "--window-pattern=L", "--no-mtp"]
+             "--compute-dtype=bfloat16", "--embedding-precision=C", "--window-pattern=L", "--mtp-depth=0"]
     if scale == "D32":
         contract = Path(__file__).resolve().parents[1] / "runs" / "d32_preflight.json"
         flags.append(f"--ffn-hidden-dim={json.loads(contract.read_bytes())['ffn']}")

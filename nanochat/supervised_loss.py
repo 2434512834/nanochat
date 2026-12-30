@@ -38,14 +38,14 @@ def valid_region_ids(mask, region_ids):
                     for flag, region in zip(mask, region_ids)))
 
 
-def resolve_region_weights(mode, answer_weight=None, overrides=()):
+def resolve_region_weights(mode, *, overrides=()):
     """Resolve CLI overrides into a stable tuple ordered by the region schema."""
     if mode not in {"uniform", "token_weighted"}:
         raise ValueError("Unknown SFT loss mode")
-    if mode == "uniform" and (answer_weight is not None or overrides):
+    if mode == "uniform" and overrides:
         raise ValueError("Region weights require --loss-mode token_weighted")
     weights = {name: float(name != "ignore") for name in REGION_NAMES}
-    explicit = {} if answer_weight is None else {"answer": answer_weight}
+    explicit = {}
     for option in overrides:
         name, separator, value = option.partition("=")
         if not separator or name not in weights or name == "ignore" or name in explicit:

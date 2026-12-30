@@ -38,15 +38,6 @@ class PredictionLayer(torch.nn.Module):
         return self.finish(x, out)
 
 
-def resolve_depth(enabled, depth, *, explicit=False, resume=False):
-    """Positive depths enable MTP. Never silently change a resumed objective."""
-    if enabled is True and not explicit and not resume:
-        return 1
-    if depth < 0 or (enabled is not None and enabled != (depth > 0)):
-        raise ValueError("--mtp/--no-mtp conflicts with --mtp-depth or saved MTP objective")
-    return depth
-
-
 def freeze_auxiliary_decoder(model, optimizer):
     """Remove the dedicated MTP decoder from a primary-only update.
 

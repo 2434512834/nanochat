@@ -4,24 +4,19 @@ from pathlib import Path
 import pytest
 
 from eval.fixed_scoring import sha256_file
-from nanochat.training_routes.mtp import resolve_depth
 from scripts.stage_pipeline import run_pipeline
 from scripts.training_cycle import assess
 
 
-def test_mtp_switch():
+def test_mtp_depth_is_the_only_enable_switch():
     from scripts.training_cli import base_parser
 
-    with pytest.raises(SystemExit):
-        base_parser().parse_args(["--mtp-attention"])
-    assert resolve_depth(None, 0) == 0
-    assert resolve_depth(True, 0) == 1
-    assert resolve_depth(True, 3, explicit=True) == 3
-    assert resolve_depth(None, 2, resume=True) == 2
-    with pytest.raises(ValueError):
-        resolve_depth(False, 2, resume=True)
-    with pytest.raises(ValueError):
-        resolve_depth(True, 0, explicit=True)
+    parser = base_parser()
+    for option in ("--mtp-attention", "--mtp", "--no-mtp"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([option])
+    assert parser.parse_args([]).mtp_depth == 0
+    assert parser.parse_args(["--mtp-depth=3"]).mtp_depth == 3
 
 
 def test_regression():
@@ -54,7 +49,7 @@ def test_cycle_cpu(tmp_path, monkeypatch, indexer, stage_metrics):
                     "--attention=mha", "--window-pattern=L", "--max-seq-len=64", "--ffn-align=64",
                     "--embedding-precision=C", "--device-batch-size=1",
                     "--total-batch-size=64", "--packing-buffer-size=4", "--eval-every=1", "--fim-rate=1",
-                    "--eval-final-only", "--eval-tokens=64", "--core-metric-every=-1", "--sample-every=-1", "--mtp"])])
+                    "--eval-final-only", "--eval-tokens=64", "--core-metric-every=-1", "--sample-every=-1", "--mtp-depth=1"])])
     if indexer:
         base = spec["stages"][1]["args"]
         base.remove("--attention=mha")

@@ -262,7 +262,7 @@ def test_sft_preserves_regions_content_and_eos(detailed):
         batch += (profile,)
     args = (model, [batch], 2, torch.tensor([0, 1, 1, 2, 0]), 4)
     opts = dict(isolate_conversations=True, content_accuracy=detailed, task_diagnostics=detailed,
-                region_weights=resolve_region_weights("token_weighted", answer_weight=2.))
+                region_weights=resolve_region_weights("token_weighted", overrides=["answer=2"]))
     dense = evaluate_sft_metrics(*args, **opts)
     model.widths.clear()
     result = evaluate_sft_metrics(*args, **opts)

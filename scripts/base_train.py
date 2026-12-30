@@ -88,7 +88,6 @@ from nanochat.training_generation import preview_kwargs, resolve_training_cache,
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
 from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
-from nanochat.training_routes.mtp import resolve_depth
 from nanochat.training_routes.fim import check_fim_rates
 from nanochat.training_routes.decay import (
     base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
@@ -1049,11 +1048,7 @@ model_config_kwargs = model_config_binding["model_config"]
 if args.experts and args.fp8:
     parser.error("Sparse expert dispatch does not support FP8 padding yet")
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
-try:
-    args.mtp_depth = resolve_depth(args.mtp, args.mtp_depth, explicit=cli_supplied("mtp_depth"), resume=resuming)
-except ValueError as error:
-    parser.error(str(error))
-args.mtp = bool(args.mtp_depth)
+args.mtp = args.mtp_depth > 0
 if args.text_profile == "plain" and args.mtp:
     parser.error("plain text training does not support MTP")
 if args.mtp and model.mtp_layer is None:

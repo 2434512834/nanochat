@@ -107,6 +107,6 @@ def test_plain_plan_is_explicit(capsys):
     spec = json.loads(capsys.readouterr().out)
     args = spec["stages"][1]["args"]
     assert {"--text-profile=plain", "--attention=gqa-4", "--ffn-activation=swiglu",
-            "--no-mtp", "--ngram-buckets=0", "--fim-rate=0"} <= set(args)
+            "--mtp-depth=0", "--ngram-buckets=0", "--fim-rate=0"} <= set(args)
     assert not any(s["mode"] == "indexer" for s in spec["stages"])
     assert all(s["objective"] != "fim" for s in spec["mid_training"]["stages"])

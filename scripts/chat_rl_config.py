@@ -35,13 +35,13 @@ def validate_runtime_config(args, world_size: int) -> None:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.model_step is not None and args.model_step < 0:
         raise ValueError("--model-step must be nonnegative")
-    if not math.isfinite(args.temperature) or args.temperature <= 0:
-        raise ValueError("--temperature must be finite and positive")
-    if args.top_k < 0:
-        raise ValueError("--top-k must be nonnegative")
+    if type(args.temperature) not in (int, float) or not math.isfinite(args.temperature) or args.temperature <= 0:
+        raise ValueError("RL training temperature must be finite and positive")
+    if type(args.top_k) is not int or args.top_k < 0:
+        raise ValueError("RL training top-k must be a nonnegative integer")
     if args.temperature != 1.0 or args.top_k != 0:
         raise ValueError(
-            "RL training currently requires --temperature=1 and --top-k=0 so "
+            "RL training requires temperature 1 and top-k 0 so "
             "rollout sampling matches the full-policy training log-probability"
         )
     if args.examples_per_step % world_size:

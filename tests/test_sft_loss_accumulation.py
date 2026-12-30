@@ -28,7 +28,7 @@ def test_finite_microbatches_can_exceed_fp32_window_sum(tmp_path, weighted, monk
     args[args.index("--total-batch-size=64")] = "--total-batch-size=128"
     args[args.index("--num-iterations=2")] = "--num-iterations=1"
     if weighted:
-        args.extend(["--loss-mode=token_weighted", "--answer-loss-weight=2"])
+        args.extend(["--loss-mode=token_weighted", "--region-loss-weight=answer=2"])
     result = trajectory._run(args, reference)
     assert result.returncode == 0, result.stdout + result.stderr
     script = trajectory._RUN_SFT.replace("runpy.run_module(", _INJECT + "runpy.run_module(")

@@ -146,7 +146,7 @@ def build_plan(options, gpu):
     mid = spec["mid_training"]
     if architecture == "plain":
         base["args"] = [a for a in base["args"] if not a.startswith(("--fim-rate=", "--fim-spm-rate="))]
-        base["args"].extend(["--text-profile=plain", "--no-mtp", "--fim-rate=0"])
+        base["args"].extend(["--text-profile=plain", "--mtp-depth=0", "--fim-rate=0"])
         for stage in mid["stages"]:
             if stage["objective"] == "fim":
                 stage["objective"] = "ce"

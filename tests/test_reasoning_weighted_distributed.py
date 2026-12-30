@@ -26,7 +26,7 @@ def _worker(rank, path):
     dist.init_process_group("gloo", init_method=f"file://{path}", rank=rank, world_size=2,
                             timeout=timedelta(seconds=30))
     try:
-        weights = resolve_region_weights("token_weighted", answer_weight=3.0)
+        weights = resolve_region_weights("token_weighted", overrides=["answer=3"])
         for empty_peer in (False, True):
             matrix = torch.nn.Parameter(torch.tensor([[0.1, 0.3], [0.4, -0.2], [-0.1, -0.3]]))
             local = _batches(rank, empty_peer)

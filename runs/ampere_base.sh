@@ -143,7 +143,7 @@ PY
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \
         "${rope_args[@]}" \
         --full-sequence-backend=standard --window-pattern=L \
-        --ngram-buckets=0 --no-mtp \
+        --ngram-buckets=0 --mtp-depth=0 \
         --fused-ce="${FUSED_CE:-off}" \
         --cuda-graph="$CUDA_GRAPH" --compile-projection=off --compile-rmsnorm=off \
         --grouped-gemm=off --moe-fusion=off --tune-gemm=off \
