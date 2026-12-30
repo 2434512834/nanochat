@@ -34,7 +34,7 @@ from nanochat.disk_preflight import (
 )
 from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
-from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
+from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, legacy_qsa_runtime, parse_model_config
 from nanochat.tokenizer import (
     MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot,
     tokenizer_artifact_info, tokenizer_sha256,
@@ -856,19 +856,34 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
     )
     model_config = model_config_from_checkpoint(meta_data)
+    legacy_paged, legacy_flashinfer = legacy_qsa_runtime(meta_data)
+    if phase == "train" and legacy_flashinfer:
+        raise CheckpointCompatibilityError("This checkpoint selected inference-only FlashInfer QSA")
+    paged_cache = legacy_paged if phase == "eval" else False
+    flashinfer = legacy_flashinfer
     changed_qsa = False
-    if qsa_overrides:
+    if qsa_overrides is not None:
         # Apply only execution settings after verifying the saved configuration.
         # Never edit training metadata or let an override reach a resume.
         from nanochat.attention.config import QSA_DEFAULTS, validate_qsa_options
         if phase != "eval" or model_config.qsa_budget is None:
             raise CheckpointCompatibilityError("QSA overrides require a GDN+QSA evaluation model")
-        if not isinstance(qsa_overrides, dict) or qsa_overrides.keys() - QSA_DEFAULTS.keys():
+        if not isinstance(qsa_overrides, dict) or qsa_overrides.keys() - (QSA_DEFAULTS.keys() | {"qsa_paged_cache"}):
             raise CheckpointCompatibilityError("Only QSA execution settings can be overridden")
-        changed_qsa = any(getattr(model_config, k) != v for k, v in qsa_overrides.items())
-        model_config = replace(model_config, **qsa_overrides)
+        options = dict(qsa_overrides)
+        paged_cache = options.pop("qsa_paged_cache", paged_cache)
+        if type(paged_cache) is not bool:
+            raise CheckpointCompatibilityError("QSA Paged Cache must be a boolean")
+        requested = options.get("qsa_attention_backend")
+        flashinfer = legacy_flashinfer if "qsa_attention_backend" not in options else requested == "flashinfer"
+        if flashinfer:
+            # FlashInfer shares the compact selection semantics. Keep its kernel
+            # outside the architecture while preserving the original bindings.
+            options["qsa_attention_backend"] = "compact"
+        changed_qsa = (paged_cache != legacy_paged or flashinfer != legacy_flashinfer
+                       or any(getattr(model_config, k) != v for k, v in options.items()))
+        model_config = replace(model_config, **options)
         validate_qsa_options(model_config)
-        meta_data = {**meta_data, "effective_qsa": {k: getattr(model_config, k) for k in QSA_DEFAULTS}}
     saved_dtype = model_config.compute_dtype
     if phase == "train" and saved_dtype == "float16":
         raise CheckpointCompatibilityError("Legacy FP16 checkpoints are read-only; start a new FP32 or BF16 training run")
@@ -887,6 +902,10 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         else:
             precision_policy = resolve_precision_policy(device, "auto" if phase == "train" else None)
     apply_precision_policy(precision_policy)
+    if flashinfer:
+        from nanochat.attention.flashinfer_qsa import require_flashinfer, validate_flashinfer_execution
+        validate_flashinfer_execution(device, precision_policy.dtype)
+        require_flashinfer()
     if (phase == "train" and saved_dtype is not None
             and saved_dtype != precision_policy.dtype_name and not allow_precision_change):
         raise _checkpoint_error(checkpoint_dir, step, "compute dtype conflicts with training resume")
@@ -911,6 +930,22 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     log0(f"Building model with config: {meta_data['model_config']}")
     with torch.device("meta"):
         model = GPT(model_config)
+    if flashinfer:
+        from nanochat.attention.qsa import QwenSparseAttention
+        model.inference_qsa_backend = "flashinfer"
+        for block in model.transformer.h:
+            if isinstance(block.attn, QwenSparseAttention):
+                block.attn.inference_qsa_backend = "flashinfer"
+    if legacy_paged or legacy_flashinfer:
+        log0(f"Migrated QSA runtime from verified model config v{meta_data['model_config_schema_version']} "
+             f"(paged={legacy_paged}, flashinfer={legacy_flashinfer}, phase={phase})")
+    if phase == "eval" and model_config.qsa_budget is not None:
+        from nanochat.attention.config import QSA_DEFAULTS
+        model.inference_qsa_paged_cache = paged_cache
+        effective = {k: getattr(model_config, k) for k in QSA_DEFAULTS}
+        if flashinfer:
+            effective["qsa_attention_backend"] = "flashinfer"
+        meta_data = {**meta_data, "effective_qsa": effective, "inference_cache": {"qsa_paged_cache": paged_cache}}
     if expert_group is not None:
         from nanochat.training_routes.parallel import partition_experts
         partition_experts(model, model_data, expert_group)

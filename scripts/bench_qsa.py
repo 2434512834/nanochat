@@ -1,4 +1,4 @@
-"""Offline, isolated A-F GDN + QSA CUDA trials. See docs/qsa-optimization.md."""
+"""Offline, isolated A-F GDN + QSA CUDA training and inference trials."""
 import argparse
 import gc
 import hashlib
@@ -21,8 +21,9 @@ from nanochat.model_config import bind_model_config
 ATTENTION = dict(qsa_attention_backend="triton")
 INDEX = dict(qsa_index_backend="triton", qsa_streaming_topk=True, qsa_index_tile=1024,
              qsa_compact_indices=True, qsa_selected_backward=True, qsa_index_reuse=True)
-CACHE = dict(qsa_paged_cache=True, qsa_dynamic_rope=True)
-GROUPS = dict(A={}, B=ATTENTION, C=INDEX, D=CACHE, E=ATTENTION | INDEX, F=ATTENTION | INDEX | CACHE)
+ROTARY = dict(qsa_dynamic_rope=True)
+GROUPS = dict(A={}, B=ATTENTION, C=INDEX, D=ROTARY, E=ATTENTION | INDEX, F=ATTENTION | INDEX | ROTARY)
+PAGED_INFERENCE_GROUPS = frozenset("DF")
 
 
 def stats(values):
@@ -47,10 +48,10 @@ def make_model(group, length, seed):
     return model
 
 
-def cache_for(model, capacity):
+def cache_for(model, capacity, *, paged):
     c = model.config
     return KVCache(1, c.n_kv_head, capacity, c.attention_head_dim, c.n_layer,
-                   model.get_device(), model.compute_dtype, **model.kv_cache_options())
+                   model.get_device(), model.compute_dtype, qsa_paged_cache=paged, **model.kv_cache_options())
 
 
 def checked_backend(model, gdn="fla"):
@@ -99,10 +100,10 @@ def validate(group, length, seed, batch):
     b = make_model(group, length, seed)
     b.load_state_dict(a.state_dict())
     # Compare inference on identical, unmodified weights.
-    def logits(model):
+    def logits(model, paged):
         with torch.inference_mode():
             model.eval()
-            cache = cache_for(model, length + 1)
+            cache = cache_for(model, length + 1, paged=paged)
             out = [model(x, kv_cache=cache, logits_mode="last").float()
                    for x in batch.split([length - 2, 2, 1], 1)]
             checked_backend(model, "scan")
@@ -111,7 +112,7 @@ def validate(group, length, seed, batch):
             model.train()
             return torch.cat(out, 1)
 
-    x, y = logits(a), logits(b)
+    x, y = logits(a, False), logits(b, group in PAGED_INFERENCE_GROUPS)
     torch.testing.assert_close(x, y, rtol=.03, atol=.003)
     ref_loss, ref_norm, ref_g, ref_delta = snapshot(a, batch)
     loss, norm, grad, delta = snapshot(b, batch)
@@ -191,17 +192,18 @@ def trial(group, length, args):
     # Use identical weights in every inference arm, independent of AdamW drift.
     model = make_model(group, length, args.seed).eval()
     prompt = data[0, :, :length]
+    paged = group in PAGED_INFERENCE_GROUPS
     with torch.inference_mode():
         capacity = 2 * length + args.decode
         token = data[0, :, -1:]
 
         def prefill(_):
-            cache = cache_for(model, capacity)
+            cache = cache_for(model, capacity, paged=paged)
             return model(prompt, kv_cache=cache, logits_mode="last")
 
         # Warm every decode shape including the first newly completed group.
         # A power-of-two prompt can cross a Triton topk specialization boundary.
-        temporary = cache_for(model, capacity)
+        temporary = cache_for(model, capacity, paged=paged)
         model(prompt, kv_cache=temporary, logits_mode="last")
         for _ in range(args.decode + 1):
             model(token, kv_cache=temporary, logits_mode="last")
@@ -209,7 +211,7 @@ def trial(group, length, args):
         pre = measure(prefill, args.steps)
         pre["tps"] = length * 1000 / pre["ms"]["mean"]
         pre["observed"] = checked_backend(model, "chunk_delta")
-        cache = cache_for(model, capacity)
+        cache = cache_for(model, capacity, paged=paged)
         model(prompt, kv_cache=cache, logits_mode="last")
         pre["cache"] = cache.qsa_memory_bytes()
         model(token, kv_cache=cache, logits_mode="last")
@@ -225,7 +227,8 @@ def trial(group, length, args):
                   gpu=torch.cuda.get_device_name(), torch=str(torch.__version__), cuda=torch.version.cuda,
                   triton=package_version("triton"), fla=package_version("fla-core"), gdn_train="fla",
                   gdn_cached="torch", optimizer="Muon+AdamW", quality=quality, train=train,
-                  prefill=pre, decode_stats=dec, rope_bytes=model.cos.nbytes + model.sin.nbytes)
+                  prefill=pre, decode_stats=dec, inference_cache={"qsa_paged_cache": paged},
+                  rope_bytes=model.cos.nbytes + model.sin.nbytes)
     if args.profile:
         from scripts.qsa_profile import profile_qsa
         x = torch.randn(1, length, model.config.n_embd, device="cuda", dtype=model.compute_dtype)

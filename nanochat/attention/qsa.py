@@ -15,6 +15,7 @@ class QwenSparseAttention(CausalSelfAttention):
         super().__init__(config, layer_idx)
         self.budget = config.qsa_budget
         self.qsa_backend = config.qsa_attention_backend
+        self.inference_qsa_backend = None
         # The SM80 benchmark also exercises the block layout of this kernel.
         self.block_layout = False
         self.index_backend = config.qsa_index_backend
@@ -302,12 +303,8 @@ class QwenSparseAttention(CausalSelfAttention):
         ).squeeze(-2)
 
     def _fused_attention(self, q, k, v, ids, bias):
-        if self.qsa_backend == "flashinfer":
+        if self.inference_qsa_backend == "flashinfer":
             from .flashinfer_qsa import sparse_forward
-            if (self.training or torch.is_grad_enabled() or not q.is_cuda
-                    or q.dtype != torch.bfloat16
-                    or torch.are_deterministic_algorithms_enabled()):
-                raise ValueError("FlashInfer QSA requires CUDA BF16 eval without gradients or strict replay")
             return sparse_forward(q, k, v, ids, bias)
         if not q.is_cuda:
             raise ValueError("Triton QSA requires CUDA")
@@ -319,6 +316,10 @@ class QwenSparseAttention(CausalSelfAttention):
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, _store_only=False):
+        backend = self.inference_qsa_backend or self.qsa_backend
+        if backend == "flashinfer":
+            from .flashinfer_qsa import validate_flashinfer_execution
+            validate_flashinfer_execution(x.device, cos_sin[0].dtype, training=self.training, forward=True)
         b, t, c = x.shape
         if self.training and kv_cache is None and hasattr(self, "compiled_projection"):
             q, k, v = self.compiled_projection(self, x, cos_sin)
@@ -340,7 +341,6 @@ class QwenSparseAttention(CausalSelfAttention):
             if _store_only:
                 return None
             k, v = kc[:, :end], vc[:, :end]
-        backend = self.qsa_backend
         if backend != "reference":
             ids, bias = (self._cached_selection(iq, keys, start) if kv_cache is not None
                          else self._mask(iq, ik, cos, sin, document_mask, compact=True))

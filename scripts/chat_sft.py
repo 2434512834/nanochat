@@ -65,7 +65,7 @@ from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
 from nanochat.training.dispatcher import create_engine
 from nanochat.engine import Engine
-from nanochat.training_generation import training_context, training_generation
+from nanochat.training_generation import resolve_training_cache, training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
 from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
@@ -315,6 +315,7 @@ with optimizer_restore_guard("SFT checkpoint load"):
         packed_attention=args.isolate_conversations != 0,
         **gpu_attention.stage_selector(gpu_profile, requested_backend),
     )
+chatcore_paged_cache = resolve_training_cache(args, "chatcore", model, meta, resuming=resuming)
 if resuming:
     cpu_runtime.validate_resume(meta, cpu_execution)
 if resuming and (meta.get("user_config") or {}).get("diagnostic_init"):
@@ -2279,7 +2280,8 @@ while True:
         final_eval_due or (not last_step and step > 0 and step % args.chatcore_every == 0)
     ):
         model.eval()
-        engine = Engine(orig_model, tokenizer, chatcore_policy)
+        chatcore_started = time.monotonic()
+        engine = Engine(orig_model, tokenizer, chatcore_policy, qsa_paged_cache=chatcore_paged_cache)
         all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
         categorical_tasks = {'ARC-Easy', 'ARC-Challenge', 'MMLU'}
         baseline_accuracies = {
@@ -2314,6 +2316,7 @@ while True:
                 "total_training_flops": flops_so_far,
                 "chatcore_metric": chatcore,
                 "chatcore_cat": chatcore_cat,
+                "chatcore/generation_seconds": time.monotonic() - chatcore_started,
                 **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},
             })
             chatcore_results = {"overall": chatcore, "categorical": chatcore_cat, "tasks": task_results}

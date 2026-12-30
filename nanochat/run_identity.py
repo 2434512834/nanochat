@@ -46,6 +46,7 @@ ACTUAL_CONFIG_KEYS = (
     "audit_logp", "audit_logp_update", "audit_trajectories", "policy_probe_every",
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
+    "sample_qsa_paged_cache", "chatcore_qsa_paged_cache", "rollout_qsa_paged_cache", "eval_qsa_paged_cache",
     "validation_partition", "model_seed", "sft_shuffle_seed",
     "model_config", "model_parameters", "experiment_name", "sft_parent", "sft_eval_protocol", "sft_qualification",
 )

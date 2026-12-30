@@ -429,7 +429,7 @@ def _verify_planned_trial(row, meta, options):
         if roots(user_config.get("dataset_path")) != roots(planned_data):
             raise ValueError("Trial dataset path differs from the plan")
     model = preview_model(options, config.vocab_size, config.compute_dtype)
-    if bind_model_config(model.config)["model_config_sha256"] != meta["model_config_sha256"]:
+    if bind_model_config(model.config)["model_config_sha256"] != bind_model_config(config)["model_config_sha256"]:
         planned = model.config
         raise ValueError("Trial architecture differs from the plan: "
                          f"planned {planned.n_layer} layers, width {planned.n_embd}, "

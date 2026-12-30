@@ -48,7 +48,9 @@ from nanochat.cooperative_stop import StopSignals, stop_requested_across_ranks
 from nanochat.run_identity import RunRecorder, fingerprint_manifested_parquet, local_device_topology, record_run_event
 from nanochat.offline import offline_enabled, preflight_offline
 from nanochat.context_policy import render_completion_prompt
-from nanochat.training_generation import positive_int, training_context, training_generation
+from nanochat.training_generation import (
+    add_training_cache_argument, positive_int, resolve_training_cache, training_context, training_generation,
+)
 from nanochat.runtime_consistency import validate_runtime_signature
 from scripts.training_cli import cli_supplied
 from nanochat.flash_attention import ATTENTION_BACKENDS, add_attention_backend_argument
@@ -106,6 +108,8 @@ parser.add_argument("--max-new-tokens", "--rollout-max-new-tokens", type=positiv
                     help="Training rollout budget per sample")
 parser.add_argument("--rollout-context-len", type=positive_int)
 parser.add_argument("--eval-context-len", type=positive_int)
+add_training_cache_argument(parser, "rollout")
+add_training_cache_argument(parser, "eval")
 parser.add_argument("--eval-max-new-tokens", type=positive_int, help="Defaults to the rollout token budget")
 parser.add_argument("--eval-temperature", type=float, default=1.0)
 parser.add_argument("--eval-top-k", type=int, default=50)
@@ -388,6 +392,8 @@ try:
     eval_settings = training_generation(args, "eval")
     rollout_policy = training_context(model.config, args.rollout_context_len)
     eval_policy = training_context(model.config, args.eval_context_len)
+    rollout_paged_cache = resolve_training_cache(args, "rollout", model, meta, resuming=resuming)
+    eval_paged_cache = resolve_training_cache(args, "eval", model, meta, resuming=resuming)
     user_config = vars(args).copy()
     use_dummy_wandb = args.run == "dummy" or not master_process
     wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
@@ -401,8 +407,8 @@ try:
     }, world_size=ddp_world_size, label="RL runtime")
     if ddp:
         validate_rank_settings(args)
-    engine = Engine(model, tokenizer, rollout_policy)
-    eval_engine = Engine(model, tokenizer, eval_policy)
+    engine = Engine(model, tokenizer, rollout_policy, qsa_paged_cache=rollout_paged_cache)
+    eval_engine = Engine(model, tokenizer, eval_policy, qsa_paged_cache=eval_paged_cache)
 
     # -----------------------------------------------------------------------------
     # Rollout / sampling generator loop that yields batches of examples for training
@@ -807,6 +813,7 @@ try:
 
         # Evaluate the model once in a while and log to wandb
         if attempt_step == num_steps or attempt_step % args.eval_every == 0:
+            evaluation_started = time.monotonic()
             model.eval()
             passk = torch.zeros(args.eval_samples, device=device) # pass@k for k=1..device_batch_size
             eval_error = None
@@ -843,6 +850,7 @@ try:
             log_passk = {f"pass@{k}": passk[k - 1].item() for k in range(1, args.eval_samples + 1)}
             wandb_run.log({
                 "step": attempt_step,
+                "eval/wall_seconds": time.monotonic() - evaluation_started,
                 **log_passk,
             })
             log_run_event("evaluation", step=attempt_step, pass_k=log_passk,
@@ -861,7 +869,8 @@ try:
             break
 
         # Forward/Backward on rollouts over multiple examples in the dataset
-        rollout_start = time.monotonic()
+        cycle_start = time.monotonic()
+        rollout_seconds = backward_seconds = 0.0
         rewards_list = []
         sequence_lengths = []
         valid_targets_local = torch.zeros((), dtype=torch.int64, device=device)
@@ -877,10 +886,12 @@ try:
         for example_step in range(examples_per_rank):
             # Get one batch corresponding to one example in the training dataset
             batch_error = None
+            rollout_started = time.monotonic()
             try:
                 sequences_all, inputs_all, targets_all, rewards_all, advantages_all, metadata_all = next(batch_iterator)
             except Exception as error:
                 batch_error = f"{classify_failure(error)}/{type(error).__name__}: {error}"
+            rollout_seconds += time.monotonic() - rollout_started
             raise_if_rank_failed("rollout", batch_error, attempt_step=attempt_step)
             local_example_cursor += 1
             compute_error = None
@@ -908,6 +919,7 @@ try:
                     raise ValueError("RL rollout batch is not divisible by device batch size")
                 valid_targets_local += (targets_all >= 0).sum()
                 if reward_min != reward_max and group_sampled:
+                    backward_started = time.monotonic()
                     rollout_stats[9] += group_sampled
                     model.train()
                     num_passes = inputs_all.size(0) // args.device_batch_size
@@ -931,6 +943,7 @@ try:
                         raw_num_valid = (targets >= 0).sum()
                         mean_loss = loss.detach() / raw_num_valid.clamp(min=1)
                         print0(f"Attempt {attempt_step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | target mean loss: {mean_loss.item():.6f} | Average reward: {rewards.mean().item()}")
+                    backward_seconds += time.monotonic() - backward_started
             except Exception as error:
                 compute_error = f"{type(error).__name__}: {error}"
             raise_if_rank_failed("accumulation", compute_error, attempt_step=attempt_step)
@@ -945,6 +958,9 @@ try:
             dist.all_reduce(valid_targets_local, op=dist.ReduceOp.SUM)
             dist.all_reduce(rollout_stats, op=dist.ReduceOp.SUM)
             dist.all_reduce(reward_variance_sum, op=dist.ReduceOp.SUM)
+            timing = torch.tensor([rollout_seconds, backward_seconds], dtype=torch.float64, device=device)
+            dist.all_reduce(timing, op=dist.ReduceOp.MAX)
+            rollout_seconds, backward_seconds = timing.tolist()
         valid_targets = int(valid_targets_local.item())
         if valid_targets != int(rollout_stats[7].item()):
             raise RuntimeError("RL sampled-token masks and effective policy targets disagree")
@@ -980,8 +996,11 @@ try:
             "step": attempt_step,
             "reward": mean_reward,
             "sequence_length": mean_sequence_length,
+            "rollout/wall_seconds": rollout_seconds,
+            "rollout/generated_tokens_per_second": reward_diagnostics["trajectory_generated"] / max(rollout_seconds, 1e-9),
+            "train/forward_backward_wall_seconds": backward_seconds,
             "rollout/mixed_targets_per_second": reward_diagnostics["mixed_group_sampled_tokens"] / max(
-                time.monotonic() - rollout_start, 1e-9),
+                rollout_seconds, 1e-9),
             **{f"rollout/{key}": value for key, value in reward_diagnostics.items()},
         })
 
@@ -1028,6 +1047,7 @@ try:
                     probe_error = f"{type(error).__name__}: {error}"
                 raise_if_rank_failed("policy_probe_before", probe_error,
                                      attempt_step=attempt_step)
+            optimizer_started = time.monotonic()
             if continual:
                 continual.mix()
                 continual.step(optimizer)
@@ -1036,6 +1056,7 @@ try:
                 if model.config.experts:
                     finish_routing(model)
             step_stats = optimizer.last_step_stats
+            optimizer_seconds = time.monotonic() - optimizer_started
             if not isinstance(step_stats, dict):
                 raise RuntimeError("RL optimizer did not report global update diagnostics")
             probe_metrics = {}
@@ -1069,6 +1090,8 @@ try:
             wandb_run.log({
                 "step": attempt_step, "successful_update_step": successful_update_step,
                 "lrm": lrm, "global_grad_norm": step_stats["global_grad_norm"],
+                "train/optimizer_wall_seconds": optimizer_seconds,
+                "train/cycle_wall_seconds": time.monotonic() - cycle_start,
                 **probe_metrics,
             })
 

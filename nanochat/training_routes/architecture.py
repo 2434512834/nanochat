@@ -69,7 +69,6 @@ def architecture_options(parser):
     parser.add_argument("--qsa-selected-backward", action="store_true", help="Differentiate selected scores only")
     parser.add_argument("--qsa-compact-indices", action="store_true", help="Store selected positions as int32")
     parser.add_argument("--qsa-index-reuse", action="store_true", help="Share index buffers within one forward")
-    parser.add_argument("--qsa-paged-cache", action="store_true", help="Grow continuous KV and index storage by pages")
     parser.add_argument("--qsa-dynamic-rope", action="store_true", help="Allocate rotary tables as needed")
     parser.add_argument("--dsa-score-gap", type=float, help="Keep top-k keys within this score gap of the winner")
     parser.add_argument("--index-refresh-threshold", type=float,

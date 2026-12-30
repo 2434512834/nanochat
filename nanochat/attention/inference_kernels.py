@@ -3,42 +3,10 @@
 Import directly for experiments. QSA can also opt into the common sparse_forward.
 Keep optional dependencies lazy so standard inference works without FlashInfer.
 """
-from dataclasses import dataclass
-
 import torch
 import torch.nn.functional as F
 
-from .flashinfer_qsa import sparse_forward
-
-
-SPARSE_KERNELS = ("sdpa", "flashinfer", "flashmla", "fa3", "triton-mqa")
-QSA_KERNELS = ("default", "sdpa", "flashinfer", "flashinfer-qsa")
-LINEAR_KERNELS = ("default", "torch", "fla", "flashkda")
-
-
-@dataclass(frozen=True)
-class InferenceKernels:
-    sparse_prefill: str = "sdpa"
-    sparse_decode: str = "sdpa"
-    qsa: str = "default"
-    qsa_append: str = "default"
-    indexer: str = "torch"
-    linear: str = "default"
-    mla: str = "sdpa"
-
-    def __post_init__(self):
-        for name, allowed in (
-            ("sparse_prefill", SPARSE_KERNELS), ("sparse_decode", SPARSE_KERNELS),
-            ("qsa", QSA_KERNELS), ("qsa_append", QSA_KERNELS[:-1]),
-            ("indexer", ("torch", "sgl-kernel")),
-            ("linear", LINEAR_KERNELS),
-            ("mla", ("sdpa", "flashinfer")),
-        ):
-            if getattr(self, name) not in allowed:
-                raise ValueError(f"Invalid inference kernel for {name}: {getattr(self, name)!r}")
-
-    def sparse(self, pos, tokens):
-        return self.sparse_decode if pos and tokens == 1 else self.sparse_prefill
+from .flashinfer_qsa import sparse_forward, validate_flashinfer_execution
 
 
 def _packed_ids(ids, visible, stride):
@@ -53,7 +21,7 @@ def _require_cuda(q, name):
 
 @torch.compiler.disable
 def flashinfer_indexed_qsa(q, k, v, ids, bias):
-    _require_cuda(q, "FlashInfer indexed QSA")
+    validate_flashinfer_execution(q.device, q.dtype, forward=True)
     if (torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3))
             or q.shape[2:] != (12, 256) or k.shape[2:] != (1, 256)):
         raise ValueError("FlashInfer indexed QSA requires SM100/SM103 and 12 Q / 1 KV heads of width 256")
@@ -61,8 +29,6 @@ def flashinfer_indexed_qsa(q, k, v, ids, bias):
         raise ValueError("FlashInfer indexed QSA requires four-token groups and at most 2052 padded slots")
     if q.size(1) != k.size(1):
         raise ValueError("FlashInfer indexed QSA requires full initial prefill with matching Q/KV lengths")
-    if torch.are_deterministic_algorithms_enabled():
-        raise ValueError("FlashInfer indexed QSA does not provide deterministic execution")
     try:
         from flashinfer.qsa import qsa_indexed_forward
     except ImportError as error:

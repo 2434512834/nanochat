@@ -749,8 +749,6 @@ class GPT(ModelStats, nn.Module):
 
     def kv_cache_options(self):
         options = dict(kv_layers=self.kv_cache_layers(), latent=self.uses_latent_kv())
-        if self.config.qsa_paged_cache:
-            options["qsa_paged_cache"] = True
         if self.config.attention_variant in ("csa2", "gdp+sparse-mqa"):
             options["single_kv_head"] = True
         return options
@@ -803,6 +801,12 @@ class GPT(ModelStats, nn.Module):
             raise ValueError("A dedicated MTP decoder requires positive MTP weight")
         if kv_cache is not None and targets is not None:
             raise ValueError("Cached forward is inference-only; targets must be None")
+        if getattr(self, "inference_qsa_backend", None) == "flashinfer":
+            from nanochat.attention.flashinfer_qsa import validate_flashinfer_execution
+            validate_flashinfer_execution(idx.device, self.compute_dtype, training=self.training, forward=True)
+        paged = kv_cache is not None and getattr(kv_cache, "qsa_paged_cache", False)
+        if paged and (self.training or torch.is_grad_enabled() or self.config.qsa_budget is None):
+            raise ValueError("QSA Paged Cache requires GDN+QSA evaluation without gradients")
         if document_ids is not None:
             if kv_cache is not None:
                 raise ValueError("document_ids are supported for full-sequence training/evaluation only.")
@@ -872,11 +876,9 @@ class GPT(ModelStats, nn.Module):
                 grow(kv_cache, T0, T0 + T)
             if T0 + T > kv_cache.max_seq_len:
                 raise ValueError(f"KV cache capacity exceeded: pos={T0}, new={T}, capacity={kv_cache.max_seq_len}")
-            if self.config.qsa_paged_cache != getattr(kv_cache, "qsa_paged_cache", False):
-                raise ValueError("QSA cache layout mismatch. Use model.kv_cache_options()")
             if self.config.qsa_dynamic_rope:
                 self.check_qsa_rotary_stream()
-            if self.config.qsa_paged_cache:
+            if paged:
                 kv_cache.reserve_qsa(T0, T0 + T)
             for window_size in self.window_sizes:
                 check_cached_attention_backend(attention_backend, T, T0 + T, window_size)
@@ -892,7 +894,9 @@ class GPT(ModelStats, nn.Module):
             starts = torch.cat((torch.ones_like(document_ids[:, :1], dtype=torch.bool),
                                 document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
             if (self.config.attention_variant == "gdn"
-                    or (self.config.qsa_budget is not None and self.config.qsa_attention_backend != "reference")):
+                    or (self.config.qsa_budget is not None and (
+                        self.config.qsa_attention_backend != "reference"
+                        or getattr(self, "inference_qsa_backend", None) == "flashinfer"))):
                 # Both GDN and QSA consume segment boundaries directly. Reused
                 # document labels must never connect disjoint packed segments.
                 segments = torch.cumsum(starts, 1, dtype=torch.int32)

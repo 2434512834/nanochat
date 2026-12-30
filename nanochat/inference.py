@@ -1,11 +1,13 @@
 """Dedicated generation loader. Never convert a caller-owned or training model."""
 
+import argparse
 from dataclasses import replace
 import os
 
 import torch
 
 from nanochat import checkpoint_manager
+from nanochat.attention.config import QSA_DEFAULTS, QSA_INDEX_BACKENDS, QSA_INFERENCE_BACKENDS
 from nanochat.attention_common import CausalSelfAttention
 from nanochat.common import resolve_precision_policy
 from nanochat.gpt import Linear
@@ -29,6 +31,21 @@ def add_inference_weight_arguments(parser):
     )
     parser.add_argument("--moe-skip-empty", action="store_true",
                         help="Skip local unrouted experts during inference without gradients")
+    qsa = parser.add_argument_group("QSA inference execution", "Omitted options inherit the checkpoint.")
+    qsa.add_argument("--qsa-attention-backend", choices=QSA_INFERENCE_BACKENDS)
+    qsa.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS)
+    qsa.add_argument("--qsa-index-tile", type=int)
+    for name, default in QSA_DEFAULTS.items():
+        if isinstance(default, bool):
+            qsa.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction)
+    cache = parser.add_argument_group("Inference cache")
+    cache.add_argument("--qsa-paged-cache", action=argparse.BooleanOptionalAction,
+                       help="Page QSA KV and index storage during generation (off for new checkpoints)")
+
+
+def qsa_inference_overrides(args):
+    return {name: value for name in (*QSA_DEFAULTS, "qsa_paged_cache")
+            if (value := getattr(args, name, None)) is not None}
 
 
 def load_inference_model(source, device, *, resident_weights=True, model_tag=None, step=None,

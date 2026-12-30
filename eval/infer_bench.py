@@ -46,7 +46,7 @@ import torch
 from nanochat.attention_report import package_version
 from nanochat.common import compute_init, compute_cleanup, autodetect_device_type
 from nanochat.hardware_metrics import nominal_peaks, modeled_utilization_percent
-from nanochat.inference import add_inference_weight_arguments, load_inference_model
+from nanochat.inference import add_inference_weight_arguments, load_inference_model, qsa_inference_overrides
 from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.fp8 import Float8Linear
@@ -331,6 +331,7 @@ def main():
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
         attention_backend=args.attention_backend,
+        qsa_overrides=qsa_inference_overrides(args) or None,
     )
     config = model.config
     engine = Engine(model, tokenizer)

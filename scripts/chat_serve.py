@@ -13,7 +13,7 @@ from nanochat.common import autodetect_device_type, compute_init
 from nanochat.continuous_batch import ContinuousBatch
 from nanochat.engine import Engine
 from nanochat.generation_config import unique_generation_fields
-from nanochat.inference import add_inference_weight_arguments, load_inference_model
+from nanochat.inference import add_inference_weight_arguments, load_inference_model, qsa_inference_overrides
 
 
 @dataclass
@@ -190,6 +190,7 @@ def main():
         inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
         moe_skip_empty=args.moe_skip_empty,
         prepack_qkv=args.prepack_qkv,
+        qsa_overrides=qsa_inference_overrides(args) or None,
     )
     scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,
                                 max_pending=args.max_pending, prefill_chunk_size=args.prefill_chunk_size,

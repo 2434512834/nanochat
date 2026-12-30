@@ -38,7 +38,7 @@ from nanochat.gpt import GPT
 from nanochat.gpt_compile import compile_gpt
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
-from nanochat.model_config import bind_model_config
+from nanochat.model_config import bind_model_config, legacy_qsa_runtime
 from nanochat import prefetch
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
@@ -83,7 +83,7 @@ from nanochat.offline import offline_enabled, preflight_offline
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 from nanochat.exposure_audit import ExposureAudit, rank_database_path
 from nanochat.engine import Engine
-from nanochat.training_generation import preview_kwargs, training_context, training_generation
+from nanochat.training_generation import preview_kwargs, resolve_training_cache, training_context, training_generation
 from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percent,
                                        training_memory_components)
 from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
@@ -764,6 +764,8 @@ def resolve_training_horizon(m, batch_size, target_tokens):
 
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
+    if legacy_qsa_runtime(meta_data)[1]:
+        parser.error("This checkpoint selected inference-only FlashInfer QSA")
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"), checkpoint=model_config)
     for key in DEFAULTS:
         saved = getattr(model_config, key)
@@ -927,8 +929,6 @@ if resuming and explicit_backend in (None, "auto"):
     preference = prior_policy.get("attention_backend")
 preference = gpu_attention.choose(gpu_profile, preference, model.config, precision.dtype)
 requested_backend = training_backend(model.config, device, precision.dtype, preference)
-if model.config.qsa_budget is not None and model.config.qsa_attention_backend == "flashinfer":
-    parser.error("QSA FlashInfer is inference only; choose reference, compact or triton for training")
 if args.dsa_backend is not None:
     if args.attention != "dsa":
         parser.error("--dsa-backend requires --attention=dsa")
@@ -1012,6 +1012,7 @@ if args.fa2_deterministic and backend != "fa2":
 print0(f"Attention 预检报告：{json.dumps(attention_report, ensure_ascii=False)}")
 sample_policy = training_context(model.config, args.sample_context_len)
 sample_settings = training_generation(args, "sample")
+sample_paged_cache = resolve_training_cache(args, "sample", model, meta_data if resuming else None, resuming=resuming)
 if resuming:
     saved_training_policy = meta_data.get("training_policy", {})
     if saved_training_policy.get("compute_dtype") not in (None, str(precision.dtype)):
@@ -2140,6 +2141,7 @@ while True:
     if not (last_step and "preview" in terminal_results) and args.sample_every > 0 and not budget_stopped and not signal_stopped and not already_evaluated and (last_step or (step > 0 and step % args.sample_every == 0)):
         with checkpoint_quality_stage("preview", terminal=last_step) as quality_result:
             if master_process:
+                preview_started = time.monotonic()
                 model.eval()
                 prompts = [
                     "The capital of France is",
@@ -2150,7 +2152,7 @@ while True:
                     "My favorite color is",
                     "If 5*x + 3 = 13, then x is",
                 ]
-                engine = Engine(orig_model, tokenizer, sample_policy)
+                engine = Engine(orig_model, tokenizer, sample_policy, qsa_paged_cache=sample_paged_cache)
                 generated = 0
                 for prompt in prompts:
                     tokens = tokenizer(prompt, prepend=tokenizer.get_bos_token_id())
@@ -2162,7 +2164,8 @@ while True:
                         sample, _ = engine.generate_batch(tokens, **options)
                     generated += 1
                     print0(tokenizer.decode(sample[0]))
-                quality_result.update(generated=generated, skipped=len(prompts) - generated)
+                quality_result.update(generated=generated, skipped=len(prompts) - generated,
+                                      generation_seconds=time.monotonic() - preview_started)
                 model.train()
 
     if last_step and not signal_stopped and not budget_stopped:

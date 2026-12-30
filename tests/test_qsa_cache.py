@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from nanochat.continuous_batch import ContinuousBatch
-from nanochat.engine import Engine, KVCache
+from nanochat.engine import Engine
 from nanochat.gpt import GPT, GPTConfig
 from test_engine import ByteTokenizer
 
@@ -15,8 +15,9 @@ def _model(paged=True, device="cpu", dtype="float32", profile="native", **option
     torch.manual_seed(215)
     cfg = GPTConfig(sequence_len=320, n_layer=4, n_head=4, n_kv_head=2, n_embd=32,
                     vocab_size=262, compute_dtype=dtype, qsa_budget=8,
-                    qsa_paged_cache=paged, text_profile=profile, **options)
+                    text_profile=profile, **options)
     model = GPT(cfg)
+    model.inference_qsa_paged_cache = paged
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
     for block in model.transformer.h:
@@ -25,9 +26,8 @@ def _model(paged=True, device="cpu", dtype="float32", profile="native", **option
 
 
 def _cache(model, batch=1, length=320):
-    c = model.config
-    return KVCache(batch, c.n_kv_head, length, c.attention_head_dim, c.n_layer,
-                   model.get_device(), model.compute_dtype, **model.kv_cache_options())
+    from nanochat.quantization.cache import make_cache
+    return make_cache(model, batch, length, "none")
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
@@ -153,13 +153,20 @@ def test_failed_forward_preserves_committed_prefix_and_multirow_fork():
 def test_paged_cache_inference_only_and_capacities():
     model = _model()
     cache = _cache(model)
-    with pytest.raises(ValueError, match="inference_mode|no_grad"):
+    with pytest.raises(ValueError, match="without gradients"):
         model(torch.tensor([[7]]), kv_cache=cache)
     with pytest.raises(ValueError, match="allocated"):
         cache.advance(1)
     assert cache.get_pos() == 0
-    with torch.no_grad(), pytest.raises(ValueError, match="cache"):
-        model(torch.tensor([[7]]), kv_cache=_cache(_model(False)))
+    model.train()
+    with torch.no_grad(), pytest.raises(ValueError, match="evaluation"):
+        model(torch.tensor([[7]]), kv_cache=cache)
+    assert cache.get_pos() == 0 and cache.qsa_pages.capacity == 0
+    model.eval()
+    with torch.no_grad():
+        plain = _cache(_model(False))
+        token = torch.tensor([[7]])
+        torch.testing.assert_close(model(token, kv_cache=plain), model(token, kv_cache=cache), atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -234,6 +241,33 @@ def test_dynamic_rope_prefix_revision_and_batch_admission():
     first = engine.generate_batch(prompt, 1, **opts)
     assert engine.generate_batch(prompt, 1, **opts) == first
     assert engine.prefix_cache.hits == 1
+
+
+def test_rollout_cache_policy_is_stage_local_and_preserves_next_update():
+    from argparse import Namespace
+    from nanochat.training_generation import resolve_training_cache
+
+    model = _model(False)
+    args = Namespace(rollout_qsa_paged_cache=True, eval_qsa_paged_cache=False)
+    rollout = Engine(model, ByteTokenizer(), qsa_paged_cache=resolve_training_cache(args, "rollout", model))
+    evaluation = Engine(model, ByteTokenizer(), qsa_paged_cache=resolve_training_cache(args, "eval", model))
+    assert rollout.qsa_paged_cache and not evaluation.qsa_paged_cache
+    prompt = list(range(5, 30))
+    options = dict(max_tokens=6, temperature=0, enable_tools=False)
+    assert rollout.generate_batch(prompt, 2, **options) == evaluation.generate_batch(prompt, 2, **options)
+    assert not Engine(model, ByteTokenizer()).qsa_paged_cache
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_training_cache(Namespace(rollout_qsa_paged_cache=False), "rollout", model,
+                               {"user_config": vars(args)}, resuming=True)
+    model.train()
+    x = torch.tensor([prompt])
+    loss = model(x[:, :-1], targets=x[:, 1:])
+    loss.backward()
+    weight = model.transformer.h[-1].attn.c_proj.weight
+    assert torch.isfinite(loss) and weight.grad.isfinite().all() and weight.grad.count_nonzero()
+    before = weight.detach().clone()
+    torch.optim.SGD(model.parameters(), lr=.01).step()
+    assert not torch.equal(before, weight)
 
 
 @torch.inference_mode()

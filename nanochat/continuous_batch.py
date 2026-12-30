@@ -84,6 +84,10 @@ class ContinuousBatch:
             self.cache_options["latent"] = getattr(config, "use_mla", False) or getattr(
                 config, "dsa_mla", False
             )
+        if engine.qsa_paged_cache:
+            if self.model.training:
+                raise ValueError("QSA Paged Cache requires an eval model")
+            self.cache_options["qsa_paged_cache"] = True
         self.bos = engine.tokenizer.get_bos_token_id()
         self.eos = engine.tokenizer.encode_special("<|assistant_end|>")
         self.pending = {}

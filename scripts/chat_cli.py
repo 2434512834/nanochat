@@ -7,10 +7,9 @@ import json
 import sys
 
 from nanochat.assistant_response import AssistantResponseParser
-from nanochat.attention.config import QSA_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS
 from nanochat.attention_report import hybrid_execution
 from nanochat.chat_protocol import append_assistant_turn, request_budget
-from nanochat.inference import add_inference_weight_arguments, load_inference_model as load_model
+from nanochat.inference import add_inference_weight_arguments, load_inference_model as load_model, qsa_inference_overrides
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.context_policy import resolve_context_policy
 from nanochat.engine import Engine, validate_repetition_penalty
@@ -54,13 +53,6 @@ def main(argv=None):
     parser.add_argument("--sdpa-kernel", choices=("math", "flash", "efficient", "cudnn"),
                         help="Pin the PyTorch SDPA kernel for this invocation")
     add_inference_weight_arguments(parser)
-    qsa = parser.add_argument_group("QSA evaluation overrides", "Omitted options inherit the checkpoint.")
-    qsa.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS)
-    qsa.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS)
-    qsa.add_argument("--qsa-index-tile", type=int)
-    for name, default in QSA_DEFAULTS.items():
-        if isinstance(default, bool):
-            qsa.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction)
     parser.add_argument("--prefix-cache-mib", type=int, default=0,
                         help="KV snapshot budget for this local conversation in MiB (default: disabled)")
     add_generation_arguments(parser, short_flags=True)
@@ -106,7 +98,7 @@ def main(argv=None):
 
 
 def run_chat(args, parser):
-    overrides = {k: getattr(args, k) for k in QSA_DEFAULTS if getattr(args, k) is not None}
+    overrides = qsa_inference_overrides(args)
     if args.control_level is not None and (args.speculative or args.verify_arithmetic):
         parser.error("--control-level requires native, non-speculative text generation without arithmetic retries")
     if not 0 < args.top_p <= 1:

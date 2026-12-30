@@ -71,7 +71,7 @@ def evaluate(a, cfg, planned):
     import torch
     from nanochat.checkpoint_manager import build_model, tokenizer_sha256
     from nanochat.engine import Engine
-    from nanochat.model_config import bind_model_config
+    from nanochat.model_config import bind_model_config, parse_model_config
 
     checks = cfg["checks"]
     lengths = sorted({2048, a.length})
@@ -88,7 +88,7 @@ def evaluate(a, cfg, planned):
         raise ValueError("Insufficient currently free VRAM for model and KV estimate")
     model, tok, meta = build_model(a.checkpoint_dir, a.step, torch.device("cuda"), "eval",
                                    attention_backend=a.attention_backend)
-    if meta["model_config_sha256"] != bind_model_config(a.model_config)["model_config_sha256"]:
+    if bind_model_config(parse_model_config(meta, require_digest=True)) != bind_model_config(a.model_config):
         raise ValueError("Checkpoint differs from preflight geometry")
     digest = tokenizer_sha256(tok)
     baseline = {}

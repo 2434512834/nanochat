@@ -3,10 +3,19 @@ import torch
 import torch.nn.functional as F
 
 
+def validate_flashinfer_execution(device, dtype, *, training=False, forward=False):
+    """Check the same execution contract at inference load and at kernel dispatch."""
+    if (training or (forward and torch.is_grad_enabled())
+            or torch.device(device).type != "cuda" or dtype != torch.bfloat16):
+        raise ValueError("FlashInfer QSA requires CUDA BF16 evaluation with gradients disabled")
+    if torch.are_deterministic_algorithms_enabled():
+        raise ValueError("FlashInfer QSA does not support deterministic execution")
+
+
 def require_flashinfer():
     try:
         from flashinfer.sparse import BlockSparseAttentionWrapper
-    except ImportError as error:
+    except (ImportError, OSError) as error:
         raise RuntimeError(
             "FlashInfer QSA requires flashinfer.sparse.BlockSparseAttentionWrapper. "
             "Install a compatible build or select --qsa-attention-backend compact."

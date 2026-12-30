@@ -195,13 +195,17 @@ def row_bytes(cfg, kind, dtype):
     return 2 * cfg.n_layer * cfg.n_kv_head * size
 
 
-def make_cache(model, batch, capacity, kind, *, growth_budget=None):
+def make_cache(model, batch, capacity, kind, *, growth_budget=None, qsa_paged_cache=None):
+    from nanochat.attention.qsa_cache import resolve_qsa_paged_cache
+
     c = model.config
-    if getattr(c, "qsa_paged_cache", False):
+    if resolve_qsa_paged_cache(model, qsa_paged_cache):
+        if model.training:
+            raise ValueError("QSA Paged Cache requires an eval model")
         if kind != "none" or growth_budget is not None:
             raise ValueError("QSA pages cannot combine with KV quantization or a separate KV growth policy")
         return KVCache(batch, c.n_kv_head, capacity, c.attention_head_dim, c.n_layer,
-                       model.get_device(), model.compute_dtype, **model.kv_cache_options())
+                       model.get_device(), model.compute_dtype, qsa_paged_cache=True, **model.kv_cache_options())
     if growth_budget is not None:
         if (
             type(growth_budget) is not int
@@ -217,6 +221,7 @@ def make_cache(model, batch, capacity, kind, *, growth_budget=None):
     if kind != "none":
         cache = PackedCache(model, batch, capacity, kind)
     else:
+        layout = model.kv_cache_options() if hasattr(model, "kv_cache_options") else {}
         cache = KVCache(
             batch,
             c.n_kv_head,
@@ -225,6 +230,7 @@ def make_cache(model, batch, capacity, kind, *, growth_budget=None):
             c.n_layer,
             model.get_device(),
             model.compute_dtype,
+            **layout,
         )
     if growth_budget is not None:
         cache.growth = (_limit(model), growth_budget, stride)

@@ -3,6 +3,16 @@
 import torch
 
 
+def resolve_qsa_paged_cache(model, requested=None):
+    """Resolve a request or stage override against the inference loader default."""
+    enabled = getattr(model, "inference_qsa_paged_cache", False) if requested is None else requested
+    if type(enabled) is not bool:
+        raise ValueError("QSA Paged Cache must be enabled or disabled explicitly")
+    if enabled and getattr(model.config, "qsa_budget", None) is None:
+        raise ValueError("QSA Paged Cache requires a GDN+QSA model")
+    return enabled
+
+
 class QSAPages:
     """Keep pages contiguous for indexed attention. Growth may move the prefix.
 

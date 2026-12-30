@@ -446,9 +446,12 @@ class _PrefixCache:
 
 class Engine:
 
-    def __init__(self, model, tokenizer, context_policy=None, *, prefix_cache_bytes=0):
+    def __init__(self, model, tokenizer, context_policy=None, *, prefix_cache_bytes=0, qsa_paged_cache=None):
+        from nanochat.attention.qsa_cache import resolve_qsa_paged_cache
+
         if type(prefix_cache_bytes) is not int or prefix_cache_bytes < 0:
             raise ValueError("prefix_cache_bytes must be a non-negative integer")
+        self.qsa_paged_cache = resolve_qsa_paged_cache(model, qsa_paged_cache)
         self.prefix_cache = _PrefixCache(prefix_cache_bytes) if prefix_cache_bytes else None
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
@@ -514,6 +517,8 @@ class Engine:
                             or prefill_chunk_size is not None or cache_scope is not None
                             or prefix_length is not None):
             raise ValueError("full_prefix requires text generation without cache-specific options")
+        if self.qsa_paged_cache and (full_prefix or speculative):
+            raise ValueError("QSA Paged Cache requires ordinary cached decoding")
         if type(pure_llm_mode) is not bool:
             raise TypeError("pure_llm_mode must be bool")
         if type(mtp_draft_cache) is not bool or (mtp_draft_cache and not speculative):
@@ -558,6 +563,10 @@ class Engine:
                 kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
             if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
                 kv_model_kwargs["latent"] = True
+        if self.qsa_paged_cache:
+            if self.model.training:
+                raise ValueError("QSA Paged Cache requires an eval model")
+            kv_model_kwargs["qsa_paged_cache"] = True
         if speculative:
             if (num_samples != 1 or temperature != 0 or enable_tools or getattr(self.model, "mtp_layer", None) is None
                     or any(arg is not None for arg in (prefill_chunk_size, prefill_observer, phase_observer,
@@ -787,7 +796,7 @@ if __name__ == "__main__":
     import argparse
     import time
     from itertools import zip_longest
-    from nanochat.inference import add_inference_weight_arguments, load_inference_model
+    from nanochat.inference import add_inference_weight_arguments, load_inference_model, qsa_inference_overrides
     parser = argparse.ArgumentParser(description="Compare the reference and Engine generation paths")
     parser.add_argument("--model-tag", help="Select a Base checkpoint tag")
     parser.add_argument("--step", type=int, help="Select a Base checkpoint step")
@@ -804,6 +813,7 @@ if __name__ == "__main__":
         prepack_qkv=args.prepack_qkv,
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
+        qsa_overrides=qsa_inference_overrides(args) or None,
     )
     bos_token_id = tokenizer.get_bos_token_id()
     # common hyperparameters

@@ -2,11 +2,14 @@
 from dataclasses import replace
 
 import pytest
+import argparse
+import hashlib
+import json
 import torch
 
 from nanochat.attention.config import QSA_DEFAULTS
 from nanochat.attention_report import qsa_execution
-from nanochat.engine import KVCache
+from nanochat.engine import Engine
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config, parse_model_config
 
@@ -25,10 +28,9 @@ def _model(device="cpu", **kwargs):
     return m
 
 
-def _cache(m, batch=2):
-    c = m.config
-    return KVCache(batch, c.n_kv_head, c.sequence_len, c.attention_head_dim, c.n_layer,
-                   m.get_device(), m.compute_dtype, **m.kv_cache_options())
+def _cache(m, batch=2, paged=None):
+    from nanochat.quantization.cache import make_cache
+    return make_cache(m, batch, m.config.sequence_len, "none", qsa_paged_cache=paged)
 
 
 def test_qsa_binding_requires_explicit_supported_backend():
@@ -40,7 +42,7 @@ def test_qsa_binding_requires_explicit_supported_backend():
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         parse_model_config(tampered, require_digest=True)
     values = doc["model_config"]
-    for retired_backend in ("legacy", "triton-block"):
+    for retired_backend in ("legacy", "triton-block", "flashinfer"):
         values["qsa_attention_backend"] = retired_backend
         with pytest.raises(ValueError, match="Unknown QSA attention"):
             parse_model_config(doc, require_digest=True)
@@ -64,7 +66,8 @@ def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(mo
     opts = dict(qsa_attention_backend="compact", qsa_paged_cache=True, qsa_dynamic_rope=True)
     loaded, _, effective = load_inference_model("base", torch.device("cpu"), model_tag="test", step=1,
                                                 qsa_overrides=opts, diagnostic_checkpoint=True)
-    assert opts.items() <= effective["effective_qsa"].items()
+    assert {"qsa_attention_backend": "compact", "qsa_dynamic_rope": True}.items() <= effective["effective_qsa"].items()
+    assert effective["inference_cache"] == {"qsa_paged_cache": True}
     assert effective["model_config"] == meta["model_config"]
     assert loaded.context_policy.runtime_max_len == 80
     with pytest.raises(ValueError, match="QSA execution override"):
@@ -78,19 +81,70 @@ def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(mo
             manager.build_model(checkpoint_dir, 1, torch.device("cpu"), phase, qsa_overrides=overrides)
 
 
+def _v2_binding(config, **runtime):
+    doc = bind_model_config(config, schema_version=2)
+    doc["model_config"].update(runtime)
+    payload = {key: value for key, value in doc.items() if key != "model_config_sha256"}
+    doc["model_config_sha256"] = hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()).hexdigest()
+    return doc
+
+
+def test_verified_v2_qsa_pages_are_migrated_without_rewriting_checkpoint(monkeypatch, tmp_path):
+    from nanochat import checkpoint_manager as manager
+    from test_checkpoint_manager import make_tokenizer
+
+    tok = make_tokenizer()
+    original = _model(vocab_size=tok.get_vocab_size())
+    old = _v2_binding(original.config, qsa_paged_cache=True)
+    assert parse_model_config(old, require_digest=True) == original.config
+    altered = {**old, "model_config": {**old["model_config"], "qsa_paged_cache": False}}
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        parse_model_config(altered, require_digest=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "bind_model_config", lambda config: old)
+        manager.save_checkpoint(tmp_path, 1, original.state_dict(), None, old, tokenizer=tok)
+    before = (tmp_path / "meta_000001.json").read_bytes()
+    model, tok, meta = manager.build_model(tmp_path, 1, torch.device("cpu"), "eval")
+    assert meta["model_config_sha256"] == old["model_config_sha256"]
+    assert Engine(model, tok).qsa_paged_cache
+    assert not Engine(model, tok, qsa_paged_cache=False).qsa_paged_cache
+    train, _, _ = manager.build_model(tmp_path, 1, torch.device("cpu"), "train")
+    assert not Engine(train, tok).qsa_paged_cache
+    assert "qsa_paged_cache" not in bind_model_config(train.config)["model_config"]
+    assert (tmp_path / "meta_000001.json").read_bytes() == before
+
+
+def test_flashinfer_loader_checks_device_before_dependency(monkeypatch, tmp_path):
+    from nanochat import checkpoint_manager as manager
+    from nanochat.attention import flashinfer_qsa
+    from test_checkpoint_manager import make_tokenizer
+
+    tok = make_tokenizer()
+    net = _model(vocab_size=tok.get_vocab_size())
+    manager.save_checkpoint(tmp_path, 1, net.state_dict(), None, bind_model_config(net.config), tokenizer=tok)
+    monkeypatch.setattr(flashinfer_qsa, "require_flashinfer", lambda: pytest.fail("loading optional dependency"))
+    manager.build_model(tmp_path, 1, torch.device("cpu"), "train")
+    with pytest.raises(ValueError, match="CUDA BF16"):
+        manager.build_model(tmp_path, 1, torch.device("cpu"), "eval",
+                            qsa_overrides={"qsa_attention_backend": "flashinfer"})
+
+
 def test_qsa_unquantized_cache_and_model_scale():
     from nanochat.quantization.cache import make_cache
     from scripts.model_scale import build_model_meta, preview_model
     from scripts.training_cli import base_parser
 
-    model = _model(qsa_paged_cache=True).eval()
-    assert make_cache(model, 1, 16, "none").qsa_paged_cache
+    model = _model().eval()
+    assert not make_cache(model, 1, 16, "none").qsa_paged_cache
+    assert make_cache(model, 1, 16, "none", qsa_paged_cache=True).qsa_paged_cache
     with pytest.raises(ValueError, match="quantization"):
-        make_cache(model, 1, 16, "int8")
+        make_cache(model, 1, 16, "int8", qsa_paged_cache=True)
     with pytest.raises(ValueError, match="growth"):
-        make_cache(model, 1, 16, "none", growth_budget=4096)
+        make_cache(model, 1, 16, "none", growth_budget=4096, qsa_paged_cache=True)
     args = base_parser().parse_args(["--attention=gdn+qsa", "--qsa-attention-backend=triton",
-                                     "--qsa-index-backend=triton", "--qsa-paged-cache",
+                                     "--qsa-index-backend=triton",
                                      "--ffn-activation=relu2",
                                      "--embedding-precision=A"])
     assert preview_model(args, 512, "bfloat16").config.qsa_attention_backend == "triton"
@@ -99,8 +153,9 @@ def test_qsa_unquantized_cache_and_model_scale():
 
 
 def test_public_qsa_choices_and_new_default():
+    from nanochat.inference import add_inference_weight_arguments, qsa_inference_overrides
     from scripts.model_scale import preview_model
-    from scripts.training_cli import base_parser
+    from scripts.training_cli import base_parser, sft_parser
 
     parser = base_parser()
     args = parser.parse_args(["--attention=gdn+qsa"])
@@ -110,10 +165,20 @@ def test_public_qsa_choices_and_new_default():
             parser.parse_args(["--qsa-attention-backend", old_or_inference_only])
     for training_backend in ("reference", "compact", "triton"):
         assert parser.parse_args(["--qsa-attention-backend", training_backend]).qsa_attention_backend == training_backend
+    for training in (parser, sft_parser()):
+        with pytest.raises(SystemExit):
+            training.parse_args(["--qsa-paged-cache"])
+    inference = argparse.ArgumentParser()
+    add_inference_weight_arguments(inference)
+    assert qsa_inference_overrides(inference.parse_args([])) == {}
+    assert qsa_inference_overrides(inference.parse_args([
+        "--qsa-attention-backend=flashinfer", "--qsa-paged-cache",
+    ])) == dict(qsa_attention_backend="flashinfer", qsa_paged_cache=True)
+    assert qsa_inference_overrides(inference.parse_args(["--no-qsa-paged-cache"])) == {"qsa_paged_cache": False}
 
 
 @pytest.mark.parametrize("options", [
-    {"qsa_budget": None, "qsa_paged_cache": True},
+    {"qsa_budget": None, "qsa_dynamic_rope": True},
     {"qsa_compact_indices": 1}, {"qsa_index_tile": 0}, {"qsa_attention_backend": "unavailable"},
     {"qsa_multiscale": True, "qsa_selected_backward": True},
     {"qsa_streaming_topk": True, "qsa_tie_policy": "upstream", "text_profile": "qwen4"},
@@ -126,8 +191,10 @@ def test_reject_incompatible_qsa(options):
 
 @pytest.mark.parametrize("backend", ["flashinfer", "triton"])
 def test_no_silent_backend_substitution(backend):
-    m = _model(qsa_attention_backend=backend)
-    with pytest.raises(ValueError, match="CUDA"):
+    m = _model(qsa_attention_backend="triton" if backend == "triton" else "compact").eval()
+    if backend == "flashinfer":
+        m.transformer.h[-1].attn.inference_qsa_backend = "flashinfer"
+    with torch.no_grad(), pytest.raises(ValueError, match="CUDA"):
         m(torch.ones(1, 12, dtype=torch.long))
     assert not qsa_execution(m)
 
@@ -180,7 +247,7 @@ def test_full_qsa_model(monkeypatch, backend, block_layout, dtype, reference_gra
                    attention_layout="grouped-qsa" if reference_graph else "standard",
                    qsa_reference_graph=reference_graph, n_kv_head=2, n_embd=64, qsa_budget=12)
     ref = _model(device, **options, qsa_attention_backend="reference")
-    fast = _model(device, **options, qsa_attention_backend=backend, qsa_paged_cache=True,
+    fast = _model(device, **options, qsa_attention_backend=backend,
                   qsa_index_backend="triton" if cuda else "tiled", qsa_index_tile=16,
                   qsa_selected_backward=True, qsa_compact_indices=True,
                   qsa_index_reuse=True, qsa_streaming_topk=True)
@@ -220,7 +287,7 @@ def test_full_qsa_model(monkeypatch, backend, block_layout, dtype, reference_gra
         perturbed[:, 48:] = 2
         torch.testing.assert_close(fast(perturbed, **kw)[:, 7:48], actual[:, 7:48], atol=0, rtol=0)
         split = x.split([1, 5, 58, 1, 2], 1)
-        a, b = _cache(fast), _cache(ref)
+        a, b = _cache(fast, paged=True), _cache(ref)
         ref.eval()
         for part in split:
             cached = fast(part, kv_cache=a)

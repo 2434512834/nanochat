@@ -1,12 +1,12 @@
 """Attention choices, head counts, and layer layouts for the experiment runs."""
 
 QSA_TRAIN_BACKENDS = ("reference", "compact", "triton")
-QSA_BACKENDS = (*QSA_TRAIN_BACKENDS, "flashinfer")
+QSA_INFERENCE_BACKENDS = (*QSA_TRAIN_BACKENDS, "flashinfer")
 DSA_TRAIN_BACKENDS = ("compact", "indexed")
 QSA_INDEX_BACKENDS = ("legacy", "tiled", "triton")
 QSA_DEFAULTS = dict(qsa_attention_backend="compact", qsa_index_backend="legacy",
                     qsa_index_tile=512, qsa_streaming_topk=False, qsa_selected_backward=False,
-                    qsa_compact_indices=False, qsa_index_reuse=False, qsa_paged_cache=False,
+                    qsa_compact_indices=False, qsa_index_reuse=False,
                     qsa_dynamic_rope=False)
 
 
@@ -21,7 +21,7 @@ def validate_qsa_options(c):
             raise ValueError(f"{key} must be {type(default).__name__}")
         if value != default and c.qsa_budget is None:
             raise ValueError(f"{key} requires GDN+QSA")
-    if c.qsa_attention_backend not in QSA_BACKENDS or c.qsa_index_backend not in QSA_INDEX_BACKENDS:
+    if c.qsa_attention_backend not in QSA_TRAIN_BACKENDS or c.qsa_index_backend not in QSA_INDEX_BACKENDS:
         raise ValueError("Unknown QSA attention or index backend")
     if c.qsa_attention_backend == "reference" and (
             optimized_selector(c) or c.qsa_index_reuse or c.qsa_compact_indices):
