@@ -15,8 +15,9 @@ from nanochat.tokenizer import tokenizer_sha256
 PROMPTS = ("中国的首都是", "深度学习是一种", "机器学习与人工智能的关系是")
 
 
-@torch.inference_mode()
 def audit(root, tag, step):
+    # Load versioned tensors for Prefix Cache invalidation. Both decoding entry
+    # points enter inference mode internally after the model has been loaded.
     model, tokenizer, meta = load_model_from_dir(root, torch.device("cuda"), "eval",
                                                 model_tag=tag, step=step, attention_backend="sdpa")
     engine = Engine(model, tokenizer, prefix_cache_bytes=32 << 20)
