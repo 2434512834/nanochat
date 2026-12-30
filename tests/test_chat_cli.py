@@ -211,3 +211,11 @@ def test_cli_arithmetic_verification_never_supplies_the_answer(
     }
     assert result["content"] == ("42" if status == "passed" else "")
     assert all("42" not in prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("mode", ["two-pass-reference", "two-pass-gpu-resident"])
+def test_removed_instruction_execution_mode_is_rejected(mode, monkeypatch):
+    monkeypatch.setattr(chat_cli, "run_chat", lambda *_: pytest.fail("removed mode reached inference"))
+    with pytest.raises(SystemExit) as error:
+        chat_cli.main(["--prompt", "原始问题", "--ins-execution-mode", mode])
+    assert error.value.code == 2

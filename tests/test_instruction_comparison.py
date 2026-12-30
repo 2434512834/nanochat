@@ -123,3 +123,35 @@ def test_jieba_regex_snapshot_preserves_text_and_phase_tokens():
     understanding = list(supervision_rows({"input": texts[0], "understanding": "复制ABC", "answer": "ABC"}))[0]
     assert restored.render_conversation(understanding)[0][1] == restored.encode_special("<|understand|>")
 
+
+@pytest.mark.parametrize("arm", ["A", "B", "C"])
+def test_comparison_always_uses_original_question(arm, tmp_path, monkeypatch):
+    import json
+    from io import StringIO
+    from types import SimpleNamespace
+    from experiments.instruction_comparison import evaluation
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text("{}", encoding="utf8")
+    contract = dict(manifest=evaluation.sha(manifest_path.read_bytes()), arm=arm, steps=1)
+    meta = dict(instruction_comparison=dict(contract=contract), checkpoint_id="fake")
+    monkeypatch.setattr(evaluation, "resolve_precision_policy", lambda *_: None)
+    monkeypatch.setattr(evaluation, "build_model", lambda *_, **__: (object(), object(), meta))
+    monkeypatch.setattr(evaluation, "Engine", lambda *_: object())
+    calls = []
+
+    def predict(engine, question, budget, chunk):
+        calls.append((question, budget, chunk))
+        return dict(status="finished", content="ABC")
+
+    monkeypatch.setattr(evaluation, "direct", predict)
+    args = SimpleNamespace(run=tmp_path, steps=1, device="cpu", answer_budget=8, repeats=2)
+    row = dict(input="请原样复制ABC", understanding="复制ABC", answer="ABC")
+    stream = StringIO()
+    rows, actual_contract = evaluation.evaluate_arm(args, {}, {"dev": [row]}, arm, stream, set())
+    assert actual_contract == contract
+    assert rows[0]["route"] == "direct" and rows[0]["accuracy"] == 1.0
+    assert json.loads(stream.getvalue())["actual"]["content"] == "ABC"
+    # One warm-up, the scored request and two independent timing requests.
+    # Every request must use the original question, not the generated text or label.
+    assert calls == [(row["input"], 8, None)] * 4

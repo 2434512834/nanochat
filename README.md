@@ -2,6 +2,8 @@
 
 Nanochat 提供纯文本 Transformer 的分词、预训练、评估、checkpoint 恢复和流式生成。训练入口为 `python -m scripts.base_train`，文本推理入口为 `python -m scripts.chat_cli`。在 WSL 的 Linux 环境运行这些命令。
 
+文本推理直接使用原始问题（以及正常会话历史）生成回答，不再开启 ISN 的理解文本生成和二次输入阶段。旧 checkpoint 使用的 tokenizer 特殊 token 和历史训练数据仍可保留。
+
 从原始数据训练纯文本模型，请按[纯文本训练流程](docs/text_training.md)运行 Tokenizer、Base、SFT 和 Chat CLI。生产 checkpoint 的发布与恢复规则见[训练状态说明](docs/text_training_checkpoint.md)。小模型可用 `python -m scripts.verify_text_training --device-type=cpu --mode=all` 执行独立验收。
 
 九阶段正式训练、分段准入和历史 D32 / MID 入口见[九阶段正式训练入口](docs/nine_stage_training.md)。

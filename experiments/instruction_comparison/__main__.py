@@ -54,10 +54,8 @@ def main(argv=None):
         if name in ("evaluate","all"):
             p.add_argument("--output",type=Path,help="New report directory (default RUN/evaluation)")
             p.add_argument("--answer-budget",type=int,default=32)
-            p.add_argument("--understanding-budget",type=int,default=32)
             p.add_argument("--repeats",type=int,default=3)
             p.add_argument("--prefill-chunk-size", type=int)
-            p.add_argument("--ins-sampler", choices=("eager", "cuda-graph"), default="eager")
     args = parser.parse_args(argv)
     if args.action == "convert-xlsx":
         return convert_workbook(args)
