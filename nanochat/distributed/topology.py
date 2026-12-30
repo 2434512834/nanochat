@@ -124,8 +124,8 @@ class ParallelConfig(ParallelLayout):
             if supplied(name) and getattr(args, name) != value:
                 raise ValueError(f"--{name.replace('_', '-')} conflicts with parallel config")
             setattr(args, name, value)
-        if args.compile_graph_model or args.continual_config or args.muon_update_chunk:
-            raise ValueError("parallel BASE excludes graph compilation, continual mixing and chunked Muon")
+        if args.compile_graph_model or args.continual_config:
+            raise ValueError("parallel BASE excludes graph compilation and continual mixing")
         if int(env.get("TORCHELASTIC_MAX_RESTARTS", 0)):
             if env.get("TORCHELASTIC_RUN_ID", "").lower() in ("", "none", "default"):
                 raise ValueError("automatic restart requires a unique torchrun rendezvous ID")
@@ -157,7 +157,7 @@ class ParallelConfig(ParallelLayout):
         if self.fsdp:
             if args.attention != "mha" and not (args.attention or "").startswith("gqa-"):
                 raise ValueError("block FSDP2 is restricted to dense MHA/GQA")
-            if (args.gdn_qkv_split != "whole" or args.muon_update_chunk
+            if (args.gdn_qkv_split != "whole"
                     or args.native_ablation or args.length_warmup or args.gap_every or args.fp8
                     or args.residual_gate_probe_every or args.mtp_depth or model.config.experts
                     or model.stream_readout is not None

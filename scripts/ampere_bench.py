@@ -110,8 +110,6 @@ def command(a, d, length, batch, case, steps, resume=None):
         cmd.extend(
             ["--dsa-top-k=128", "--dsa-score-gap=4", f"--full-sequence-backend={backend}"]
         )
-    if a.muon_chunk:
-        cmd.append(f"--muon-update-chunk={a.muon_chunk}")
     if case == "whole":
         cmd.append("--compile-graph-model")
     if getattr(a, "deterministic", False) and a.backend == "fa2":
@@ -240,7 +238,7 @@ def trial(
             TORCH_COMPILE_DISABLE=str(int(disable)),
             NANOCHAT_MEASURE_CUDA="1",
             NANOCHAT_TRIAL_RESULT=str(output.resolve() / "result.json"),
-            NANOCHAT_GRID_CHUNK=str(pause or (steps if a.muon_chunk else 0)),
+            NANOCHAT_GRID_CHUNK=str(pause or 0),
             OMP_NUM_THREADS="1",
             NANOCHAT_AUDIT_TENSORS=str(int(a.mode == "verify")),
             NANOCHAT_STRICT_REPLAY=str(int(a.deterministic)),
@@ -381,9 +379,6 @@ def main():
     p.add_argument("--full-sequence-backend", choices=DSA_BACKENDS,
                    help="DSA policy, or use --case=dsa-full to compare standard with torch")
     p.add_argument("--case", choices=CASES)
-    p.add_argument(
-        "--muon-chunk", type=int, default=0, help="Preflight only, at most two updates"
-    )
     p.add_argument("--deterministic", action="store_true")
     p.add_argument("--warmup", type=int)
     p.add_argument("--steps", type=int)
@@ -432,10 +427,6 @@ def main():
         < 1
     ):
         p.error("Invalid budget or dimensions")
-    if a.muon_chunk and (
-        a.muon_chunk < 2 or a.mode != "capacity" or a.warmup + a.steps > 2
-    ):
-        p.error("Chunked Muon requires --capacity and at most two updates")
     if bench and a.case == "baseline":
         p.error("Choose a different candidate for comparison against baseline")
     if a.mode == "verify" and a.case in ("whole", "compile"):

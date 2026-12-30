@@ -62,7 +62,7 @@ def main():
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     args.out.mkdir(exist_ok=False)
-    tag = Path("base_checkpoints/d32-whole-m1-c4")
+    tag = Path("base_checkpoints/d32-whole-m1")
     for arm in ("resume", "continuous"):
         with tempfile.TemporaryDirectory(dir=args.scratch, prefix="d32-replay-") as tmp:
             root = Path(tmp)

@@ -17,10 +17,6 @@ visible=${CUDA_VISIBLE_DEVICES-0}
 export CUDA_VISIBLE_DEVICES="${visible%%,*}"
 python="${NANOCHAT_TRAIN_PYTHON:-${NANOCHAT_4060_PYTHON:-${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python}}"
 case ${1:-} in
-    --muon-audit)
-        [[ $gpu == a800 ]] || { echo "Muon audit requires A800" >&2; exit 2; }
-        shift
-        exec "$python" -m scripts.verify_muon_chunk "$@" ;;
     --benchmark|--autotune|--capacity|--profile|--verify|--stability-test|--check-gpu)
         exec "$python" -m scripts.ampere_bench "$gpu" "$@" ;;
 esac

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 root=Path(sys.argv[1])
 a=SimpleNamespace(gpu="4060",case="dsa-full",backbone="dsa",backend="sdpa",depth=4,batch=2,length=256,tokens=512,
-                 deterministic=True,warmup=5,prefetch=False,muon_chunk=None,tokenizer=root/"tokenizer",data=root/"lccc")
+                 deterministic=True,warmup=5,prefetch=False,tokenizer=root/"tokenizer",data=root/"lccc")
 original=F.scaled_dot_product_attention
 setup=GPT.setup_optimizer
 torch.use_deterministic_algorithms(True)

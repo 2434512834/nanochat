@@ -24,7 +24,7 @@
     "cache": ["continuous_batch", "kv_cache_gpt", "attention_fallback", "gdn_qsa"],
     "checkpoint": ["base_four_step_resume", "checkpoint_faults", "checkpoint_manager"],
     "data": ["dataloader_resume", "tokenizer", "fixed_eval"],
-    "distributed": ["distributed_dataloader_config", "muon_a800_audit", "reasoning_weighted_distributed"],
+    "distributed": ["distributed_dataloader_config", "muon_distributed_buffers", "reasoning_weighted_distributed"],
     "performance": ["optimization_profile", "benchmark_extensions"]
   }
 }

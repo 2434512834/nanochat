@@ -78,7 +78,6 @@ def main():
     config = runtime.configure(m, args, DEVICE, False, profile)
     assert not config["graph"] and not config["fused_ce"] and config["expert_layers"] == 0
     opt = m.setup_optimizer(matrix_lr=.001, embedding_lr=.005, unembedding_lr=.0003, scalar_lr=.01)
-    opt.muon_update_chunk = 0
     opt.set_gradient_policy(1.)
     watch_updates(opt)
     m.train()

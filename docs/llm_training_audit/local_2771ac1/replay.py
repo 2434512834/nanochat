@@ -1,4 +1,4 @@
-"""Local CUDA drift check for the default, unchunked optimizer."""
+"""Local CUDA drift check for the standard Muon optimizer."""
 import json
 import tempfile
 from pathlib import Path
@@ -14,7 +14,6 @@ def build():
     model.init_weights()
     model.configure_attention_backend("cuda", "sdpa")
     opt = model.setup_optimizer()
-    assert opt.muon_update_chunk == 0
     opt.set_gradient_policy(.1)
     return model, opt
 
