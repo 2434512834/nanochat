@@ -56,6 +56,28 @@ def test_deep_latent_does_not_break_d12_reference(latent, expected):
         preview_model(args, 128, "float32")
 
 
+def test_fixed_latent_ablation_retains_shared_and_expert_ffn_widths():
+    from nanochat.training_routes.experts import expert_widths
+
+    args = training_cli.base_parser().parse_args([
+        "--depth=4", "--aspect-ratio=32", "--head-dim=32", "--attention=mha",
+        "--moe", "--experts=4", "--expert-top-k=2", "--shared-expert",
+        "--expert-hidden-dim=128", "--shared-expert-hidden-dim=96",
+    ])
+    for latent in (None, 64, 32):
+        args.expert_latent_dim = latent
+        actual = expert_widths(preview_model(args, 128, "float32"))
+        assert actual == dict(router_input_dim=128, routed_input_dim=latent or 128,
+                              expert_hidden_dim=128, shared_expert_hidden_dim=96)
+    args.expert_hidden_dim = None
+    with pytest.warns(UserWarning, match="automatic expert_hidden_dim"):
+        preview_model(args, 128, "float32")
+    for invalid in (-1, 0, 128):
+        args.expert_latent_dim = invalid
+        with pytest.raises(ValueError, match="expert_latent_dim"):
+            preview_model(args, 128, "float32")
+
+
 def test_backward_diagnostics_do_not_count_routes_twice():
     model = GPT(GPTConfig(sequence_len=8, n_embd=32, n_head=4, n_kv_head=4, n_layer=2,
                           vocab_size=64, experts=4, expert_top_k=2, compute_dtype="float32"))

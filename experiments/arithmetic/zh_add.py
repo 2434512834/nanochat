@@ -3,20 +3,27 @@
 import argparse
 import json
 import random
-import tempfile
 from collections import Counter, defaultdict
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from data.parquet.quality import sha256_file
 from nanochat.gpt import GPTConfig
-from experiments.arithmetic.common.dataset import read_jsonl, write_json
-from experiments.arithmetic.common.generation import decode_until_eos, greedy_tokens
-from experiments.arithmetic.common.model import build_model, load_state, save_state
+from nanochat.tokenizer import tokenizer_sha256
+from experiments.arithmetic.check_zh_add import assess, score
+from experiments.arithmetic.common.dataset import new_run, read_jsonl, write_json, write_jsonl
+from experiments.arithmetic.common.generation import decode_until_eos, generate_rows
+from experiments.arithmetic.common.model import build_model, load_state, require_device
+from experiments.arithmetic.common.provenance import load_experiment, publish
 from experiments.arithmetic.common.tokenizer import load_tokenizer, special_ids
-from experiments.arithmetic.common.training import optimizer, update
+from experiments.arithmetic.common.training import (
+    encode_supervised, optimizer, supervised_batch, supervised_loss, teacher_forced, update,
+)
 
 ROOT = Path("dev-ignore/4060")
 SHA = "bb73d65f6746afdcce0f149c7d765e88e0c4b86bd9d0adab89bf781a32cf3955"
+TEMPLATES = ("计算 {a} 加 {b}。\n", "{a} 与 {b} 的和是多少？\n", "请用列式计算 {a}+{b}。\n")
 
 
 def digits(n):
@@ -40,8 +47,8 @@ def answer(a, b):
     return "\n".join(lines) + "\n答案：" + digits(a + b)
 
 
-def splits():
-    rng = random.Random(1926)
+def splits(seed=1926):
+    rng = random.Random(seed)
     base = [(a, b) for a in range(100) for b in range(a, 100)]
     edge = [(a, 100) for a in range(100)]
     rng.shuffle(base)
@@ -98,188 +105,160 @@ def balanced(rows):
     return result
 
 
-def main():
+def examples(rows, *, alternate=False):
+    records = []
+    for a, b in rows:
+        if alternate:
+            records.extend({"a": a, "b": b, "template": f"alternate-{i}",
+                            "prompt": template.format(a=a, b=b), "answer": answer(a, b)}
+                           for i, template in enumerate(TEMPLATES, 1))
+        else:
+            records.append({"a": a, "b": b, "template": "columns", "prompt": prompt(a, b), "answer": answer(a, b)})
+    return records
+
+
+def encode_rows(tokenizer, rows, context):
+    bos, eos = special_ids(tokenizer)
+    return [encode_supervised(tokenizer, row["prompt"], row["answer"], bos, eos, context) for row in rows]
+
+
+def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("sizes", nargs="*", type=int)
     p.add_argument("--steps", type=int, default=1200)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--data-seed", type=int, default=1926)
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--tokenizer", type=Path, default=ROOT / "regular/tokenizer")
+    p.add_argument("--sha256")
+    p.add_argument("--output-root", type=Path, default=ROOT)
+    p.add_argument("--context", type=int, default=80)
+    p.add_argument("--width", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=48)
     p.add_argument("--load", type=Path)
     p.add_argument("--test", action="store_true")
     p.add_argument("--dev", action="store_true")
     p.add_argument("--seen", action="store_true")
     p.add_argument("--screen", action="store_true")
+    p.add_argument("--ood-format", action="store_true", help="Use three alternate phrasings of the frozen test pairs")
     p.add_argument("--balanced", action="store_true")
     p.add_argument("--ask", nargs=2, type=int)
-    args = p.parse_args()
-    if sum(map(bool, (args.dev, args.seen, args.ask, args.test, args.screen))) > 1:
+    args = p.parse_args(argv)
+    modes = (args.dev, args.seen, args.ask, args.test, args.screen, args.ood_format)
+    if sum(map(bool, modes)) > 1:
         p.error("Select one evaluation mode")
-    if not args.load and not args.sizes:
-        p.error("Provide corpus sizes or --load")
+    if not args.load and (not args.sizes or any(modes)):
+        p.error("Provide positive training sizes, or --load for evaluation")
+    if args.steps < 1 or args.batch_size < 1 or args.context < 2 or args.width < 64 or args.width % 4:
+        p.error("Use positive steps and batch size, a context of at least two and a width divisible by four")
     if args.ask and not all(0 <= i <= 100 for i in args.ask):
         p.error("Operands must be from 0 through 100")
-    tok = load_tokenizer(str(ROOT / "regular/tokenizer"), SHA)
+    if not args.tokenizer.is_dir():
+        p.error("Supply an existing --tokenizer directory with a frozen tokenizer snapshot")
+    device = require_device(args.device)
+    expected = args.sha256 or (SHA if args.tokenizer == ROOT / "regular/tokenizer" else None)
+    tok = load_tokenizer(args.tokenizer, expected)
+    digest = tokenizer_sha256(tok)
     bos, eos = special_ids(tok)
     cfg = GPTConfig(
-        sequence_len=80,
+        sequence_len=args.context,
         vocab_size=tok.get_vocab_size(),
         n_layer=2,
-        n_embd=256,
+        n_embd=args.width,
         n_head=4,
         n_kv_head=2,
     )
-    train, val, test = splits()
-
-    def inputs(rows):
-        return torch.tensor(
-            [[bos] + tok.encode(prompt(a, b)) for a, b in rows], device="cuda"
-        )
-
-    def targets(rows):
-        return torch.tensor(
-            [tok.encode(answer(a, b)) + [eos] for a, b in rows], device="cuda"
-        )
-
-    def dataset(rows):
-        return "".join(
-            json.dumps(
-                {"a": a, "b": b, "prompt": prompt(a, b), "answer": answer(a, b)},
-                ensure_ascii=False,
-            )
-            + "\n"
-            for a, b in rows
-        )
-
     if args.load:
         state = load_state(args.load)
-        model = build_model(cfg, weights=state["model"])
-        model.eval()
-        rows = [args.ask] if args.ask else (test if args.test else val)
-        if args.dev or args.screen or args.seen:
-            assert not args.test and not args.ask
-            used = {
-                tuple(sorted((r["a"], r["b"])))
-                for r in read_jsonl(args.load.with_suffix(".jsonl"))
-            }
-            if args.seen:
-                rows = [r for r in train if tuple(sorted(r)) in used]
-            else:
-                rows = val + [r for r in train if tuple(sorted(r)) not in used]
-        if args.screen:
-            hits = []
-            with torch.no_grad():
-                for i in range(0, len(rows), 64):
-                    chunk = rows[i : i + 64]
-                    x, y = inputs(chunk), targets(chunk)
-                    logits = model(torch.cat((x, y[:, :-1]), 1))[:, x.size(1) - 1 :]
-                    hits.extend((logits.argmax(-1) == y).all(1).tolist())
-            print(
-                args.load,
-                sum(hits),
-                len(rows),
-                [r for r, h in zip(rows, hits) if not h][:8],
-            )
-            return
-        results = []
-        with torch.no_grad():
-            for i in range(0, len(rows), 128):
-                chunk = rows[i : i + 128]
-                x = inputs(chunk)
-                ids_batch = greedy_tokens(model, x, cfg.sequence_len - x.size(1))
-                for (a, b), ids in zip(chunk, ids_batch.tolist(), strict=True):
-                    text, ended, _ = decode_until_eos(tok, ids, eos)
-                    results.append(
-                        {
-                            "a": a,
-                            "b": b,
-                            "output": text,
-                            "ended": ended,
-                            "exact": ended and text == answer(a, b),
-                        }
-                    )
-        print(results[0], sum(r["exact"] for r in results), len(rows))
-        if not args.ask:
-            path = args.load.with_suffix(
-                ".test.json"
-                if args.test
-                else ".seen.json"
-                if args.seen
-                else ".dev.json"
-                if args.dev
-                else ".val.json"
-            )
-            write_json(path, results, ensure_ascii=False, indent=2)
-            if args.test:
-                args.load.with_suffix(".test.jsonl").write_text(dataset(rows))
+        lineage = load_experiment(args.load, state, digest)
+        manifest = lineage["manifest"]
+        if manifest is not None and manifest["experiment_name"] != "zh":
+            p.error("--load expects a Chinese addition checkpoint")
+        data_seed = manifest["data_seed"] if manifest is not None else args.data_seed
+        train, val, test = splits(data_seed)
+        model = build_model(state.get("config", cfg), device=device, weights=state["model"])
+        evaluate(args, model, tok, bos, eos, lineage, train, val, test)
         return
+    train, val, test = splits(args.data_seed)
+    if min(args.sizes) < 1 or max(args.sizes) > len(train) or len(set(args.sizes)) != len(args.sizes):
+        p.error("Training sizes must be distinct and fit the training pool")
     if args.balanced:
         train = balanced(train)
-    out = Path(tempfile.mkdtemp(prefix="zh-add-", dir=ROOT))
-    print(out, vars(args), flush=True)
-    (out / "val.jsonl").write_text(dataset(val))
-    data = train[: max(args.sizes)]
-    x, y = inputs(data), targets(data)
-    vx, vy = inputs(val), targets(val)
-    print(x.shape, y.shape, flush=True)
+    raw = examples(train[:max(args.sizes)])
+    validation = examples(val)
+    data = encode_rows(tok, raw, cfg.sequence_len)
+    held = encode_rows(tok, validation, cfg.sequence_len)
+    out = new_run(args.output_root, "zh-add")
+    val_path, test_path = out / "val.jsonl", out / "test.jsonl"
+    write_jsonl(val_path, validation, ensure_ascii=False)
+    write_jsonl(test_path, examples(test), ensure_ascii=False)
     for n in args.sizes:
-        assert 0 < n <= len(train)
         torch.manual_seed(args.seed)
-        model = build_model(cfg)
+        sampler = torch.Generator().manual_seed(args.seed)
+        model = build_model(cfg, device=device)
         opt, sched = optimizer(model, lr=0.001, steps=args.steps, eta_min=0.00008)
+        supervised = 0
         for step in range(1, args.steps + 1):
             model.train()
-            ix = torch.randint(n, (48,), device="cuda")
-            batch = torch.cat((x[ix], y[ix, :-1]), 1)
+            selected = [data[i] for i in torch.randint(n, (args.batch_size,), generator=sampler).tolist()]
+            x, y = supervised_batch(selected, bos, device)
             opt.zero_grad(set_to_none=True)
-            logits = model(batch)[:, x.size(1) - 1 :]
-            loss = torch.nn.functional.cross_entropy(
-                logits.flatten(0, 1), y[ix].flatten()
-            )
+            loss = supervised_loss(model, x, y)
             update(model, opt, loss, scheduler=sched)
+            supervised += y.ne(-1).sum().item()
             if step % 300 == 0 or step == args.steps:
-                model.eval()
-                with torch.no_grad():
-                    hits = (
-                        torch.cat(
-                            [
-                                model(b)[:, x.size(1) - 1 :].argmax(-1)
-                                for b in torch.cat((vx, vy[:, :-1]), 1).split(64)
-                            ]
-                        )
-                        == vy
-                    )
-                score = hits.all(1).sum().item()
-                print(
-                    n,
-                    step,
-                    loss.item(),
-                    score,
-                    len(val),
-                    (~hits).sum().item(),
-                    flush=True,
-                )
-                with (out / "log.jsonl").open("a") as f:
-                    print(
-                        json.dumps(
-                            {
-                                "n": n,
-                                "step": step,
-                                "score": score,
-                                "total": len(val),
-                                "loss": loss.item(),
-                            }
-                        ),
-                        file=f,
-                    )
-        save_state(
-            out / f"{n}.pt",
-            {
-                "model": model.state_dict(),
-                "n": n,
-                "steps": args.steps,
-                "seed": args.seed,
-            },
-        )
-        (out / f"{n}.jsonl").write_text(dataset(train[:n]))
+                _, metrics = teacher_forced(model, held, bos, device)
+                record = {"n": n, "step": step, "loss": loss.item(), **metrics}
+                print(record, flush=True)
+                with (out / "log.jsonl").open("a", encoding="utf-8") as stream:
+                    print(json.dumps(record), file=stream)
+        path = out / f"{n}.jsonl"
+        write_jsonl(path, raw[:n], ensure_ascii=False)
+        publish(out / f"{n}.pt", {"model": model.state_dict(), "config": asdict(cfg), "sha256": digest,
+                                   "step": args.steps, "n": n, "seed": args.seed}, experiment="zh",
+                train=path, validation=val_path, test=test_path, model_seed=args.seed, data_seed=args.data_seed,
+                training_config={"batch_size": args.batch_size, "balanced": args.balanced, "device": str(device)},
+                supervised_tokens=supervised, optimizer={"kind": "Muon/AdamW", "lr": .001, "eta_min": .00008})
+
+
+def evaluate(args, model, tok, bos, eos, lineage, train, val, test):
+    if args.ask:
+        rows = examples([args.ask])
+    elif args.seen:
+        path = lineage["train"][0] if lineage["train"] else args.load.with_suffix(".jsonl")
+        rows = read_jsonl(path)
+    elif args.test or args.ood_format:
+        frozen = read_jsonl(lineage["test"][0]) if lineage["test"] else examples(test)
+        rows = examples([(r["a"], r["b"]) for r in frozen], alternate=True) if args.ood_format else frozen
+    else:
+        rows = read_jsonl(lineage["validation"][0]) if lineage["validation"] else examples(val)
+        if args.dev or args.screen:
+            path = lineage["train"][0] if lineage["train"] else args.load.with_suffix(".jsonl")
+            used = {tuple(sorted((r["a"], r["b"]))) for r in read_jsonl(path)}
+            rows += examples([pair for pair in train if tuple(sorted(pair)) not in used])
+    if args.screen:
+        _, metrics = teacher_forced(model, encode_rows(tok, rows, model.config.sequence_len), bos, args.device)
+        print(metrics)
+        return
+    prompts = [[bos, *tok.encode(row["prompt"])] for row in rows]
+    results = []
+    for row, ids in zip(rows, generate_rows(model, prompts, eos), strict=True):
+        text, ended, generated = decode_until_eos(tok, ids, eos)
+        record = {**row, "output": text, "ended": ended, "generated_ids": generated}
+        results.append(record | {"exact": assess(record)["strict_exact_match"]})
+    metrics = score(results, rows)
+    print(metrics, results[0], flush=True)
+    if not args.ask:
+        out = new_run(args.output_root, "zh-eval")
+        split = ("ood_format" if args.ood_format else "test" if args.test else
+                 "seen" if args.seen else "expanded_dev" if args.dev else "dev")
+        reference = out / "reference.jsonl"
+        write_jsonl(reference, rows, ensure_ascii=False)
+        write_json(out / "predictions.json", results, ensure_ascii=False, indent=2)
+        write_json(out / "evaluation.json", {**metrics, "schema_version": 2, "run_id": out.name, "split": split,
+                   "checkpoint": str(args.load.resolve()), "checkpoint_sha256": lineage["sha256"],
+                   "reference_sha256": sha256_file(reference), "tokenizer": str(args.tokenizer.resolve()),
+                   "tokenizer_sha256": tokenizer_sha256(tok), "data_provenance": lineage["status"]}, indent=2)
 
 
 if __name__ == "__main__":

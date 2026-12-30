@@ -19,7 +19,17 @@ import torch
 from nanochat.chat_protocol import SFT_RESUME_VERSION, UnsupportedChatFieldError
 from nanochat.reasoning.protocol import REGION_IDS, REGION_SCHEMA_VERSION
 from nanochat.run_identity import record_run_event
-from nanochat.supervised_loss import valid_region_ids
+from nanochat.supervised_loss import supervised_example_error
+
+
+def resolve_sft_packing_policy(requested, saved=None):
+    """Use best_fit for new runs and retain the saved spelling in old runs."""
+    requested = "best_fit" if requested == "bfd" else requested
+    if saved is not None:
+        if requested is not None and requested != ("best_fit" if saved == "bfd" else saved):
+            raise ValueError("--sft-packing-policy conflicts with the SFT checkpoint")
+        return saved
+    return requested or "best_fit"
 
 
 def set_bf16_sft_adamw_epsilon(optimizer):
@@ -585,7 +595,7 @@ class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
                  source_info=None, packing_policy="best_fit", data_binding=None, vocab_size=None,
-                 prepared_examples=None, indexed_render=False, excluded_examples=frozenset()):
+                 prepared_examples=None, indexed_render=False, excluded_examples=frozenset(), assistant_end=None):
         if not len(dataset) or row_capacity < 2 or batch_size < 1 or buffer_size < 1:
             raise ValueError("SFT packing needs a nonempty dataset and positive capacities")
         if not 0 <= rank < world_size:
@@ -607,6 +617,7 @@ class ConversationPacker:
         self.packing_policy = packing_policy
         self.data_binding = data_binding
         self.vocab_size = vocab_size
+        self.assistant_end = assistant_end
         self.prepared_examples = prepared_examples
         self.excluded_examples = excluded_examples
         self.bind_admission_plan = True
@@ -721,13 +732,15 @@ class ConversationPacker:
             regions = [REGION_IDS["general"] if flag else REGION_IDS["ignore"] for flag in mask]
         else:
             raise ValueError("SFT renderer returned an invalid token and region record")
-        if len(ids) > self.row_capacity:
-            return None, "overlong"
-        if len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
-            return None, "zero_target"
-        if not valid_region_ids(mask, regions):
+        reason = self._supervision_error(ids, mask, regions, cropped)
+        if reason == "invalid_regions":
             raise ValueError("SFT rendered region IDs do not match the supervision mask")
-        return (ids, mask, regions, cropped), None
+        return ((ids, mask, regions, cropped), None) if reason is None else (None, reason)
+
+    def _supervision_error(self, ids, mask, regions, cropped=0):
+        return supervised_example_error(
+            ids, mask, regions, cropped, capacity=self.row_capacity, vocab_size=self.vocab_size,
+            bos_token=self.bos_token if self.vocab_size is not None else None, assistant_end=self.assistant_end)
 
     def _fail_unsupported_chat_field(self, epoch, index, error):
         self._record_rejection(epoch, index, error.reason_code)
@@ -857,19 +870,23 @@ class ConversationPacker:
         buffer = state.get("buffer")
         if not isinstance(buffer, list) or len(buffer) > self.buffer_size:
             raise ValueError("SFT checkpoint contains an invalid packed buffer")
+        epoch, position, cursor = (state.get(key) for key in ("epoch", "epoch_position", "cursor"))
+        if (any(type(value) is not int or value < 0 for value in (epoch, position, cursor))
+                or cursor < self.rank or (cursor - self.rank) % self.world_size
+                or (self.repeat and cursor != self.rank)
+                or (not self.repeat and (epoch or position or cursor >= len(self.dataset) + self.world_size))):
+            raise ValueError("SFT checkpoint contains an invalid packed data cursor")
+        buffered = set()
         for entry in buffer:
             if not isinstance(entry, (list, tuple)) or len(entry) != 5:
                 raise ValueError("SFT checkpoint contains a malformed packed example")
-            epoch, index, ids, mask, regions = entry
-            if (type(epoch) is not int or epoch < 0 or type(index) is not int or not 0 <= index < len(self.dataset)
-                    or not isinstance(ids, list) or not isinstance(mask, list)
-                    or not 2 <= len(ids) == len(mask) <= self.row_capacity
-                    or (self.vocab_size is not None and ids[0] != self.bos_token)
-                    or any(type(token) is not int or token < 0 or
-                           (self.vocab_size is not None and token >= self.vocab_size) for token in ids)
-                    or any(type(flag) not in (int, bool) or flag not in (0, 1) for flag in mask)
-                    or mask[0] or not any(mask[1:]) or not valid_region_ids(mask, regions)):
+            item_epoch, index, ids, mask, regions = entry
+            if (type(item_epoch) is not int or item_epoch != epoch
+                    or type(index) is not int or not 0 <= index < len(self.dataset)
+                    or (not self.repeat and (index >= cursor or (index - self.rank) % self.world_size))
+                    or index in buffered or self._supervision_error(ids, mask, regions)):
                 raise ValueError("SFT checkpoint contains invalid packed example IDs, supervision mask or regions")
+            buffered.add(index)
         self.cursor = state["cursor"]
         self.epoch = state["epoch"]
         self.epoch_position = state["epoch_position"]
@@ -877,6 +894,9 @@ class ConversationPacker:
         self._empty_epoch_reported = state["empty_epoch_reported"]
         self._emit_empty = state["emit_empty"]
         self._local_order = self._make_local_order() if self.repeat else None
+        if self.repeat and (position > len(self._local_order) or
+                            len(buffered) > position):
+            raise ValueError("SFT packed data cursor exceeds its rank-local epoch")
         self.buffer = [(e, i, list(ids), list(mask), list(regions)) for e, i, ids, mask, regions in buffer]
         self.rejected = Counter(state["rejected"])
         self.rejection_records = list(state["rejection_records"])

@@ -64,3 +64,20 @@ def test_stage_compile_dispatch_is_idempotent_and_leaves_eval_eager(monkeypatch)
     model.eval()(torch.ones(1))
     assert calls == ["compiled"]
     assert parameters == [{"dynamic": False, "options": {"triton.cudagraphs": False}}]
+
+
+def test_explicit_inductor_graph_rejects_compiler_skip(monkeypatch):
+    from torch._dynamo.utils import counters
+
+    def fake_compile(forward, **options):
+        def compiled(value):
+            counters["inductor"]["cudagraph_skips"] += 1
+            return forward(value)
+        return compiled
+
+    monkeypatch.setitem(counters["inductor"], "cudagraph_skips", 0)
+    monkeypatch.setattr("nanochat.gpu_profiles.stage_graph.compile_isolated", fake_compile)
+    model = torch.nn.Linear(1, 1)
+    enable_training_graphs(model, required=True)
+    with pytest.raises(RuntimeError, match="could not capture"):
+        model(torch.ones(1))

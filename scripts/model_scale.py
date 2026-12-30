@@ -1,4 +1,6 @@
 """Build the actual training architecture on meta tensors before allocating weights."""
+import warnings
+
 import torch
 from nanochat.ffn import DEFAULT_FFN_ACTIVATION, resolve_ffn_width
 
@@ -7,6 +9,7 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from nanochat.training_config import head_layout, flops_budget_steps
 from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_options
+from nanochat.training_routes.experts import expert_widths
 
 
 def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=None):
@@ -42,15 +45,26 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     # A valid deep target can have a bottleneck wider than its D12 reference.
     # Widen only that otherwise invalid MHA reference, retaining the expert layout.
     latent = extensions["expert_latent_dim"]
-    if aspect_ratio is not None and attention == "mha" and latent is not None and latent >= model_dim:
-        num_heads = num_kv_heads = latent // args.head_dim + 1
-        model_dim = num_heads * args.head_dim
+    if latent is not None:
+        if type(latent) is not int or latent < 1:
+            raise ValueError("expert_latent_dim must be positive and smaller than model width")
+        if aspect_ratio is not None and attention == "mha" and latent >= model_dim:
+            num_heads = num_kv_heads = latent // args.head_dim + 1
+            model_dim = num_heads * args.head_dim
+        if latent >= model_dim:
+            raise ValueError("expert_latent_dim must be positive and smaller than model width")
     align = 128 if args.ffn_align is None else args.ffn_align
     ffn_hidden_dim = resolve_ffn_width(model_dim, activation, expansion=args.ffn_expansion,
                                       hidden=args.ffn_hidden_dim, align=align)
-    if extensions["expert_latent_dim"] and extensions["expert_hidden_dim"] is None:
+    if latent is not None and extensions["expert_hidden_dim"] is None:
         extensions["expert_hidden_dim"] = resolve_ffn_width(
-            extensions["expert_latent_dim"], activation, expansion=args.ffn_expansion, align=align)
+            latent, activation, expansion=args.ffn_expansion, align=align)
+        if aspect_ratio is None:
+            warnings.warn(
+                f"expert_latent_dim={latent} resolves automatic expert_hidden_dim={extensions['expert_hidden_dim']}. "
+                "Set --expert-hidden-dim explicitly for fixed-width latent ablations.",
+                stacklevel=2,
+            )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         **extensions,
@@ -95,6 +109,9 @@ def estimate(args, vocab_size):
              if args.target_flops > 0 else args.num_iterations)
     if steps < 1:
         raise ValueError("Budget cannot fund a complete optimizer step")
-    return dict(depth=args.depth, width=model.config.n_embd, heads=model.config.n_head,
-                params=model.num_scaling_params()["total"], active_matmul_params=model.num_matmul_params(),
-                steps=steps, tokens=steps*batch, estimated_flops=steps*batch*per_token)
+    result = dict(depth=args.depth, width=model.config.n_embd, heads=model.config.n_head,
+                  params=model.num_scaling_params()["total"], active_matmul_params=model.num_matmul_params(),
+                  steps=steps, tokens=steps*batch, estimated_flops=steps*batch*per_token)
+    if model.config.experts:
+        result.update(expert_widths(model))
+    return result

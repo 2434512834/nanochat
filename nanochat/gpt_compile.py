@@ -26,6 +26,7 @@ class _CompiledGPT(nn.Module):
         super().__init__()
         self._orig_mod = model
         self.training = model.training
+        self._compile_options = options
         # Dynamo keys its cache by code object. Clone the outer call frame so
         # unrelated GPT instances do not consume each other's guard budget.
         # Keep the actual module call inside the graph, including its hooks.
@@ -43,4 +44,20 @@ class _CompiledGPT(nn.Module):
 
 def compile_gpt(model, **options):
     """Compile a GPT using the standard guard limit for each returned handle."""
+    if isinstance(model, _CompiledGPT):
+        if model._compile_options != options:
+            raise ValueError("The model already has a compiled forward with different options")
+        return model
     return _CompiledGPT(model, **options)
+
+
+def compiler_activity():
+    """Process-scoped Dynamo and Inductor counters, independent of manual Graph replay."""
+    from torch._dynamo.utils import counters
+
+    return {
+        "frames_started": counters["frames"]["total"],
+        "unique_graphs": counters["stats"]["unique_graphs"],
+        "graph_breaks": sum(counters["graph_break"].values()),
+        "inductor_cudagraph_skips": counters["inductor"]["cudagraph_skips"],
+    }

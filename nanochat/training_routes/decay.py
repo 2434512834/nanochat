@@ -2,6 +2,11 @@ import math
 from ctypes import c_float
 
 
+ADAMW_MATRIX_LR = 3e-4
+ADAMW_MATRIX_DECAY = 0.1
+ADAMW_MATRIX_POLICY = "base-adamw-v1"
+
+
 def lr_number(text):
     """Preserve explicit zero, reject nonzero CLI/JSON values lost before scheduling."""
     from decimal import Decimal, InvalidOperation

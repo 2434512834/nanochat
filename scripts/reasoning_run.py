@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 import torch
 import yaml
 
+from data.arithmetic_keys import expression_keys, row_keys
 from data.reasoning_corpus import load_manifest, load_split, normalize_prompt
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
@@ -106,16 +107,38 @@ def run_module(root, log_path, module, *arguments):
 
 
 def check_pretrain_overlap(paths, rows):
-    """Fail on exact normalized held-out prompts appearing as Base train documents."""
+    """Check text identities and explicit binary integer operations in Base documents."""
+    rows = list(rows)
+    raw = {row["prompt"]: row["sample_id"] for row in rows}
     prompts = {normalize_prompt(row["prompt"]): row["sample_id"] for row in rows}
+    structured = {}
+    unparsed = []
+    for row in rows:
+        keys = row_keys(row)
+        if not keys:
+            unparsed.append(row["sample_id"])
+        structured.update((key, row["sample_id"]) for key in keys)
+    documents = equations = documents_without_parsed_equations = 0
     for path in paths:
         with pq.ParquetFile(path) as shard:
             for batch in shard.iter_batches(batch_size=4096, columns=["text"]):
                 for text in batch.column(0).to_pylist():
-                    if isinstance(text, str):
-                        sample = prompts.get(normalize_prompt(text))
-                        if sample is not None:
-                            raise ValueError(f"Held-out prompt {sample!r} occurs in Base training shard {path}")
+                    if not isinstance(text, str):
+                        continue
+                    documents += 1
+                    sample = raw.get(text) or prompts.get(normalize_prompt(text))
+                    if sample is not None:
+                        raise ValueError(f"Held-out prompt {sample!r} occurs in Base training shard {path}")
+                    keys = set(expression_keys(text)) if structured else set()
+                    equations += len(keys)
+                    documents_without_parsed_equations += not keys
+                    if overlap := keys & structured.keys():
+                        sample = structured[min(overlap)]
+                        raise ValueError(f"Held-out arithmetic operation {sample!r} occurs in Base training shard {path}")
+    return {"documents_scanned": documents, "parsed_operations": equations,
+            "documents_without_parsed_operations": documents_without_parsed_equations,
+            "unparsed_probe_ids": unparsed,
+            "scope": "raw text, normalized text and explicit binary integer operations"}
 
 
 def require_finite(value, label):

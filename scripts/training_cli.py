@@ -18,7 +18,7 @@ from nanochat.training_generation import add_training_generation
 from nanochat.gpu_profiles.execution_mode import add_execution_mode
 from nanochat.training_routes.architecture import architecture_options
 from nanochat.training_routes.fim import fim_options
-from nanochat.training_routes.decay import lr_number
+from nanochat.training_routes.decay import ADAMW_MATRIX_DECAY, ADAMW_MATRIX_LR, lr_number
 
 FULL_SEQUENCE_BACKENDS = ("standard", "torch", "fla")
 
@@ -173,7 +173,14 @@ def base_parser():
     parser.add_argument("--embedding-lr", type=lr_number, default=0.3, help="learning rate for embedding parameters (Adam)")
     parser.add_argument("--unembedding-lr", type=lr_number, default=0.008, help="learning rate for unembedding parameters (Adam)")
     parser.add_argument("--weight-decay", type=float, default=0.28, help="scheduled weight decay for Transformer matrices")
-    parser.add_argument("--matrix-lr", type=lr_number, default=0.02, help="learning rate for Transformer matrices before batch scaling")
+    parser.add_argument("--matrix-lr", type=lr_number, default=0.02,
+                        help="Muon learning rate for Transformer matrices before batch scaling")
+    parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default="muon",
+                        help="Optimizer for Transformer matrices. Full AdamW is a single-rank BASE research baseline.")
+    parser.add_argument("--adamw-matrix-lr", type=lr_number, default=ADAMW_MATRIX_LR,
+                        help="Learning rate for AdamW Transformer matrices before batch scaling")
+    parser.add_argument("--adamw-matrix-weight-decay", type=float, default=ADAMW_MATRIX_DECAY,
+                        help="Constant decoupled weight decay for AdamW Transformer matrices")
     parser.add_argument("--muon-ns-steps", type=int, choices=(1, 2, 3, 4, 5, 8), default=5)
     parser.add_argument("--gdn-qkv-split", choices=("whole", "projection", "head"), default="whole",
                         help="GDN QKV Muon orthogonalization boundary")

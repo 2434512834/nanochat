@@ -99,7 +99,7 @@ def future_labels(labels, depth, bos, *, transitions=None):
         yield future.masked_fill(~valid, -1)
 
 
-def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
+def auxiliary_loss(model, states, labels, depth, bos, document_ids=None, *, count_targets=False):
     if model.mtp_layer is None:
         raise ValueError("MTP requires a dedicated attention decoder")
     # A, B, A are three distinct segments, just as in the packed trunk.
@@ -113,9 +113,14 @@ def auxiliary_loss(model, states, labels, depth, bos, document_ids=None):
     segments = starts.cumsum(1, dtype=torch.int32)
     teacher_ids = labels[:, :-1].clamp_min(0)
     total = 0
+    valid_targets = 0
     for index, targets in enumerate(future_labels(labels, depth, bos, transitions=transitions)):
         teacher = model.transformer.wte(teacher_ids[:, index:]).to(states.dtype)
         n = teacher.size(1)
         states = model.mtp_layer(states[:, :-1], teacher, segments[:, :n], model.cos[:, :n], model.sin[:, :n])
         total = total + model._training_loss(states, targets, "sum")
+        if count_targets:
+            valid_targets = valid_targets + targets.ne(-1).sum()
+    if count_targets:
+        return total / depth, valid_targets
     return total / depth

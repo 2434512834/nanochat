@@ -14,6 +14,10 @@ from .prefetch import DEFAULT_BATCHES, SUPPORTED, low_watermark
 from .prefetch_worker import Matrix, Supervised as Supervised, arrays
 
 
+def host_tensors(plan):
+    return tree_map_only(np.ndarray, torch.from_numpy, arrays(plan))
+
+
 def depth(device):
     default = DEFAULT_BATCHES if torch.device(device).type == "cuda" else 0
     n = int(os.environ.get("NANOCHAT_PREFETCH_BATCHES", default))
@@ -55,7 +59,7 @@ def _ordered(source, slots, device):
     def prepared():
         try:
             for metadata, plan in source:
-                yield metadata, tree_map_only(np.ndarray, torch.from_numpy, arrays(plan))
+                yield metadata, host_tensors(plan)
         finally:
             if hasattr(source, "close"):
                 source.close()
@@ -176,7 +180,7 @@ def batches(source, device, *, region=nullcontext, stats=None):
         try:
             for metadata, tensors in iterator:
                 if not slots:
-                    tensors = tree_map_only(np.ndarray, torch.from_numpy, arrays(tensors))
+                    tensors = host_tensors(tensors)
                 if overlap:
                     tensors = transfer.submit(tensors)
                 yield metadata, tensors

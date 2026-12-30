@@ -17,7 +17,7 @@ import unicodedata
 from data.session_identity import SESSION_FIELDS
 from filelock import FileLock
 from nanochat.reasoning.protocol import REGION_SCHEMA_VERSION
-from nanochat.supervised_loss import valid_region_ids
+from nanochat.supervised_loss import supervised_example_error
 
 
 def _normalized_messages(messages, *, collapse_whitespace=True):
@@ -425,7 +425,7 @@ def _reject_sidecars(path):
 class PreparedExamples:
     """Read-only indexed admission results; no corpus-sized Python token list."""
 
-    def __init__(self, directory, identity, *, reused):
+    def __init__(self, directory, identity, *, reused, bos_token=None, assistant_end=None):
         self.directory = directory
         self.reused = reused
         self.connection = None
@@ -468,7 +468,7 @@ class PreparedExamples:
                 if index != identity["rank"] + examples * identity["world_size"]:
                     raise ValueError("SFT admission cache logical indices differ")
                 record = json.loads(payload)
-                self._validate_record(record, identity)
+                self._validate_record(record, identity, bos_token=bos_token, assistant_end=assistant_end)
                 rendered, reason = record
                 data = _json(record).encode("utf-8")
                 content.update(index.to_bytes(8, "big"))
@@ -491,7 +491,7 @@ class PreparedExamples:
             raise
 
     @staticmethod
-    def _validate_record(record, identity):
+    def _validate_record(record, identity, *, bos_token=None, assistant_end=None):
         if not isinstance(record, list) or len(record) != 2:
             raise ValueError("Invalid SFT admission cache record")
         rendered, reason = record
@@ -501,14 +501,8 @@ class PreparedExamples:
             return
         if not isinstance(rendered, list) or len(rendered) != 4 or reason is not None:
             raise ValueError("Invalid rendered SFT admission")
-        ids, mask, regions, cropped = rendered
-        if (not isinstance(ids, list) or not isinstance(mask, list)
-                or not 2 <= len(ids) == len(mask) <= identity["row_capacity"]
-                or any(type(token) is not int or token < 0 or
-                       (identity["vocab_size"] is not None and token >= identity["vocab_size"]) for token in ids)
-                or any(type(value) not in (int, bool) or value not in (0, 1) for value in mask)
-                or mask[0] or not any(mask[1:]) or not valid_region_ids(mask, regions)
-                or type(cropped) is not int or cropped < 0):
+        if supervised_example_error(*rendered, capacity=identity["row_capacity"], vocab_size=identity["vocab_size"],
+                                    bos_token=bos_token, assistant_end=assistant_end):
             raise ValueError("Invalid SFT admission tokens or supervision")
 
     def worker_reader(self):
@@ -555,9 +549,13 @@ def prepare_examples(packer, cache_root, binding):
     root = Path(cache_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     directory = root / key
+    boundaries = {
+        "bos_token": getattr(packer, "bos_token", None) if packer.vocab_size is not None else None,
+        "assistant_end": getattr(packer, "assistant_end", None),
+    }
     with FileLock(str(root / f".{key}.lock")):
         if directory.exists() or directory.is_symlink():
-            return PreparedExamples(directory, identity, reused=True)
+            return PreparedExamples(directory, identity, reused=True, **boundaries)
         stage = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=root))
         try:
             path = stage / "examples.sqlite"
@@ -572,7 +570,8 @@ def prepare_examples(packer, cache_root, binding):
                         rendered, reason = packer.prepare_example(index)
                         # Reject malformed render output before publishing any
                         # directory, rather than leaving an unusable cache.
-                        PreparedExamples._validate_record([list(rendered) if rendered is not None else None, reason], identity)
+                        PreparedExamples._validate_record(
+                            [list(rendered) if rendered is not None else None, reason], identity, **boundaries)
                         payload = _json([rendered, reason])
                         content.update(index.to_bytes(8, "big"))
                         data = payload.encode("utf-8")
@@ -606,7 +605,7 @@ def prepare_examples(packer, cache_root, binding):
             os.replace(stage, directory)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
-        return PreparedExamples(directory, identity, reused=False)
+        return PreparedExamples(directory, identity, reused=False, **boundaries)
 
 
 def combine_admission_plans(stores, dataset_size):

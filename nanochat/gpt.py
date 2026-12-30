@@ -5,6 +5,7 @@
 注意力后端、FFN 形式和其他可选结构由模型配置决定。
 """
 
+import hashlib
 import logging
 import os
 from importlib.util import find_spec
@@ -42,6 +43,7 @@ from nanochat.model_config import (
 
 
 from nanochat.supervised_loss import supervised_mean
+from nanochat.training_routes.decay import ADAMW_MATRIX_DECAY, ADAMW_MATRIX_LR
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import rotary_limits
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
@@ -235,9 +237,8 @@ class GPT(ModelStats, nn.Module):
         if config.residual_mode != "standard" or config.residual_span:
             from nanochat.experiments.residual import ResidualPath
             self.residual_path = ResidualPath
-        self.fused_softcap_ce = (config.text_profile != "qwen4"
-                                 and os.getenv("NANOCHAT_FUSED_CE", "1") != "0"
-                                 and find_spec("triton") is not None)
+        from nanochat.gpu_profiles.loss import default_fused_softcap
+        self.fused_softcap_ce = default_fused_softcap(config)
         self._attention_backend = None
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
@@ -370,7 +371,7 @@ class GPT(ModelStats, nn.Module):
         )
 
     @torch.no_grad()
-    def init_weights(self):
+    def init_weights(self, *, expert_seed=None):
         """
         Initialize the full model in this one function for maximum clarity.
 
@@ -401,7 +402,7 @@ class GPT(ModelStats, nn.Module):
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
-        for block in self.transformer.h:
+        for layer_idx, block in enumerate(self.transformer.h):
             if isinstance(block.attn, GatedDeltaNet) and block.attn.grouped_values:
                 block.attn.decay_log_scale.uniform_(0.01, 16).log_()
                 block.attn.decay_bias.fill_(1)
@@ -433,9 +434,7 @@ class GPT(ModelStats, nn.Module):
                 # projection initializer below and initialize only the bias.
                 if isinstance(block.mlp, SparseExperts) and block.mlp.bias_rate:
                     nn.init.zeros_(block.mlp.route_bias)
-                for module in block.mlp.modules():
-                    if isinstance(module, nn.Linear):
-                        nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                self._init_ffn_weights(block.mlp, s, layer_idx, expert_seed)
                 continue
             if isinstance(block.attn, GatedDeltaNet):
                 torch.nn.init.uniform_(block.attn.taps, -0.5, 0.5)
@@ -462,12 +461,7 @@ class GPT(ModelStats, nn.Module):
                 block.mixer.reset_parameters()
             if isinstance(block.mlp, SparseExperts):
                 block.mlp.init_router(s)
-            for mlp in block.mlp.modules():
-                if isinstance(mlp, MLP):
-                    torch.nn.init.uniform_(mlp.c_fc.weight, -s * 0.4, s * 0.4)
-                    if mlp.c_gate is not None:
-                        torch.nn.init.uniform_(mlp.c_gate.weight, -s * 0.4, s * 0.4)
-                    torch.nn.init.zeros_(mlp.c_proj.weight)
+            self._init_ffn_weights(block.mlp, s, layer_idx, expert_seed)
 
         if self.stream_readout is not None:
             self.stream_readout.reset_parameters()
@@ -487,6 +481,32 @@ class GPT(ModelStats, nn.Module):
             self.transformer.wte.to(dtype=self.compute_dtype)
             if self.ngram is not None:
                 self.ngram.to(dtype=self.compute_dtype)
+
+    def _init_ffn_weights(self, ffn, scale, layer_idx, expert_seed):
+        def initialize(module, generator=None):
+            for child in module.modules():
+                if self.config.text_profile == "qwen4":
+                    if isinstance(child, nn.Linear):
+                        nn.init.normal_(child.weight, mean=0.0, std=0.02, generator=generator)
+                elif isinstance(child, MLP):
+                    nn.init.uniform_(child.c_fc.weight, -scale * 0.4, scale * 0.4, generator=generator)
+                    if child.c_gate is not None:
+                        nn.init.uniform_(child.c_gate.weight, -scale * 0.4, scale * 0.4, generator=generator)
+                    nn.init.zeros_(child.c_proj.weight)
+
+        if expert_seed is None or not isinstance(ffn, SparseExperts):
+            initialize(ffn)
+            return
+        # Replicas consume the same default RNG stream on every rank.
+        # Each routed expert uses an independent stream keyed by its global ID.
+        for name, module in ffn.named_children():
+            if name != "experts":
+                initialize(module)
+        for index, expert in enumerate(ffn.experts, start=ffn.expert_start):
+            identity = f"nanochat-ep-v1:{expert_seed}:{layer_idx}:{index}".encode("ascii")
+            seed = int.from_bytes(hashlib.sha256(identity).digest()[:8], "little")
+            generator = torch.Generator(device=expert.c_fc.weight.device).manual_seed(seed)
+            initialize(expert, generator)
 
     @torch.no_grad()
     def _init_native_mixing(self):
@@ -580,7 +600,13 @@ class GPT(ModelStats, nn.Module):
 
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
                         weight_decay=0.0, scalar_lr=0.5, *, adamw_weight_decay=None,
-                        gdn_qkv_split="whole", muon_ns_steps=5):
+                        gdn_qkv_split="whole", muon_ns_steps=5, matrix_optimizer="muon",
+                        adamw_matrix_lr=ADAMW_MATRIX_LR, adamw_matrix_weight_decay=ADAMW_MATRIX_DECAY):
+        if matrix_optimizer not in ("muon", "adamw"):
+            raise ValueError("Invalid Transformer matrix optimizer")
+        if matrix_optimizer == "adamw" and (
+                gdn_qkv_split != "whole" or muon_ns_steps != 5 or getattr(self, "expert_parallel", False)):
+            raise ValueError("AdamW matrices are incompatible with Muon QKV/iteration policies or expert parallelism")
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -634,29 +660,40 @@ class GPT(ModelStats, nn.Module):
         if adamw_weight_decay is not None:
             for group in param_groups:
                 group["weight_decay"] = adamw_weight_decay
+        if matrix_optimizer == "adamw" and matrix_params:
+            param_groups.append(dict(
+                kind="adamw", matrix=True, params=matrix_params, lr=adamw_matrix_lr,
+                betas=(0.9, 0.95), eps=1e-8, weight_decay=adamw_matrix_weight_decay,
+                state_dtype="float32",
+            ))
         # Only GDN's fused QKV has the [projection, head, channel] layout.
         if gdn_qkv_split not in ("whole", "projection", "head"):
             raise ValueError("Invalid GDN QKV split")
-        rows = {}
+        layouts = {}
         if gdn_qkv_split != "whole":
             for block in self.transformer.h:
                 attn = block.attn
                 if type(attn) is GatedDeltaNet:
-                    rows[attn.qkv.weight] = attn.dim if gdn_qkv_split == "head" else model_dim
-            if not rows:
+                    if gdn_qkv_split == "projection" and attn.grouped_values:
+                        layouts[attn.qkv.weight] = (0, attn.qkv_widths)
+                    else:
+                        layouts[attn.qkv.weight] = (attn.dim if gdn_qkv_split == "head" else model_dim, ())
+            if not layouts:
                 raise ValueError("GDN QKV splitting requires GatedDeltaNet layers")
         buckets = {}
-        for p in matrix_params:
-            buckets.setdefault((p.shape, rows.get(p, 0)), []).append(p)
+        if matrix_optimizer == "muon":
+            for p in matrix_params:
+                buckets.setdefault((p.shape, layouts.get(p, (0, ()))), []).append(p)
         # Small DSA rounding differences are amplified by BF16 Newton-Schulz
         # iterations. Keep the choice in the checkpointed Muon group policy.
         precise_dsa = (torch.are_deterministic_algorithms_enabled()
                        and self.get_device().type == "cuda"
                        and any(isinstance(m, DeepSeekSparseAttention) for m in self.modules()))
-        for (_, block_rows), group_params in sorted(buckets.items()):
+        for (_, (block_rows, block_splits)), group_params in sorted(buckets.items()):
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
                 block_rows=block_rows,
+                **({"block_splits": block_splits} if block_splits else {}),
                 momentum=0.95, ns_steps=muon_ns_steps, beta2=0.9, weight_decay=weight_decay,
                 use_bf16=(self.compute_dtype == torch.bfloat16 and not precise_dsa
                           and not getattr(self, "cpu_fp32_optimizer", False)),
@@ -765,7 +802,7 @@ class GPT(ModelStats, nn.Module):
                 document_ids=None, *, logits_mode='all',
                 sparse_lm_head_capacity=None, sparse_lm_head_targets_verified=False,
                 mtp_depth=0, mtp_weight=0.1, mtp_bos=None,
-                router_balance=0.0, router_z_loss=0.0, _packed_offsets=None,
+                router_balance=0.0, router_z_loss=0.0, return_loss_components=False, _packed_offsets=None,
                 control_level=None):
         """执行模型前向传播；targets 只用于训练，kv_cache 只用于推理。"""
         B, T = idx.size()
@@ -786,12 +823,18 @@ class GPT(ModelStats, nn.Module):
             from nanochat.engine import KVCache
             if not isinstance(kv_cache, KVCache):
                 raise TypeError("logits_mode='none' requires a KVCache")
+        if any(type(weight) not in (float, int) or not 0 <= weight < float("inf")
+               for weight in (router_balance, router_z_loss)):
+            raise ValueError("Router losses require finite nonnegative weights")
         if self.config.router_bias_rate and router_balance:
             raise ValueError("Adaptive routing requires zero auxiliary balance loss")
         report_router = bool(router_balance or router_z_loss)
         if report_router and (not self.config.experts or targets is None or loss_reduction != "sum"
                               or sparse_lm_head_capacity is not None):
             raise ValueError("Router losses require MoE and dense summed targets")
+        if return_loss_components and (targets is None or loss_reduction != "sum"
+                                       or sparse_lm_head_capacity is not None):
+            raise ValueError("Loss components require dense summed targets")
         if mtp_depth and (targets is None or loss_reduction != "sum" or mtp_bos is None
                           or not 0 < mtp_depth < T or sparse_lm_head_capacity is not None):
             raise ValueError("MTP requires dense summed targets, BOS and depth below sequence length")
@@ -961,6 +1004,8 @@ class GPT(ModelStats, nn.Module):
         x0 = None if self.config.text_profile in ("plain", "qwen4") else x
         x_backout = None
         penalties = 0
+        measured_balance = measured_z_loss = 0
+        metric_dtype = torch.float32 if x.device.type == "mps" else torch.float64
         path = self.residual_path(self.config) if self.residual_path is not None else None
         shared = {} if self.config.attention_variant in SHARED or self.config.dsa_index_pattern else None
         for i, block in enumerate(self.transformer.h):
@@ -993,8 +1038,12 @@ class GPT(ModelStats, nn.Module):
                 x, balance, z_loss = x
                 if router_balance:
                     penalties = penalties + router_balance * balance
+                    if return_loss_components and isinstance(block.mlp, SparseExperts):
+                        measured_balance = measured_balance + balance.detach().to(metric_dtype)
                 if router_z_loss:
                     penalties = penalties + router_z_loss * z_loss
+                    if return_loss_components and isinstance(block.mlp, SparseExperts):
+                        measured_z_loss = measured_z_loss + z_loss.detach().to(metric_dtype)
             if path is not None:
                 x = path.write(block, i, x)
             if i == self.backout_layer:
@@ -1029,14 +1078,29 @@ class GPT(ModelStats, nn.Module):
                 kv_cache.prev_token = next_token
             return output
 
-        if mtp_depth or report_router:
-            primary = self._training_loss(x, targets, "sum")
+        if mtp_depth or report_router or return_loss_components:
+            ce = primary = self._training_loss(x, targets, "sum")
             if report_router:
                 routed_layers = self.config.n_layer - self.config.first_dense_layers
-                penalty = penalties * targets.ne(-1).sum() / routed_layers
+                supervised = targets.ne(-1).sum()
+                penalty = penalties * supervised / routed_layers
                 primary = primary + penalty.to(primary.dtype)
             if mtp_depth:
-                primary = primary + mtp_weight * auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids)
+                mtp_args = {"count_targets": True} if return_loss_components else {}
+                mtp = auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids,
+                                     **mtp_args)
+                if return_loss_components:
+                    mtp, mtp_targets = mtp
+                primary = primary + mtp_weight * mtp
+            if return_loss_components:
+                zero = ce.new_zeros((), dtype=metric_dtype)
+                return primary, torch.stack((
+                    ce.detach().to(metric_dtype),
+                    measured_balance * supervised / routed_layers if router_balance else zero,
+                    measured_z_loss * supervised / routed_layers if router_z_loss else zero,
+                    mtp.detach().to(metric_dtype) if mtp_depth else zero,
+                    mtp_targets.to(metric_dtype) if mtp_depth else zero,
+                ))
             return primary
 
         if sparse_lm_head_capacity is not None:

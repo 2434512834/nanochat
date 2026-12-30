@@ -35,7 +35,7 @@ from torch._dynamo.callback import on_compile_end, on_compile_start
 
 from nanochat.ffn import DEFAULT_FFN_ACTIVATION
 from nanochat.gpt import GPT
-from nanochat.gpt_compile import compile_gpt
+from nanochat.gpt_compile import compile_gpt, compiler_activity
 from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, resolve_execution_args
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
@@ -90,8 +90,9 @@ from nanochat.hardware_metrics import (nominal_peaks, modeled_utilization_percen
 from nanochat.training_routes.architecture import DEFAULTS, resolve_model_type
 from nanochat.training_routes.fim import check_fim_rates
 from nanochat.training_routes.decay import (
-    base_muon_momentum, is_matrix_group, safe_matrix_decay, scaled_lr,
+    ADAMW_MATRIX_POLICY, base_muon_momentum, is_matrix_group, safe_decay_product, safe_matrix_decay, scaled_lr,
 )
+from nanochat.training_routes.parallel import checkpoint_weights, expert_shard_range, partition_experts
 from nanochat.training_routes.update_watch import watch_updates
 from scripts.training_cli import FULL_SEQUENCE_BACKENDS, cli_supplied, base_parser
 from nanochat.attention.config import (
@@ -202,7 +203,8 @@ if args.warmup_steps < 0 or not math.isfinite(args.warmdown_ratio) or not 0 <= a
     parser.error("--warmup-steps must be nonnegative and --warmdown-ratio must be in [0, 1]")
 if not math.isfinite(args.final_lr_frac) or args.final_lr_frac < 0:
     parser.error("--final-lr-frac must be nonnegative and finite")
-for option in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay"):
+for option in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay",
+               "adamw_matrix_lr", "adamw_matrix_weight_decay"):
     value = getattr(args, option)
     if not math.isfinite(value) or value < 0:
         parser.error(f"--{option.replace('_', '-')} must be nonnegative and finite")
@@ -298,7 +300,12 @@ if selected_run:
     args.model_tag = selected_run["model_tag"]
     args.resume_from_step = selected_run["checkpoint_step"]
 gpu_profile = detect.select(args, device, parser)
+expert_group = None
 if args.expert_parallel:
+    from types import SimpleNamespace
+    expert_group = SimpleNamespace(rank=ddp_rank, size=ddp_world_size)
+    if ddp_world_size < 2:
+        parser.error("--expert-parallel requires at least two ranks")
     # Rank-varying routes cannot use the static single-device graph or grouped kernels.
     for switch in ("cuda_graph", "compile_projection", "compile_rmsnorm", "grouped_gemm", "moe_fusion", "tune_gemm"):
         if getattr(args, switch) == "on":
@@ -368,15 +375,30 @@ output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 if parallel_config is not None:
     parallel_runtime.admit_workers(parallel_config, args, device, checkpoint_dir)
+
+
+def validate_base_checkpoint_metadata(metadata):
+    validate_selected_checkpoint(selected_run, metadata)
+    saved_options = metadata.get("user_config")
+    if not isinstance(saved_options, dict):
+        raise ValueError("BASE resume requires the saved training configuration")
+    saved_ep = saved_options.get("expert_parallel", False)
+    if type(saved_ep) is not bool or saved_ep != args.expert_parallel:
+        raise ValueError("BASE checkpoint requires its original --expert-parallel mode for optimizer resume")
+    if saved_ep and metadata["optimizer_ranks"] != list(range(ddp_world_size)):
+        raise ValueError("Expert optimizer resume requires the original expert parallel world size")
+
+
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     checkpoint_load_error = None
     with measure_phase("checkpoint_load"):
         try:
             model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
-                checkpoint_dir, args.resume_from_step, device if parallel_config is None else torch.device("cpu"),
+                checkpoint_dir, args.resume_from_step,
+                device if parallel_config is None and expert_group is None else torch.device("cpu"),
+                mmap=expert_group is not None, validate_metadata=validate_base_checkpoint_metadata,
             )
-            validate_selected_checkpoint(selected_run, meta_data)
         except Exception as error:
             checkpoint_load_error = f"{type(error).__name__}: {error}"
         raise_if_distributed_loader_error(checkpoint_load_error, "BASE checkpoint load failed")
@@ -393,11 +415,8 @@ if resuming:
         parallel_config.check_restart(meta_data)
     tokenizer_verified = meta_data["tokenizer_verified"]
     saved_user_options = meta_data.get("user_config")
-    if (isinstance(saved_user_options, dict)
-            and getattr(args, "data_profile_identity", None) != saved_user_options.get("data_profile_identity")):
+    if getattr(args, "data_profile_identity", None) != saved_user_options.get("data_profile_identity"):
         parser.error("Data profile identity differs from the BASE checkpoint")
-    if not isinstance(saved_user_options, dict):
-        parser.error("BASE resume requires the saved training configuration")
     frozen_options = (
         "gdn_qkv_split", "muon_ns_steps",
         "router_balance", "router_z_loss", "fim_rate",
@@ -453,19 +472,27 @@ if resuming:
             or saved_schedule.get("lr_update_endpoint") is not True
             or saved_schedule.get("weight_decay_scaled") is None):
         parser.error("BASE resume requires the current learning rate and weight decay schedule")
-    from nanochat.checkpoint_resume import validate_base_lr_schedule
+    from nanochat.checkpoint_resume import validate_base_lr_schedule, validate_base_matrix_schedule
     try:
         validate_base_lr_schedule(saved_user_options, saved_schedule)
+        matrix_optimizer = validate_base_matrix_schedule(saved_user_options, saved_schedule)
     except ValueError as error:
         parser.error(str(error))
+    if cli_supplied("matrix_optimizer") and args.matrix_optimizer != matrix_optimizer:
+        parser.error("--matrix-optimizer conflicts with the checkpoint's frozen optimizer type")
+    args.matrix_optimizer = matrix_optimizer
+    if matrix_optimizer == "adamw":
+        for option in ("adamw_matrix_lr", "adamw_matrix_weight_decay"):
+            saved_value = saved_user_options[option]
+            if cli_supplied(option) and getattr(args, option) != saved_value:
+                parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen optimizer settings")
+            setattr(args, option, saved_value)
     if bool(saved_schedule.get("strict_replay", False)) != strict_replay:
         parser.error("NANOCHAT_STRICT_REPLAY must match the checkpoint optimizer execution policy")
     strict_eager_model = saved_schedule.get("strict_eager_model", False)
     if type(strict_eager_model) is not bool or (strict_eager_model and not strict_replay):
         parser.error("Invalid BASE checkpoint model execution policy")
-    if saved_schedule.get("matrix_optimizer", "muon") != "muon" or saved_user_options.get("matrix_optimizer", "muon") != "muon":
-        parser.error("Full-parameter AdamW checkpoints cannot be resumed")
-    if saved_schedule.get("muon_momentum_schedule") != muon_schedule:
+    if matrix_optimizer == "muon" and saved_schedule.get("muon_momentum_schedule") != muon_schedule:
         parser.error("Unsupported BASE Muon momentum schedule")
     for option in ("num_iterations", "total_batch_size"):
         saved_value = saved_schedule[option]
@@ -499,6 +526,14 @@ else:
             raise ValueError("Training ranks loaded different tokenizers.")
 if args.tokenizer_sha256 is not None and tokenizer_sha256(tokenizer) != args.tokenizer_sha256:
     parser.error("--tokenizer-sha256 differs from the checkpoint tokenizer")
+if args.matrix_optimizer == "adamw":
+    if ddp_world_size != 1 or parallel_config is not None or args.expert_parallel:
+        parser.error("The BASE AdamW matrix research policy requires a single rank without parallel sharding")
+    if (args.gdn_qkv_split != "whole" or args.muon_ns_steps != 5
+            or any(cli_supplied(option) for option in ("matrix_lr", "weight_decay", "gdn_qkv_split", "muon_ns_steps"))):
+        parser.error("Muon matrix LR, decay, QKV split and iteration overrides require --matrix-optimizer=muon")
+elif any(cli_supplied(option) for option in ("adamw_matrix_lr", "adamw_matrix_weight_decay")):
+    parser.error("AdamW matrix LR and decay overrides require --matrix-optimizer=adamw")
 print0(f"Tokenizer: {json.dumps(tokenizer_artifact_info(tokenizer), ensure_ascii=False)}")
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 
@@ -766,6 +801,8 @@ def resolve_training_horizon(m, batch_size, target_tokens):
         )
     return iterations, label
 
+if expert_group is not None and (args.sample_every > 0 or args.core_metric_every > 0):
+    parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
     if legacy_qsa_runtime(meta_data)[1]:
@@ -842,8 +879,18 @@ if resuming:
         parallel_memory = parallel_runtime.preflight(
             parallel_config, args, model, precision.dtype, device, meta_data.get("checkpoint_id"))
         print0(f"Parallel preflight: {parallel_memory}")
+    param_counts = model.num_scaling_params()
+    (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
+     tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
+    num_flops_per_token = model.estimate_flops()
     with measure_phase("checkpoint_load"):
-        if parallel_config is not None and device.type == "cuda":
+        if expert_group is not None:
+            try:
+                partition_experts(model, model_data, expert_group)
+            except ValueError as error:
+                parser.error(str(error))
+        if (parallel_config is not None or expert_group is not None) and device.type == "cuda":
             model_data = {name: tensor.to(device) for name, tensor in model_data.items()}
         model.load_state_dict(model_data, strict=True, assign=True)
         del model_data
@@ -882,23 +929,27 @@ else:
         torch.cuda.manual_seed_all(args.model_seed)
     with measure_phase("model_init"):
         model = build_model_meta(args.depth, args.attention)
+    if expert_group is not None:
+        try:
+            expert_shard_range(model.config.experts, expert_group)
+        except ValueError as error:
+            parser.error(str(error))
     if parallel_config is not None:
         parallel_memory = parallel_runtime.preflight(parallel_config, args, model, precision.dtype, device)
         print0(f"Parallel preflight: {parallel_memory}")
+    param_counts = model.num_scaling_params()
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
     isolation_snapshot, training_data_identity, validation_data_fingerprint, train_split = audit_training_data()
     with measure_phase("model_init"):
+        if expert_group is not None:
+            partition_experts(model, None, expert_group)
         model.to_empty(device=device)
-        model.init_weights()
+        model.init_weights(expert_seed=args.model_seed if expert_group is not None else None)
 
 if resuming:
-    (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
-     tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
-    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
-    num_flops_per_token = model.estimate_flops()
     if (cli_supplied("qsa_attention_backend")
             and args.qsa_attention_backend != model.config.qsa_attention_backend):
         parser.error("--qsa-attention-backend conflicts with the checkpoint architecture")
@@ -929,8 +980,6 @@ requested_backend = training_backend(model.config, device, precision.dtype, pref
 if args.dsa_backend is not None:
     if args.attention != "dsa":
         parser.error("--dsa-backend requires --attention=dsa")
-    if cli_supplied("full_sequence_backend"):
-        parser.error("--dsa-backend cannot be combined with --full-sequence-backend")
 if args.attention == "dsa":
     saved_dsa_backend = prior_policy.get("dsa_backend")
     if resuming:
@@ -1093,14 +1142,6 @@ if device_type == "cuda":
 # -----------------------------------------------------------------------------
 # Compile the model
 
-from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
-# Report the full architecture even when each rank retains only its local experts.
-param_counts = model.num_scaling_params()
-if args.expert_parallel:
-    from types import SimpleNamespace
-    if args.sample_every > 0 or args.core_metric_every > 0:
-        parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
-    partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
@@ -1113,6 +1154,9 @@ if args.router_balance or args.router_z_loss:
     if not args.experts or any(not math.isfinite(w) or w < 0 for w in (args.router_balance, args.router_z_loss)):
         parser.error("Router penalties require experts and finite nonnegative weights")
     mtp_options.update(router_balance=args.router_balance, router_z_loss=args.router_z_loss)
+measure_loss_components = bool(mtp_options)
+if measure_loss_components:
+    mtp_options["return_loss_components"] = True
 length_plan = layer_monitor = None
 if args.length_warmup:
     from nanochat.length_warmup import LengthPlan
@@ -1230,17 +1274,19 @@ if batch_lr_scale != 1.0:
 # Central idea of the paper is that T_epoch = B/(η·λ·D) should remain constant.
 # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
-# Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
+# The Muon decay scaling is an empirical extrapolation of results for AdamW.
 planned_train_tokens = total_batch_size * num_iterations
 if resuming:
     weight_decay_scaled = saved_schedule["weight_decay_scaled"]
+elif args.matrix_optimizer == "adamw":
+    weight_decay_scaled = args.adamw_matrix_weight_decay
 else:
     weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / planned_train_tokens)
-if weight_decay_scaled != args.weight_decay:
+if args.matrix_optimizer == "muon" and weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# The shared optimizer assigns matrices to Muon and other parameters to AdamW.
+# The BASE optimizer keeps the embedding, head and scalar AdamW groups in either policy.
 block_fsdp = parallel_config is not None and parallel_config.fsdp
 if block_fsdp:
     from nanochat.distributed import fsdp as fsdp_runtime
@@ -1256,6 +1302,9 @@ optimizer = model.setup_optimizer(
     gdn_qkv_split=args.gdn_qkv_split,
     muon_ns_steps=args.muon_ns_steps,
     weight_decay=weight_decay_scaled,
+    matrix_optimizer=args.matrix_optimizer,
+    adamw_matrix_lr=args.adamw_matrix_lr * batch_lr_scale,
+    adamw_matrix_weight_decay=args.adamw_matrix_weight_decay,
 )
 
 train_model = model
@@ -1269,6 +1318,11 @@ if resuming:
             expected_checkpoint_id=meta_data["checkpoint_id"], exact_resume=True,
         )
     with optimizer_restore_guard("Base"):
+        if args.matrix_optimizer == "adamw":
+            current, = (g for g in optimizer.param_groups if g.get("matrix") is True)
+            saved, = (g for g in optimizer_data["param_groups"] if g.get("matrix") is True)
+            if any(saved.get(key) != current[key] for key in ("initial_lr", "betas", "eps", "weight_decay")):
+                raise ValueError("BASE AdamW matrix coefficients do not match the frozen schedule")
         optimizer.load_state_dict(optimizer_data, require_initialized=meta_data["step"] > 0, synchronize=distributed)
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
@@ -1292,7 +1346,7 @@ print0("Resolved BASE: " + json.dumps(dict(
     embedding=str(orig_model.transformer.wte.weight.dtype), lm_head=str(orig_model.lm_head.weight.dtype),
     compile_graph_model=args.compile_graph_model, max_grad_norm=args.max_grad_norm, watch_updates=True,
 )))
-matrix_decay_key = "effective_muon_decay"
+matrix_decay_key = ("effective_adamw_decay" if args.matrix_optimizer == "adamw" else "effective_muon_decay")
 if resuming and matrix_decay_key not in saved_schedule:
     parser.error("Checkpoint is missing the matrix decay policy")
 peak_multiplier = max(1., args.final_lr_frac)
@@ -1300,11 +1354,17 @@ try:
     from scripts.training_cli import validate_base_lr
     validate_base_lr(args, num_iterations, [group["initial_lr"] for group in optimizer.param_groups
                                             if any(p.requires_grad for p in group["params"])])
-    effective_matrix_decay = safe_matrix_decay(
-        optimizer.param_groups, (saved_schedule or {}).get(matrix_decay_key, weight_decay_scaled),
-        args.weight_decay * batch_lr_scale,
-        peak_multiplier, resume=resuming,
-    )
+    if args.matrix_optimizer == "adamw":
+        for group in optimizer.param_groups:
+            if not safe_decay_product(group["initial_lr"] * peak_multiplier, group["weight_decay"]):
+                raise ValueError("Unsafe AdamW schedule: peak lr * weight_decay >= 1")
+        effective_matrix_decay = weight_decay_scaled
+    else:
+        effective_matrix_decay = safe_matrix_decay(
+            optimizer.param_groups, (saved_schedule or {}).get(matrix_decay_key, weight_decay_scaled),
+            args.weight_decay * batch_lr_scale,
+            peak_multiplier, resume=resuming,
+        )
 except ValueError as error:
     parser.error(str(error))
 if effective_matrix_decay != weight_decay_scaled:
@@ -1321,10 +1381,17 @@ if not graph_reason:
     single_backward = (grad_accum_steps == 1 and length_plan is None
                        and precision.dtype == torch.bfloat16 and not args.compile_graph_model)
     isolated_warmup = isolated_length_warmup or (resuming and 0 < remaining_microsteps <= 3)
-    if isolated_warmup and resuming:
+    eager_warmups = 3
+    if resuming and length_plan is None and not model.config.experts:
+        # Recover the logical warmup progress, not process-local CUDA handles.
+        # A checkpoint saved after capture must replay its next real batch.
+        eager_warmups = max(0, 3 - args.resume_from_step * grad_accum_steps)
+        isolated_warmup = False
+        print0(f"CUDA Graph resume: {eager_warmups} real warmup microsteps remain before replay")
+    elif isolated_warmup and resuming:
         print0("CUDA Graph: isolated resume warmup on the first batch, then replay")
     graph_step = GraphedTrainStep(model, mtp_options, single_backward=single_backward,
-                                  preserve_none=True, isolated_warmup=isolated_warmup)
+                                  preserve_none=True, isolated_warmup=isolated_warmup, eager_warmups=eager_warmups)
     print0(f"CUDA Graph single backward: {single_backward}")
 optimizer_group_initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
 optimizer_lr_policy = {"version": 2, "smear_scalar_lr_ratio": 0.4}
@@ -1499,6 +1566,12 @@ training_budget = {
     "compute_dtype": precision.dtype_name,
     "attention_backend": backend,
 }
+if expert_group is not None:
+    training_budget["local_parameter_count"] = sum(p.numel() for p in orig_model.parameters())
+    training_budget["local_routed_experts_per_layer"] = orig_model.config.experts // expert_group.size
+if orig_model.config.experts:
+    from nanochat.training_routes.experts import expert_widths
+    training_budget.update(expert_widths(orig_model))
 print0("[BASE] Training budget " + json.dumps(training_budget, sort_keys=True))
 if train_characters and total_tokens > 4 * train_characters + train_documents:
     print0("[BASE] Planned input positions exceed the Train corpus's UTF-8 byte upper bound plus one BOS per document. "
@@ -1511,7 +1584,6 @@ from nanochat.training_routes.lr_schedule import optimizer_lr_multiplier
 def get_muon_momentum(it):
     return base_muon_momentum(it, num_iterations, args.warmdown_ratio)
 
-# Both matrix optimizers share the cosine weight decay schedule.
 def get_weight_decay(it):
     return effective_matrix_decay * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
 
@@ -1656,6 +1728,7 @@ if master_process:
                 "fixture": ops_config.get("experiment", {}).get("fixture", False),
                 **({"parallel": parallel_config.contract()} if parallel_config is not None else {}),
                 "model_seed": args.model_seed,
+                "matrix_optimizer": args.matrix_optimizer,
                 "model_config": model_config_kwargs, "model_parameters": num_params,
                 "experiment_name": ops_config.get("experiment", {}).get("id") or args.run,
                 "device_type": device_type, "world_size": ddp_world_size,
@@ -1794,6 +1867,7 @@ if audit_tensors:
     if block_fsdp:
         digest_full_tensors = tensor_digest
         tensor_digest = lambda values: digest_full_tensors(fsdp_runtime.full_tensors(values))
+    log_run_event("weight_snapshot", step=step, weights_sha256=tensor_digest(orig_model.parameters()))
 if measure_cuda:
     event_start, event_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     fetch_index = DATA_METRIC_NAMES.index("fetch_ns")
@@ -1903,7 +1977,9 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "lr_policy": "nanochat-linear-v1",
                 "lr_update_endpoint": True,
                 "weight_decay_scaled": weight_decay_scaled,
-                "muon_momentum_schedule": muon_schedule,
+                "matrix_optimizer": args.matrix_optimizer,
+                "muon_momentum_schedule": muon_schedule if args.matrix_optimizer == "muon" else None,
+                **({"adamw_matrix_policy": ADAMW_MATRIX_POLICY} if args.matrix_optimizer == "adamw" else {}),
                 matrix_decay_key: effective_matrix_decay,
                 "model_seed": args.model_seed,
                 "data_shuffle_seed": args.data_shuffle_seed,
@@ -1939,6 +2015,8 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "reset_document_positions": False,
                 "target_weighting": "global_valid_token",
                 "exposure_audit": bool(exposure_audit),
+                **({"expert_initialization": meta_data["training_policy"].get("expert_initialization", "legacy-full")
+                    if resuming else "global-id-v1"} if expert_group is not None else {}),
             },
             "dataloader": {
                 "states": dataloader_states,
@@ -2290,8 +2368,8 @@ while True:
     nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
     lrm = optimizer_lr_multiplier(step, num_iterations, args.warmup_steps,
                                   args.warmdown_ratio, args.final_lr_frac)
-    muon_momentum = get_muon_momentum(step)
-    matrix_weight_decay = get_weight_decay(step)
+    muon_momentum = get_muon_momentum(step) if args.matrix_optimizer == "muon" else None
+    matrix_weight_decay = get_weight_decay(step) if args.matrix_optimizer == "muon" else effective_matrix_decay
     for group in optimizer.param_groups:
         group["lr"] = scaled_lr(group["initial_lr"], lrm)
         if group['kind'] == 'muon':
@@ -2318,6 +2396,7 @@ while True:
                       else document_ids[:1, :args.residual_gate_probe_tokens].clone())
     model.zero_grad(set_to_none=True)
     window_nats = torch.zeros((), dtype=torch.float64, device=device)
+    window_components = torch.zeros(5, dtype=torch.float64, device=device) if measure_loss_components else None
     window_targets = torch.zeros((), dtype=torch.int64, device=device)
     window_data_metrics = {}
     window_source_tokens = {}
@@ -2357,28 +2436,29 @@ while True:
                         sync=micro_step + 1 == grad_accum_steps,
                         profile=args.train_profile_dir,
                     )
-                    window_nats += loss_sum.to(torch.float64)
-                    window_targets += (by != -1).sum()
-                    continue
-                sample = sample_layers and not micro_step and not part
-                with (torch.profiler.record_function("nanochat.train.forward")
-                      if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()), (
-                          health.forward() if health else nullcontext()):
-                    if graph_step is not None:
-                        loss_sum = graph_step(bx, by, nominal_local_targets, docs)
-                        if graph_step.replays == 1:
-                            print0("CUDA Graph: first forward/backward replay completed")
-                    else:
-                        loss_sum = model(bx, by, loss_reduction="sum", **options)
+                else:
+                    sample = sample_layers and not micro_step and not part
+                    with (torch.profiler.record_function("nanochat.train.forward")
+                          if args.train_profile_dir else nullcontext()), (layer_monitor.sample() if sample else nullcontext()), (
+                              health.forward() if health else nullcontext()):
+                        if graph_step is not None:
+                            loss_sum = graph_step(bx, by, nominal_local_targets, docs)
+                            if graph_step.replays == 1:
+                                print0("CUDA Graph: first forward/backward replay completed")
+                        else:
+                            loss_sum = model(bx, by, loss_reduction="sum", **options)
+                if window_components is not None:
+                    loss_sum, components = loss_sum
+                    window_components += components
                 window_nats += loss_sum.detach().to(torch.float64)
                 window_targets += (by != -1).sum()
-                if graph_step is None:
+                if graph_step is None and not ddp_reducer:
                     loss = loss_sum / nominal_local_targets
                     with (torch.profiler.record_function("nanochat.train.backward")
                           if args.train_profile_dir else nullcontext()):
                         loss.backward()
         except Exception as error:
-            if ddp_reducer or block_fsdp:
+            if ddp_reducer or block_fsdp or expert_group is not None:
                 # Peers may already be in a gradient bucket collective.
                 # Let torchrun terminate the group instead of entering a different collective.
                 raise
@@ -2411,8 +2491,9 @@ while True:
     if args.row_group_cache_bytes:
         cache_stats = dataloader_state_dict["row_group_cache_stats"]
         metrics.extend(cache_stats[key] for key in cache_fields)
+    loss_counters = torch.cat((window_nats.view(1), window_components)) if window_components is not None else window_nats
     if distributed:
-        dist.all_reduce(window_nats, op=dist.ReduceOp.SUM)
+        dist.all_reduce(loss_counters, op=dist.ReduceOp.SUM)
         # Keep integer counters exact and reduce them in one collective.
         metric_values = torch.tensor([0, *metrics], dtype=torch.int64, device=device)
         metric_values[0].copy_(window_targets)
@@ -2421,7 +2502,24 @@ while True:
     else:
         valid_targets = int(window_targets.item())
         reduced_metrics = metrics
-    loss_nats_sum = window_nats.item()
+    loss_components = None
+    if window_components is not None:
+        loss_nats_sum, ce_nats_sum, balance_sum, z_sum, mtp_sum, mtp_targets = loss_counters.tolist()
+        loss_components = {
+            "lm_ce_nats_sum": ce_nats_sum,
+            "router_balance": {"raw_sum": balance_sum, "weight": args.router_balance,
+                               "weighted_sum": args.router_balance * balance_sum},
+            "router_z_loss": {"raw_sum": z_sum, "weight": args.router_z_loss,
+                              "weighted_sum": args.router_z_loss * z_sum},
+            "router_scope": "rank-local forward batch over all positions, averaged across routed layers",
+            "router_input_positions": total_batch_size,
+            "routed_layers": orig_model.config.n_layer - orig_model.config.first_dense_layers if args.experts else 0,
+            "mtp": {"raw_sum": mtp_sum, "weight": args.mtp_weight if args.mtp_depth else 0.0,
+                    "weighted_sum": args.mtp_weight * mtp_sum, "targets_across_horizons": int(mtp_targets)},
+            "valid_ce_targets": valid_targets,
+        }
+    else:
+        ce_nats_sum = loss_nats_sum = loss_counters.item()
     if not math.isfinite(loss_nats_sum):
         model.zero_grad(set_to_none=True)
         raise FloatingPointError(f"Nonfinite global loss before optimizer update at step {step}")
@@ -2468,9 +2566,10 @@ while True:
             continual.step(optimizer)
         else:
             optimizer.step()
+    routing_usage = None
     if orig_model.config.experts and not continual:
         from nanochat.training_routes.experts import report_training_routing
-        report_training_routing(orig_model, step, print0)
+        routing_usage = report_training_routing(orig_model, step, print0)
     if probe_due:
         # All ranks participate in the forward for sharded experts.
         probe_error = None
@@ -2558,6 +2657,7 @@ while True:
     # The loss scalar was reduced before the optimizer. Normal single-device
     # logging therefore measures host submission unless CUDA timing is enabled.
     train_loss_f = loss_nats_sum / valid_targets
+    train_ce_f = ce_nats_sum / valid_targets
     if sample_layers:
         prefixes = (validation_details or {}).get("prefix_loss", {}).values()
         val_tokens = sum(r["targets"] for r in prefixes)
@@ -2723,8 +2823,9 @@ while True:
         graph_fallbacks=prior_graph_counts["fallbacks"] + (graph_step.fallbacks if graph_step else 0),
         graph_captures=prior_graph_counts["captures"] + int(graph_step is not None and graph_step.graph is not None),
         graph_shape_replays=graph_step.replays if graph_step else 0,
-        graph_offset_capacity=(graph_step.offsets.numel() if graph_step and hasattr(graph_step, "offsets") else None),
+        graph_offset_capacity=graph_step.offset_capacity if graph_step else None,
         graph_offset_count=graph_step.offset_count if graph_step else None,
+        graph_fallback_reason=graph_step.last_fallback_reason if graph_step else None,
         training_sequence_length=length_plan.active(step - 1) if length_plan else args.max_seq_len,
         timing_scope=timing_scope,
         packing_stats=packing_stats,
@@ -2732,9 +2833,12 @@ while True:
         loss_nats_sum=loss_nats_sum, loss_target_count=valid_targets,
         loss_per_target=train_loss_f,
         smoothed_loss_per_target=debiased_smooth_loss,
-        # Auxiliary MTP/router terms are not next-token log probabilities.
-        perplexity=math.exp(train_loss_f) if not mtp_options and train_loss_f < 709 else None,
+        perplexity=math.exp(train_ce_f) if train_ce_f < 709 else None,
+        lm_ce_per_target=train_ce_f,
+        **({"loss_components": loss_components} if loss_components is not None else {}),
+        **({"router_usage": routing_usage} if routing_usage else {}),
         lr_multiplier=lrm, learning_rates=learning_rates,
+        muon_momentum=muon_momentum, matrix_weight_decay=matrix_weight_decay,
         gradient_stats=optimizer.last_step_stats if step % 100 == 0 else None,
         parameter_update_probe=update_probe_stats,
         **({"residual_gate_probe": gate_stats} if gate_stats is not None else {}),
@@ -2836,6 +2940,7 @@ if distributed:
 if final_record_error[0]:
     raise RuntimeError(f"Base final run record write failed: {final_record_error[0]}")
 log_run_event("finished", step=step, status=run_status,
+              compiler_activity=compiler_activity(),
               final_evaluation_complete=final_evaluation_complete,
               checkpoint_saved_this_launch=bool(save_now),
               attempt_updates=step - first_step,

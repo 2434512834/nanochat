@@ -32,7 +32,8 @@ class GatedDeltaNet(nn.Module):
             self.decay_bias = nn.Parameter(torch.ones(1, self.heads))
             self.output_scale = nn.Parameter(torch.ones(1, self.dim))
         self.value_width = self.heads * self.dim
-        channels = 4 * c if self.grouped_values else (1 + 2 * self.updates) * c
+        self.qkv_widths = (c, c, self.value_width) if self.grouped_values else (c,) * (1 + 2 * self.updates)
+        channels = sum(self.qkv_widths)
         self.qkv = Linear(c, channels, bias=False)
         # Each row stores the four temporal taps for one Q/K/V channel.
         self.taps = nn.Parameter(torch.empty(channels, 4))
@@ -41,7 +42,7 @@ class GatedDeltaNet(nn.Module):
         self.c_proj = Linear(self.value_width, c, bias=False)
 
     def _expand_keys(self, tensor):
-        q, k, v = tensor.split((self.value_width // 2, self.value_width // 2, self.value_width), dim=-1)
+        q, k, v = tensor.split(self.qkv_widths, dim=-1)
         def repeat_heads(x):
             return x.unflatten(-1, (-1, self.dim)).repeat_interleave(2, dim=-2).flatten(-2)
         return torch.cat((repeat_heads(q), repeat_heads(k), v), -1)

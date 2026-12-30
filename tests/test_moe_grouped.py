@@ -6,8 +6,11 @@ from nanochat.training_routes.experts import SparseExperts
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("backend,aux", [("fa2", False), ("sdpa", False), ("fa2", True)])
-def test_default_graph_accumulation(backend, aux):
+@pytest.mark.parametrize("backend,aux,isolated", [
+    ("fa2", False, False), ("sdpa", False, False), ("fa2", True, False),
+    ("sdpa", False, True), ("sdpa", True, True),
+])
+def test_default_graph_accumulation(backend, aux, isolated):
     if backend == "fa2":
         pytest.importorskip("flash_attn")
     from nanochat.attention.fa2_train import GraphedTrainStep, graph_blocker
@@ -29,8 +32,8 @@ def test_default_graph_accumulation(backend, aux):
     assert graph_blocker(m, base_parser().parse_args([]), torch.device("cuda"), False) is None
     options = {}
     if aux:
-        options.update(mtp_depth=1, mtp_bos=1, router_z_loss=.001)
-    graph = GraphedTrainStep(m, options)
+        options.update(mtp_depth=1, mtp_bos=1, router_z_loss=.001, return_loss_components=True)
+    graph = GraphedTrainStep(m, options, isolated_warmup=isolated)
     for window in range(5):
         batches = [(torch.randint(512, (2, 128), device="cuda"),
                     torch.arange(128, device="cuda").repeat(2, 1) // (17 + window + i))
@@ -38,27 +41,36 @@ def test_default_graph_accumulation(backend, aux):
         if window == 3:
             # Use the maximum legal packed FA2 density after sparse warmup.
             batches[0] = (batches[0][0], torch.arange(128, device="cuda").repeat(2, 1))
-        m.zero_grad(set_to_none=True)
-        for x, ids in batches:
-            ref = m(x, x, document_ids=ids,
-                    loss_reduction="sum", **options)
-            (ref / 512).backward()
-            ref = ref.detach()
-        expected = [p.grad.clone() for p in m.parameters() if p.grad is not None]
-        counts = layer.pending_counts.clone()
-        finish_routing(m, discard=True)
+        # A CUDA backward uses the streams established by its forward.
+        # Keep this eager reference on the stream used to capture the same model.
+        current = torch.cuda.current_stream()
+        graph.stream.wait_stream(current)
+        with torch.cuda.stream(graph.stream):
+            m.zero_grad(set_to_none=True)
+            for x, ids in batches:
+                value = m(x, x, document_ids=ids, loss_reduction="sum", **options)
+                ref, ref_components = value if aux else (value, None)
+                (ref / 512).backward()
+                ref = ref.detach()
+            expected = [p.grad.clone() for p in m.parameters() if p.grad is not None]
+            counts = layer.pending_counts.clone()
+            finish_routing(m, discard=True)
+        current.wait_stream(graph.stream)
         m.zero_grad(set_to_none=True)
         for i, (x, ids) in enumerate(batches):
             actual = graph(x, x, 512, ids)
             if backend == "fa2" and window == 3 and i == 0:
                 assert graph.offset_count == graph.offsets.numel() == ids.numel() + 1
+        if aux:
+            actual, graph_components = actual
+            torch.testing.assert_close(graph_components, ref_components)
         torch.testing.assert_close(ref.detach(), actual)
         torch.testing.assert_close(layer.pending_counts, counts)
         for a, b in zip(expected, (p.grad for p in m.parameters() if p.grad is not None), strict=True):
             torch.testing.assert_close(a, b, rtol=.02, atol=.0002)
         finish_routing(m)
     assert graph.fallbacks == 0
-    assert graph.replays == 7
+    assert graph.replays == (10 if isolated else 7)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),

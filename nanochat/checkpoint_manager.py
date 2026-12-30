@@ -790,10 +790,12 @@ def _archive_versions(directory, step, metadata):
 
 
 def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=False, rank=0, *,
-                                   mmap=False, expected_resume=None):
+                                   mmap=False, expected_resume=None, validate_metadata=None):
     """Optionally audit every resume shard against the metadata selected by the campaign."""
     directory = Path(checkpoint_dir).resolve()
     meta_data = _read_metadata(directory, step)
+    if validate_metadata is not None:
+        validate_metadata(meta_data)
     if expected_resume is not None:
         if not load_optimizer:
             raise ValueError("Resume inspection requires load_optimizer=True")
@@ -854,6 +856,7 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
     model_data, _, meta_data, tokenizer = load_checkpoint_with_tokenizer(
         checkpoint_dir, step, device if expert_group is None else torch.device("cpu"),
+        mmap=expert_group is not None,
     )
     model_config = model_config_from_checkpoint(meta_data)
     legacy_paged, legacy_flashinfer = legacy_qsa_runtime(meta_data)
@@ -1515,7 +1518,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
                         precision_policy=None, qsa_overrides=None,
                         allow_precision_change=False, attention_selector=None, preserve_sft_backend=False,
                         source=None, purpose="evaluate", checkpoint_id=None, optimizer_world_size=None,
-                        packed_attention=False):
+                        packed_attention=False, expert_group=None):
     from nanochat.checkpoint_selection import resolve_checkpoint
 
     if source is None:
@@ -1530,6 +1533,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
         checkpoint_dir, step, device, phase, attention_backend=attention_backend,
         precision_policy=precision_policy, allow_precision_change=allow_precision_change,
         **({"packed_attention": True} if packed_attention else {}),
+        **({"expert_group": expert_group} if expert_group is not None else {}),
         **({"attention_selector": attention_selector} if attention_selector is not None else {}),
         **({"preserve_sft_backend": True} if preserve_sft_backend else {}),
         **({"qsa_overrides": qsa_overrides} if qsa_overrides else {}),

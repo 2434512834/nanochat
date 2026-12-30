@@ -3,7 +3,7 @@
 import sys
 
 
-MODES = ("auto", "eager", "compile", "graph", "compile-graph", "inductor-graph")
+MODES = ("auto", "eager", "compile", "cuda-graph", "compile-cuda-graph", "graph", "compile-graph", "inductor-graph")
 EXPLICIT_GRAPH = ("graph", "compile-graph")
 COMPILE_OPTIONS = {"triton.cudagraphs": False}
 
@@ -19,13 +19,20 @@ def _supplied(flag, argv):
 
 def resolve_execution_args(args, *, base=False, saved=None, argv=None):
     """Restore the original request, then translate explicit modes into existing gates."""
-    mode = getattr(args, "execution_mode", None)
+    def canonical(request):
+        if request == "cuda-graph":
+            return "graph" if base else "inductor-graph"
+        if request == "compile-cuda-graph":
+            return "compile-graph" if base else "inductor-graph"
+        return request
+
+    mode = canonical(getattr(args, "execution_mode", None))
     argv = sys.argv[1:] if argv is None else argv
     old_flags = _supplied("--cuda-graph", argv) or _supplied("--compile-graph-model", argv)
     if mode is not None and old_flags:
         raise ValueError("--execution-mode conflicts with --cuda-graph and --compile-graph-model")
     if saved is not None:
-        previous = saved.get("execution_mode")
+        previous = canonical(saved.get("execution_mode"))
         if mode is not None and mode != previous:
             raise ValueError("--execution-mode differs from the checkpoint training request")
         if previous is not None and old_flags:
@@ -41,6 +48,9 @@ def resolve_execution_args(args, *, base=False, saved=None, argv=None):
         raise ValueError("BASE supports explicit Graph capture instead of Inductor Graph")
     if not base and mode in EXPLICIT_GRAPH:
         raise ValueError(f"{mode} requires the BASE explicit Graph executor")
+    args.execution_mode = mode
+    args._graph_required = (mode in (*EXPLICIT_GRAPH, "inductor-graph")
+                            or (_supplied("--cuda-graph", argv) and args.cuda_graph == "on"))
     if mode in (None, "auto"):
         return
     args.cuda_graph = "on" if mode in (*EXPLICIT_GRAPH, "inductor-graph") else "off"

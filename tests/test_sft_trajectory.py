@@ -131,7 +131,7 @@ def test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed(tmp_path):
         _assert_identical(optimizer, reference_optimizer)
 
 
-def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0):
+def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0, experts=0):
     tokenizer = make_tokenizer(merges=False)
     config = GPTConfig(
         sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
@@ -139,6 +139,7 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.
         window_pattern="L", embedding_precision="C", compute_dtype="float32",
         attention_dropout=attention_dropout,
         dsa_top_k=128 if dsa else None, dsa_score_gap=4 if dsa else None,
+        experts=experts, expert_top_k=2 if experts else 1, router_bias_rate=.01 if experts else 0.,
     )
     torch.manual_seed(142)
     model = GPT(config)
@@ -173,6 +174,57 @@ def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.
         "--min-val-task-examples=1", "--sft-shuffle-seed=23",
     ]
     return args, reference_root, resumed_root
+
+
+_SFT_EXPERT_PLACEMENT = """
+import json
+import os
+from pathlib import Path
+from nanochat.gpt import GPT
+
+assign = GPT.load_state_dict
+
+def observe_assign(model, weights, *args, **kwargs):
+    if model.config.experts and kwargs.get("assign") and all(p.is_meta for p in model.parameters()):
+        trace = Path(os.environ["SFT_EP_TRACE"]) / f"rank{os.environ['RANK']}.json"
+        owned = [len(block.mlp.experts) for block in model.transformer.h if hasattr(block.mlp, "experts")]
+        keys = [key for key in weights if ".mlp.experts." in key]
+        trace.write_text(json.dumps({"owned": owned, "keys": keys}), encoding="utf-8")
+    return assign(model, weights, *args, **kwargs)
+
+GPT.load_state_dict = observe_assign
+"""
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_expert_parallel_sft_assigns_only_local_weights(tmp_path):
+    args, root, _ = _prepare_run(tmp_path, False, experts=4)
+    replaced = ("--total-batch-size=", "--eval-tokens=", "--sparse-lm-head-capacity=", "--model-step=")
+    args = [arg for arg in args if not arg.startswith(replaced)]
+    args += ["--total-batch-size=128", "--eval-tokens=128", "--expert-parallel", "--execution-mode=eager"]
+    wrapper = tmp_path / "sft_placement.py"
+    wrapper.write_text(_SFT_EXPERT_PLACEMENT + _RUN_SFT, encoding="utf-8")
+    repo = Path(__file__).resolve().parents[1]
+    for name, launch in (("initialize", ["--model-step=0", "--diagnostic-init"]),
+                         ("resume", ["--resume-step=2"])):
+        trace = tmp_path / name
+        trace.mkdir()
+        env = dict(os.environ, NANOCHAT_BASE_DIR=str(root), NANOCHAT_OFFLINE="1", HF_HUB_OFFLINE="1",
+                   WANDB_MODE="disabled", SFT_EP_TRACE=str(trace), OMP_NUM_THREADS="1",
+                   TORCH_COMPILE_DISABLE="1", PYTHONPATH=os.pathsep.join(
+                       filter(None, (str(repo), os.environ.get("PYTHONPATH")))))
+        command = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+                   str(wrapper), *args, *launch]
+        log = trace / "sft.log"
+        with log.open("w", encoding="utf-8") as output:
+            process = subprocess.run(command, env=env, cwd=repo, stdout=output, stderr=subprocess.STDOUT, timeout=150)
+        for rank in range(2):
+            receipt = trace / f"rank{rank}.json"
+            assert receipt.is_file(), log.read_text(encoding="utf-8")[-10000:]
+            observed = json.loads(receipt.read_text(encoding="utf-8"))
+            assert observed["owned"] == [2]
+            assert {key.split(".experts.")[-1].split(".")[0] for key in observed["keys"]} == {"0", "1"}
+        assert process.returncode == 0, log.read_text(encoding="utf-8")[-10000:]
 
 
 def train_verified_base_parent(root, tag, tokenizer, monkeypatch):

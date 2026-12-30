@@ -14,11 +14,24 @@ def build_ffn(config, make_ffn, layer_idx=0):
     return SparseExperts(config, make_ffn)
 
 
+def expert_widths(model):
+    """Read projection widths from the actual routed and shared branches."""
+    layer = next(block.mlp for block in model.transformer.h if isinstance(block.mlp, SparseExperts))
+    routed = layer.experts[0].c_fc
+    return {
+        "router_input_dim": layer.router.in_features,
+        "routed_input_dim": routed.in_features,
+        "expert_hidden_dim": routed.out_features,
+        "shared_expert_hidden_dim": None if layer.shared is None else layer.shared.c_fc.out_features,
+    }
+
+
 class SparseExperts(nn.Module):
     def __init__(self, config, make_ffn):
         super().__init__()
         self.router = nn.Linear(config.n_embd, config.experts, bias=False)
         self.total_experts = config.experts
+        self.expert_start = 0
         self.sharded = False
         self.bias_rate = config.router_bias_rate
         self.pending_counts = None
@@ -244,6 +257,7 @@ def report_training_routing(model, step, print_fn):
     routing = finish_routing(model, report=step % 100 == 0)
     if routing:
         print_fn(f"Router usage at step {step}: {routing}")
+    return routing
 
 
 @torch.no_grad()

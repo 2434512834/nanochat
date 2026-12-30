@@ -3,6 +3,7 @@ from argparse import Namespace
 from dataclasses import fields
 
 from .schema import Optimizations
+from .loss import fused_ce_request
 
 
 def restore_switches(args, saved, supplied):
@@ -31,6 +32,8 @@ def resolve(args, profile, experts):
     for item in fields(Optimizations):
         name = item.name
         value = getattr(args, name, None)
+        if name == "fused_ce":
+            value = fused_ce_request(value)
         if value is None:
             active = profile is not None and getattr(profile.optimizations, name)
             if not experts and name in ("grouped_gemm", "moe_fusion", "tune_gemm"):

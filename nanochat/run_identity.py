@@ -48,7 +48,8 @@ ACTUAL_CONFIG_KEYS = (
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",
     "sample_qsa_paged_cache", "chatcore_qsa_paged_cache", "rollout_qsa_paged_cache", "eval_qsa_paged_cache",
     "validation_partition", "model_seed", "sft_shuffle_seed",
-    "model_config", "model_parameters", "experiment_name", "sft_parent", "sft_eval_protocol", "sft_qualification",
+    "model_config", "model_parameters", "matrix_optimizer", "experiment_name", "sft_parent", "sft_eval_protocol",
+    "sft_qualification",
 )
 
 

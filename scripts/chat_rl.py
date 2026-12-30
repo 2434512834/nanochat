@@ -555,6 +555,7 @@ try:
     # Training loop
 
     # Init the optimizer
+    from nanochat.gpt_compile import compiler_activity
     from nanochat.gpu_profiles.stage_graph import configure_stage_execution
     saved_execution = saved_rl_resume["config"] if resuming else None
     resolve_execution_args(args, saved=saved_execution)
@@ -1133,6 +1134,7 @@ try:
                 shutdown.callback(wandb_run.finish)
                 shutdown.callback(batch_iterator.close)
                 log_run_event("finished", step=attempt_step, status=run_status,
+                              compiler_activity=compiler_activity(),
                               successful_update_step=successful_update_step)
         except Exception as error:
             shutdown_error = f"{type(error).__name__}: {error}"

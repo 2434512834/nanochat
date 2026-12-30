@@ -33,6 +33,28 @@ def validate_base_lr_schedule(config, schedule):
             raise ValueError(f"inconsistent BASE training schedule: {key}")
 
 
+def validate_base_matrix_schedule(config, schedule):
+    from nanochat.training_routes.decay import ADAMW_MATRIX_POLICY
+
+    for source in (config, schedule):
+        historical_chunk = source.get("muon_update_chunk", 0)
+        if type(historical_chunk) is not int or historical_chunk != 0:
+            raise ValueError("BASE checkpoint used the removed Muon Update Chunk policy")
+    optimizer = schedule.get("matrix_optimizer", "muon")
+    if optimizer not in ("muon", "adamw") or optimizer != config.get("matrix_optimizer", "muon"):
+        raise ValueError("Inconsistent BASE matrix optimizer policy")
+    if optimizer == "adamw":
+        if schedule.get("adamw_matrix_policy") != ADAMW_MATRIX_POLICY:
+            raise ValueError("Unsupported historical full-parameter AdamW checkpoint policy")
+        decay = _number(config.get("adamw_matrix_weight_decay"), "AdamW matrix weight decay")
+        rate = _number(config.get("adamw_matrix_lr"), "AdamW matrix learning rate")
+        if (min(rate, decay) < 0 or schedule.get("effective_adamw_decay") != decay
+                or schedule.get("weight_decay_scaled") != decay
+                or schedule.get("muon_momentum_schedule") is not None):
+            raise ValueError("Inconsistent BASE AdamW matrix schedule")
+    return optimizer
+
+
 def _base(meta, step, world):
     from nanochat.dataloader import validate_buffer_references, validate_read_epoch_progress
 
@@ -42,14 +64,14 @@ def _base(meta, step, world):
             or _count(schedule["num_iterations"], "iteration budget", 1) < step
             or schedule["lr_update_endpoint"] is not True
             or schedule.get("lr_policy") != "nanochat-linear-v1"
-            or schedule.get("matrix_optimizer", "muon") != "muon"
-            or config.get("matrix_optimizer", "muon") != "muon"
             or not meta.get("optimizer_lr_policy") or not meta.get("validation_data_fingerprint")):
         raise ValueError("missing or inconsistent BASE training schedule")
     _count(schedule["total_batch_size"], "batch size", 1)
     _count(schedule["grad_accum_steps"], "gradient accumulation", 1)
     validate_base_lr_schedule(config, schedule)
-    for key in ("weight_decay_scaled", "effective_muon_decay"):
+    optimizer = validate_base_matrix_schedule(config, schedule)
+    decay_key = "effective_adamw_decay" if optimizer == "adamw" else "effective_muon_decay"
+    for key in ("weight_decay_scaled", decay_key):
         _number(schedule[key], key)
     loop = meta["loop_state"]
     for key in ("smooth_train_loss", "total_training_time"):

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from data.arithmetic_keys import problem_key
 from data.reasoning_corpus import _encode, _finish_row, publish_splits
 from nanochat.reasoning.arithmetic import (
     METHODS, OPERATIONS, integer_answer, plan_for, sign_pair, verification_target,
@@ -121,6 +122,10 @@ def publish(input_dir, output, *, seed=42, smoke=False):
         train = SMOKE_TRAIN
         if any(problem not in cases for problem in train):
             raise ValueError("the fixed smoke cohort is absent from the source corpus")
+    groups = {name: {problem_key(*problem) for problem in problems}
+              for name, problems in {"train": train, **HELD_OUT}.items()}
+    if len(set.union(*groups.values())) != sum(map(len, groups.values())):
+        raise ValueError("Arithmetic splits share a canonical operand/operator identity")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         stage = Path(temporary) / "publication"
@@ -142,7 +147,9 @@ def publish(input_dir, output, *, seed=42, smoke=False):
             "answer_validation": {**stats, "invalid_rows": 0},
             "compilation_report": {**stats, "arms": list(ARMS), "train_per_arm": len(train),
                                    "dev_per_arm": len(HELD_OUT["dev"]), "test_per_arm": len(HELD_OUT["test"]),
-                                   "seed": seed, "smoke_cohort": smoke},
+                                   "seed": seed, "smoke_cohort": smoke,
+                                   "canonical_problem_counts": {split: len(keys) for split, keys in groups.items()},
+                                   "canonical_cross_split_overlap": 0},
         }
         for name, document in documents.items():
             (audit / f"{name}.json").write_text(_encode(document) + "\n", encoding="utf-8")

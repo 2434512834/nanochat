@@ -99,6 +99,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         batch_size=batch_size, sequence_len=config.sequence_len, n_head=config.n_head,
         n_kv_head=config.n_kv_head, head_dim=config.attention_head_dim,
         windows=[list(w) for w in model.window_sizes], independent_documents=independent,
+        attention_dropout=config.attention_dropout,
         stage="设备检测", checks=[],
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +110,9 @@ def configure_training_attention(model, device, requested, batch_size, independe
         tmp.replace(path)
 
     try:
+        if config.attention_dropout and not independent and requested in ("fa3", "fa4"):
+            report["stage"] = "dropout policy"
+            raise ValueError(f"attention_dropout with continuous {requested} requires SDPA or FA2")
         if device.type == "cuda":
             report["gpu"] = torch.cuda.get_device_name(device)
         selected = model.configure_attention_backend(

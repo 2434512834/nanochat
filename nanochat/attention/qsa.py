@@ -262,7 +262,8 @@ class QwenSparseAttention(CausalSelfAttention):
 
     def _rank(self, iq, keys, first, starts, tail):
         scores = torch.einsum("bthd,bsd->bths", iq.float(), keys.float())
-        scores = scores.relu().sum(2) * self.index_dim ** -0.5
+        terms = scores.relu_() if self.index_reuse and not torch.is_grad_enabled() else scores.relu()
+        scores = terms.sum(2) * self.index_dim ** -0.5
         complete = (first[:, None] >= starts.unsqueeze(-1)) & (first[:, None] < tail.unsqueeze(-1))
         if self.multiscale:
             # Blend micro-block relevance with the mean over the last four

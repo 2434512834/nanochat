@@ -274,7 +274,7 @@ def test_concurrent_publication(tmp_path):
         ("ep", {"shared_expert": True, "expert_hidden_dim": 96, "router_bias_rate": 0.1}),
     ],
 )
-def test_inventory_vs_cpu_model_and_prior_preflight(name, extra):
+def test_inventory_vs_cpu_model_and_preflight(name, extra):
     # CPU shape reference only. No model wrapping, backward, optimizer step or launcher.
     import torch
 
@@ -288,12 +288,24 @@ def test_inventory_vs_cpu_model_and_prior_preflight(name, extra):
     plan = build_plan(c)
     with torch.random.fork_rng(devices=[]):
         model = GPT(GPTConfig(**c["model"]))
-    shapes = [(tuple(x.shape), 1, x.requires_grad) for x in model.parameters()]
-    elements = sum(x.numel() for x in model.parameters())
-    trainable = sum(x.numel() for x in model.parameters() if x.requires_grad)
+    shared, owned = [], []
+    for key, parameter in model.named_parameters():
+        if p.expert_parallel > 1 and ".mlp.experts." in key:
+            ordinal = int(key.split(".experts.")[1].split(".")[0])
+            if ordinal < model.config.experts // p.expert_parallel:
+                owned.append(parameter)
+        else:
+            shared.append(parameter)
+    shapes = [(tuple(x.shape), 1, x.requires_grad) for x in shared]
+    private = [(tuple(x.shape), 1, x.requires_grad) for x in owned]
+    elements = sum(x.numel() for x in shared + owned)
+    trainable = sum(x.numel() for x in shared + owned if x.requires_grad)
     mats = Counter(shape for shape, _, grad in shapes if grad and len(shape) == 2)
+    local_mats = Counter(shape for shape, _, grad in private if grad and len(shape) == 2)
     padded = sum(math.ceil(n / world) * world * a * b for (a, b), n in mats.items())
     polar = max(math.ceil(n / world) * (3 * a * b + 4 * min(a, b) ** 2) for (a, b), n in mats.items())
+    local_polar = max((n * (3 * a * b + 4 * min(a, b) ** 2) for (a, b), n in local_mats.items()), default=0)
+    private_elements = sum(x.numel() for x in owned if x.requires_grad and x.ndim == 2)
     buffers = sum(x.numel() * x.element_size() for x in model.buffers())
     expected = {
         "parameters": 4 * elements,
@@ -301,10 +313,10 @@ def test_inventory_vs_cpu_model_and_prior_preflight(name, extra):
         "moments": 8 * trainable,
         "buffers": buffers,
         "ddp_buckets": 4 * trainable if name == "ddp" else 0,
-        "gather_and_scatter": 4 * (padded + 2 * padded // world),
-        "polar_workspace": 4 * polar,
+        "gather_and_scatter": 4 * (padded + 2 * padded // world + 2 * private_elements),
+        "polar_workspace": 4 * max(polar, local_polar),
         "activations_and_workspace": p.activation_mib << 20,
         "reserve": p.reserve_mib << 20,
     }
-    assert estimate_memory(p, shapes, buffers) == expected == plan["stages"][0]["estimated_bytes"]
+    assert estimate_memory(p, shapes, buffers, private_shapes=private) == expected == plan["stages"][0]["estimated_bytes"]
     assert not torch.distributed.is_initialized()

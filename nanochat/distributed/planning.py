@@ -208,12 +208,9 @@ def _stage(p, m, t, index):
     buffers = rotary_rows * rotary_width * (4 if m.compute_dtype == "float32" else 2)
     if m.router_bias_rate:
         buffers += 4 * routed * m.experts
-    # Admission occurs before EP placement. Keep all local experts in the budget.
-    shapes = (
-        (x["shape"], x["count"] * (p.expert_parallel if x["kind"] == "private" else 1), x["kind"] != "frozen")
-        for x in tensors
-    )
-    memory = estimate_memory(p, shapes, buffers)
+    replicated_shapes = ((x["shape"], x["count"], x["kind"] != "frozen") for x in tensors if x["kind"] != "private")
+    private_shapes = ((x["shape"], x["count"], True) for x in tensors if x["kind"] == "private")
+    memory = estimate_memory(p, replicated_shapes, buffers, private_shapes=private_shapes)
     required = sum(memory.values())
     if t.available_mib is not None and required > t.available_mib << 20:
         raise ValueError(f"stage {index} requires {required} bytes, exceeding available_mib")

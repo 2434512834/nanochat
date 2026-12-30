@@ -61,5 +61,6 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
             if getattr(requested, key, None) is None:
                 switches[key] = "off"
                 setattr(args, key, "off")
-    report.update(execution.configure(model, args, device, distributed, reason=reason))
+    report.update(execution.configure(model, args, device, distributed, reason=reason,
+                                      required=getattr(requested, "cuda_graph", None) == "on"))
     return report

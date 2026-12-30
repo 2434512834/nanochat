@@ -379,21 +379,31 @@ def test_two_rank_evaluation_failures_are_shared_without_hanging(tmp_path, mode,
         assert expected in result["error"]
 
 
-def _distributed_finite_bpb_worker(rank, directory, store_uri):
+class _CollectiveLossModel(_ConstantLossModel):
+    def __call__(self, x, y, **kwargs):
+        peer_calls = torch.tensor(1)
+        dist.all_reduce(peer_calls)
+        assert peer_calls.item() == 2
+        return super().__call__(x, y, **kwargs)
+
+
+def _distributed_finite_bpb_worker(rank, directory, store_uri, expert_parallel):
     dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
                             timeout=timedelta(seconds=15))
     try:
-        model = _ConstantLossModel()
+        model = _CollectiveLossModel() if expert_parallel else _ConstantLossModel()
         info = {"batch_metrics": {"documents_started": 1}}
         batches = [(torch.tensor([[0]]), torch.tensor([[rank + 1]]), info, None)] * (rank + 1)
-        result = evaluate_bpb(model, batches, 10, torch.tensor([0, 1, 3]), return_details=True)
+        result = evaluate_bpb(model, batches, 10, torch.tensor([0, 1, 3]), return_details=True,
+                              expert_parallel=expert_parallel)
         (Path(directory) / f"finite_rank_{rank}.json").write_text(json.dumps(result), encoding="utf-8")
     finally:
         dist.destroy_process_group()
 
 
-def test_two_rank_bpb_stops_after_uneven_iterator_exhaustion(tmp_path):
-    mp.spawn(_distributed_finite_bpb_worker, args=(str(tmp_path), (tmp_path / "finite_gloo").as_uri()),
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_two_rank_bpb_stops_after_uneven_iterator_exhaustion(tmp_path, expert_parallel):
+    mp.spawn(_distributed_finite_bpb_worker, args=(str(tmp_path), (tmp_path / "finite_gloo").as_uri(), expert_parallel),
              nprocs=2, join=True)
     for rank in range(2):
         result = json.loads((tmp_path / f"finite_rank_{rank}.json").read_text(encoding="utf-8"))
@@ -403,37 +413,45 @@ def test_two_rank_bpb_stops_after_uneven_iterator_exhaustion(tmp_path):
         assert result["bpb"] == pytest.approx(3 / (7 * math.log(2)))
 
 
-def _distributed_sparse_sft_worker(rank, directory, store_uri):
+def _distributed_sparse_sft_worker(rank, directory, store_uri, expert_parallel):
     dist.init_process_group("gloo", init_method=store_uri, rank=rank, world_size=2,
                             timeout=timedelta(seconds=15))
     try:
         class Model(_FixedLogitsModel):
             def __call__(self, x, **kwargs):
+                if self.expert_parallel:
+                    calls = torch.tensor(1)
+                    dist.all_reduce(calls)
+                    assert calls.item() == 2
+                assert kwargs["document_ids"].shape == x.shape
                 logits = super().__call__(x, **kwargs)
                 if rank == 1:
                     logits[0, 1] = torch.tensor([0., 4., 0.])
                 return logits
 
         x = torch.tensor([[0, 1]])
-        stop_batch = (x, torch.tensor([[1, 2]]), ((0, rank * 10, 2),), None,
+        docs = torch.zeros_like(x)
+        stop_batch = (x, torch.tensor([[1, 2]]), ((0, rank * 10, 2),), docs,
                       torch.tensor([[True, False]]))
-        batches = [stop_batch]
+        empty = (x, torch.full_like(x, -1), (), docs, torch.zeros_like(x, dtype=torch.bool))
+        batches = [empty, stop_batch]
         if rank == 1:
-            no_stop = (x, torch.tensor([[1, 1]]), ((0, 11, 2),), None,
+            no_stop = (x, torch.tensor([[1, 1]]), ((0, 11, 2),), docs,
                        torch.tensor([[True, True]]))
-            empty = (x, torch.full_like(x, -1), (), None,
-                     torch.zeros_like(x, dtype=torch.bool))
             batches = [no_stop, empty, stop_batch]
-        result = evaluate_sft_metrics(Model(), batches, 10, torch.tensor([0, 1, 0]), 2,
-                                      content_accuracy=True)
+        model = Model()
+        model.expert_parallel = expert_parallel
+        result = evaluate_sft_metrics(model, batches, 10, torch.tensor([0, 1, 0]), 2,
+                                      content_accuracy=True, isolate_conversations=True)
         (Path(directory) / f"sparse_sft_rank_{rank}.json").write_text(json.dumps(result), encoding="utf-8")
     finally:
         dist.destroy_process_group()
 
 
-def test_two_rank_sft_stop_counts_include_sparse_and_empty_local_batches(tmp_path):
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_two_rank_sft_stop_counts_include_sparse_and_empty_local_batches(tmp_path, expert_parallel):
     mp.spawn(_distributed_sparse_sft_worker,
-             args=(str(tmp_path), (tmp_path / "sparse_sft_gloo").as_uri()), nprocs=2, join=True)
+             args=(str(tmp_path), (tmp_path / "sparse_sft_gloo").as_uri(), expert_parallel), nprocs=2, join=True)
     expected_text_ce = torch.nn.functional.cross_entropy(
         torch.tensor([[0., 4., 0.]]), torch.tensor([1]),
     ).item()

@@ -48,15 +48,21 @@ def _score_topk(Dots, First, Starts, Tail, Values, Ids, Scale, DotStride,
 
 
 def score_topk(dots, first, starts, tail, scale, budget):
+    if dots.ndim != 4:
+        raise ValueError("Triton QSA index requires a [batch, query, heads, groups] score tensor")
     b, t, heads, count = dots.shape
     if not 1 <= count <= 4096:
         raise ValueError("Triton QSA index requires 1..4096 groups per tile. Use streaming Top-K.")
-    if (not dots.is_cuda or dots.dtype != torch.float32 or not 1 <= heads <= 4
+    if (not dots.is_cuda or torch.version.hip is not None or torch.cuda.get_device_capability(dots.device)[0] < 8
+            or dots.dtype != torch.float32 or not 1 <= heads <= 4 or not b or not t
+            or type(budget) is not int or budget <= 0
             or b * t * heads * dots.stride(2) >= 2**31 or dots.stride(3) != 1
             or dots.stride(1) != heads * dots.stride(2) or dots.stride(0) != t * dots.stride(1)):
         raise ValueError("Triton QSA index requires CUDA FP32 dots, 1..4 heads and 32-bit offsets")
-    if any(x.device != dots.device for x in (first, starts, tail)):
-        raise ValueError("Triton QSA bounds must be on the same device as the index")
+    for bound, width in ((first, count), (starts, t), (tail, t)):
+        if (bound.device != dots.device or bound.dtype not in (torch.int32, torch.int64)
+                or bound.ndim != 2 or bound.size(0) not in (1, b) or bound.size(1) not in (1, width)):
+            raise ValueError("Triton QSA bounds must be integer tensors broadcastable on the index device")
     limit = min(count, budget)
     values = dots.new_empty((b, t, limit))
     ids = torch.empty_like(values, dtype=torch.long)

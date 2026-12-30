@@ -133,41 +133,55 @@ def shard_ffns(model, mode, devices):
             block.mlp = TensorShards(mlp, devices)
 
 
+def expert_shard_range(experts, group):
+    if group.size < 2 or not experts or experts % group.size:
+        raise ValueError("Expert parallelism needs an equal nonempty expert partition per rank")
+    if not 0 <= group.rank < group.size:
+        raise ValueError("Invalid rank for expert parallelism")
+    width = experts // group.size
+    start = group.rank * width
+    return start, start + width
+
+
 def partition_experts(model, state, group):
-    """Trim the meta model and CPU checkpoint before materializing local device weights."""
+    """Keep the owned experts. A fresh meta model has no state to remap."""
     from .experts import SparseExperts
 
-    n = model.config.experts
-    if group.size < 2 or not n or n % group.size:
-        raise ValueError("Expert parallelism needs an equal nonempty expert partition per rank")
-    if not 0 <= group.rank < group.size or getattr(model, "expert_parallel", False):
+    start, stop = expert_shard_range(model.config.experts, group)
+    if getattr(model, "expert_parallel", False):
         raise ValueError("Invalid rank or already partitioned model")
-    # Validate the complete ownership map before mutating the model or its state.
-    for name, module in model.named_modules():
-        if isinstance(module, SparseExperts):
-            prefix = name + ".experts."
-            expected = {prefix + k for k in module.experts.state_dict()}
-            actual = {k for k in state if k.startswith(prefix)}
-            if expected != actual:
-                raise ValueError(f"Incomplete expert checkpoint for {name}")
-    width = n // group.size
-    start = group.rank * width
-    model.expert_parallel = True
-    for name, module in list(model.named_modules()):
-        if not isinstance(module, SparseExperts):
-            continue
-        module.experts = module.experts[start:start+width]
+    layers = {name + ".experts.": module for name, module in model.named_modules()
+              if isinstance(module, SparseExperts)}
+    if not layers or any(len(layer.experts) != model.config.experts for layer in layers.values()):
+        raise ValueError("Expert partition requires the complete model layout")
+
+    # Validate global keys and shapes, including experts this rank drops.
+    if state is not None:
+        for prefix, layer in layers.items():
+            expected = {prefix + key: tensor.shape for key, tensor in layer.experts.state_dict().items()}
+            actual = {key for key in state if key.startswith(prefix)}
+            if expected.keys() != actual:
+                raise ValueError(f"Incomplete expert checkpoint for {prefix}")
+            if any(not isinstance(state[key], torch.Tensor) or state[key].shape != shape
+                   for key, shape in expected.items()):
+                raise ValueError(f"Invalid expert checkpoint shape for {prefix}")
+
+    for prefix, module in layers.items():
+        module.experts = module.experts[start:stop]
+        module.expert_start = start
         module.sharded = True
-        prefix = name + ".experts."
+        if state is None:
+            continue
         owned = {}
         for key in list(state):
             if key.startswith(prefix):
                 index, suffix = key[len(prefix):].split(".", 1)
-                local = int(index) - start
+                ordinal = int(index)
                 tensor = state.pop(key)
-                if 0 <= local < width:
-                    owned[f"{prefix}{local}.{suffix}"] = tensor
+                if start <= ordinal < stop:
+                    owned[f"{prefix}{ordinal - start}.{suffix}"] = tensor
         state.update(owned)
+    model.expert_parallel = True
 
 
 @torch.no_grad()

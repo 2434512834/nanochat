@@ -99,7 +99,7 @@ def make_optimizer(optimizer):
         raise ValueError("build FSDP2 optimizer before restoring owner states")
     for group in optimizer.param_groups:
         if group["kind"] == "muon":
-            if group.get("block_rows") or group.get("expert_local"):
+            if group.get("block_rows") or group.get("block_splits") or group.get("expert_local"):
                 raise ValueError("FSDP2 supports complete, shared matrices only")
             for p in group["params"]:
                 _check_rows(p, dist.get_world_size())

@@ -75,6 +75,10 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, co
             raise ValueError("BPB evaluation requires at least one batch; increase the evaluation token budget.")
         device = model.get_device()
         batch_iter = iter(batches)
+        if expert_parallel:
+            # GPT requires a nonempty sequence even on a rank with no samples left.
+            placeholder = torch.zeros((1, 1), dtype=torch.long, device=device)
+            ignored_target = torch.full_like(placeholder, -1)
     except Exception as error:
         setup_error = error
     _synchronize_eval_error(setup_error, "BPB setup failed", steps=steps,
@@ -111,8 +115,7 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, co
         except Exception as error:
             batch_error = error
         if not _synchronize_eval_error(batch_error, f"BPB batch {batch_index} input failed",
-                                       active=batch is not None,
-                                       expert_forward=(batch is not None) if expert_parallel else None):
+                                       active=batch is not None):
             break
         batch_error = None
         try:
@@ -139,6 +142,8 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, return_details=False, co
                         mask = (prefixes >= lo) & (prefixes < hi) & (byte_lengths > 0)
                         by_prefix[i, 0] += torch.where(mask, loss2d, 0).sum(dtype=torch.float64)
                         by_prefix[i, 1] += mask.sum()
+            elif expert_parallel:
+                model(placeholder, ignored_target, loss_reduction="none")
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"BPB batch {batch_index} scoring failed")
@@ -201,14 +206,17 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
     excluding EOS. A span begins after a gap, at a row start or on a new document.
     """
     setup_error = None
+    expert_parallel = bool(getattr(model, "expert_parallel", False))
     try:
         if steps <= 0:
             raise ValueError("SFT evaluation requires at least one batch.")
         device = model.get_device()
         batch_iter = iter(batches)
+        if expert_parallel:
+            placeholder = torch.zeros((1, 1), dtype=torch.long, device=device)
+            placeholder_options = {"document_ids": placeholder} if isolate_conversations else {}
     except Exception as error:
         setup_error = error
-    expert_parallel = bool(getattr(model, "expert_parallel", False))
     _synchronize_eval_error(setup_error, "SFT evaluation setup failed", steps=steps,
                             options=(assistant_end_id, should_stop is not None, task_diagnostics,
                                      short_answer_tokens if task_diagnostics else None, content_accuracy,
@@ -296,10 +304,8 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                     kwargs["control_level"] = packed_control_levels(control_codes, exposures, document_ids)
         except Exception as error:
             batch_error = error
-        # EP dispatch uses all-to-all in the trunk. A rank with an exhausted
-        # loader or no targets must not skip it while another rank enters it.
         if not _synchronize_eval_error(batch_error, f"SFT batch {batch_index} input failed",
-                                       active=not exhausted, expert_forward=forward if expert_parallel else None):
+                                       active=not exhausted):
             break
         batch_error = None
         try:
@@ -341,6 +347,9 @@ def evaluate_sft_metrics(model, batches, steps, token_bytes, assistant_end_id, *
                 if region_weights is not None:
                     region_sums += sum_region_losses(losses.to(torch.float64), regions)
                     region_counts += count_target_regions(regions)
+            elif expert_parallel:
+                # Keep servicing peer expert routes after local data or labels run out.
+                model(placeholder, **placeholder_options)
         except Exception as error:
             batch_error = error
         _synchronize_eval_error(batch_error, f"SFT batch {batch_index} scoring failed")

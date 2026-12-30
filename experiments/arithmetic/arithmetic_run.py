@@ -14,12 +14,15 @@ from data.reasoning_corpus import load_manifest, load_split
 from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE
 from eval.fixed_scoring import sha256_file
 from nanochat.reasoning.protocol import REGION_NAMES
 from nanochat.run_identity import _write_json_atomic
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat.training_config import head_layout
-from experiments.arithmetic.common.dataset import read_jsonl
+from experiments.arithmetic.common.dataset import attempt_events
+from experiments.arithmetic.common.model import require_device
 from scripts.reasoning_run import (
     MODEL_TAG, check_pretrain_overlap, read_config, require_finite, run_module, verify_completed,
 )
@@ -97,10 +100,8 @@ def load_state(arm, step, *, base=False):
     return load_checkpoint_with_tokenizer(directory, step, "cpu", load_optimizer=True)[:3]
 
 
-def updates(root, family):
-    path = root / family / MODEL_TAG / "events.jsonl"
-    rows = read_jsonl(path, encoding="utf-8")
-    return [row for row in rows if row["event"] == "update"]
+def updates(path, metadata):
+    return [row for row in attempt_events(path, metadata) if row["event"] == "update"]
 
 
 def training_stats(log):
@@ -155,9 +156,12 @@ def sft_arguments(config, common, corpus):
 def train_smoke(config, inputs, pretrain, root):
     if (config.base_steps, config.sft_steps, config.batch_size, config.sft_accumulation) != (3, 2, 1, 2):
         raise ValueError("the arithmetic smoke runner is capped at BASE=3 and SFT=2, B=1, accumulation=2")
+    require_device(config.device)
     root.mkdir(parents=True, exist_ok=False)
     manifest_path = root / "run_manifest.json"
-    manifest = {"status": "running", "config": asdict(config),
+    manifest = {"schema_version": 1, "run_id": root.name, "status": "running", "config": asdict(config),
+                "torch": torch.__version__, "cuda_runtime": torch.version.cuda,
+                "training_flops_estimator": LEGACY_FLOPS_ESTIMATE,
                 "layout_width_query_kv": head_layout(config.depth, config.aspect_ratio, config.head_dim, 2)}
     _write_json_atomic(manifest_path, manifest)
     try:
@@ -177,8 +181,9 @@ def _run(config, inputs, pretrain, root, manifest):
     base_text_check = [*load_split(corpus / "A" / "development", "train"),
                        *load_split(corpus / "A" / "development", "dev", check_teacher=False),
                        *load_split(corpus / "A" / "sealed_test", "test", check_teacher=False)]
-    check_pretrain_overlap(paths, base_text_check)
-    manifest["pretrain"] = {"path": str(pretrain), "train_sha256": fingerprint_parquet_files(paths)}
+    overlap = check_pretrain_overlap(paths, base_text_check)
+    manifest["pretrain"] = {"path": str(pretrain), "train_sha256": fingerprint_parquet_files(paths),
+                           "overlap_audit": overlap}
     base = root / "base"
     base.mkdir()
     common = ("--device-type", config.device, "--compute-dtype", config.compute_dtype, "--attention-backend", "sdpa",
@@ -199,11 +204,15 @@ def _run(config, inputs, pretrain, root, manifest):
                "--core-metric-every=-1", "--sample-every=-1", "--eval-final-only")
     base_metadata = verify_completed(base, "base", config.base_steps, config.vocab_size)
     base_weights, _, _ = load_state(base, config.base_steps, base=True)
-    base_updates = updates(base, "base_checkpoints")
+    base_updates = updates(base / "base_checkpoints" / MODEL_TAG, base_metadata)
     if len(base_updates) != config.base_steps:
         raise ValueError("BASE update ledger does not match the capped budget")
     require_finite(base_updates, "BASE updates")
+    with torch.device("meta"):
+        flops_per_token = GPT(GPTConfig(**base_metadata["model_config"])).estimate_flops()
     manifest["base"] = {"checkpoint_id": base_metadata["checkpoint_id"], "updates": base_updates,
+                        "supervised_tokens": sum(event["valid_targets"] for event in base_updates),
+                        "estimated_update_flops": flops_per_token * sum(event["nominal_tokens"] for event in base_updates),
                         "model_sha256": sha256_file(base / "base_checkpoints" / MODEL_TAG / f"model_{config.base_steps:06d}.pt"),
                         **training_stats(base / "train.log")}
     manifest["arms"] = {}
@@ -222,7 +231,7 @@ def _run(config, inputs, pretrain, root, manifest):
         metadata = verify_completed(run_dir, "sft", config.sft_steps, config.vocab_size)
         weights, _, _ = load_state(run_dir, config.sft_steps)
         changed = sum(torch.count_nonzero(weights[key] != value).item() for key, value in base_weights.items())
-        events = updates(run_dir, "chatsft_checkpoints")
+        events = updates(sft_dir(run_dir), metadata)
         require_finite(events, f"SFT {arm} updates")
         if len(events) != config.sft_steps or not changed:
             raise ValueError(f"SFT {arm} did not complete all effective updates")
@@ -237,6 +246,8 @@ def _run(config, inputs, pretrain, root, manifest):
             "questions": len(rows), "exposure": rank["committed_counts"],
             "supervision_by_question": rank["committed_item_targets"], "packer": rank["packer"],
             "input_slots": metadata["sft_resume"].get("processed_input_tokens"),
+            "supervised_tokens": sum(event["valid_targets"] for event in events),
+            "estimated_update_flops": flops_per_token * sum(event["nominal_tokens"] for event in events),
             "parameter_change_count": changed,
             "parameter_change_fraction": changed / sum(value.numel() for value in base_weights.values()),
             "updates": events, **training_stats(run_dir / "train.log"),
@@ -248,19 +259,27 @@ def _run(config, inputs, pretrain, root, manifest):
     continuous = root / "sft_c"
     resumed = root / "sft_c_resumed"
     share_assets(base, resumed)
-    sft_dir(resumed).mkdir(parents=True)
-    for name in ("meta_000001.json", "model_000001.pt", "optim_000001_rank0.pt"):
-        shutil.copy2(sft_dir(continuous) / name, sft_dir(resumed) / name)
+    source, destination = sft_dir(continuous), sft_dir(resumed)
+    _, _, resume_origin, _ = load_checkpoint_with_tokenizer(source, 1, "cpu", load_optimizer=True)
+    names = ["meta_000001.json", "model_000001.pt",
+             *(f"optim_000001_rank{rank}.pt" for rank in resume_origin["optimizer_ranks"]),
+             f"tokenizers/{resume_origin['tokenizer']['sha256']}.json"]
+    for name in names:
+        artifact = destination / name
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, artifact)
     options = sft_arguments(config, common, cohort / "C" / "development")
     run_module(resumed, resumed / "train.log", "scripts.chat_sft", *options, "--resume-step", 1)
-    verify_completed(resumed, "sft", config.sft_steps, config.vocab_size)
+    resumed_meta = verify_completed(resumed, "sft", config.sft_steps, config.vocab_size)
     assert_equal_states(load_state(continuous, config.sft_steps), load_state(resumed, config.sft_steps))
-    last = updates(resumed, "chatsft_checkpoints")[-1]
+    last = updates(sft_dir(resumed), resumed_meta)[-1]
     expected = manifest["arms"]["C"]["updates"][-1]
     for key in ("loss_nats_sum", "learning_rates", "region_ce", "region_target_counts"):
         if last[key] != expected[key]:
             raise ValueError(f"resumed SFT changes {key}")
     manifest["resume"] = {"arm": "C", "from_step": 1, "to_step": config.sft_steps,
+                          "source_checkpoint_id": resume_origin["checkpoint_id"],
+                          "source_tokenizer_sha256": resume_origin["tokenizer"]["sha256"],
                           "exact_parameters_optimizer_rng_packer_exposure_and_loss": True}
 
     evaluations = root / "evaluations"

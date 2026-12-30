@@ -21,6 +21,7 @@ def _select(Dot, W, Visible, Id, Score, S: tl.constexpr, K: tl.constexpr,
     # BF16 leaves 16 spare bits in the FP32 representation. Use these
     # for an exact position tie break, including masked and zero scores.
     bits = tl.where(score == 0., 0., score).to(tl.int32, bitcast=True)
+    bits = tl.where(score != score, 0x7fc00000, bits)
     ordered = tl.where(bits < 0, bits ^ 0x7fff0000, bits)
     packed = ordered | (65535 - col)
     best = tl.topk(packed, K)
@@ -33,7 +34,7 @@ def _select(Dot, W, Visible, Id, Score, S: tl.constexpr, K: tl.constexpr,
 
 
 @triton.jit
-def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
+def _selected_backward(Q, Keys, W, Dots, Id, Values, DS, DQ, DK, DW,
                        S: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
                        SCALE: tl.constexpr, COMPACT: tl.constexpr = False):
     row = tl.program_id(0)
@@ -41,13 +42,16 @@ def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
     d = tl.arange(0, D)
     idx = tl.load(Id + row * K + j).to(tl.int32)
     ds = tl.load(DS + row * K + j).to(tl.float32)
+    score = tl.load(Values + row * K + j).to(tl.float32)
+    active = (idx >= 0) & (idx < S) & (score > -float("inf")) & (score < float("inf"))
+    ds = tl.where(active, ds, 0.)
     ptr = ((row // S) * S + idx[:, None]) * D + d[None, :]
-    key = tl.load(Keys + ptr).to(tl.float32)
+    key = tl.load(Keys + ptr, active[:, None], 0.).to(tl.float32)
     dk = tl.full((K, D), 0., tl.float32)
     for h in tl.static_range(4):
         head = row * 4 + h
         loc = head * K + j if COMPACT else head * S + idx
-        dot = tl.load(Dots + loc).to(tl.float32)
+        dot = tl.load(Dots + loc, active, 0.).to(tl.float32)
         q = tl.load(Q + head * D + d).to(tl.float32)
         w = tl.load(W + head).to(tl.float32)
         dw = (ds * tl.maximum(dot, 0.)).to(tl.bfloat16).to(tl.float32)
@@ -55,8 +59,8 @@ def _selected_backward(Q, Keys, W, Dots, Id, DS, DQ, DK, DW,
         dd = tl.where(dot > 0., ds * w, 0.).to(tl.bfloat16).to(tl.float32)
         dd = (dd * SCALE).to(tl.bfloat16).to(tl.float32)
         tl.store(DQ + head * D + d, tl.sum(key * dd[:, None], 0))
-        dk += dd[:, None] * q[None, :]
-    tl.atomic_add(DK + ptr, dk, sem="relaxed")
+        dk += tl.where(active[:, None], dd[:, None] * q[None, :], 0.)
+    tl.atomic_add(DK + ptr, dk, active[:, None], sem="relaxed")
 
 
 class SelectDSA(torch.autograd.Function):
@@ -72,17 +76,17 @@ class SelectDSA(torch.autograd.Function):
         ctx.compact = compact
         if compact:
             dots = dots.view(b, s, heads, s).gather(-1, ids.unsqueeze(2).expand(-1, -1, heads, -1))
-        ctx.save_for_backward(q, keys, weights, dots, ids)
+        ctx.save_for_backward(q, keys, weights, dots, ids, values)
         return ids, values
 
     @staticmethod
     def backward(ctx, _, grad):
-        q, keys, weights, dots, ids = ctx.saved_tensors
+        q, keys, weights, dots, ids, values = ctx.saved_tensors
         b, s, heads, d = q.shape
         dq = torch.empty_like(q)
         dk = torch.zeros_like(keys, dtype=torch.float32)
         dw = torch.empty_like(weights)
-        _selected_backward[(b*s,)](q, keys, weights, dots, ids, grad.contiguous(),
+        _selected_backward[(b*s,)](q, keys, weights, dots, ids, values, grad.contiguous(),
                                     dq, dk, dw, s, ids.size(-1), d, d ** -0.5, COMPACT=ctx.compact, num_warps=4)
         return dq, dk.to(keys.dtype), dw, None, None, None
 

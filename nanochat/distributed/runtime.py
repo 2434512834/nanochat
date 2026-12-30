@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import tempfile
+from collections import Counter
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
@@ -89,8 +90,18 @@ def preflight(config, args, model, dtype, device, checkpoint_id=None):
     inventory = snapshot(device)
     if device.type != "cuda":
         return {"ranks": inventory, "memory_estimate": None}
-    components = estimate_memory(config, ((p.shape, 1, p.requires_grad) for p in model.parameters()),
-                                 sum(p.numel() * p.element_size() for p in model.buffers()))
+    replicated, routed = [], Counter()
+    for name, shape, _, trainable in layout:
+        if config.expert_parallel > 1 and ".mlp.experts." in name:
+            routed[shape, trainable] += 1
+        else:
+            replicated.append((shape, 1, trainable))
+    if any(count % config.expert_parallel for count in routed.values()):
+        raise ValueError("Expert parameter shapes differ across owners")
+    private = [(shape, count // config.expert_parallel, trainable) for (shape, trainable), count in routed.items()]
+    components = estimate_memory(config, replicated,
+                                 sum(p.numel() * p.element_size() for p in model.buffers()),
+                                 private_shapes=private)
     required = sum(components.values())
     if min(rank["free_bytes"] for rank in inventory) < required:
         raise MemoryError(f"parallel preflight requires {required} bytes per rank: {components}, ranks={inventory}")
@@ -117,6 +128,11 @@ def ddp_microbatch(model, x, y, options, denominator, *, sync, profile):
     with nullcontext() if sync else model.no_sync():
         with torch.profiler.record_function("nanochat.train.forward") if profile else nullcontext():
             loss_sum = model(x, y, loss_reduction="sum", **options)
+        components = None
+        if isinstance(loss_sum, tuple):
+            loss_sum, components = loss_sum
         with torch.profiler.record_function("nanochat.train.backward") if profile else nullcontext():
             (loss_sum / denominator).backward()
+    if components is not None:
+        return loss_sum.detach(), components
     return loss_sum.detach()

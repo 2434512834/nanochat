@@ -40,16 +40,16 @@ class IndexedSelect(torch.autograd.Function):
             ids = stable_indices(full_scores, budget).contiguous()
             scores = full_scores.gather(-1, ids)
         saved = dots.gather(-1, ids.unsqueeze(2).expand(-1, -1, heads, -1))
-        ctx.save_for_backward(q, keys, weights, saved, ids)
+        ctx.save_for_backward(q, keys, weights, saved, ids, scores)
         return ids, scores, counts
 
     @staticmethod
     def backward(ctx, _, grad, _counts):
-        q, keys, weights, saved, ids = ctx.saved_tensors
+        q, keys, weights, saved, ids, scores = ctx.saved_tensors
         b, t, _, d = q.shape
         dq, dw = torch.empty_like(q), torch.empty_like(weights)
         dk = torch.zeros_like(keys, dtype=torch.float32)
-        _selected_backward[(b*t,)](q, keys, weights, saved, ids, grad.contiguous(), dq, dk, dw,
+        _selected_backward[(b*t,)](q, keys, weights, saved, ids, scores, grad.contiguous(), dq, dk, dw,
                                     t, ids.size(-1), d, d ** -0.5, COMPACT=True, num_warps=4)
         return dq, dk.to(keys.dtype), dw, None, None, None
 

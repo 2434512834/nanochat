@@ -25,9 +25,11 @@ class _SelectedScores(torch.autograd.Function):
         # Multiple queries can select the same key. Reduce into FP32 before
         # casting back once, just like the original FP32 matmul in each tile.
         weights = torch.where(active, grad.unsqueeze(2) * (d ** -0.5), 0.)
-        selected = keys[rows, ids].float().masked_fill(~active.any(2)[..., None], 0.)
+        selected_active = active.any(2)[..., None]
+        selected = keys[rows, ids].float().masked_fill(~selected_active, 0.)
         dq = torch.matmul(weights, selected)
-        dk_rows = torch.matmul(weights.transpose(-1, -2), query.float())
+        active_query = query.float().masked_fill(~active.any(-1)[..., None], 0.)
+        dk_rows = torch.matmul(weights.transpose(-1, -2), active_query).masked_fill_(~selected_active, 0.)
         dk = torch.zeros_like(keys, dtype=torch.float32)
         dk.scatter_add_(1, ids.reshape(b, -1, 1).expand(-1, -1, d), dk_rows.reshape(b, -1, d))
         return dq.to(query.dtype), dk.to(keys.dtype), None, None, None

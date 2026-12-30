@@ -38,6 +38,30 @@ def valid_region_ids(mask, region_ids):
                     for flag, region in zip(mask, region_ids)))
 
 
+def supervised_example_error(ids, mask, regions, cropped=0, *, capacity, vocab_size=None,
+                             bos_token=None, assistant_end=None):
+    """Validate an unshifted supervision record before packing or restoring it."""
+    if not isinstance(ids, (list, tuple)) or not isinstance(mask, (list, tuple)):
+        return "invalid_conversation"
+    if len(ids) > capacity:
+        return "overlong"
+    if len(ids) < 2 or len(ids) != len(mask) or mask[0] or not any(mask[1:]):
+        return "zero_target"
+    if (any(type(token) is not int or token < 0 or
+            (vocab_size is not None and token >= vocab_size) for token in ids)
+            or (bos_token is not None and ids[0] != bos_token)):
+        return "invalid_tokens"
+    if any(type(flag) not in (int, bool) or flag not in (0, 1) for flag in mask):
+        return "invalid_mask"
+    if not valid_region_ids(mask, regions):
+        return "invalid_regions"
+    if assistant_end is not None and (ids[-1] != assistant_end or not mask[-1]):
+        return "no_complete_reply"
+    if type(cropped) is not int or cropped < 0:
+        return "invalid_crop"
+    return None
+
+
 def resolve_region_weights(mode, *, overrides=()):
     """Resolve CLI overrides into a stable tuple ordered by the region schema."""
     if mode not in {"uniform", "token_weighted"}:

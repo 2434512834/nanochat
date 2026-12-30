@@ -30,6 +30,11 @@ def _static_input(tensor):
     return tensor.clone()
 
 
+def _batch_layout(inputs, targets, documents):
+    return tuple((value.shape, value.dtype, value.device, value.stride()) if value is not None else None
+                 for value in (inputs, targets, documents))
+
+
 def graph_blocker(model, args, device, distributed):
     """Only capture single-device static training. Keep the optimizer outside."""
     from nanochat.training_routes.experts import SparseExperts
@@ -62,12 +67,12 @@ class GraphedTrainStep:
     """Capture forward/backward only. Keep optimizer, metrics and data loading eager."""
 
     def __init__(self, model, options, *, single_backward=False,
-                 preserve_none=False, isolated_warmup=False):
+                 preserve_none=False, isolated_warmup=False, eager_warmups=3):
         self.model = model
         self.options = options
         self.single_backward = single_backward
         self.preserve_none = preserve_none
-        self.isolated_warmup = isolated_warmup
+        self.eager_warmups = 0 if isolated_warmup else eager_warmups
         self.inactive = set()
         self.outputs = []
         self.offset_count = None
@@ -78,11 +83,16 @@ class GraphedTrainStep:
         self.warmups = 0
         self.replays = 0
         self.fallbacks = 0
+        self.last_fallback_reason = None
         self.routing = []
         self.stream = _capture_stream()
 
     def _step(self, x, y, divisor, options):
         total = self.model(x, y, loss_reduction="sum", **options)
+        if isinstance(total, tuple):
+            loss, components = total
+            (loss / divisor).backward()
+            return loss.detach(), components
         loss = total / divisor
         loss.backward()
         return total.detach()
@@ -105,6 +115,10 @@ class GraphedTrainStep:
         self.offsets[:offsets.numel()].copy_(offsets)
         return self.offsets
 
+    @property
+    def offset_capacity(self):
+        return self.offsets.numel() if self.offsets is not None else None
+
     def __call__(self, x, y, divisor, documents=None):
         if self.single_backward and any(p.grad is not None for p in self.trainable):
             raise RuntimeError("Single-backward replay requires zero_grad(set_to_none=True) before each call")
@@ -126,24 +140,32 @@ class GraphedTrainStep:
                 warmup_options = {**options, "_packed_offsets": self._static_packed_offsets(offsets, documents.numel())}
             current = torch.cuda.current_stream()
             self.stream.wait_stream(current)
+            isolate = self.warmups >= self.eager_warmups
             with torch.cuda.stream(self.stream):
-                if self.isolated_warmup:
-                    # A short dense resume must replay its very first real batch.
-                    # Prime the side stream without consuming another batch or
-                    # committing a gradient, optimizer update or dropout draw.
+                if isolate:
+                    # Recreate only the missing side-stream warmups without
+                    # changing which real batches execute eagerly on resume.
+                    from nanochat.training_routes.experts import SparseExperts
+
                     saved = [(p, p.grad) for p in self.model.parameters() if p.requires_grad]
+                    routing = [(layer, layer.pending_counts) for layer in self.model.modules()
+                               if isinstance(layer, SparseExperts)]
+                    for layer, _ in routing:
+                        layer.pending_counts = None
                     with torch.random.fork_rng(devices=[x.device]):
                         try:
-                            for _ in range(3):
+                            for _ in range(3 - self.warmups):
                                 self.model.zero_grad(set_to_none=True)
                                 self._warmup(x, y, divisor, warmup_options)
                         finally:
                             for p, grad in saved:
                                 p.grad = grad
+                            for layer, counts in routing:
+                                layer.pending_counts = counts
                 else:
                     total = self._warmup(x, y, divisor, warmup_options)
             current.wait_stream(self.stream)
-            if not self.isolated_warmup:
+            if not isolate:
                 return total
         if self.graph is None:
             from nanochat.training_routes.experts import SparseExperts
@@ -152,12 +174,15 @@ class GraphedTrainStep:
                 options["document_ids"] = self.documents
             if "_packed_offsets" in options:
                 options["_packed_offsets"] = self._static_packed_offsets(offsets, documents.numel())
+            else:
+                self.offsets = self.offset_count = None
             for layer in self.model.modules():
                 if isinstance(layer, SparseExperts) and (layer.monitor or layer.bias_rate):
                     if layer.pending_counts is None:
                         layer.pending_counts = x.new_zeros(layer.total_experts, dtype=torch.long)
                     self.routing.append((layer, layer.pending_counts))
             self.x, self.y = _static_input(x), _static_input(y)
+            self.batch_layout = _batch_layout(x, y, documents)
             self.divisor = divisor
             # A longer eager evaluation can replace the model's rotary buffers.
             # Replay still reads the original (unchanged) prefix by address.
@@ -187,14 +212,15 @@ class GraphedTrainStep:
                         self.buffers.append((p, torch.zeros_like(p)))
                     else:
                         self.outputs.append((p, p.grad))
-        if (x.shape != self.x.shape or y.shape != self.y.shape or divisor != self.divisor
-                or (documents is None) != (self.documents is None)
-                or (documents is not None and documents.shape != self.documents.shape)
-                or ("_packed_offsets" in options and len(offsets) > len(self.offsets))):
+        packed = options.get("_packed_offsets")
+        if (_batch_layout(x, y, documents) != self.batch_layout or divisor != self.divisor
+                or (packed is None) != (self.offsets is None)
+                or (packed is not None and self.offset_capacity is not None and packed.numel() > self.offset_capacity)):
+            reason = "batch shape, dtype, device, stride, divisor, or document layout changed"
             if getattr(self.model, "require_graph", False):
-                raise RuntimeError("--cuda-graph=on cannot replay this batch: shape, divisor, "
-                                   "document policy or packed offset capacity changed")
+                raise RuntimeError(f"--cuda-graph=on cannot replay this batch: {reason}")
             self.fallbacks += 1
+            self.last_fallback_reason = reason
             return self._step(x, y, divisor, options)
         if documents is not None:
             self.documents.copy_(documents)
@@ -226,4 +252,6 @@ class GraphedTrainStep:
         self.y.copy_(y)
         self.graph.replay()
         self.replays += 1
+        if isinstance(self.total, tuple):
+            return tuple(value.clone() for value in self.total)
         return self.total.clone()

@@ -34,7 +34,7 @@ import wandb
 import torch
 import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
-from nanochat.gpt_compile import compile_gpt
+from nanochat.gpt_compile import compile_gpt, compiler_activity
 from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, model_execution, resolve_execution_args
 from nanochat.common import (print0, DummyWandb, get_base_dir,
                              autodetect_device_type,
@@ -85,7 +85,7 @@ from scripts.chat_sft_core import (
     base_optimizer_layout, capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
     update_objective_ema,
     effective_token_scale, peak_learning_rates,
-    record_sft_event, resolve_sft_value, restore_training_rng,
+    record_sft_event, resolve_sft_packing_policy, resolve_sft_value, restore_training_rng,
     set_bf16_sft_adamw_epsilon,
     split_task_holdout, supervision_labels, mark_verifiable_answer, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
@@ -228,6 +228,12 @@ if requested_backend is not None and requested_backend not in ATTENTION_BACKENDS
 if requested_backend not in (None, "auto", "sdpa") and device_type != "cuda":
     parser.error(f"attention backend {requested_backend} requires CUDA")
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = training_engine.initialize()
+expert_group = None
+if args.expert_parallel:
+    from types import SimpleNamespace
+    if ddp_world_size < 2:
+        parser.error("--expert-parallel requires at least two ranks")
+    expert_group = SimpleNamespace(rank=ddp_rank, size=ddp_world_size)
 from nanochat.run_manager import prepare_training_run, record_lock_owner, validate_selected_checkpoint
 sft_root = Path(get_base_dir()) / "chatsft_checkpoints"
 selected_run = None
@@ -318,6 +324,7 @@ with optimizer_restore_guard("SFT checkpoint load"):
         allow_precision_change=not resuming,
         preserve_sft_backend=resuming,
         packed_attention=args.isolate_conversations != 0,
+        expert_group=expert_group,
         **gpu_attention.stage_selector(gpu_profile, requested_backend),
     )
 chatcore_paged_cache = resolve_training_cache(args, "chatcore", model, meta, resuming=resuming)
@@ -459,11 +466,11 @@ if resuming:
         parser.error("--max-grad-norm conflicts with the SFT checkpoint training policy")
     args.max_grad_norm = saved_grad_norm
     user_config["max_grad_norm"] = args.max_grad_norm
-if args.sft_packing_policy is None:
-    args.sft_packing_policy = (
-        saved_sft_config["sft_packing_policy"] if resuming
-        else "bfd"
-    )
+try:
+    args.sft_packing_policy = resolve_sft_packing_policy(
+        args.sft_packing_policy, saved_sft_config["sft_packing_policy"] if resuming else None)
+except ValueError as error:
+    parser.error(str(error))
 if resuming:
     saved_chatcore_every = saved_sft_config["chatcore_every"]
     if cli_supplied("chatcore_every") and args.chatcore_every != saved_chatcore_every:
@@ -598,22 +605,21 @@ if args.sft_test_tokens and test_eval_steps == 0:
     parser.error(f"--sft-test-tokens must cover at least one batch ({world_tokens_per_fwdbwd} tokens)")
 user_config = vars(args).copy()  # include inherited, effective training values in checkpoint metadata
 
-from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
-if args.expert_parallel:
-    from types import SimpleNamespace
-    if args.chatcore_every > 0:
-        parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
-    partition_experts(model, model.state_dict(), SimpleNamespace(rank=ddp_rank, size=ddp_world_size))
+from nanochat.training_routes.parallel import checkpoint_weights
+if expert_group is not None and args.chatcore_every > 0:
+    parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
 orig_model = model
 if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
 for block in model.transformer.h:
     if hasattr(block.mlp, 'monitor'):
         block.mlp.monitor = True
-from nanochat.gpu_profiles.stage_graph import configure_stage_execution, enable_training_graphs, graph_enabled
+from nanochat.gpu_profiles.stage_graph import admit_training_graph, configure_stage_execution, enable_training_graphs
 saved_execution = (meta.get("user_config") or {}) if resuming else None
 try:
     resolve_execution_args(args, saved=saved_execution)
+    graph_available = admit_training_graph(args, device, ddp_world_size,
+                                           eager_required=activation_sampling(ops_config))
 except ValueError as error:
     parser.error(str(error))
 resolved_mode = "eager"
@@ -634,10 +640,8 @@ if cpu_execution is not None:
 elif args.execution_mode not in (None, "auto"):
     resolved_mode = configure_stage_execution(model, args, device, ddp_world_size,
                                               eager_required=activation_sampling(ops_config))
-elif graph_enabled(args, device, ddp_world_size):
-    if activation_sampling(ops_config):
-        parser.error("Activation sampling requires eager execution with --cuda-graph=off")
-    enable_training_graphs(model)
+elif graph_available:
+    enable_training_graphs(model, required=getattr(args, "_graph_required", False))
     resolved_mode = "inductor-graph"
 elif not args.expert_parallel and not activation_sampling(ops_config):
     model = compile_gpt(model, dynamic=False, options=COMPILE_OPTIONS)
@@ -1137,29 +1141,26 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
         indexed_render=True,
         data_binding={"chat": chat_binding, "data_fingerprint": data_fingerprint, "split": split},
         vocab_size=tokenizer.get_vocab_size(),
+        assistant_end=assistant_end,
         packing_policy=packing_policy or (args.sft_packing_policy if split == "train" else "best_fit"),
         excluded_examples=excluded_train_ids if split == "train" else frozenset(),
     )
 
 
+from nanochat.stage_prefetch import Supervised, Transfer, host_tensors
+
+
+eval_transfer = Transfer(device)
+
+
 def packed_to_tensors(packed):
-    use_cuda = device_type == "cuda"
-    batch = torch.tensor(packed.rows, dtype=torch.long, pin_memory=use_cuda)
-    inputs = batch[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-    targets = batch[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
-    masks = torch.tensor(packed.masks, dtype=torch.bool, pin_memory=use_cuda)
-    masks = masks[:, 1:].to(device=device, non_blocking=use_cuda)
-    targets[~masks] = -1
-    if args.isolate_conversations or args.conditional_embedding:
-        document_ids = torch.tensor(packed.document_ids, dtype=torch.int32, pin_memory=use_cuda)
-        document_ids = document_ids[:, :-1].to(device=device, non_blocking=use_cuda).contiguous()
-    else:
-        document_ids = None
+    plan = Supervised(
+        packed.rows, packed.masks,
+        packed.document_ids if args.isolate_conversations or args.conditional_embedding else None,
+        packed.region_ids if track_regions else None,
+    )
+    inputs, targets, document_ids, regions = eval_transfer(host_tensors(plan))
     exposures = tuple(zip(packed.epoch_ids, packed.item_ids, packed.item_target_counts))
-    regions = None
-    if track_regions:
-        regions = torch.tensor(packed.region_ids, dtype=torch.int64, pin_memory=use_cuda)
-        regions = regions[:, 1:].to(device=device, non_blocking=use_cuda).contiguous()
     return inputs, targets, exposures, document_ids, regions
 
 
@@ -2791,6 +2792,7 @@ print0("Minimum validation bpb: unavailable" if minimum_bpb is None
 report_sft_timings(step, {"compile_total": compile_timer.seconds})
 record_run_event(
     "finished", step=step, status=stop_status or outcome, min_val_bpb=minimum_bpb,
+    compiler_activity=compiler_activity(),
     nominal_tokens=processed_input_tokens - launch_input_tokens,
     valid_targets=committed_targets - launch_committed_targets,
     attempt_updates=step - launch_step,

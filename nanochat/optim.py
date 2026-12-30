@@ -168,6 +168,7 @@ def muon_step_fused(
     red_dim: int,                   # -1 or -2 - reduction dimension for variance
     use_bf16: bool = False,         # resolved model precision; static compile specialization
     block_rows: int = 0,
+    block_splits: tuple[int, ...] = (),
 ) -> None:
     """
     Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update
@@ -177,8 +178,13 @@ def muon_step_fused(
 
     if error := _ns_steps_error(ns_steps):
         raise ValueError(error)
-    X = _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows)
-    X = _polar_iterations(X, ns_steps)
+    X = _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows,
+                      normalize=not block_splits)
+    if block_splits:
+        X = torch.cat([_polar_iterations(_normalize_polar_input(block), ns_steps)
+                       for block in X.split(block_splits, dim=-2)], dim=-2)
+    else:
+        X = _polar_iterations(X, ns_steps)
     # Cast back to the param dtype (MPS errors on the mixed-dtype ops below when X is bf16)
     g = X.reshape_as(stacked_params).to(stacked_params.dtype)
 
@@ -186,7 +192,7 @@ def muon_step_fused(
     _apply_muon(g, stacked_params, lr_t, wd_t)
 
 
-def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows):
+def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_rows, *, normalize=True):
     # Nesterov momentum
     # Form the complement before casting: BF16 rounds 0.999 to exactly 1.
     contribution = (1 - momentum_t).to(stacked_grads.dtype)
@@ -209,6 +215,10 @@ def _prepare_muon(stacked_grads, momentum_buffer, momentum_t, use_bf16, block_ro
     # Polar Express orthogonalization: replace each update with the nearest orthogonal matrix
     if block_rows:
         X = X.reshape(-1, block_rows, X.size(-1))
+    return _normalize_polar_input(X) if normalize else X
+
+
+def _normalize_polar_input(X):
     denominator = X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6
     return X / denominator
 
@@ -258,7 +268,9 @@ def _apply_muon(g, stacked_params, lr_t, wd_t):
     # Cautious weight decay + parameter update
     lr = lr_t.to(g.dtype)
     wd = wd_t.to(g.dtype)
-    mask = (g * stacked_params) >= 0
+    # Decide the sign before multiplying. Opposite-sign products can round
+    # to negative zero even when the decay and gradient terms are representable.
+    mask = ((g >= 0) & (stacked_params >= 0)) | ((g <= 0) & (stacked_params <= 0))
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
 
@@ -300,8 +312,9 @@ def _muon_graph(fn, *, dynamic):
 # These reductions always see a full parameter group. Specialize both on
 # its shape so a fresh process cannot choose different reduction arithmetic
 # from a process that has already seen the other projection shapes.
-def _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16):
-    work.copy_(_prepare_muon(work, momentum, momentum_t, use_bf16, block_rows).view_as(work))
+def _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, *, normalize=True):
+    work.copy_(_prepare_muon(work, momentum, momentum_t, use_bf16, block_rows,
+                             normalize=normalize).view_as(work))
 
 
 def _scale_fp32(work, variance, beta2_t, red_dim):
@@ -336,17 +349,23 @@ _apply_fp32 = _muon_graph(_apply_muon, dynamic=True)
 
 
 def _staged_fp32_update(work, params, momentum, variance, momentum_t, lr_t, wd_t, beta2_t,
-                        ns_steps, red_dim, block_rows, use_bf16):
+                        ns_steps, red_dim, block_rows, use_bf16, block_splits=()):
     """Update one parameter group using its private, clipped gradient stack."""
     if error := _ns_steps_error(ns_steps):
         raise ValueError(error)
-    _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16)
-    matrices = work.view(-1, block_rows, work.size(-1)) if block_rows else work
-    # Detach the view so compilation specializes on the operand itself.
-    operand = matrices.bfloat16() if use_bf16 else matrices.detach()
-    result = _polar_with_precision(operand, ns_steps, factored=bool(block_rows) and not use_bf16)
-    matrices.copy_(result)
-    del result, operand
+    if block_splits:
+        _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16, normalize=False)
+        for block in work.split(block_splits, dim=-2):
+            operand = _normalize_polar_input(block.bfloat16() if use_bf16 else block.detach())
+            block.copy_(_polar_with_precision(operand, ns_steps, factored=not use_bf16))
+    else:
+        _prepare_fp32(work, momentum, momentum_t, block_rows, use_bf16)
+        matrices = work.view(-1, block_rows, work.size(-1)) if block_rows else work
+        # Detach the view so compilation specializes on the operand itself.
+        operand = matrices.bfloat16() if use_bf16 else matrices.detach()
+        result = _polar_with_precision(operand, ns_steps, factored=bool(block_rows) and not use_bf16)
+        matrices.copy_(result)
+        del result, operand
 
     _scale_fp32(work, variance, beta2_t, red_dim)
     stacked = torch.stack(params)
@@ -394,6 +413,18 @@ def _coefficient_error(group):
                     return f"Invalid Muon {key}: rounds to 1 in FP32"
     except (KeyError, TypeError, ValueError, OverflowError):
         return "Invalid optimizer coefficients"
+    return None
+
+
+def _muon_block_error(group, rows):
+    block_rows = group.get("block_rows", 0)
+    splits = group.get("block_splits", ())
+    if type(block_rows) is not int or block_rows < 0 or (block_rows and rows % block_rows):
+        return "Muon block_rows must evenly divide each matrix"
+    if (type(splits) is not tuple or splits and (
+            block_rows or len(splits) < 2 or any(type(n) is not int or n < 1 for n in splits)
+            or sum(splits) != rows)):
+        return "Muon block_splits must partition every row and cannot be combined with block_rows"
     return None
 
 
@@ -569,9 +600,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 continue
             if kind == "muon":
                 local_error = local_error or _ns_steps_error(group.get("ns_steps"))
-                rows = group.get("block_rows", 0)
-                if type(rows) is not int or rows < 0 or (rows and first.shape[0] % rows):
-                    local_error = local_error or "Muon block_rows must evenly divide each matrix"
+                local_error = local_error or _muon_block_error(group, first.shape[0])
             if error := self._rate_error(group, first):
                 local_error = local_error or f"Optimizer group {index} ({kind}) has an {error}"
             local_error = local_error or _coefficient_error(group)
@@ -779,6 +808,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     raise ValueError(f"Muon checkpoint group {index} is missing ns_steps")
                 if saved_group.get("block_rows", 0) != current_group.get("block_rows", 0):
                     raise ValueError(f"Muon group {index} block_rows mismatch")
+                if saved_group.get("block_splits", ()) != current_group.get("block_splits", ()):
+                    raise ValueError(f"Muon group {index} block_splits mismatch")
                 saved_steps = saved_group["ns_steps"]
                 if error := _ns_steps_error(saved_steps):
                     raise ValueError(f"Checkpoint group {index}: {error}")
@@ -810,6 +841,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 if not current_params:
                     raise ValueError("Empty Muon checkpoint group")
                 rows, cols = current_params[0].shape
+                if error := _muon_block_error(saved_group, rows):
+                    raise ValueError(f"Checkpoint group {index}: {error}")
                 if current_group.get("expert_local", False) != saved_group.get("expert_local", False):
                     raise ValueError("Expert ownership changed across optimizer restore")
                 owners = 1 if current_group.get("expert_local") else world_size
@@ -1066,6 +1099,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     grad_chunk, params, state["momentum_buffer"], state["second_momentum_buffer"],
                     self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
                     group["ns_steps"], red_dim, group.get("block_rows", 0), use_bf16,
+                    group.get("block_splits", ()),
                 )
                 gather_list.append(dict(future=None, stacked_params=grad_chunk, params=params))
                 return
@@ -1079,6 +1113,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
                 self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
                 group["ns_steps"], red_dim, use_bf16, group.get("block_rows", 0),
+                group.get("block_splits", ()),
             )
 
         if info['stacked_grads'] is None:

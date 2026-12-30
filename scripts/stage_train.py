@@ -825,6 +825,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         for block in model.transformer.h:
             if hasattr(block.mlp, "experts"):
                 block.mlp.cross_rank = True
+    from nanochat.gpt_compile import compiler_activity
     from nanochat.gpu_profiles.stage_graph import configure_stage_execution
     resolved_mode = configure_stage_execution(model, args, device, group.size)
     execution_record = model_execution(resolved_mode, saved=resume_meta)
@@ -1037,6 +1038,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         from nanochat.training_routes.decay import base_optimizer_lineage
         metadata = {
             "model_execution": execution_record,
+            "compiler_activity": compiler_activity(),
             **controls.metadata(mark_save=not probe),
             **bind_model_config(model.config),
             **(base_optimizer_lineage(source) if mode == "cpt" else {}),

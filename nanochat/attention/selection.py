@@ -15,11 +15,15 @@ def stable_indices(scores, budget):
         return scores.argsort(dim=-1, descending=True, stable=True)[..., :budget]
     # Find the boundary without sorting the full context. Resolve ties before
     # ordering the smaller set, so future masked keys cannot change the result.
-    limit = scores.topk(budget, sorted=False).values.amin(-1, keepdim=True)
-    above = scores > limit
-    equal = scores == limit
+    order_values = torch.nan_to_num(scores, nan=float("inf"), posinf=float("inf"), neginf=-float("inf"))
+    limit = order_values.topk(budget, sorted=False).values.amin(-1, keepdim=True)
+    # Match descending argsort: NaN wins over real +inf, then keys tie by
+    # position. Limit the NaN prefix too when it can fill the entire budget.
+    above = (order_values > limit) | (scores.isnan() & limit.isposinf())
+    equal = (order_values == limit) & ~above
     room = budget - above.sum(-1, keepdim=True)
-    take = above | (equal & (equal.cumsum(-1, dtype=torch.int32) <= room))
+    take = (above & (above.cumsum(-1, dtype=torch.int32) <= budget)
+            | equal & (equal.cumsum(-1, dtype=torch.int32) <= room))
     pos = torch.arange(n, device=scores.device, dtype=torch.int32)
     ids = torch.where(take, pos, n).topk(budget, largest=False).indices
     order = scores.gather(-1, ids).argsort(dim=-1, descending=True, stable=True)

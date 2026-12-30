@@ -129,8 +129,11 @@ class DeepSeekSparseAttention(CausalSelfAttention):
 
     def _gather(self, q, k, v, ids, selected):
         batch = torch.arange(q.size(0), device=q.device)[:, None, None]
-        keys = k[batch, ids].transpose(2, 3)
-        values = v[batch, ids].transpose(2, 3)
+        inactive = ~selected.isfinite()[..., None, None]
+        # Some masked top-k slots refer to real keys. Clear their private
+        # gathered storage before either SDPA matmul can read non-finite values.
+        keys = k[batch, ids].masked_fill_(inactive, 0).transpose(2, 3)
+        values = v[batch, ids].masked_fill_(inactive, 0).transpose(2, 3)
         bias = self._selected_bias(selected, q.dtype)
         return F.scaled_dot_product_attention(
             q.unsqueeze(-2), keys, values, scale=self.head_dim ** -0.5,

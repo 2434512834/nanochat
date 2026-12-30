@@ -8,7 +8,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.optim import (MuonAdamW, NonFiniteGradientError, adamw_step_fused,
+from nanochat.optim import (MuonAdamW, NonFiniteGradientError, _apply_muon, adamw_step_fused,
                             muon_step_fused, polar_express_coeffs, polar_express_coeffs_8)
 
 
@@ -284,3 +284,16 @@ def test_group_coverage_and_duplicate_defense():
     with pytest.raises(ValueError, match="Duplicate"):
         opt.step()
     assert p.item() == 1 and not opt.state
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cautious_decay_does_not_lose_the_sign_when_the_product_underflows(dtype):
+    p = torch.tensor([[1e-25, 1e-25, -1e-25, -1e-25, 1e-25]], dtype=dtype)
+    g = torch.tensor([[1e-25, -1e-25, 1e-25, -1e-25, 0]], dtype=dtype)
+    assert (p * g == 0).all()
+    old = p.clone()
+    lr, wd = torch.tensor(.125), torch.tensor(.5)
+    should_decay = torch.tensor([[True, False, False, True, True]])
+    expected = old - (lr * g + lr * wd * old * should_decay)
+    _apply_muon(g, p, lr, wd)
+    torch.testing.assert_close(p, expected, rtol=0, atol=0)
