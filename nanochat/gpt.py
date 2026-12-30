@@ -45,7 +45,6 @@ from nanochat.supervised_loss import supervised_mean
 from nanochat.training_routes.experts import SparseExperts, build_ffn
 from nanochat.training_routes.rotary import rotary_limits
 from nanochat.training_routes.mtp import PredictionLayer, auxiliary_loss
-from nanochat.mx_quant import MXLinear
 
 
 # Inductor may fuse the gather into the final RMSNorm, rounding the
@@ -104,16 +103,15 @@ class MLP(nn.Module):
         if hidden_dim < 1:
             raise ValueError("ffn_hidden_dim must be positive")
         activation = get_ffn_activation(config.ffn_activation)
-        linear = MXLinear if config.mx_qat else Linear
-        self.c_fc = linear(config.n_embd, hidden_dim, bias=False)
+        self.c_fc = Linear(config.n_embd, hidden_dim, bias=False)
         self.activation = config.ffn_activation
         self.activate = activation.apply
         self.fused_swiglu = (
-            self.activation == "swiglu" and not config.mx_qat and torch.version.cuda is not None
+            self.activation == "swiglu" and torch.version.cuda is not None
             and find_spec("triton") is not None
         )
-        self.c_gate = linear(config.n_embd, hidden_dim, bias=False) if activation.gated else None
-        self.c_proj = linear(hidden_dim, config.n_embd, bias=False)
+        self.c_gate = Linear(config.n_embd, hidden_dim, bias=False) if activation.gated else None
+        self.c_proj = Linear(hidden_dim, config.n_embd, bias=False)
 
     def forward(self, x):
         value = self.c_fc(x)

@@ -21,7 +21,7 @@ DATA_STAGES = (
     "register", "audit", "clean", "classify", "dedup", "quality", "split", "mixture",
     "tokenizer", "encode", "pack",
 )
-MODEL_STAGES = ("evaluate", "infer", "candidate", "export", "quantize")
+MODEL_STAGES = ("evaluate", "infer", "candidate", "export")
 _RESEARCH_SLOTS = {
     "context": {"mid": "cpt"},
     "sft": {"specialist_sft": "distill", "agent_sft": "distill"},
@@ -66,7 +66,7 @@ def pool(key):
         return "rlvr"
     if key in ("evaluate", "infer", "candidate"):
         return "evaluation"
-    if key in ("export", "quantize"):
+    if key == "export":
         return "checkpoint"
     if key == "admission" or key in DATA_STAGES:
         return "data"

@@ -142,6 +142,8 @@ class QuantizationConfig:
             or self.calibration_method != "minmax"
         ):
             raise ValueError("Unsupported QAT combination")
+        if self.qat_enabled and self.activation_dtype == "mx_fp8":
+            raise ValueError("MXFP8 activation simulation is inference-only")
 
         if (
             self.qat_enabled

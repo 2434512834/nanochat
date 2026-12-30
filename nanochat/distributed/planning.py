@@ -56,7 +56,6 @@ def _inputs(config):
         or m.dsa_top_k
         or m.use_mla
         or m.qsa_budget
-        or m.mx_qat
         or m.ngram_buckets
         or m.mtp_attention
         or m.residual_mode != "standard"

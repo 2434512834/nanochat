@@ -36,13 +36,13 @@ if [[ $target == multi ]]; then
     exit
 fi
 "$f" -m scripts.quant_scheduler_check --source "$NATIVE_SOURCE" --step "$step" >"$r/logs/matched.log"
-for steps in 4 20; do for recipe in bf16_baseline int4_qat int8_qat fp8_training mx_fp4_qat;do
+for steps in 4 20; do for recipe in bf16_baseline int4_qat int8_qat fp8_training;do
 run=$r/resume/${recipe}-$steps
 "$f" -m scripts.quant_resume --source "$NATIVE_SOURCE" --step "$step" --output "$run" --steps $steps --recipe $recipe >$r/logs/${recipe}-$steps.log 2>&1
 tail -1 $r/logs/${recipe}-$steps.log
 done;done
 replica cpu 2
-"$f" -m pytest -q tests/test_{quantization_native,quantization_runtime,continuous_batch,mx_quant}.py -ra
+"$f" -m pytest -q tests/test_{quantization_native,quantization_runtime,continuous_batch,mx_format}.py -ra
 rc=0
 if [[ ${FULL_REGRESSION:-1} == 1 ]];then
     "$f" -m pytest -q -ra --tb=short --continue-on-collection-errors --junitxml="$r/full.xml" >"$r/logs/full.log" 2>&1 || rc=$?

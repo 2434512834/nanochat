@@ -155,7 +155,6 @@ def run_chat(args, parser):
             attention_backend=args.attention_backend,
             **({"qsa_overrides": overrides} if overrides else {}),
             **({"prepack_qkv": True} if args.prepack_qkv else {}),
-            **({"packed_mx": True} if args.packed_mx else {}),
             **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
         )
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)

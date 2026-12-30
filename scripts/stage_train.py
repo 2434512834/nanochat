@@ -337,13 +337,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     )
     if args.source_checkpoint_id is not None and source.get("checkpoint_id") != args.source_checkpoint_id:
         raise ValueError("Source checkpoint identity differs from the selected stage parent")
-    mx_qat = getattr(args, "mx_qat", False)
-    if mx_qat and not model.config.mx_qat:
-        from dataclasses import replace
-        from nanochat.mx_quant import enable_ffn_quantization
-        model.config = replace(model.config, mx_qat=True)
-        if args.resume_step is None:
-            enable_ffn_quantization(model)
     extend = mode == "cpt" and args.extend_context_to is not None
     original_length = model.config.sequence_len
     if extend:
@@ -370,8 +363,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             raise ValueError("Resume checkpoint tokenizer differs from source")
     if extend and model.config != extended:
         raise ValueError("Resume checkpoint has a different context extension")
-    if mx_qat and not model.config.mx_qat:
-        raise ValueError("Resume checkpoint does not use MX quantization")
     reference, reference_meta = None, None
     reference_backend = None
     extra_backends = []

@@ -160,7 +160,7 @@ class ParallelConfig(ParallelLayout):
             if (args.gdn_qkv_split != "whole" or args.muon_update_chunk
                     or args.native_ablation or args.length_warmup or args.gap_every or args.fp8
                     or args.residual_gate_probe_every or args.mtp_depth or model.config.experts
-                    or model.config.mx_qat or model.stream_readout is not None
+                    or model.stream_readout is not None
                     or model.mtp_layer is not None or any(block.ple is not None for block in model.transformer.h)):
                 raise ValueError("FSDP2 requires dense fixed-length BASE, whole-matrix Muon and no auxiliary heads")
             if str(dtype) not in ("torch.bfloat16", "torch.float32"):

@@ -54,7 +54,7 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
             "--extra-teacher", str(tmp_path / "other"), "0", "0.5",
             "--device", "cpu", "--extend-context-to", "64", "--kd-loss", "topk",
             "--teacher-top-k", "8", "--fim-rate", "1", "--steps", "3",
-            "--mx-qat", "--audit-domain-supervision"]
+            "--audit-domain-supervision"]
     for name, text in [("train", "xy" * 32), ("validation", "pq" * 32)]:
         path = tmp_path / name
         path.write_text(json.dumps({"text": text}), encoding="utf8")
@@ -89,7 +89,6 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
     torch.testing.assert_close(full.state_dict(), resumed.state_dict(), rtol=0, atol=0)
     assert (resumed.config.rope_mode, resumed.config.rope_factor) == ("native", 1)
     assert resumed.context_policy.train_context_len == 64
-    assert resumed.config.mx_qat
     assert meta["stage_training"]["reference"]["step"] == 0
     assert meta["stage_training"]["settings"]["extra_teachers"][0]["weight"] == .5
     exposure = meta["stage_training"]["exposure"]
@@ -101,7 +100,6 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
     assert meta["stage_training"]["after"]["validation"]["loss"] == pytest.approx(loss.item())
     source, _, _ = build_model(tmp_path / "source", 0, cpu, "eval")
     assert source.config.sequence_len == 8
-    assert not source.config.mx_qat
     with pytest.raises(SystemExit):
         run("short_teacher", ["--teacher-dir", str(tmp_path / "source")])
     (tmp_path / "train").write_text('{"text":"short"}', encoding="utf8")

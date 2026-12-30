@@ -250,7 +250,6 @@ def data_action(window, key):
 
 
 def model_action(window, key, record, trained):
-    from scripts.training_cycle import base_directory
     from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
     config = window.config
     job = config.get("actions", {}).get(key, {})
@@ -276,20 +275,6 @@ def model_action(window, key, record, trained):
     elif key == "export":
         export_candidate(record, output)
         details.update(path=str(output), kind="model_only")
-    elif key == "quantize":
-        import torch
-        from nanochat.inference import load_inference_model
-        with base_directory(path.parents[1]):
-            model, _, meta = load_inference_model(record["family"], torch.device(device),
-                                                   model_tag=path.name, step=record["step"],
-                                                   resident_weights=False, packed_mx=True)
-        if meta["checkpoint_id"] != record["checkpoint_id"] or not meta["inference_weights"].get("mx_packed_layers"):
-            raise ValueError("Expected the selected MX-QAT checkpoint with packed FFN weights")
-        with output.open("xb") as stream:
-            torch.save(dict(format="nanochat-packed-mx-v1", source_id=record["checkpoint_id"],
-                            model_config=meta["model_config"], tokenizer=meta["tokenizer"],
-                            model_state_dict=model.state_dict()), stream)
-        details.update(path=str(output), sha256=sha256_file(output), kind="packed_mx_state_dict")
     else:
         remaining = window.state["active"]["deadline"] - time.time()
         if remaining <= 0:

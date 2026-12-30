@@ -78,9 +78,7 @@ def worker(a):
         publish,
     )
     flags = []
-    if a.recipe == "mx_fp4_qat":
-        flags = ["--mx-qat"]
-    elif a.recipe != "bf16_baseline":
+    if a.recipe != "bf16_baseline":
         flags = ["--quant-config", f"configs/quantization/{a.recipe}.yaml"]
     if a.resume:
         flags.extend(["--resume-step", str(a.resume)])
@@ -138,7 +136,7 @@ def main():
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument(
         "--recipe",
-        choices=["bf16_baseline", "int4_qat", "int8_qat", "mx_fp4_qat", "fp8_training"],
+        choices=["bf16_baseline", "int4_qat", "int8_qat", "fp8_training"],
         required=True,
     )
     p.add_argument("--steps", type=int, choices=(4, 20), default=4)

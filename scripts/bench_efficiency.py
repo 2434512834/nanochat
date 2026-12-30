@@ -20,7 +20,6 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import cosine_similarity
 
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.mx_quant import pack_inference_weights
 from scripts.bench_dense_zh import difference, digest, flat, gpu_samples
 from scripts.bench_moe_speed import _configure_mode
 
@@ -28,7 +27,6 @@ CASES = {
     "attention": ("sdpa-math", "fa2-torch"),
     "ffn": ("standard", "plain"),
     "moe": ("local", "grouped"),
-    "mx": ("fake-mx", "packed-mx"),
 }
 BATCH = 2
 SEQUENCE = 128
@@ -52,7 +50,6 @@ def configuration(case, dtype="bfloat16"):
         experts=4 if case == "moe" else 0,
         expert_top_k=2 if case == "moe" else 1,
         expert_hidden_dim=128 if case == "moe" else None,
-        mx_qat=case == "mx",
     )
 
 
@@ -76,18 +73,10 @@ def build(case, candidate, state, device, *, dtype="bfloat16"):
     if model.configure_attention_backend(device, backend) != backend:
         raise RuntimeError("Unexpected attention backend")
     _configure_mode(model, "grouped" if case == "moe" and candidate else "local", BATCH, device)
-    if case == "mx":
-        model.eval()
-        if candidate and not pack_inference_weights(model):
-            raise RuntimeError("Expected packed FFN projections")
-        return model, None
     return model.train(), mixed_optimizer(model, lr=1e-4, weight_decay=0.0)
 
 
 def step(model, optimizer, batch):
-    if optimizer is None:
-        with torch.inference_mode():
-            return model(batch[:, :-1])
     optimizer.zero_grad(set_to_none=True)
     loss = model(batch[:, :-1], batch[:, 1:])
     loss.backward()
@@ -104,8 +93,6 @@ def checked_vector(tensors):
 
 def audit(model, optimizer, batch):
     """Outside the timer, compare forward, all gradients, actual updates and optimizer moments."""
-    if optimizer is None:
-        return {"logits": checked_vector([step(model, optimizer, batch)])}
     parameters = [p for p in model.parameters() if p.requires_grad]
     before = flat(parameters)
     loss = step(model, optimizer, batch)
@@ -158,31 +145,22 @@ def numeric(case, state, batches, device):
         model, optimizer = build(case, candidate, state, device)
         with kernel(case, candidate):
             traces.append([audit(model, optimizer, batch) for batch in batches[:2]])
-    # For MX the oracle uses regular FP32 FFN weights to separate quantization
-    # error from the exact fake-MX / packed-MX equivalence check.
-    ref_case = "ffn" if case == "mx" else case
-    oracle, optimizer = build(ref_case, False, state, device, dtype="float32")
-    if case == "mx":
-        oracle.eval()
-        optimizer = None
+    oracle, optimizer = build(case, False, state, device, dtype="float32")
     with sdpa_kernel(SDPBackend.MATH):
         fp32 = audit(oracle, optimizer, batches[0])
     results = []
     for a, b in zip(*traces, strict=True):
         stats = compare(a, b)
-        if case == "mx":
-            torch.testing.assert_close(a["logits"], b["logits"], rtol=0, atol=0)
-        else:
-            # Keep the existing attention benchmark's loss and gradient gates.
-            if stats["loss"]["max_abs"] >= 0.001 or stats["gradient"]["cosine"] <= 0.99:
-                raise ArithmeticError(f"{case} failed matched accuracy check: {stats}")
+        # Keep the existing attention benchmark's loss and gradient gates.
+        if stats["loss"]["max_abs"] >= 0.001 or stats["gradient"]["cosine"] <= 0.99:
+            raise ArithmeticError(f"{case} failed matched accuracy check: {stats}")
         results.append(stats)
     return {"paired_steps": results, "first_step_vs_fp32": compare(fp32, traces[1][0])}
 
 
 def kernel(case, candidate):
     # Native GQA inference deliberately promotes its inner attention to FP32.
-    math_path = case == "mx" or (case == "attention" and not candidate)
+    math_path = case == "attention" and not candidate
     return sdpa_kernel(SDPBackend.MATH if math_path else SDPBackend.FLASH_ATTENTION)
 
 

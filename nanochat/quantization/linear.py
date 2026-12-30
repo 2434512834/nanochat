@@ -6,7 +6,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from nanochat.attention_common import Linear, CausalSelfAttention
-from nanochat.mx_quant import _FakeMX
+from nanochat.mx_quant import quantize_fp8_activation
 from .codec import activation, decode
 
 
@@ -22,12 +22,6 @@ def selection(model, c):
         for b in model.transformer.h
     ):
         raise ValueError("Only native unpacked dense MHA/GQA and dense FFNs supported")
-    if model.config.mx_qat and (
-        c.weight_dtype != "mx_fp4" or c.activation_dtype != "mx_fp8"
-    ):
-        raise ValueError(
-            "MX training requires matching MX activation and weight encoding"
-        )
     result = {}
     for name, m in model.named_modules(remove_duplicate=False):
         if not any(fnmatchcase(name, p) for p in c.target_modules) or any(
@@ -50,12 +44,6 @@ def selection(model, c):
         elif not isinstance(m, Linear) or m.bias is not None:
             raise ValueError(name)
         result[name] = replace(c, weight_dtype=c.overrides.get(name, c.weight_dtype))
-    if model.config.mx_qat and any(
-        name not in result
-        for name, m in model.named_modules()
-        if type(m).__name__ == "MXLinear"
-    ):
-        raise ValueError("Pack every MX projection")
     if not result or c.overrides.keys() - result.keys():
         raise ValueError("No targets or unmatched overrides")
     params = list(model.named_parameters(remove_duplicate=False))
@@ -128,7 +116,7 @@ class Packed(nn.Module):
         if self.divisor is not None:
             x = (x.float() / self.divisor).to(x.dtype)
         if c.activation_dtype == "mx_fp8":
-            x = _FakeMX.apply(x, False)
+            x = quantize_fp8_activation(x)
         if c.activation_dtype == "int8":
             a, s = activation(x)
         if c.backend in ("native", "fused"):

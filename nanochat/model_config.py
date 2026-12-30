@@ -87,7 +87,6 @@ class GPTConfig:
     ngram_buckets: int = 0
     gated_residual: bool = False
     attention_dropout: float = 0.0
-    mx_qat: bool = False
     position: RoPEConfig | None = None
     depth_init: str = "legacy"
     attention_output_gate: bool = False
@@ -262,6 +261,11 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
+    legacy_mx_disabled = values.get("mx_qat") is False
+    # Old ordinary checkpoints may have serialized this disabled default.
+    # The former training mode is removed; never reinterpret an active QAT model.
+    if values.pop("mx_qat", False) is not False:
+        raise ValueError("MX-QAT checkpoints are no longer supported")
     # Historical text metadata sometimes serialized every dataclass default.
     for field, default in (("vision_image_size", 0), ("vision_patch_size", 16)):
         value = values.pop(field, default)
@@ -307,9 +311,16 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
     config.window_pattern = config.window_pattern.upper()
     if "model_config_sha256" in document:
         expected = document["model_config_sha256"]
+        canonical = bind_model_config(config, allow_legacy_float16=allow_legacy_float16,
+                                      schema_version=document.get("model_config_schema_version", MODEL_CONFIG_SCHEMA_VERSION))["model_config_sha256"]
+        legacy = None
+        if legacy_mx_disabled:
+            original = {key: value for key, value in document.items() if key != "model_config_sha256"}
+            content = json.dumps(original, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                                 separators=(",", ":")).encode("utf-8")
+            legacy = hashlib.sha256(content).hexdigest()
         if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
-            or expected != bind_model_config(config, allow_legacy_float16=allow_legacy_float16,
-                                             schema_version=document.get("model_config_schema_version", MODEL_CONFIG_SCHEMA_VERSION))["model_config_sha256"]):
+            or expected not in (canonical, legacy)):
             raise ValueError("model config SHA-256 mismatch")
     return config
 

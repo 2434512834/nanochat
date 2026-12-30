@@ -62,7 +62,7 @@ class TextRefinement(unittest.TestCase):
     def test_invalid(self):
         for opts in (dict(ffn_refine_dim=True), dict(ffn_refine_dim=-2), dict(ffn_refine_dim=0, ffn_refine_steps=2),
                      dict(ffn_refine_dim=16, ffn_refine_steps=False), dict(ffn_refine_dim=0, ffn_refine_activation="identity"),
-                     dict(ffn_refine_dim=16, experts=3), dict(ffn_refine_dim=16, mx_qat=True),
+                     dict(ffn_refine_dim=16, experts=3),
                      dict(depth_init="oops"),dict(ffn_refine_dim=16,ffn_refine_activation="relu6")):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 build(**opts)

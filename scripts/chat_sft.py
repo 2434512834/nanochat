@@ -612,7 +612,7 @@ if cpu_execution is not None:
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
     if cpu_execution.compile == "inductor":
-        if args.expert_parallel or orig_model.config.mx_qat or activation_sampling(ops_config):
+        if args.expert_parallel or activation_sampling(ops_config):
             parser.error("The selected SFT options require eager execution")
         model = compile_gpt(model, dynamic=False)
 elif graph_enabled(args, device, ddp_world_size):

@@ -26,16 +26,11 @@ def restore_switches(args, saved, supplied):
         args.compile_graph_model = frozen
 
 
-def resolve(args, profile, experts, *, mx_qat=False):
+def resolve(args, profile, experts):
     switches = {}
-    eager_only = {"cuda_graph", "compile_projection", "compile_rmsnorm", "grouped_gemm", "moe_fusion", "tune_gemm"}
     for item in fields(Optimizations):
         name = item.name
         value = getattr(args, name, None)
-        if mx_qat and name in eager_only:
-            if value == "on":
-                raise ValueError(f"--{name.replace('_', '-')}=on is incompatible with reference MX-QAT")
-            value = "off"
         if value is None:
             active = profile is not None and getattr(profile.optimizations, name)
             if not experts and name in ("grouped_gemm", "moe_fusion", "tune_gemm"):

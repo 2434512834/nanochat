@@ -65,7 +65,6 @@ class Schedule:
             or args.ffn_sharding
             or args.cuda_graph != "off"
             or args.continual_config
-            or model.config.mx_qat
             or args.attention_backend != "sdpa"
             or model.compute_dtype != getattr(torch, c.compute_dtype)
         ):

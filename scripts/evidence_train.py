@@ -94,7 +94,7 @@ def run(a):
                         compute_dtype="float32", embedding_precision="C")
     if (cfg.n_layer < 2 or cfg.text_profile != "native" or cfg.experts or cfg.use_mla
             or cfg.dsa_top_k or cfg.qsa_budget or cfg.attention_variant or cfg.attention_dropout
-            or cfg.mx_qat or cfg.mtp_attention):
+            or cfg.mtp_attention):
         raise ValueError("Use native dense GQA/MHA, at least two layers and no dropout or MTP")
     splits, hashes = load_splits(a.data, tok, cfg.n_layer, cfg.sequence_len, copy=a.mode == "copy")
     if any(len(ex.answer) > a.max_new_tokens for k in ("dev", "test") for ex in splits[k]):

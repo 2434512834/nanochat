@@ -320,16 +320,6 @@ def test_qat_protected(tmp_path, option):
         Schedule(m, a, "cpt", 1)
 
 
-def test_tiled_mx():
-    from nanochat.mx_quant import PackedMXLinear
-
-    layer = torch.nn.Linear(33, 65, bias=False)
-    x = torch.randn(2, 4, 33)
-    torch.testing.assert_close(
-        PackedMXLinear(layer)(x), PackedMXLinear(layer, tile_rows=16)(x)
-    )
-
-
 def test_compile_guard():
     layer = FakeLinear(32, 32, bias=False)
     layer.policy, layer.update, layer.fixed = C, 1, None

@@ -81,18 +81,6 @@ def test_dense_ffn_preserves_fp32_update_and_rng():
     assert metrics["momentum_buffer"]["max_abs"] == metrics["second_momentum_buffer"]["max_abs"] == 0
 
 
-def test_packing_keeps_logits_and_reduces_storage():
-    state = bench.initial_state("mx")
-    batch = torch.arange(17).unsqueeze(0)
-    sizes, scores = [], []
-    for candidate in (False, True):
-        model, opt = bench.build("mx", candidate, state, torch.device("cpu"), dtype="float32")
-        sizes.append(sum(t.numel() * t.element_size() for t in model.state_dict().values()))
-        scores.append(bench.audit(model, opt, batch))
-    assert sizes[1] < sizes[0]
-    torch.testing.assert_close(*scores, rtol=0, atol=0)
-
-
 def test_bad_inputs():
     for steps, rounds in ((0, 2), (129, 2), (2, 1)):
         with pytest.raises(ValueError):

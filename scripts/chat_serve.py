@@ -188,7 +188,7 @@ def main():
         diagnostic_checkpoint=args.diagnostic_checkpoint, checkpoint_id=args.checkpoint_id,
         step=args.step, inference_context_len=args.inference_context_len,
         inference_dtype=args.inference_dtype, context_validation_report=args.context_validation_report,
-        packed_mx=args.packed_mx, moe_skip_empty=args.moe_skip_empty,
+        moe_skip_empty=args.moe_skip_empty,
         prepack_qkv=args.prepack_qkv,
     )
     scheduler = ContinuousBatch(Engine(model, tokenizer), args.continuous_batch_size,

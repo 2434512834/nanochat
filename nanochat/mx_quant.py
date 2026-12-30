@@ -1,10 +1,10 @@
-"""Reference microscaling for FFN training and packed-weight inference."""
+"""MXFP4 packing and MXFP8 activation simulation for post-training quantization.
+
+These helpers are inference-only. Training uses ordinary floating-point FFNs.
+"""
 
 import torch
-from torch import nn
 from torch.nn import functional as F
-
-from nanochat.attention_common import Linear
 
 
 BLOCK_SIZE = 32
@@ -56,80 +56,8 @@ def unpack_fp4(packed, scales, width, dtype):
     return _restore(_fp4_values(codes), scales, width, dtype)
 
 
-class _FakeMX(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, values, weight):
-        if weight:
-            packed, scales = pack_fp4(values)
-            return unpack_fp4(packed, scales, values.size(-1), values.dtype)
-        blocks, scales = _scaled_blocks(values, 8)
-        codes = blocks.clamp(-448, 448).to(torch.float8_e4m3fn)
-        return _restore(codes.float(), scales, values.size(-1), values.dtype)
-
-    @staticmethod
-    def backward(ctx, gradient):
-        return gradient, None
-
-
-class MXLinear(Linear):
-    def forward(self, x):
-        inputs = _FakeMX.apply(x, False)
-        weights = _FakeMX.apply(self.weight, True).to(dtype=x.dtype)
-        return F.linear(inputs, weights)
-
-
-class PackedMXLinear(nn.Module):
-    """Stores two E2M1 values per byte and one E8M0 scale per block."""
-
-    def __init__(self, projection, *, tile_rows=0):
-        super().__init__()
-        if type(tile_rows) is not int or tile_rows < 0:
-            raise ValueError("tile_rows must be a nonnegative integer")
-        self.tile_rows = tile_rows
-        self.in_features = projection.in_features
-        self.out_features = projection.out_features
-        packed, scales = pack_fp4(projection.weight.detach())
-        self.register_buffer("packed", packed)
-        self.register_buffer("scales", scales)
-
-    def forward(self, x):
-        inputs = _FakeMX.apply(x, False)
-        if self.tile_rows:
-            # Bound transient dequantization to one output tile in inference mode.
-            parts = []
-            for i in range(0, self.out_features, self.tile_rows):
-                rows = slice(i, i + self.tile_rows)
-                weights = unpack_fp4(self.packed[rows], self.scales[rows], self.in_features, torch.float32).to(x.dtype)
-                parts.append(F.linear(inputs, weights))
-            return torch.cat(parts, dim=-1)
-        weights = unpack_fp4(self.packed, self.scales, self.in_features, torch.float32).to(x.dtype)
-        return F.linear(inputs, weights)
-
-
-def enable_ffn_quantization(model):
-    """Start QAT from existing FFN master weights while preserving checkpoint keys."""
-    from nanochat.gpt import MLP
-
-    for module in model.modules():
-        if not isinstance(module, MLP):
-            continue
-        for name in ("c_fc", "c_gate", "c_proj"):
-            projection = getattr(module, name)
-            if type(projection) is not Linear:
-                continue
-            with torch.device("meta"):
-                quantized = MXLinear(projection.in_features, projection.out_features, bias=False)
-            quantized.weight = projection.weight
-            setattr(module, name, quantized)
-
-
-def pack_inference_weights(model, *, tile_rows=0):
-    """Replace FFN projections on a freshly loaded inference model."""
-    if model.training:
-        raise ValueError("Packing MX weights requires an eval model")
-    paths = [name for name, projection in model.named_modules() if isinstance(projection, MXLinear)]
-    for path in paths:
-        parent, _, name = path.rpartition(".")
-        module = model.get_submodule(parent)
-        setattr(module, name, PackedMXLinear(getattr(module, name), tile_rows=tile_rows))
-    return paths
+def quantize_fp8_activation(values):
+    """Round activations for an inference-only MXFP8 PTQ projection."""
+    blocks, scales = _scaled_blocks(values, 8)
+    codes = blocks.clamp(-448, 448).to(torch.float8_e4m3fn)
+    return _restore(codes.float(), scales, values.size(-1), values.dtype)

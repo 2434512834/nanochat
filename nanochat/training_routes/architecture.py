@@ -9,7 +9,7 @@ DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tp
                 attention_output_gate=False,
                 qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", attention_layout="standard", attention_last_readout="periodic", attention_readout_stride=4, dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
-                attention_dropout=0.0, mx_qat=False, position=None,
+                attention_dropout=0.0, position=None,
                 first_dense_layers=0, expert_hidden_dim=None, shared_expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
@@ -33,8 +33,6 @@ def architecture_options(parser):
                         help="Native dense MHA/GQA sigmoid gate before output projection")
     parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
                         help="Initialization only, never overwrite a loaded residual coefficient.")
-    parser.add_argument("--mx-qat", action="store_true",
-                        help="Simulate MXFP4 weights and MXFP8 activations in FFN projections")
     parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"), default="native",
                         help="plain uses dense pre-norm blocks without native embedding or residual mixing")
     parser.add_argument("--attention-layout", choices=("standard", "grouped-qsa"), default="standard")
@@ -151,7 +149,7 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 def validate_extensions(c):
     if type(c.attention_output_gate) is not bool or c.attention_output_gate and (
-            c.text_profile != "native" or c.experts or c.mx_qat
+            c.text_profile != "native" or c.experts
             or c.use_mla or c.dsa_top_k or c.qsa_budget or c.attention_variant):
         raise ValueError("attention_output_gate requires native dense MHA/GQA")
     if c.depth_init not in ("legacy", "scaled", "identity"):
@@ -160,8 +158,6 @@ def validate_extensions(c):
         raise ValueError("depth_init is only defined for native residuals")
     if type(c.mtp_attention) is not bool:
         raise ValueError("mtp_attention must be boolean")
-    if type(c.mx_qat) is not bool:
-        raise ValueError("mx_qat must be boolean")
     validate_qsa_options(c)
     if c.attention_layout not in ("auto", "standard", "grouped-qsa"):
         raise ValueError("Invalid attention_layout")
@@ -185,7 +181,7 @@ def validate_extensions(c):
         raise ValueError("Invalid text_profile")
     if c.text_profile == "plain" and (
             c.use_mla or c.dsa_top_k is not None or c.qsa_budget is not None or c.attention_variant is not None
-            or c.experts or c.mx_qat or c.ngram_buckets or c.mtp_attention
+            or c.experts or c.ngram_buckets or c.mtp_attention
             or c.residual_mode != "standard" or c.residual_span or c.gated_residual
             or c.ffn_activation not in ("swiglu", "relu2") or c.backout_mode != "midpoint"):
         raise ValueError("plain requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")

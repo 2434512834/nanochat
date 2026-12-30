@@ -913,8 +913,6 @@ if args.residual_gate_probe_every and model.stream_readout is None and model.con
     parser.error("Residual gate probing requires --residual-mode=learned or Qwen four-stream gates")
 if args.residual_gate_probe_every:
     from nanochat.experiments.gate_diagnostics import capture_learned_gate_updates, probe_residual_gates
-if model.config.mx_qat and args.fp8:
-    parser.error("--mx-qat cannot be combined with --fp8")
 check_fp8(gpu_profile, args.fp8, parser)
 preference = explicit_backend
 if not args.fa2_deterministic:
@@ -1110,7 +1108,7 @@ if args.gap_every:
         parser.error("GAP sampling requires positive frequency and single-device BASE training")
     layer_monitor = LayerMonitor(orig_model, meta_data["loop_state"]["gap_history"] if resuming else None)
 remaining_microsteps = (num_iterations - (meta_data["step"] if resuming else 0)) * grad_accum_steps
-isolated_length_warmup = (length_plan is not None and not orig_model.config.mx_qat
+isolated_length_warmup = (length_plan is not None
                           and (not resuming or saved_user_config.get("graph_length_warmup") == "isolated-v1"))
 if isolated_length_warmup:
     user_config["graph_length_warmup"] = "isolated-v1"
@@ -1159,7 +1157,7 @@ if cpu_execution is not None:
         parser.error("--compile-graph-model requires CUDA")
     if cpu_execution.compile == "inductor":
         if strict_eager_model or parallel_config is not None or layer_monitor or args.expert_parallel or (
-                orig_model.config.mx_qat or activation_sampling(ops_config)):
+                activation_sampling(ops_config)):
             parser.error("The selected BASE options require eager execution")
         compile_model = True
 elif args.compile_graph_model:
@@ -1169,7 +1167,7 @@ elif args.compile_graph_model:
     compile_model = True
     compile_options = {"triton.cudagraphs": False}
 elif (not strict_eager_model and parallel_config is None and not layer_monitor and graph_reason and not args.expert_parallel
-      and not orig_model.config.mx_qat and not activation_sampling(ops_config)):
+      and not activation_sampling(ops_config)):
     compile_model = True
 if compile_model:
     # One full-model compilation entry; explicit CUDA Graph owns capture.

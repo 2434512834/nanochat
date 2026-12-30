@@ -8,7 +8,7 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
               isolated_length_warmup=False):
     requested_ce = getattr(args, "fused_ce", None)
     requested = args
-    args, switches = policy.resolve(args, profile, model.config.experts, mx_qat=model.config.mx_qat)
+    args, switches = policy.resolve(args, profile, model.config.experts)
     moe_fallbacks = {}
     if any(switches[key] == "on" for key in ("grouped_gemm", "moe_fusion", "tune_gemm")):
         reasons = moe.capability_reasons(model, args, profile, device, distributed)
@@ -51,8 +51,7 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
         # Only dense, fixed-shape resumes can prime capture without mutating
         # routing statistics or changing the active sequence length.
         if (getattr(requested, "resume_from_step", -1) <= 0 or model.config.experts
-                or (getattr(requested, "length_warmup", None) and not isolated_length_warmup)
-                or model.config.mx_qat):
+                or (getattr(requested, "length_warmup", None) and not isolated_length_warmup)):
             reason = "needs at least 4 microsteps (3 warmups and 1 replay)"
             if getattr(requested, "resume_from_step", -1) > 0 and getattr(requested, "length_warmup", None):
                 reason += " for strict resume with length warmup"

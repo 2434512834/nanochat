@@ -1,7 +1,6 @@
 """Parameter, compute and KV memory estimates shared by GPT and benchmarks."""
 from torch import nn
 
-from nanochat.mx_quant import PackedMXLinear
 
 
 LEGACY_FLOPS_ESTIMATE = "matmul-plus-dense-window-v1"
@@ -103,7 +102,7 @@ class ModelStats:
     @staticmethod
     def _linear_matmul_params(module):
         return sum(layer.in_features * layer.out_features for layer in module.modules()
-                   if isinstance(layer, (nn.Linear, PackedMXLinear)))
+                   if isinstance(layer, nn.Linear))
 
     def estimate_decode_flops(self, context_len):
         """

@@ -25,8 +25,6 @@ def parse_routes(parser, mode):
         parser.add_argument("--selection-manifest", type=Path,
                             help="Bind primary training rows to a select_cpt_data manifest and its score ledger")
         parser.add_argument("--cross-rank-experts", action="store_true")
-        parser.add_argument("--mx-qat", action="store_true",
-                            help="Enable MXFP4/MXFP8 quantization-aware FFN training on the source checkpoint")
         parser.add_argument("--audit-domain-supervision", action="store_true",
                             help="Record input and supervised token counts separately for each corpus")
         parser.add_argument("--extend-context-to", type=int)
@@ -238,7 +236,7 @@ def stage_settings(args):
         if not settings.get("fim_spm_rate"):
             settings.pop("fim_spm_rate", None)
         for key, default in {"extend_context_to": None, "extension_rope": "auto", "fim_rate": 0.0,
-                             "reject_overlap_tokens": 0, "audit_domain_supervision": False, "mx_qat": False,
+                             "reject_overlap_tokens": 0, "audit_domain_supervision": False,
                              "teacher_dir": None, "teacher_step": None, "temperature": 2.0,
                              "soft_weight": 0.5}.items():
             if settings[key] == default:
