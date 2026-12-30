@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 from nanochat.common import (apply_precision_policy, compute_cleanup, compute_init,
-                             resolve_precision_policy)
+                             resolve_precision_policy, saved_fp32_matmul_mode)
 from nanochat.context_policy import resolve_context_policy
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.gpt_compile import compile_gpt
@@ -144,6 +144,7 @@ def probe(spec: dict) -> dict:
         try:
             precision = resolve_precision_policy(
                 device, requested_dtype, strict_fp32=bool(saved_precision.get("strict_fp32", False)),
+                fp32_matmul_mode=saved_fp32_matmul_mode(saved_precision),
             )
         except Exception as error:
             local_precision_error = f"{type(error).__name__}: {error}"

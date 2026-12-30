@@ -90,10 +90,12 @@ def test_segmented_preflight_cannot_launch_base(report):
 
 def test_old_continuous_preflight_launches_without_retired_flag(report):
     gpu = report[0]["gpu_preflight"]
-    args = [arg for arg in gpu["recommendation"]["base_cli_args"] if arg != "--no-independent-documents"]
+    args = [arg for arg in gpu["recommendation"]["base_cli_args"]
+            if arg != "--no-independent-documents" and not arg.startswith("--fp32-matmul-mode=")]
     gpu["recommendation"]["base_cli_args"] = gpu["recommended_base_cli_args"] = args
     command = build_base_command(report, 0, [], compute_dtype=str(COMPUTE_DTYPE), devices=_devices())
     assert command.count("--no-independent-documents") == 1
+    assert any(arg.startswith("--fp32-matmul-mode=") for arg in command)
 
 
 def test_launch_pins_backend_batch_and_torchrun(report):

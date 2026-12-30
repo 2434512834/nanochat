@@ -72,6 +72,8 @@ def test_cpt_extension_kd_fim_resume(tmp_path, monkeypatch):
         patch.setattr(stage_train, "StopSignals", lambda: signals)
         patch.setattr(signals, "install", lambda: None)
         patch.setattr(signals, "restore", lambda: None)
+        stage_settings = stage_train.stage_settings
+        patch.setattr(stage_train, "stage_settings", lambda args: dict(stage_settings(args), extension_rope="native"))
         make_optimizer = stage_train.make_optimizer
 
         def interrupt_after_update(*args, **kwargs):

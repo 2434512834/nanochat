@@ -41,6 +41,8 @@ def test_runtime_config_rejects_invalid_schedule_before_loading():
         ({"temperature": float("nan")}, "finite"),
         ({"temperature": 0.8}, "full-policy"),
         ({"top_k": 50}, "full-policy"),
+        ({"temperature": True}, "temperature"),
+        ({"top_k": False}, "top-k"),
         ({"model_step": -1}, "model-step"),
         ({"embedding_lr": -1}, "embedding-lr"),
         ({"unembedding_lr": float("inf")}, "unembedding-lr"),

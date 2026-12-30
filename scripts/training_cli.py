@@ -46,6 +46,12 @@ def cli_supplied(name):
     return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
 
 
+def add_fp32_matmul_options(parser):
+    parser.add_argument("--strict-fp32", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--fp32-matmul-mode", choices=("strict", "tf32"),
+                        help="FP32 matrix compute: strict (default for FP32) or TF32 on supported CUDA")
+
+
 def _add_common_options(parser):
     from nanochat.cpu_profiles.runtime import add_options
     from nanochat.gpu_profiles.cli import add_gpu_model
@@ -65,9 +71,7 @@ def _add_common_options(parser):
     parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"),
                         default=os.getenv("NANOCHAT_TRAIN_DTYPE"),
                         help="Training precision (default: NANOCHAT_TRAIN_DTYPE or auto)")
-    parser.add_argument("--strict-fp32", action="store_true", help="legacy alias for strict FP32 matmul mode")
-    parser.add_argument("--fp32-matmul-mode", choices=("strict", "tf32"),
-                        help="FP32 matrix compute: strict (default for FP32) or TF32 on supported CUDA")
+    add_fp32_matmul_options(parser)
 
 
 def add_ffn_options(parser):

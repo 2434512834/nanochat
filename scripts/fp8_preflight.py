@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import torch
 
-from nanochat.common import resolve_precision_policy
+from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.fp8 import Float8Linear
 from nanochat.gpu_profiles.fp8 import eligible_linear
 from scripts.model_scale import preview_model
@@ -91,9 +91,13 @@ def probe(args, report):
         raise RuntimeError(f"Expected H100 SM90, found {name} SM{sm}")
     if sm < (8, 9) or not hasattr(torch, "_scaled_mm"):
         raise RuntimeError("FP8 requires SM89+ and torch._scaled_mm")
-    policy = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
+    policy = resolve_precision_policy(
+        device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
+        fp32_matmul_mode=args.fp32_matmul_mode,
+    )
     if policy.dtype != torch.bfloat16:
         raise ValueError("Expected BF16 compute")
+    apply_precision_policy(policy)
     vocab = args.probe_vocab_size
     if vocab is None:
         from nanochat.tokenizer import get_tokenizer

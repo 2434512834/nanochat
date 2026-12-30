@@ -128,6 +128,9 @@ def test_base_rejects_bad_schedule_before_allocating_model(
     import nanochat.tokenizer as tokenizer_module
 
     class MinimalTokenizer:
+        registry_version = None
+        pretokenizer = None
+
         def to_snapshot_bytes(self):
             return b"preflight-test-tokenizer"
 
@@ -140,7 +143,7 @@ def test_base_rejects_bad_schedule_before_allocating_model(
         def decode_single_token_bytes(self, _token_id):
             return b"x"
 
-    monkeypatch.setattr(tokenizer_module, "get_tokenizer", lambda: MinimalTokenizer())
+    monkeypatch.setattr(tokenizer_module, "get_tokenizer", lambda _directory, **_kwargs: MinimalTokenizer())
     monkeypatch.setattr(GPT, "to_empty", lambda *args, **kwargs: pytest.fail("GPU/CPU weights allocated before batch validation"))
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     monkeypatch.setattr(sys, "argv", [

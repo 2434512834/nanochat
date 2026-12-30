@@ -50,7 +50,7 @@ def main(argv=None):
 
     tag = "zh-smoke"
     length = cfg["context"]
-    cpu = ["--device-type=cpu", "--compute-dtype=float32", "--strict-fp32",
+    cpu = ["--device-type=cpu", "--compute-dtype=float32", "--fp32-matmul-mode=strict",
            "--attention-backend=sdpa", "--device-batch-size=1", "--cuda-graph=off",
            "--model-tag=" + tag, f"--max-seq-len={length}", f"--total-batch-size={length}"]
     run("base_train", *cpu, "--depth=2", "--aspect-ratio=64", "--head-dim=32",

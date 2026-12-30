@@ -21,6 +21,7 @@ from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
+from nanochat.common import saved_fp32_matmul_mode
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import FP8_RECIPE
 from scripts.optimization_experiments import base_cli_preflight_args
@@ -38,7 +39,7 @@ _PREFLIGHT_OPTIONS = {
     "--no-independent-documents", "--reset-document-positions",
     "--no-reset-document-positions", "--fa2-deterministic", "--no-fa2-deterministic",
     "--fp8", "--fp8-recipe",
-    "--compute-dtype", "--strict-fp32",
+    "--compute-dtype", "--strict-fp32", "--fp32-matmul-mode",
     "--max-grad-norm",
 }
 _BLOCKED_OPTIONS = _PREFLIGHT_OPTIONS | _UNPROBED_OPTIONS
@@ -86,6 +87,11 @@ def _expected_base_args(report: dict, trial: dict, world_size: int, *, legacy=Fa
     )
 
 
+def _matching_precision(actual: dict, expected: dict) -> bool:
+    return (all(actual.get(key) == expected.get(key) for key in ("compute_dtype", "strict_fp32", "tf32_enabled"))
+            and saved_fp32_matmul_mode(actual) == saved_fp32_matmul_mode(expected))
+
+
 def validated_recommendation(reports: list[dict], candidate_index: int,
                              *, compute_dtype: str, devices: list[dict],
                              precision_policy: dict | None = None) -> tuple[dict, int]:
@@ -118,8 +124,7 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
     reported_precision = report.get("precision_policy")
     if reported_precision is not None:
         if precision_policy is not None:
-            _require(all(precision_policy.get(key) == reported_precision.get(key)
-                         for key in ("compute_dtype", "strict_fp32", "tf32_enabled")),
+            _require(_matching_precision(precision_policy, reported_precision),
                      "current precision policy differs from preflight")
         _require(spec.get("precision_policy") == reported_precision,
                  "worker precision policy differs from the candidate report")
@@ -188,8 +193,7 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
                  and (not spec["fp8"] or rank["fp8_linear_count"] > 0),
                  f"rank {rank_index} precision, FP8, or Attention path differs")
         if reported_precision is not None:
-            _require(all(rank.get("precision_policy", {}).get(key) == reported_precision.get(key)
-                         for key in ("compute_dtype", "strict_fp32", "tf32_enabled")),
+            _require(_matching_precision(rank.get("precision_policy", {}), reported_precision),
                      f"rank {rank_index} precision policy differs")
         _require(rank["finite_loss_grad_and_parameters"] is True
                  and rank["successful_updates"] == spec["warmup_updates"] + spec["steady_updates"]
@@ -284,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         precision = resolve_precision_policy(
             torch.device("cuda:0"), saved_precision.get("compute_dtype"),
             strict_fp32=bool(saved_precision.get("strict_fp32", False)),
+            fp32_matmul_mode=saved_fp32_matmul_mode(saved_precision),
         )
         command = build_base_command(
             reports, args.candidate_index, extra_args,

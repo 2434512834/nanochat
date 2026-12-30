@@ -39,8 +39,8 @@ if __name__ == "__main__" and "--multi-task" in sys.argv[1:]:
 import wandb
 import torch
 import torch.distributed as dist
-from nanochat.common import (print0, get_base_dir, DummyWandb,
-                             autodetect_device_type, resolve_precision_policy, apply_precision_policy)
+from nanochat.common import (print0, get_base_dir, DummyWandb, autodetect_device_type,
+                             resolve_precision_policy, apply_precision_policy, saved_fp32_matmul_mode)
 from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, save_checkpoint, load_model, load_optimizer_checkpoint,
                                          optimizer_restore_guard, publish_checkpoint_labels, tokenizer_sha256)
 from nanochat.engine import Engine
@@ -52,7 +52,7 @@ from nanochat.training_generation import (
     add_training_cache_argument, positive_int, resolve_training_cache, training_context, training_generation,
 )
 from nanochat.runtime_consistency import validate_runtime_signature
-from scripts.training_cli import cli_supplied
+from scripts.training_cli import add_fp32_matmul_options, cli_supplied
 from nanochat.flash_attention import ATTENTION_BACKENDS, add_attention_backend_argument
 from nanochat.training_config import validate_distributed_launch
 from nanochat.training.dispatcher import create_engine
@@ -90,7 +90,7 @@ parser.add_argument("--training-mode", choices=("auto", "single", "multi"), defa
                     help="select direct single-device or torchrun multi-device runtime")
 parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"),
                     default=os.getenv("NANOCHAT_TRAIN_DTYPE"))
-parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 for FP32 execution")
+add_fp32_matmul_options(parser)
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
@@ -219,12 +219,15 @@ try:
         try:
             metadata_hint = json.loads(metadata_path.read_text(encoding="utf-8"))
             saved_policy_hint, saved_rl_hint = parse_resume_launch_hint(metadata_hint)
+            saved_matmul_mode = saved_fp32_matmul_mode(saved_policy_hint)
         except (OSError, ValueError) as error:
             parser.error(f"cannot read RL resume metadata: {error}")
         if args.compute_dtype is None:
             args.compute_dtype = saved_policy_hint.get("compute_dtype")
         if not cli_supplied("strict_fp32"):
             args.strict_fp32 = saved_policy_hint.get("strict_fp32", False)
+        if args.fp32_matmul_mode is None:
+            args.fp32_matmul_mode = saved_matmul_mode
         if args.attention_backend is None:
             args.attention_backend = saved_rl_hint.get("attention_backend")
     if args.resume_from_step < 0:
@@ -277,7 +280,10 @@ try:
     gpu_profile = detect.select(args, device, parser)
     guard = stage_budget(args, ddp_world_size)
     try:
-        precision = resolve_precision_policy(device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32)
+        precision = resolve_precision_policy(
+            device, args.compute_dtype or "auto", strict_fp32=args.strict_fp32,
+            fp32_matmul_mode=args.fp32_matmul_mode,
+        )
         apply_precision_policy(precision)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
@@ -289,11 +295,12 @@ try:
 
     # Init model and tokenizer
     resuming = args.resume_from_step >= 0
+    explicit_precision = args.compute_dtype is not None or args.strict_fp32 or args.fp32_matmul_mode is not None
     model, tokenizer, meta = load_model(
         "rl" if resuming else args.init_source, device, phase="train", model_tag=args.model_tag,
         step=args.resume_from_step if resuming else args.model_step,
         attention_backend=requested_backend,
-        precision_policy=precision if args.compute_dtype is not None or args.strict_fp32 else None,
+        precision_policy=precision if explicit_precision else None,
         **gpu_attention.stage_selector(gpu_profile, requested_backend),
     )
     if selected_run:
@@ -372,12 +379,14 @@ try:
             raise ValueError("RL checkpoint precision, backend, device, world size or seed changed")
         num_sampling_steps = validate_sampling_config(args.num_samples, args.device_batch_size)
         validate_runtime_config(args, ddp_world_size)
-    if args.compute_dtype is None and not args.strict_fp32:
+    if not explicit_precision:
         effective_policy = meta["effective_precision_policy"]
         precision = resolve_precision_policy(
             device, effective_policy["compute_dtype"],
             strict_fp32=effective_policy["strict_fp32"],
+            fp32_matmul_mode=saved_fp32_matmul_mode(effective_policy),
         )
+    args.fp32_matmul_mode = precision.fp32_matmul_mode
     if resuming:
         saved_samples = saved_config.get("eval_samples", args.device_batch_size)
         if args.eval_samples is not None and args.eval_samples != saved_samples:

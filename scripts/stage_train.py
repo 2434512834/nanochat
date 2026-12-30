@@ -35,6 +35,7 @@ from nanochat.checkpoint_manager import (
 )
 from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.cooperative_stop import StopSignals, checkpoint_timer_due_on_primary, stop_flags
+from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execution, resolve_execution_args
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.stage_options import parse_routes, preference_beta, stage_settings
 from nanochat.training_routes.objectives import make_objective
@@ -105,7 +106,6 @@ def enable_exact_short_backward(model, *, connect_zero_gradients=False):
 
 def main(mode):
     parser = argparse.ArgumentParser(description=f"Run nanochat {mode} from a verified checkpoint", allow_abbrev=False)
-    from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execution, resolve_execution_args
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     add_execution_mode(parser)
     if mode in ("cpt", "distill"):
@@ -346,7 +346,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     extend = mode == "cpt" and args.extend_context_to is not None
     original_length = model.config.sequence_len
     if extend:
-        extended = extension_config(model.config, args.extend_context_to, args.extension_rope)
+        extended = extension_config(model.config, args.extend_context_to, "native")
         if args.resume_step is None:
             apply_extension(model, extended)
     resume_meta = None
@@ -367,9 +367,6 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 validate_selected_checkpoint(selected_run, resume_meta)
         if tokenizer_sha256(resumed_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Resume checkpoint tokenizer differs from source")
-        if extend and resume_meta.get("stage_training", {}).get("settings", {}).get("extension_rope") == "native":
-            # Historical checkpoints can explicitly bind the same native extension.
-            args.extension_rope = "native"
     if extend and model.config != extended:
         raise ValueError("Resume checkpoint has a different context extension")
     reference, reference_meta = None, None
@@ -899,8 +896,15 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             if isinstance(saved_contract, dict):
                 training = saved_contract.get("training")
                 if isinstance(training, dict) and isinstance(training.get("settings"), dict):
+                    saved_settings = training["settings"]
+                    saved_rope = saved_settings.get("extension_rope")
+                    if mode == "cpt" and (saved_rope == "auto" or (extend and saved_rope == "native")):
+                        # Both old spellings select native RoPE. Compare without altering the checkpoint.
+                        saved_settings = dict(saved_settings)
+                        del saved_settings["extension_rope"]
+                        saved_contract = dict(saved_contract, training=dict(training, settings=saved_settings))
                     if (expected_inputs is None and args.data_guard == "reject"
-                            and "data_guard" not in training["settings"]):
+                            and "data_guard" not in saved_settings):
                         # Legacy standalone checkpoints omitted the old "off" default.
                         # The new preflight can reject leakage without changing accepted examples.
                         checked_settings = dict(expected["training"]["settings"])

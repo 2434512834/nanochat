@@ -374,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="pre-registered version 1 numerical acceptance thresholds")
     parser.add_argument("--device", default="cuda", help="cuda or cpu")
     parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"), default=None)
-    parser.add_argument("--strict-fp32", action="store_true")
+    parser.add_argument("--strict-fp32", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--device-batch-size", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))

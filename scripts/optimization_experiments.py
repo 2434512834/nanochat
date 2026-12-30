@@ -22,11 +22,11 @@ from tempfile import TemporaryDirectory
 import torch
 
 from nanochat.common import (COMPUTE_DTYPE, compute_dtype_from_name,
-                             compute_dtype_name, resolve_precision_policy)
+                             compute_dtype_name, resolve_precision_policy, saved_fp32_matmul_mode)
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.training_config import FP8_RECIPE, accumulation_plan
-from scripts.training_cli import GQA_KV_HEADS
+from scripts.training_cli import GQA_KV_HEADS, add_fp32_matmul_options
 
 
 MAX_CANDIDATES = 9  # baseline plus at most eight nearby configurations
@@ -399,8 +399,12 @@ def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
     compute_dtype = compute_dtype or getattr(args, "compute_dtype", None)
     if compute_dtype is not None:
         result.append(f"--compute-dtype={compute_dtype}")
-    if (trial["configuration"].get("precision_policy") or {}).get("strict_fp32"):
+    saved_precision = trial["configuration"].get("precision_policy") or {}
+    if saved_precision.get("strict_fp32"):
         result.append("--strict-fp32")
+    mode = saved_fp32_matmul_mode(saved_precision)
+    if mode is not None and not legacy:
+        result.append(f"--fp32-matmul-mode={mode}")
     if trial["configuration"].get("max_grad_norm") is not None:
         result.append(f"--max-grad-norm={trial['configuration']['max_grad_norm']}")
     return result
@@ -423,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ffn-align", type=int, default=128)
     parser.add_argument("--embedding-precision", choices=("A", "C"), default="A")
     parser.add_argument("--compute-dtype", choices=("auto", "bfloat16", "float32"), default=None)
-    parser.add_argument("--strict-fp32", action="store_true")
+    add_fp32_matmul_options(parser)
     parser.add_argument("--max-grad-norm", type=float,
                         help="global norm clipping threshold after gradient reduction")
     parser.add_argument("--model-seed", type=int, default=42)
@@ -468,8 +472,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--nproc-per-node={args.nproc_per_node} exceeds visible CUDA devices")
     try:
         target_device = torch.device("cuda:0" if args.gpu_preflight else "cpu")
-        precision = resolve_precision_policy(target_device, args.compute_dtype,
-                                             strict_fp32=args.strict_fp32)
+        precision = resolve_precision_policy(
+            target_device, args.compute_dtype, strict_fp32=args.strict_fp32,
+            fp32_matmul_mode=args.fp32_matmul_mode,
+        )
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
 

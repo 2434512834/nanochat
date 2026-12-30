@@ -228,7 +228,7 @@ class Verification:
 
     def base_args(self, root, data, *, steps=STEPS, prefetch=False):
         return [
-            f"--device-type={self.device}", "--compute-dtype=float32", "--strict-fp32",
+            f"--device-type={self.device}", "--compute-dtype=float32", "--fp32-matmul-mode=strict",
             "--attention-backend=sdpa", "--cuda-graph=off",
             "--depth=1", "--aspect-ratio=64", "--head-dim=64", "--attention=mha",
             "--window-pattern=L", "--max-seq-len=128", "--ffn-align=64", "--embedding-precision=C",
@@ -244,7 +244,7 @@ class Verification:
 
     def sft_args(self, data, *, steps=STEPS, tag=TAG):
         return [
-            f"--device-type={self.device}", "--compute-dtype=float32", "--strict-fp32",
+            f"--device-type={self.device}", "--compute-dtype=float32", "--fp32-matmul-mode=strict",
             "--attention-backend=sdpa", "--cuda-graph=off",
             "--max-seq-len=128", "--device-batch-size=1", "--total-batch-size=256",
             f"--num-iterations={steps}", "--eval-every=-1", "--eval-tokens=1152",

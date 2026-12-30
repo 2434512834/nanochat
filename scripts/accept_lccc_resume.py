@@ -172,7 +172,7 @@ def main(argv=None):
             "--tune-gemm=off", "--grouped-gemm=off", "--moe-fusion=off", "--fused-ce=off",
         ]
         if args.compute_dtype == "float32":
-            options.append("--strict-fp32")
+            options.append("--fp32-matmul-mode=strict")
         outcomes = {}
         for name, extra, hook, expected in (
             ("full", (), False, 0),

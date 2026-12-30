@@ -31,7 +31,6 @@ def parse_routes(parser, mode):
         parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
                             metavar=("SPLIT", "TOKENS", "OVERLAP"),
                             help="Set a token window and masked overlap per train, validation, replay or task split")
-        parser.set_defaults(extension_rope="auto")
         fim_options(parser)
         parser.add_argument("--fim-source", action="append", default=argparse.SUPPRESS,
                             help="CPT source permitted to receive FIM (default: primary train only)")
@@ -235,7 +234,7 @@ def stage_settings(args):
     if hasattr(args, "fim_rate"):
         if not settings.get("fim_spm_rate"):
             settings.pop("fim_spm_rate", None)
-        for key, default in {"extend_context_to": None, "extension_rope": "auto", "fim_rate": 0.0,
+        for key, default in {"extend_context_to": None, "fim_rate": 0.0,
                              "reject_overlap_tokens": 0, "audit_domain_supervision": False,
                              "teacher_dir": None, "teacher_step": None, "temperature": 2.0,
                              "soft_weight": 0.5}.items():

@@ -109,6 +109,21 @@ def portable_precision(policy):
             **({"cuda_sm": sm} if device == "cuda" else {})}
 
 
+def saved_fp32_matmul_mode(policy):
+    """Read the explicit mode or its equivalent flag in an older record."""
+    enabled = policy.get("tf32_enabled")
+    if "tf32_enabled" in policy and type(enabled) is not bool:
+        raise ValueError("Saved TF32 flag must be boolean")
+    if "fp32_matmul_mode" not in policy:
+        if enabled is None:
+            return None
+        return "tf32" if enabled else "strict"
+    mode = policy["fp32_matmul_mode"]
+    if mode not in ("strict", "tf32") or (enabled is not None and (mode == "tf32") != enabled):
+        raise ValueError("Saved FP32 matmul mode conflicts with the TF32 policy")
+    return mode
+
+
 def resolve_precision_policy(device, requested=None, *, strict_fp32=False, fp32_matmul_mode=None,
                              cpu_bf16=False):
     """Resolve dtype after the process has bound its actual CPU/MPS/CUDA device.
