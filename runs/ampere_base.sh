@@ -111,7 +111,10 @@ PY
         *) echo "FA2_DETERMINISTIC must be on or off." >&2; return 2 ;;
     esac
     local rope_args=()
-    if [[ -n ${ROPE_MODE:-} ]]; then rope_args+=(--rope-mode="$ROPE_MODE"); fi
+    if [[ ${ROPE_MODE:-native} != native ]]; then
+        echo 'Only native RoPE is supported' >&2
+        return 1
+    fi
     if [[ -n ${ROPE_BASE:-} ]]; then rope_args+=(--rope-base="$ROPE_BASE"); fi
     if [[ -n ${ROPE_PARTIAL_ROTARY_FACTOR:-} ]]; then
         rope_args+=(--rope-partial-rotary-factor="$ROPE_PARTIAL_ROTARY_FACTOR")

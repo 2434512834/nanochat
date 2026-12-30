@@ -19,7 +19,7 @@ FIELDS = {
     "initialization": {"depth-init"},
     "attention_gate": {"attention-output-gate"},
     "residual": {"residual-mode", "residual-streams", "residual-span", "gated-residual"},
-    "position": {"position", "rope-mode", "rope-factor"},
+    "position": {"position"},
     "experts": {"moe", "experts", "expert-top-k", "first-dense-layers", "expert-hidden-dim",
                 "expert-latent-dim", "shared-expert", "router-bias-rate", "router-balance", "router-z-loss"},
     "optimizer": {"gdn-qkv-split", "muon-ns-steps"},

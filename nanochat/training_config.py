@@ -3,6 +3,7 @@
 DEFAULT_VOCAB_SIZE = 32_768
 BASE_REFERENCE_BATCH_SIZE = 2**19
 BASE_DEFAULT_DATA_RATIO = 12
+FP8_RECIPE = "tensorwise"
 
 
 def align_base_batch_size(batch_size: int, microbatch_tokens: int) -> int:

@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | 08-01 FP32 | `--compute-dtype=float32 --fp32-matmul-mode=strict` | FP32 参数、激活和严格矩阵运算 |
 | 08-02 BF16 | `--compute-dtype=bfloat16` | BF16 计算；保留现有 Embedding 与优化器状态策略 |
-| 08-03 FP8 | `--compute-dtype=bfloat16 --fp8 --fp8-recipe=tensorwise` | BF16 基础计算，合格 Linear 使用 E4M3/E5M2 FP8 GEMM |
+| 08-03 FP8 | `--compute-dtype=bfloat16 --fp8` | BF16 基础计算，合格 Linear 使用 tensorwise E4M3/E5M2 FP8 GEMM |
 | 08-04 FP32-TF32 | `--compute-dtype=float32 --fp32-matmul-mode=tf32` | FP32 参数和激活，允许 CUDA TF32 矩阵运算 |
 
 BASE 使用 `python -m scripts.base_train`，SFT 使用 `python -m scripts.chat_sft`。SFT 当前只提供 FP32、BF16 和 FP32-TF32；FP8 训练路径只在 BASE 中实现。`auto` 在支持 BF16 的 CUDA 上选 BF16，其他设备选 FP32。显式 BF16 在不支持的设备上报错。`--strict-fp32` 是旧命令的严格模式别名，不能与 `--fp32-matmul-mode=tf32` 并用。`NANOCHAT_TRAIN_DTYPE` 和 `NANOCHAT_DTYPE` 只接受正式 dtype；FP16 会报错。

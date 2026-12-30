@@ -55,7 +55,7 @@ def extension_args(length, cfg, data):
     """Arguments consumed by scripts.cpt_train after --source-dir, --source-step and --output-dir."""
     folder = data / f"long{length}"
     short = data / "short"
-    args = [f"--extend-context-to={length}", f"--extension-rope={cfg['extension_rope']}",
+    args = [f"--extend-context-to={length}",
             f"--steps={cfg['extension_steps']}", f"--seed={cfg['checks']['seed']}",
             f"--train={folder / 'train.jsonl'}", f"--validation={folder / 'val.jsonl'}",
             f"--replay={short / 'train.jsonl'}", f"--replay-validation={short / 'val.jsonl'}",

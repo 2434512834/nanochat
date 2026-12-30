@@ -367,6 +367,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                 validate_selected_checkpoint(selected_run, resume_meta)
         if tokenizer_sha256(resumed_tokenizer) != tokenizer_sha256(tokenizer):
             raise ValueError("Resume checkpoint tokenizer differs from source")
+        if extend and resume_meta.get("stage_training", {}).get("settings", {}).get("extension_rope") == "native":
+            # Historical checkpoints can explicitly bind the same native extension.
+            args.extension_rope = "native"
     if extend and model.config != extended:
         raise ValueError("Resume checkpoint has a different context extension")
     reference, reference_meta = None, None

@@ -31,7 +31,7 @@ def parse_routes(parser, mode):
         parser.add_argument("--corpus-context", nargs=3, action="append", default=[],
                             metavar=("SPLIT", "TOKENS", "OVERLAP"),
                             help="Set a token window and masked overlap per train, validation, replay or task split")
-        parser.add_argument("--extension-rope", choices=("auto", "native"), default="auto")
+        parser.set_defaults(extension_rope="auto")
         fim_options(parser)
         parser.add_argument("--fim-source", action="append", default=argparse.SUPPRESS,
                             help="CPT source permitted to receive FIM (default: primary train only)")
@@ -124,8 +124,6 @@ def parse_routes(parser, mode):
             check_fim_rates(args.fim_rate, args.fim_spm_rate)
         except ValueError as error:
             parser.error(str(error))
-        if args.extend_context_to is None and args.extension_rope != "auto":
-            parser.error("extension-rope requires --extend-context-to")
         if args.extend_context_to is not None and args.max_seq_len not in (None, args.extend_context_to):
             parser.error("max-seq-len must match the extension target")
     if mode in ("distill", "cpt") and (args.extra_teacher or args.kd_loss != "forward" or args.kd_active_only) and not args.teacher_dir:

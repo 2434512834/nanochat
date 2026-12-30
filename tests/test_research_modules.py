@@ -134,7 +134,7 @@ def test_effective_windows_scaling_and_optimizer_are_distinct(tmp_path, capsys):
     spec = dict(recipe(), seeds=[42])
     spec["modules"]["attention"] = {"baseline": {"attention": "gqa-2"},
                                     "short": {"attention": "gqa-2", "window-pattern": "S", "short-window": 64}}
-    spec["modules"]["position"] = {"baseline": {"rope-mode": "native"},
+    spec["modules"]["position"] = {"baseline": {},
                                    "high_base": {"position": {"base": 1000000}}}
     path = tmp_path / "recipe.json"
     path.write_text(json.dumps(spec))

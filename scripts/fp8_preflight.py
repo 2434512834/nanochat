@@ -119,8 +119,8 @@ def main(argv=None):
     parser.add_argument("--probe-vocab-size", type=int, help="Standalone test only, bypass tokenizer loading")
     parser.add_argument("--report-dir", type=Path, required=True)
     args = parser.parse_args(argv)
-    if not args.fp8 or args.fp8_recipe != "tensorwise":
-        parser.error("Expected --fp8 with tensorwise scaling")
+    if not args.fp8:
+        parser.error("Expected --fp8")
     rank = int(os.environ.get("LOCAL_RANK", "0"))
     args.report_dir.mkdir(parents=True, exist_ok=True)
     path = args.report_dir / f"rank-{rank}.json"

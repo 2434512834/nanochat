@@ -25,7 +25,7 @@ from nanochat.common import (COMPUTE_DTYPE, compute_dtype_from_name,
                              compute_dtype_name, resolve_precision_policy)
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_config import accumulation_plan
+from nanochat.training_config import FP8_RECIPE, accumulation_plan
 from scripts.training_cli import GQA_KV_HEADS
 
 
@@ -311,7 +311,7 @@ def preflight_selected_backend(spec: dict, *, world_size: int, timeout_seconds: 
 
 def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
                   attention_backend: str, compile_model: bool, model_seed: int = 42,
-                  fp8: bool = False, fp8_recipe: str = "tensorwise",
+                  fp8: bool = False, fp8_recipe: str = FP8_RECIPE,
                   optimizer: dict | None = None, warmup_updates: int = 2,
                   steady_updates: int = 2, world_size: int = 1,
                   timeout_seconds: float = 900, reserve_mib: float = 512,
@@ -325,7 +325,7 @@ def gpu_preflight(config: GPTConfig, *, batch_size: int, grad_accum_steps: int,
         raise ValueError("preflight requires at least one warmup and two steady updates")
     if world_size < 1 or timeout_seconds <= 0 or reserve_mib < 0 or not 0 <= reserve_fraction < 1:
         raise ValueError("world size, timeout, or memory reserve is invalid")
-    if attention_backend not in ATTENTION_BACKENDS or fp8_recipe != "tensorwise":
+    if attention_backend not in ATTENTION_BACKENDS or fp8_recipe != FP8_RECIPE:
         raise ValueError("unsupported attention backend or FP8 recipe")
     if max_grad_norm is not None and (not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
         raise ValueError("max_grad_norm must be positive and finite")
@@ -364,7 +364,7 @@ def recommended_preflight_trial(trials: list[dict]) -> tuple[int, dict] | None:
 
 
 def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
-                            head_dim: int, trial: dict, sequence_len: int) -> list[str]:
+                            head_dim: int, trial: dict, sequence_len: int, legacy=False) -> list[str]:
     """Return argv tokens that bind Base to the admitted probe configuration."""
     batch_size = trial["batch_size"]
     grad_accum_steps = trial["configuration"]["grad_accum_steps"]
@@ -392,7 +392,9 @@ def base_cli_preflight_args(args, *, depth: int, aspect_ratio: int,
         result.append(f"--short-window={args.short_window}")
     result.append("--no-independent-documents")
     if args.fp8:
-        result.extend(("--fp8", f"--fp8-recipe={args.fp8_recipe}"))
+        result.append("--fp8")
+        if legacy:
+            result.append(f"--fp8-recipe={FP8_RECIPE}")
     compute_dtype = trial["configuration"].get("model_config", {}).get("compute_dtype")
     compute_dtype = compute_dtype or getattr(args, "compute_dtype", None)
     if compute_dtype is not None:
@@ -436,7 +438,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nproc-per-node", type=int, default=1)
     parser.add_argument("--attention-backend", choices=ATTENTION_BACKENDS, default="fa2")
     parser.add_argument("--fp8", action="store_true")
-    parser.add_argument("--fp8-recipe", choices=("tensorwise",), default="tensorwise")
     parser.add_argument("--embedding-lr", type=float, default=0.3)
     parser.add_argument("--unembedding-lr", type=float, default=0.008)
     parser.add_argument("--scalar-lr", type=float, default=0.5)
@@ -521,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                     config, batch_size=batch_size, grad_accum_steps=grad_accum_steps,
                     attention_backend=args.attention_backend,
                     compile_model=not args.no_compile, model_seed=args.model_seed,
-                    fp8=args.fp8, fp8_recipe=args.fp8_recipe,
+                    fp8=args.fp8, fp8_recipe=FP8_RECIPE,
                     optimizer=optimizer_options, warmup_updates=args.warmup_updates,
                     steady_updates=args.steady_updates, world_size=args.nproc_per_node,
                     timeout_seconds=args.timeout_seconds,

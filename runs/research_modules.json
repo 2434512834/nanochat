@@ -48,7 +48,7 @@
       "cross_attention": {"residual-mode": "attention"}
     },
     "position": {
-      "baseline": {"rope-mode": "native"},
+      "baseline": {},
       "high_base": {"position": {"base": 1000000}},
       "partial": {"position": {"partial_rotary_factor": 0.5}}
     },

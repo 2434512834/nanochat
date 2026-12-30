@@ -11,7 +11,7 @@ import sys
 VARIANTS = (
     ("P01", "FP32", ("--compute-dtype=float32", "--fp32-matmul-mode=strict")),
     ("P02", "BF16", ("--compute-dtype=bfloat16",)),
-    ("P03", "FP8", ("--compute-dtype=bfloat16", "--fp8", "--fp8-recipe=tensorwise")),
+    ("P03", "FP8", ("--compute-dtype=bfloat16", "--fp8")),
     ("P04", "FP32-TF32", ("--compute-dtype=float32", "--fp32-matmul-mode=tf32")),
 )
 

@@ -86,8 +86,6 @@ def architecture_options(parser):
     parser.add_argument("--shared-expert", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--position", type=parse_position,
                         help="RoPE geometry and cache settings as a JSON object (native MHA/GQA)")
-    parser.add_argument("--rope-mode", choices=("native",), default="native")
-    parser.add_argument("--rope-factor", type=float, choices=(1.0,), default=1.0)
 
 
 def resolve_expert_count(moe, experts):

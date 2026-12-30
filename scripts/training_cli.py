@@ -13,7 +13,7 @@ from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
 from nanochat.ffn import DEFAULT_FFN_EXPANSION, parse_expansion
-from nanochat.training_config import BASE_DEFAULT_DATA_RATIO
+from nanochat.training_config import BASE_DEFAULT_DATA_RATIO, FP8_RECIPE
 from nanochat.training_generation import add_training_generation
 from nanochat.gpu_profiles.execution_mode import add_execution_mode
 from nanochat.training_routes.architecture import architecture_options
@@ -138,7 +138,7 @@ def base_parser():
                         help="Protect independent documents packed in one row, with continuous RoPE positions")
     # FP8 training
     parser.add_argument("--fp8", action="store_true", help="enable FP8 training on a supported CUDA GPU")
-    parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise"], help="FP8 scaling recipe (only tensorwise is implemented)")
+    parser.set_defaults(fp8_recipe=FP8_RECIPE)
     # Model architecture
     parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
     parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")

@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from nanochat.flash_attention import ATTENTION_BACKENDS
+from nanochat.training_config import FP8_RECIPE
 from scripts.optimization_experiments import base_cli_preflight_args
 
 
@@ -64,7 +65,7 @@ def _validate_extra_args(extra_args: list[str]) -> None:
             raise ValueError(f"Base option {option} would override or bypass GPU preflight")
 
 
-def _expected_base_args(report: dict, trial: dict, world_size: int) -> list[str]:
+def _expected_base_args(report: dict, trial: dict, world_size: int, *, legacy=False) -> list[str]:
     requested = report["requested"]
     config = report["model_config"]
     spec = trial["configuration"]
@@ -76,12 +77,12 @@ def _expected_base_args(report: dict, trial: dict, world_size: int) -> list[str]
         nproc_per_node=world_size, model_seed=spec["model_seed"],
         data_shuffle_seed=report["planned_seeds"]["data_shuffle_seed"],
         long_window=config["long_window"], short_window=config["short_window"],
-        fp8=spec["fp8"], fp8_recipe=spec["fp8_recipe"], **optimizer,
+        fp8=spec["fp8"], **optimizer,
     )
     return base_cli_preflight_args(
         options, depth=requested["depth"],
         aspect_ratio=requested["aspect_ratio"], head_dim=requested["head_dim"],
-        trial=trial, sequence_len=config["sequence_len"],
+        trial=trial, sequence_len=config["sequence_len"], legacy=legacy,
     )
 
 
@@ -149,16 +150,18 @@ def validated_recommendation(reports: list[dict], candidate_index: int,
              "top-level GPU recommendation differs from the selected trial")
     _require(spec["model_seed"] == report["planned_seeds"]["model_seed"],
              "model seed differs from the preflight report")
-    _require(spec["fp8_recipe"] == "tensorwise", "FP8 recipe is invalid")
+    _require(spec["fp8_recipe"] == FP8_RECIPE, "FP8 recipe is invalid")
     clip_threshold = spec.get("max_grad_norm")
     _require(clip_threshold is None or (
         not isinstance(clip_threshold, bool) and math.isfinite(float(clip_threshold))
         and float(clip_threshold) > 0
     ), "gradient clipping policy is invalid")
     expected_args = _expected_base_args(report, trial, world_size)
+    legacy_args = _expected_base_args(report, trial, world_size, legacy=True)
     recorded_args = recommendation["base_cli_args"]
     # Continuous reports from before boundary protection was restored omit the negative flag.
-    _require(recorded_args in (expected_args, [arg for arg in expected_args if arg != "--no-independent-documents"]),
+    _require(recorded_args in (expected_args, legacy_args,
+                               [arg for arg in legacy_args if arg != "--no-independent-documents"]),
              "Base argv differs from the admitted trial configuration")
 
     attempts = trial["attempts"]

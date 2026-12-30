@@ -116,8 +116,7 @@ parser.add_argument("--eval-top-k", type=int, default=50)
 parser.add_argument("--eval-seed", type=int, default=42)
 parser.add_argument("--eval-tools", choices=("off", "calculator"), help="Defaults to the rollout tools")
 parser.add_argument("--tools", choices=("off", "calculator"), default="off")
-parser.add_argument("--temperature", type=float, default=1.0, help="sampling temperature")
-parser.add_argument("--top-k", type=int, default=0, help="top-k sampling (RL training requires 0)")
+parser.set_defaults(temperature=1.0, top_k=0)
 parser.add_argument("--sampling-base-seed", type=int, default=42,
                     help="base seed for versioned deterministic rollout seed derivation")
 # Optimization

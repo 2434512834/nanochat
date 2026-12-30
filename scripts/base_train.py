@@ -68,7 +68,7 @@ from nanochat.checkpoint_manager import (
 from eval.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
 from nanochat.training_config import (
-    BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, accumulation_plan, align_base_batch_size,
+    BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, FP8_RECIPE, accumulation_plan, align_base_batch_size,
     base_batch_lr_scale, flops_budget_steps, head_layout,
     validate_distributed_launch,
 )
@@ -445,7 +445,7 @@ if resuming:
         device, args, parser, requested_backend, cpu_execution=cpu_execution)
     if args.fp8 and device_type != "cuda":
         parser.error("the resumed --fp8 training policy requires a CUDA device")
-    if args.fp8_recipe != "tensorwise":
+    if args.fp8_recipe != FP8_RECIPE:
         parser.error("the resumed FP8 recipe must be tensorwise; rowwise is not implemented")
     saved_schedule = meta_data.get("training_schedule")
     if any(name in saved_user_options for name in ("lr_phases", "lr_decay")):
