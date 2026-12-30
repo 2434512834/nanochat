@@ -396,7 +396,7 @@ if resuming:
     if not isinstance(saved_user_options, dict):
         parser.error("BASE resume requires the saved training configuration")
     frozen_options = (
-        "gdn_qkv_split", "muon_ns_steps", "muon_update_chunk",
+        "gdn_qkv_split", "muon_ns_steps",
         "router_balance", "router_z_loss", "fim_rate",
         "mtp_depth", "mtp_weight",
         "depth", "aspect_ratio", "head_dim", "max_seq_len", "window_pattern",
@@ -905,13 +905,6 @@ if args.native_ablation is not None:
 # Allocate fixed training shapes outside torch.compile and CUDA graph capture.
 if model.config.position is not None or model.config.qsa_dynamic_rope:
     model.grow_rotary_cache(args.max_seq_len)
-if type(args.muon_update_chunk) is not int or (args.muon_update_chunk != 0 and args.muon_update_chunk < 2):
-    parser.error("--muon-update-chunk must be zero or at least two")
-if args.muon_update_chunk and distributed:
-    parser.error("--muon-update-chunk requires single-rank Muon")
-if args.muon_update_chunk and (not os.getenv("NANOCHAT_TRIAL_RESULT")
-                               or os.getenv("NANOCHAT_GRID_CHUNK") not in ("1", "2")):
-    parser.error("Chunked Muon is restricted to one/two-update preflight trials pending numerical acceptance")
 prior_policy = meta_data.get("training_policy", {}) if resuming else {}
 if args.residual_gate_probe_every < 0 or args.residual_gate_probe_tokens < 1:
     parser.error("Residual gate probing requires a nonnegative interval and positive token cap")
@@ -1274,7 +1267,6 @@ if resuming:
         del optimizer_data
         if not all("initial_lr" in group for group in optimizer.param_groups):
             raise ValueError("Base resume optimizer is missing its initial learning rates")
-optimizer.muon_update_chunk = args.muon_update_chunk
 optimizer.set_gradient_policy(args.max_grad_norm)
 from nanochat.training_ops.precision_report import training_precision_report, validate_precision_report
 precision_report = training_precision_report(
@@ -1289,7 +1281,6 @@ diagnostic_optimizer = fsdp_runtime.LocalDiagnostics(orig_model, optimizer) if b
 watch_updates(diagnostic_optimizer)
 print0("Resolved BASE: " + json.dumps(dict(
     depth=orig_model.config.n_layer, context=args.max_seq_len, dsa_top_k=orig_model.config.dsa_top_k,
-    muon_update_chunk=optimizer.muon_update_chunk,
     embedding_precision=orig_model.config.embedding_precision,
     parameters=sorted({str(p.dtype) for p in orig_model.parameters()}),
     embedding=str(orig_model.transformer.wte.weight.dtype), lm_head=str(orig_model.lm_head.weight.dtype),

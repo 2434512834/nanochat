@@ -58,7 +58,6 @@ def test_budget_and_architecture():
         backbone="dsa",
         backend="sdpa",
         prefetch=True,
-        muon_chunk=0,
         data="data",
         warmup=5,
     )
@@ -88,7 +87,7 @@ def test_dsa_plan_matches_ampere_command(tmp_path, capsys, gpu, backend):
     assert not any(arg.startswith("--full-sequence-backend") for s in stages if s != base
                    for arg in s.get("args", []))
     options = SimpleNamespace(tokens=262144, gpu=gpu, backbone="dsa", backend="sdpa", prefetch=True,
-                              muon_chunk=0, data="data", warmup=5, full_sequence_backend=backend)
+                              data="data", warmup=5, full_sequence_backend=backend)
     plan = base_parser().parse_args(base["args"])
     bench = base_parser().parse_args(command(options, 32, 2048, 2, "baseline", 20)[4:])
     for key in ("attention", "attention_backend", "full_sequence_backend", "dsa_top_k", "dsa_score_gap",
@@ -99,7 +98,7 @@ def test_dsa_plan_matches_ampere_command(tmp_path, capsys, gpu, backend):
 
 def test_dsa_pair_changes_only_the_execution_policy():
     opts = SimpleNamespace(tokens=262144, gpu="a100", backbone="dsa", backend="sdpa", prefetch=True,
-                           muon_chunk=0, data="data", warmup=5, case="dsa-full")
+                           data="data", warmup=5, case="dsa-full")
     baseline, full = [command(opts, 32, 2048, 2, case, 20) for case in ("baseline", "dsa-full")]
     assert "--full-sequence-backend=standard" in baseline
     baseline[baseline.index("--full-sequence-backend=standard")] = "--full-sequence-backend=torch"

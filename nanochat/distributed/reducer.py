@@ -47,8 +47,8 @@ class DDPMuonAdamW(MuonAdamW):
 
 
 def wrap_ddp(model, optimizer, device, bucket_cap_mb):
-    if type(optimizer) is not MuonAdamW or optimizer.state or optimizer.muon_update_chunk:
-        raise ValueError("wrap a fresh, unchunked MuonAdamW before restoring state")
+    if type(optimizer) is not MuonAdamW or optimizer.state:
+        raise ValueError("wrap a fresh MuonAdamW before restoring state")
     if any(group.get("expert_local") for group in optimizer.param_groups):
         raise ValueError("DDP cannot broadcast rank-private expert parameters")
     wrapped = DistributedDataParallel(

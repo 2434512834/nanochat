@@ -33,11 +33,10 @@ def resolve(plan, vocab):
     return model, stage
 
 
-def optimizer_probe(model, chunk):
+def optimizer_probe(model):
     model.to_empty(device="cuda")
     model.init_weights()
     opt = model.setup_optimizer()
-    opt.muon_update_chunk = chunk
     for p in model.parameters():
         p.grad = torch.randn_like(p)*1e-5
     torch.cuda.synchronize()
@@ -48,7 +47,7 @@ def optimizer_probe(model, chunk):
         stats = dict(status="completed", seconds=time.perf_counter()-start, **opt.last_step_stats)
     except torch.cuda.OutOfMemoryError:
         stats = dict(status="OOM")
-    print(json.dumps(dict(kind="optimizer_only", chunk=chunk, **stats,
+    print(json.dumps(dict(kind="optimizer_only", **stats,
                           allocated=torch.cuda.max_memory_allocated(),
                           reserved=torch.cuda.max_memory_reserved())), flush=True)
     return int(stats["status"] != "completed")
@@ -59,15 +58,14 @@ def main():
     parser.add_argument("plan", type=Path)
     parser.add_argument("--data", type=Path)
     parser.add_argument("--optimizer-only", action="store_true")
-    parser.add_argument("--chunk", type=int, default=SPEC["probe"]["muon_update_chunk"])
     parser.add_argument("--micro", type=int, choices=SPEC["microbatches"], default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=int, choices=(1,))
     mode.add_argument("--continuous", action="store_true", help="Two updates, retaining the step 1 save")
     parser.add_argument("--standard", action="store_true")
     opts = parser.parse_args()
-    if opts.chunk < 0 or opts.chunk == 1 or (not opts.optimizer_only and not opts.data):
-        parser.error("Provide chunk 0 or >=2 and a BASE data directory for training")
+    if not opts.optimizer_only and not opts.data:
+        parser.error("Provide a BASE data directory for training")
     if not torch.cuda.is_bf16_supported() or "A100" not in torch.cuda.get_device_name():
         parser.error("Requires an A100 with BF16")
     plan = json.loads(opts.plan.read_text())
@@ -77,9 +75,9 @@ def main():
     print(json.dumps(dict(vocab=vocab, flops_per_token=model.estimate_flops(),
                           params=model.num_scaling_params()["total"])), flush=True)
     if opts.optimizer_only:
-        return optimizer_probe(model, opts.chunk)
+        return optimizer_probe(model)
     root = Path(os.environ["NANOCHAT_BASE_DIR"])
-    tag = f"d32-{'standard' if opts.standard else 'whole'}-m{opts.micro}-c{opts.chunk}"
+    tag = f"d32-{'standard' if opts.standard else 'whole'}-m{opts.micro}"
     if not opts.resume and (root / "base_checkpoints" / tag).exists():
         raise FileExistsError("Use a fresh preflight directory")
     # Keep the original LR/decay horizon. The BASE grid pause publishes a checkpoint
@@ -94,7 +92,7 @@ def main():
     flags += [f"--num-iterations={stage['steps']}", f"--dataset-path={opts.data.resolve()}",
               f"--model-tag={tag}", f"--device-batch-size={opts.micro}", "--compute-dtype=bfloat16",
               f"--model-seed={SPEC['seed']}", "--run=dummy", "--eval-every=1",
-              f"--muon-update-chunk={opts.chunk}", f"--full-sequence-backend={backend}"]
+              f"--full-sequence-backend={backend}"]
     if opts.resume:
         flags.append(f"--resume-from-step={opts.resume}")
     return subprocess.call([sys.executable, "-u", "-m", "scripts.base_train", *flags], env=env)

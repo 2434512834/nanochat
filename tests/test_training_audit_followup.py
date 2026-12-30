@@ -28,7 +28,7 @@ def test_parallel_preflight_accepts_automatic_resume_but_blocks_new_run(tmp_path
     config = ParallelConfig(data_parallel=2)
     env = {"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "2", "RANK": "0", "LOCAL_RANK": "0"}
     args = SimpleNamespace(model_tag="prior", resume_from_step=-1, resume=False, compile_graph_model=False,
-                           continual_config=None, muon_update_chunk=0)
+                           continual_config=None)
     with pytest.raises(ValueError, match="explicitly resume"):
         config.prepare(args, lambda _: False, tmp_path, env)
     args.resume = True
