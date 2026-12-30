@@ -26,10 +26,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("route", choices=("mha", "gqa-2", "gqa-4", "mla", *VENDORS))
     parser.add_argument("--length", type=int, default=1024)
-    parser.add_argument("--full", choices=("standard", "torch", "fla", "experimental-indexed", "experimental-compact"),
+    parser.add_argument("--full", choices=("standard", "torch", "fla"),
                         default="standard")
     parser.add_argument("--dense", choices=("sdpa", "fa2"), default="sdpa")
-    parser.add_argument("--qsa", choices=("legacy", "compact", "triton", "triton-block"), default="legacy")
+    parser.add_argument("--qsa", choices=("reference", "compact", "triton"), default="compact")
+    parser.add_argument("--dsa", choices=("compact", "indexed"), default="compact")
     parser.add_argument("--refresh", type=float)
     parser.add_argument("--graph-pair", choices=("eager", "graph"),
                         help="Use the same summed-loss microstep for a CUDA Graph A/B")
@@ -54,7 +55,7 @@ def benchmark(args):
         attention_variant=name if name in VARIANTS else None,
         dsa_top_k=128 if name == "dsa" else None,
         qsa_budget=128 if name == "gdn+qsa" else None,
-        qsa_attention_backend=args.qsa, sparse_budget=128,
+        qsa_attention_backend=args.qsa if name == "gdn+qsa" else "legacy", sparse_budget=128,
         index_refresh_threshold=args.refresh,
     )
     torch.manual_seed(1234)
@@ -63,13 +64,15 @@ def benchmark(args):
             model = GPT(config)
             model.init_weights()
         model.configure_attention_backend("cuda", args.dense)
+    if args.dsa == "indexed" and name != "dsa":
+        raise ValueError("Indexed DSA requires the dsa route")
+    if name == "dsa" and args.dsa == "indexed" and args.full != "standard":
+        raise ValueError("Indexed DSA cannot be combined with whole-sequence execution")
     for block in model.transformer.h:
         block.attn.full_sequence_backend = None if args.full == "standard" else args.full
-    if args.full.startswith("experimental-"):
-        if name != "dsa":
-            raise ValueError("The indexed training experiments require DSA")
+    if name == "dsa" and args.dsa == "indexed":
         from nanochat.attention.indexed_train import enable_experiment
-        enable_experiment(model, args.full, b, t)
+        enable_experiment(model, "experimental-indexed", b, t)
     optim = mixed_optimizer(model, lr=3e-4)
 
     gen = torch.Generator().manual_seed(1024)

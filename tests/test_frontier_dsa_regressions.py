@@ -35,11 +35,14 @@ def _model(index_heads=4):
 def test_previously_rejected_block_backend_stays_out_of_production(capsys):
     parser = base_parser()
     args = ["--attention=dsa", "--dsa-top-k=32"]
+    for backend in ("compact", "indexed"):
+        assert parser.parse_args(args + [f"--dsa-backend={backend}"]).dsa_backend == backend
     assert parser.parse_args(args + ["--full-sequence-backend=torch"]).full_sequence_backend == "torch"
-    with pytest.raises(SystemExit) as error:
-        parser.parse_args(args + ["--full-sequence-backend=dsa-block"])
-    assert error.value.code == 2
-    assert "dsa-block" in capsys.readouterr().err
+    for old_backend in ("dsa-block", "experimental-indexed", "experimental-compact"):
+        with pytest.raises(SystemExit) as error:
+            parser.parse_args(args + [f"--full-sequence-backend={old_backend}"])
+        assert error.value.code == 2
+        assert old_backend in capsys.readouterr().err
 
 
 def test_full_dsa_compacts_saved_indices_preserving_ties_masks_and_gradients():

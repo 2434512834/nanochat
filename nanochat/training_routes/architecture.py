@@ -1,7 +1,7 @@
 import argparse
 import math
 
-from nanochat.attention.config import QSA_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
+from nanochat.attention.config import QSA_TRAIN_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
 from .rotary import parse_position, validate_rotary
 
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
@@ -59,8 +59,8 @@ def architecture_options(parser):
     parser.add_argument("--qsa-index-dim", type=int)
     parser.add_argument("--qsa-rope-dim", type=int)
     parser.add_argument("--qsa-kv-heads", type=int)
-    parser.add_argument("--qsa-attention-backend", choices=QSA_BACKENDS, default="legacy",
-                        help="triton and triton-block fuse indexed QK/softmax/AV. flashinfer is inference only.")
+    parser.add_argument("--qsa-attention-backend", choices=QSA_TRAIN_BACKENDS,
+                        help="QSA training: reference, compact (default), or Triton. FlashInfer is inference only.")
     parser.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS, default="legacy",
                         help="triton fuses score reduction, visibility and stable Top-K after the dot products")
     parser.add_argument("--qsa-index-tile", type=int, default=512, help="Number of index groups per key tile")

@@ -90,13 +90,27 @@ def test_qsa_unquantized_cache_and_model_scale():
         make_cache(model, 1, 16, "int8")
     with pytest.raises(ValueError, match="growth"):
         make_cache(model, 1, 16, "none", growth_budget=4096)
-    args = base_parser().parse_args(["--attention=gdn+qsa", "--qsa-attention-backend=triton-block",
+    args = base_parser().parse_args(["--attention=gdn+qsa", "--qsa-attention-backend=triton",
                                      "--qsa-index-backend=triton", "--qsa-paged-cache",
                                      "--ffn-activation=relu2",
                                      "--embedding-precision=A"])
-    assert preview_model(args, 512, "bfloat16").config.qsa_attention_backend == "triton-block"
+    assert preview_model(args, 512, "bfloat16").config.qsa_attention_backend == "triton"
     ref = build_model_meta(args, 12, "mha", 512, "bfloat16", aspect_ratio=64)
     assert all(getattr(ref.config, key) == default for key, default in QSA_DEFAULTS.items())
+
+
+def test_public_qsa_choices_and_new_default():
+    from scripts.model_scale import preview_model
+    from scripts.training_cli import base_parser
+
+    parser = base_parser()
+    args = parser.parse_args(["--attention=gdn+qsa"])
+    assert preview_model(args, 512, "bfloat16").config.qsa_attention_backend == "compact"
+    for old_or_inference_only in ("legacy", "triton-block", "flashinfer"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--qsa-attention-backend", old_or_inference_only])
+    for training_backend in ("reference", "compact", "triton"):
+        assert parser.parse_args(["--qsa-attention-backend", training_backend]).qsa_attention_backend == training_backend
 
 
 @pytest.mark.parametrize("options", [

@@ -891,6 +891,9 @@ if resuming:
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
+    if (cli_supplied("qsa_attention_backend")
+            and args.qsa_attention_backend != model.config.qsa_attention_backend):
+        parser.error("--qsa-attention-backend conflicts with the checkpoint architecture")
 
 if args.native_ablation is not None:
     from nanochat.experiments.native_ablation import freeze_component
@@ -921,11 +924,22 @@ if resuming and explicit_backend in (None, "auto"):
     preference = prior_policy.get("attention_backend")
 preference = gpu_attention.choose(gpu_profile, preference, model.config, precision.dtype)
 requested_backend = training_backend(model.config, device, precision.dtype, preference)
+if model.config.qsa_budget is not None and model.config.qsa_attention_backend == "flashinfer":
+    parser.error("QSA FlashInfer is inference only; choose reference, compact or triton for training")
+if args.dsa_backend is not None:
+    if args.attention != "dsa":
+        parser.error("--dsa-backend requires --attention=dsa")
+    if cli_supplied("full_sequence_backend"):
+        parser.error("--dsa-backend cannot be combined with --full-sequence-backend")
+    # The indexed kernel retains its checkpoint policy name so existing
+    # interrupted runs resume with exactly the same execution contract.
+    args.full_sequence_backend = "experimental-indexed" if args.dsa_backend == "indexed" else None
 if args.full_sequence_backend == "standard":
     args.full_sequence_backend = None
 for option in ("full_sequence_backend", "fa2_deterministic"):
     if option in prior_policy:
-        supplied = cli_supplied(option) or (option == "fa2_deterministic" and args.fa2_deterministic is not None)
+        supplied = (cli_supplied(option) or (option == "full_sequence_backend" and args.dsa_backend is not None)
+                    or (option == "fa2_deterministic" and args.fa2_deterministic is not None))
         if supplied and prior_policy[option] != getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint training policy")
         setattr(args, option, prior_policy[option])
@@ -941,7 +955,7 @@ if (not resuming and not cli_supplied("full_sequence_backend")
         args.full_sequence_backend = "fla" if find_spec("fla") else "torch"
         if args.full_sequence_backend == "torch":
             print0("FLA is unavailable. Using the whole-sequence torch recurrent backend.")
-    elif args.attention in (*VARIANTS, "dsa") and args.attention not in ("swa-gqa", *REFERENCE):
+    elif args.attention in VARIANTS and args.attention not in ("swa-gqa", *REFERENCE):
         args.full_sequence_backend = "torch"
 if args.full_sequence_backend:
     if args.attention not in (*VARIANTS, "gdn+qsa", "dsa") or args.attention in ("swa-gqa", *REFERENCE):

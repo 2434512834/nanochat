@@ -85,12 +85,12 @@ def base_parser():
     add_optimizations(parser)
     parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
                         help="Require deterministic backward on full FA2")
-    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla",
-                                                           "experimental-indexed", "experimental-compact"),
+    parser.add_argument("--full-sequence-backend", choices=("standard", "torch", "fla"),
                         help="Select standard or whole-sequence execution. Fresh continuous BF16 "
                              "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
-                        "FLA requires fla-core. Experimental DSA modes require single-GPU BF16 eager "
-                        "execution and non-deterministic training. Resume inherits the checkpoint policy.")
+                        "FLA requires fla-core. Resume inherits the checkpoint policy.")
+    parser.add_argument("--dsa-backend", choices=("compact", "indexed"),
+                        help="DSA training: compact gather (default) or experimental indexed CUDA kernel")
     add_dataset_path_argument(parser)
     # Runtime
     parser.add_argument("--timing-warmup-steps", type=int, default=11, help="training steps excluded from timing after each launch or resume")
