@@ -541,6 +541,7 @@ def audit_split_contamination(
     group_rows = 0
     group_rows_total = 0
     group_columns_missing = []
+    document_rows = 0
     with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as temporary_dir:
         connection = sqlite3.connect(Path(temporary_dir) / "groups.sqlite3")
         try:
@@ -549,10 +550,27 @@ def audit_split_contamination(
             connection.execute("PRAGMA cache_size=-16384")
             connection.execute("CREATE TABLE source_groups (group_id TEXT PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID")
             connection.execute("CREATE TABLE group_conflicts (group_id TEXT PRIMARY KEY) WITHOUT ROWID")
+            connection.execute("CREATE TABLE source_documents (document_id TEXT PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID")
+            connection.execute("CREATE TABLE document_conflicts (document_id TEXT PRIMARY KEY) WITHOUT ROWID")
             with connection:
                 for split, info in manifest["splits"].items():
                     for shard in info["shards"]:
                         parquet = pq.ParquetFile(directory / shard)
+                        if "source_document_id" in parquet.schema_arrow.names:
+                            for batch in parquet.iter_batches(batch_size=4096, columns=["source_document_id"]):
+                                for document_id in batch.column(0).to_pylist():
+                                    if not document_id:
+                                        continue
+                                    document_rows += 1
+                                    inserted = connection.execute(
+                                        "INSERT OR IGNORE INTO source_documents VALUES (?, ?)", (document_id, split))
+                                    if not inserted.rowcount:
+                                        previous = connection.execute(
+                                            "SELECT split FROM source_documents WHERE document_id = ?",
+                                            (document_id,)).fetchone()[0]
+                                        if previous != split:
+                                            connection.execute("INSERT OR IGNORE INTO document_conflicts VALUES (?)",
+                                                               (document_id,))
                         if "group_id" not in parquet.schema_arrow.names:
                             group_columns_missing.append(shard)
                             continue
@@ -572,6 +590,7 @@ def audit_split_contamination(
                                         connection.execute(
                                             "INSERT OR IGNORE INTO group_conflicts VALUES (?)", (group_id,))
             group_conflicts_count = connection.execute("SELECT COUNT(*) FROM group_conflicts").fetchone()[0]
+            document_conflicts_count = connection.execute("SELECT COUNT(*) FROM document_conflicts").fetchone()[0]
         finally:
             connection.close()
 
@@ -631,6 +650,8 @@ def audit_split_contamination(
     reviewed_leakage = sum(value == "leakage" for value in decisions.values())
     pending = len(candidates) - len(decisions)
     group_audit_available = bool(group_rows) and group_rows == group_rows_total and not group_columns_missing
+    expected_rows = sum(info["rows"] for info in manifest["splits"].values())
+    document_audit_available = document_rows > 0 and document_rows == expected_rows
     near_method = near_report.get("method") if near_report is not None else None
     near_parameters_valid = bool(
         near_report is not None
@@ -685,8 +706,9 @@ def audit_split_contamination(
         and all(type(near_report.get(k)) is int and near_report[k] == 0
                 for k in ("skipped_short", "skipped_long"))
     )
-    failed = bool(exact or group_conflicts_count or reviewed_leakage)
-    status = "fail" if failed else ("pass" if near_scope_complete and group_audit_available and pending == 0 else "needs_review")
+    failed = bool(exact or group_conflicts_count or document_conflicts_count or reviewed_leakage)
+    complete = near_scope_complete and (group_audit_available or document_audit_available)
+    status = "fail" if failed else ("pass" if complete and pending == 0 else "needs_review")
     return {
         "schema_version": 1,
         "dataset": manifest["name"],
@@ -695,6 +717,8 @@ def audit_split_contamination(
         "exact_cross_split_detected_count": exact_report.get("cross_split", 0),
         "group_cross_split_count": group_conflicts_count,
         "group_audit_available": group_audit_available,
+        "document_cross_split_count": document_conflicts_count,
+        "document_audit_available": document_audit_available,
         "near_cross_split_candidates": len(candidates),
         "near_reviewed_distinct": reviewed_distinct,
         "near_reviewed_leakage": reviewed_leakage,

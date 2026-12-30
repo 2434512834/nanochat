@@ -183,8 +183,8 @@ evaluate() {
       --split "$split" --device cuda --attention-backend sdpa --batch-size 4 \
       --output "$reports/${split}_metrics.json"
   done
-  "$py" -m scripts.generate_lccc_base_samples --checkpoint-root "$work/base/base_checkpoints" \
-    --model-tag "$model_tag" --step 1000 --output "$work/inference/samples.jsonl"
+  "$py" -m scripts.accept_run5_inference --checkpoint-root "$work/base/base_checkpoints" \
+    --model-tag "$model_tag" --step 1000 --output "$work/inference/samples.json"
   passed eval
 }
 

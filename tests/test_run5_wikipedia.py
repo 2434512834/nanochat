@@ -7,6 +7,7 @@ import pyarrow.parquet as pq
 
 from data.cli import _load_config
 from data.parquet.convert_to_parquet import convert_datasets
+from data.parquet.quality import audit_split_contamination
 from scripts.prepare_run5_wiki import FILENAME, canonical_record
 
 
@@ -15,7 +16,7 @@ def test_wikipedia_parquet_conversion(tmp_path):
     source.mkdir()
     with (source / FILENAME).open("w", encoding="utf-8") as stream:
         for index in range(1, 101):
-            raw = json.dumps({"completion": f"中文公式 √2，Python。\u0000正文 {index}",
+            raw = json.dumps({"completion": f"中文公式 √2，Python。\u0000正文 {'文' * index}{index}",
                               "source": "Wikipedia source metadata"}, ensure_ascii=False).encode()
             row, replaced = canonical_record(raw, index)
             assert replaced == 1
@@ -32,3 +33,5 @@ def test_wikipedia_parquet_conversion(tmp_path):
                 assert row["source_document_id"] not in counts
                 counts[row["source_document_id"]] = split
     assert len(counts) == 100 and set(counts.values()) == {"train", "val", "test"}
+    report = audit_split_contamination(tmp_path / "derived" / "wikipedia_zh")
+    assert report["document_audit_available"] and not report["document_cross_split_count"]
