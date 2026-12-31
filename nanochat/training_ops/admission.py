@@ -209,6 +209,11 @@ def _inventory(spec, tok, base, mid):
     view = spec.get("parquet_view") if "formal_window" in spec else spec["parquet_view"]
     for split in (("train", "val", "test") if view is not None else ()):
         for path in get_parquet_paths(split, Path(view["directory"]) / "base"):
+            name = Path(path).relative_to(view["directory"]).as_posix()
+            if split == "test" and view.get("sealed_test_sources"):
+                result.append(dict(stage="base", split=split, path=str(path), sha256=view["shards"][name],
+                                   data_role="SEALED_FINAL_TEST", consumption="reserved", basis="byte_inventory"))
+                continue
             counts = Counter()
             with pq.ParquetFile(path) as shard:
                 for batch in shard.iter_batches(columns=["text"], batch_size=256):
@@ -219,7 +224,6 @@ def _inventory(spec, tok, base, mid):
                         counts.update(documents=1, inputs=length+1, supervised=length)
             if not counts["supervised"]:
                 raise ValueError(f"Zero BASE supervision in {path}")
-            name = Path(path).relative_to(view["directory"]).as_posix()
             role = {"train": "PRETRAIN_TRAIN", "val": "STAGE_VALIDATION", "test": "PUBLIC_TEST"}[split]
             result.append(dict(counts, stage="base", split=split, path=str(path), sha256=view["shards"][name],
                                data_role=role, consumption="reserved" if split == "test" else "planned",

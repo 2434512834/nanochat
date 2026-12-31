@@ -380,7 +380,8 @@ def check_inputs(spec, *, check_parquet=True):
         audit_stage_splits(stages, cases, continual_paths=policies, reward_prompts=reward_prompts,
                            sft_rows=sft_rows, session_isolation=sessions,
                            parquet_view=spec.get("parquet_view") if sessions else None,
-                           repair_train=tasks.get("train", ()) if sessions else ())
+                           repair_train=tasks.get("train", ()) if sessions else (),
+                           current_sources=spec.get("formal_window", {}).get("exposure_sources", ()))
     return cases + validation_cases
 
 

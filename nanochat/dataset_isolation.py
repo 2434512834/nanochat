@@ -15,8 +15,9 @@ from uuid import uuid4
 
 import pyarrow.parquet as pq
 
-from data.document_identity import DOCUMENT_COLUMNS, document_ids
+from data.document_identity import IDENTITY_VERSION, LINEAGE_COLUMNS, lineage_keys
 from data.parquet.quality import sha256_file
+from data.session_identity import session_hash
 from nanochat.dataset import (
     DATASET_SPLITS, _dataset_directories, fingerprint_parquet_files, get_parquet_paths,
 )
@@ -66,7 +67,7 @@ def _audit_inventory(data_dir, inventory_builder, continual_config):
 
 class _DocumentRecord(NamedTuple):
     text: object
-    lineage: tuple[str, ...]
+    lineage: tuple[tuple[str, str], ...]
 
 
 def _continual_documents(path):
@@ -82,7 +83,7 @@ def _continual_documents(path):
             else:
                 messages = distill_messages(dict(row, teacher="continual"))
                 text = "\n".join(turn["content"] for turn in messages)
-            yield _DocumentRecord(text, tuple(document_ids(row)))
+            yield _DocumentRecord(text, tuple(sorted(lineage_keys(row))))
 
 
 def document_fingerprints(text):
@@ -100,9 +101,12 @@ def document_fingerprints(text):
         return None
 
 
-def _counts():
-    return dict(documents=0, characters=0, rejected=0, invalid=0,
-                exact=0, nfkc=0, whitespace=0, cross_source=0)
+def _counts(casefold=False):
+    counts = dict(documents=0, characters=0, rejected=0, invalid=0,
+                  exact=0, nfkc=0, whitespace=0, cross_source=0)
+    if casefold:
+        counts["casefold"] = 0
+    return counts
 
 
 def parquet_documents(path):
@@ -116,7 +120,7 @@ def parquet_documents(path):
 def _parquet_document_records(path):
     with pq.ParquetFile(path) as parquet:
         names = parquet.schema_arrow.names
-        fields = [field for field in ("text", *DOCUMENT_COLUMNS) if field in names]
+        fields = [field for field in ("text", "turns", *LINEAGE_COLUMNS) if field in names]
         if "text" not in fields or any(names.count(field) != 1 for field in fields):
             raise ValueError(f"Expected unambiguous Parquet document columns: {path}")
         for batch in parquet.iter_batches(batch_size=4096, columns=fields, use_threads=False):
@@ -124,10 +128,13 @@ def _parquet_document_records(path):
                 yield from batch.column(0).to_pylist()
             else:
                 for row in batch.to_pylist():
-                    yield _DocumentRecord(row["text"], tuple(document_ids(row)))
+                    keys = lineage_keys(row)
+                    if row.get("turns"):
+                        keys.add(("session", session_hash(row["turns"])))
+                    yield _DocumentRecord(row["text"], tuple(sorted(keys)))
 
 
-def scan_split_rows(shards, read_documents=_parquet_document_records):
+def scan_split_rows(shards, read_documents=_parquet_document_records, *, casefold=False):
     """Count each matching row once at its strongest equality level.
 
     Index Val and Test, then stream Train without inserting it. Counts are
@@ -142,42 +149,48 @@ def scan_split_rows(shards, read_documents=_parquet_document_records):
             db.execute("PRAGMA temp_store=FILE")
             db.execute("""
                 CREATE TABLE seen (
-                    canonical BLOB, split TEXT, raw BLOB, nfkc BLOB, source TEXT,
+                    lookup BLOB, split TEXT, raw BLOB, nfkc BLOB, canonical BLOB, source TEXT,
                     shard INTEGER, row_number INTEGER,
-                    PRIMARY KEY (canonical, split, raw, source)
+                    PRIMARY KEY (lookup, split, raw, source)
                 ) WITHOUT ROWID
             """)
             db.execute("""
                 CREATE TABLE lineage (
-                    document_id TEXT, split TEXT, shard INTEGER, row_number INTEGER,
-                    PRIMARY KEY (document_id, split)
+                    kind TEXT, identity TEXT, split TEXT, shard INTEGER, row_number INTEGER,
+                    PRIMARY KEY (kind, identity, split)
                 ) WITHOUT ROWID
             """)
             with db:
                 order = sorted(enumerate(shards), key=lambda item: item[1]["split"] == "train")
                 for shard_index, shard in order:
                     split, path, source = shard["split"], shard["path"], shard["source"]
-                    counts = shard["counts"] = _counts()
+                    counts = shard["counts"] = _counts(casefold)
+                    coverage = shard["identity_coverage"] = {"declared": 0, "derived_session": 0, "conflicts": 0}
                     with closing(read_documents(path)) as documents:
                         for row, content in enumerate(documents):
                             if isinstance(content, _DocumentRecord):
                                 content, lineage = content
-                                for document_id in dict.fromkeys(lineage):
+                                coverage["declared"] += int(any(kind != "session" for kind, _ in lineage))
+                                coverage["derived_session"] += int(any(kind == "session" for kind, _ in lineage))
+                                matched = False
+                                for kind, identity in dict.fromkeys(lineage):
                                     prior = db.execute("""
                                         SELECT split, shard, row_number FROM lineage
-                                        WHERE document_id = ? AND split != ?
+                                        WHERE kind = ? AND identity = ? AND split != ?
                                         ORDER BY shard LIMIT 1
-                                    """, (document_id, split)).fetchone()
+                                    """, (kind, identity, split)).fetchone()
                                     if prior is not None:
+                                        matched = True
                                         other_split, other_shard, other_row = prior
                                         shard.setdefault("first_lineage_conflict", {
                                             "row": row, "other_row": other_row,
                                             "other_path": shards[other_shard]["path"],
-                                            "other_split": other_split,
+                                            "other_split": other_split, "identity_kind": kind,
                                         })
                                     if split != "train":
-                                        db.execute("INSERT OR IGNORE INTO lineage VALUES (?, ?, ?, ?)",
-                                                   (document_id, split, shard_index, row))
+                                        db.execute("INSERT OR IGNORE INTO lineage VALUES (?, ?, ?, ?, ?)",
+                                                   (kind, identity, split, shard_index, row))
+                                coverage["conflicts"] += int(matched)
                             counts["documents"] += 1
                             if isinstance(content, str):
                                 counts["characters"] += len(content)
@@ -188,28 +201,32 @@ def scan_split_rows(shards, read_documents=_parquet_document_records):
                                 shard.setdefault("first_invalid_row", row)
                                 continue
                             raw, nfkc, canonical = fingerprints
+                            lookup = (hashlib.sha256(" ".join(unicodedata.normalize("NFKC", content).split())
+                                                     .casefold().encode()).digest() if casefold else canonical)
                             other = db.execute("""
-                                SELECT CASE WHEN raw = ? THEN 0 WHEN nfkc = ? THEN 1 ELSE 2 END,
+                                SELECT CASE WHEN raw = ? THEN 0 WHEN nfkc = ? THEN 1
+                                            WHEN canonical = ? THEN 2 ELSE 3 END,
                                        shard, row_number
-                                FROM seen WHERE canonical = ? AND split != ?
+                                FROM seen WHERE lookup = ? AND split != ?
                                 ORDER BY 1, shard, row_number LIMIT 1
-                            """, (raw, nfkc, canonical, split)).fetchone()
+                            """, (raw, nfkc, canonical, lookup, split)).fetchone()
                             if other is not None:
                                 level, other_shard, other_row = other
-                                counts[MATCH_TYPES[level]] += 1
+                                match_type = (*MATCH_TYPES, "casefold")[level]
+                                counts[match_type] += 1
                                 counts["rejected"] += 1
                                 counts["cross_source"] += int(db.execute("""
-                                    SELECT 1 FROM seen WHERE canonical = ? AND split != ?
+                                    SELECT 1 FROM seen WHERE lookup = ? AND split != ?
                                     AND source != ? LIMIT 1
-                                """, (canonical, split, source)).fetchone() is not None)
+                                """, (lookup, split, source)).fetchone() is not None)
                                 match = shards[other_shard]
                                 shard.setdefault("first_duplicate", {
-                                    "row": row, "kind": MATCH_TYPES[level], "other_row": other_row,
+                                    "row": row, "kind": match_type, "other_row": other_row,
                                     "other_path": match["path"], "other_split": match["split"],
                                 })
                             if split != "train":
-                                db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                           (canonical, split, raw, nfkc, source, shard_index, row))
+                                db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                           (lookup, split, raw, nfkc, canonical, source, shard_index, row))
 
 
 def _check_isolation(report):
@@ -242,12 +259,14 @@ def _digest_index(items):
 
 def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
                           read_documents=parquet_documents, document_view="parquet-text-v1",
-                          continual_config=None, check_text=True):
+                          continual_config=None, check_text=True, casefold=False):
     """Return a report even on failure. Only a complete report may attest bytes."""
     report = {
         "schema_version": 1,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "normalization_version": NORMALIZATION_VERSION,
+        "identity_protocol": IDENTITY_VERSION,
+        "casefold": casefold,
         "document_view": document_view if continual_config is None else "parquet-and-continual-v1",
         "scan_host": gethostname(),
         "complete": False,
@@ -281,7 +300,7 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
             return read_documents(path)
 
         if check_text:
-            scan_split_rows(report["shards"], documents)
+            scan_split_rows(report["shards"], documents, casefold=casefold)
             report["parquet_document_ids_checked"] = read_documents is parquet_documents
         else:
             report["text_scan_skipped"] = True
@@ -303,7 +322,7 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
         for split in DATASET_SPLITS:
             shards = [shard for shard in report["shards"] if shard["split"] == split]
             report["splits"][split] = {
-                key: sum(shard["counts"][key] for shard in shards) for key in _counts() if check_text
+                key: sum(shard["counts"][key] for shard in shards) for key in _counts(casefold) if check_text
             }
             report["splits"][split].update(
                 present=bool(shards),
@@ -312,15 +331,22 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
             )
         if check_text:
             report["counts"] = {
-                key: sum(split[key] for split in report["splits"].values()) for key in _counts()
+                key: sum(split[key] for split in report["splits"].values()) for key in _counts(casefold)
             }
-            report["counts"]["cross_split_duplicates"] = sum(report["counts"][key] for key in MATCH_TYPES)
-        report["complete"] = True
+            report["counts"]["cross_split_duplicates"] = sum(
+                report["counts"].get(key, 0) for key in (*MATCH_TYPES, "casefold"))
+            report["identity_coverage"] = {
+                key: sum(shard["identity_coverage"][key] for shard in report["shards"])
+                for key in ("declared", "derived_session", "conflicts")
+            }
+        report["complete"] = check_text
         if check_text:
             _check_isolation(report)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
     report["passed"] = "error" not in report
+    report["status"] = (("PASS" if check_text else "NOT_VERIFIED") if report["passed"]
+                        else ("FAIL" if report["complete"] else "INCOMPLETE"))
     return report
 
 

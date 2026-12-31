@@ -308,8 +308,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from nanochat import dataset_isolation as isolation
 scan = isolation.scan_split_rows
-def scan_and_replace(shards, read_documents):
-    scan(shards, read_documents)
+def scan_and_replace(shards, read_documents, **options):
+    scan(shards, read_documents, **options)
     pq.write_table(pa.table({"text": ["replacement"]}), shards[0]["path"])
 isolation.scan_split_rows = scan_and_replace
 """
@@ -334,7 +334,7 @@ def test_torchrun_ranks_share_one_failed_base_audit(tmp_path):
     result = subprocess.run(
         [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
          "--max-restarts=0", "--log-dir", str(tmp_path / "logs"), "--redirects", "3",
-         "--module", "scripts.base_train", *args, "--expert-parallel"],
+         "--module", "scripts.base_train", *args, "--cpu-data-parallel"],
         env=env, capture_output=True, text=True, timeout=180,
     )
     assert result.returncode != 0, result.stdout

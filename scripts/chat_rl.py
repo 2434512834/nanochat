@@ -157,7 +157,10 @@ parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
 add_execution_mode(parser)
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified RL run")
 parser.add_argument("--run-id", help="Select a specific RL run when using --resume")
+parser.add_argument("--strict-data-isolation", action="store_true")
 args = parser.parse_args()
+if args.strict_data_isolation or os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1":
+    parser.error("Strict data isolation requires registered RL data and checkpoint ancestry. Use scripts.rlvr.")
 try:
     resolve_execution_args(args)
 except ValueError as error:

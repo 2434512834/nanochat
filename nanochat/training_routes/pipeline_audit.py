@@ -87,7 +87,8 @@ def stage_sources(stage):
 
 
 def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_prompts=(), sft_rows=None,
-                       session_isolation=False, parquet_view=None, repair_train=(), inventory=None, history=None):
+                       session_isolation=False, parquet_view=None, repair_train=(), inventory=None, history=None,
+                       current_sources=()):
     from .session_audit import scan_view
     from .data_exposure import TEST_ROLES, check_sources, require_test_independence
     if type(session_isolation) is not bool or (parquet_view is not None and not session_isolation):
@@ -96,7 +97,10 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
     historical_test, current_test = set(), set()
     check_sources((source for source in historical_sources if source["data_role"] in TEST_ROLES),
                   historical_test, train=False)
-    session_isolation = session_isolation or bool(historical_test)
+    check_sources((source for source in current_sources if source["data_role"] in TEST_ROLES),
+                  current_test, train=False)
+    current_visible = [source for source in current_sources if source["data_role"] not in TEST_ROLES]
+    session_isolation = session_isolation or bool(historical_test or current_test)
     sources = [(stage, *item) for stage in stages for item in stage_sources(stage)]
     reward_prompts = set(reward_prompts)
     normalized = {bytes.fromhex(key.removeprefix("reward_question:"))
@@ -123,13 +127,15 @@ def audit_stage_splits(stages, dev_cases=(), *, continual_paths=(), reward_promp
         if cfg:
             plans.add(cfg)
     for validation in (True, False):
-        if not validation:
+        if validation:
+            check_sources(current_visible, held_out, train=False)
+        else:
             require_test_independence(held_out, current_test | historical_test)
-            held_out.update(current_test)
+            held_out.update(current_test | historical_test)
             check_sources(historical_sources, held_out, train=True)
-            held_out.update(historical_test)
             check_sources((source for source in historical_sources if source["data_role"] not in TEST_ROLES),
                           held_out, train=False)
+            check_sources(current_visible, held_out, train=True)
         if parquet_view is not None:
             test_keys = scan_view(parquet_view, held_out, validation, inventory, dev_keys=dev_keys)
             if validation:

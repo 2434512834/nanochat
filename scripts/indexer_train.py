@@ -1,6 +1,7 @@
 """Warm up DSA indexers on a JSONL of independent text documents."""
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -48,6 +49,7 @@ def run(evaluate=False):
         p.add_argument("--sparse-weight", type=float, default=1.,
                        help="KL multiplier for queries with more visible keys than the current budget")
         p.add_argument("--validation", type=Path)
+        p.add_argument("--strict-data-isolation", action="store_true")
         p.add_argument("--min-mass", type=float, default=0.)
         p.add_argument("--expected-steps", type=int)
     p.add_argument("--expert-parallel", action="store_true")
@@ -122,10 +124,23 @@ def _execute(a, p, group, evaluate):
             p.error("Use a separate output directory and positive finite learning rate")
         if not 0 <= a.min_mass <= 1 or (a.min_mass and not a.validation):
             p.error("min-mass needs a validation set and must be in [0,1]")
+        strict = a.strict_data_isolation or os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1"
+        history, data_bindings = None, {}
+        if strict:
+            from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+            if not a.validation:
+                p.error("Strict Indexer data isolation requires a validation file")
+            history = checkpoint_history(meta)
+            require_strict_history(history)
         if a.validation:
             from nanochat.training_routes.pipeline_audit import audit_stage_splits
-            audit_stage_splits([dict(name="indexer", mode="cpt",
-                                     args=["--train", str(a.data), "--validation", str(a.validation)])])
+
+            data_bindings = audit_stage_splits(
+                [dict(name="indexer", mode="cpt", args=["--train", str(a.data), "--validation", str(a.validation)])],
+                history=history, session_isolation=strict,
+                continual_paths=(a.continual_config,) if strict and a.continual_config else (),
+            )["indexer"]
         if a.initial_k is not None and a.initial_k < final:
             p.error("initial-k must be >= checkpoint budget")
         if not 0 <= a.lm_weight < float("inf") or not 0 < a.lr < float("inf"):
@@ -139,6 +154,9 @@ def _execute(a, p, group, evaluate):
             for layer in layers:
                 layer.observer = None
             continual = create(a.continual_config,model,tok,"indexer",meta)
+            if (strict and continual and (continual.contract.get("teacher") or {}).get(
+                    "checkpoint_id", meta["checkpoint_id"]) != meta["checkpoint_id"]):
+                raise ValueError("Strict Indexer replay requires verified teacher exposure")
             for layer in layers:
                 if not layer.reuse:
                     layer.observer = observer
@@ -172,7 +190,6 @@ def _execute(a, p, group, evaluate):
         total_targets = 0
         effective_updates = skipped_updates = 0
         if not evaluate:
-            import os
             from nanochat.training_ops.runtime import operations, Controls
             controls = Controls(operations(), "indexer", os.environ.get("NANOCHAT_BASE_DIR", a.output_dir),
                                 group.rank, group.size, device, ops_started, None, checkpoint_dir=a.output_dir)
@@ -336,6 +353,22 @@ def _execute(a, p, group, evaluate):
             print(json.dumps(quality, allow_nan=False))
             if quality["sparse_mass"] is None or quality["sparse_mass"] < a.min_mass:
                 raise ValueError("Indexer validation coverage below min-mass")
+        if strict:
+            from nanochat.training_routes.data_exposure import PROTOCOL, native_record, source_record
+
+            if any(fields[f"indexer_{label}_sha256"] != digest for label, (_, digest) in data_bindings.items()):
+                raise ValueError("Indexer input changed after the split audit")
+            sources = [native_record(label, path, digest, "cpt")
+                       for label, (path, digest) in data_bindings.items()]
+            if continual:
+                for domain in continual.contract["files"].values():
+                    for split, item in domain.items():
+                        role = "REPLAY_TRAIN" if split == "train" else "STAGE_VALIDATION"
+                        sources.append(source_record(item["path"], item["sha256"], role, "cpt"))
+            fields["local_data_exposure"] = {"protocol": PROTOCOL, "strict": True, "complete": True,
+                                             "sources": sources}
+            fields["data_exposure_parent"] = {"checkpoint_dir": str(a.source_dir.resolve()),
+                                               "checkpoint_id": meta["checkpoint_id"], "step": a.source_step}
         weights = checkpoint_weights(model)
         fields.update(controls.metadata())
         try:

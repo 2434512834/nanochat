@@ -8,13 +8,13 @@ from data.session_identity import SESSION_FIELDS
 
 DOCUMENT_FIELDS = ("document_id", "source_document_id", "source_document")
 SCOPE_FIELDS = ("source_namespace", "dataset_id", "source_id")
-DOCUMENT_COLUMNS = (*DOCUMENT_FIELDS, *SCOPE_FIELDS, "agent_metadata")
+DOCUMENT_COLUMNS = (*DOCUMENT_FIELDS, "agent_metadata")
 CORE_LINEAGE = {"group_id": "group", "parent_id": "sample", "sample_id": "sample",
                 "semantic_cluster": "semantic_cluster"}
 SESSION_LINEAGE = {**dict.fromkeys(SESSION_FIELDS, "conversation"), "family_id": "group",
                    "counterfactual_group": "group", "counterfactual_group_id": "group",
                    "problem_id": "problem_id"}
-LINEAGE_COLUMNS = (*DOCUMENT_COLUMNS, *CORE_LINEAGE, *SESSION_LINEAGE)
+LINEAGE_COLUMNS = (*DOCUMENT_COLUMNS, *SCOPE_FIELDS, *CORE_LINEAGE, *SESSION_LINEAGE)
 IDENTITY_VERSION = "source-scoped-lineage-v1"
 
 

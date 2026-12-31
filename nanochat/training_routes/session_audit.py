@@ -4,10 +4,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from data.document_identity import DOCUMENT_COLUMNS, document_ids
-from data.session_identity import SESSION_FIELDS, SESSION_VERSION
+from data.document_identity import LINEAGE_COLUMNS
+from data.session_identity import SESSION_VERSION
 from .admission import SplitGuard
-from .data_exposure import require_test_independence
+from .data_exposure import check_sources, require_test_independence
 
 
 def enabled(spec):
@@ -38,16 +38,17 @@ def scan_view(view, held_out, validation, inventory=None, *, dev_keys=()):
     if validation:
         verify_view(root, view)
     test_keys, validation_keys = set(), set(dev_keys)
+    sealed_sources = view.get("sealed_test_sources", ())
+    if validation and sealed_sources:
+        check_sources(sealed_sources, test_keys, train=False)
     for name, split, path in files(root, base_only=base_only):
-        if validation != (split != "train"):
+        if validation != (split != "train") or split == "test" and sealed_sources:
             continue
         target = (test_keys if split == "test" else validation_keys) if validation else held_out
         guard = SplitGuard("cpt" if name == "base" else "distill", held_out=target,
                            include_documents=True, session_isolation=True)
-        identifiers = (*SESSION_FIELDS, *DOCUMENT_COLUMNS, "source_id", "group_id", "family_id",
-                       "parent_id", "sample_id", "semantic_cluster")
         with pq.ParquetFile(path) as shard:
-            columns = [COLUMNS[name], *(k for k in identifiers if k in shard.schema_arrow.names)]
+            columns = [COLUMNS[name], *(key for key in LINEAGE_COLUMNS if key in shard.schema_arrow.names)]
             if name == "base" and "turns" in shard.schema_arrow.names:
                 columns.append("turns")
                 dialogue = SplitGuard("distill", held_out=target, session_isolation=True)
@@ -61,11 +62,8 @@ def scan_view(view, held_out, validation, inventory=None, *, dev_keys=()):
                             if decision["status"] != "accepted":
                                 raise ValueError("Unusable SFT conversation")
                             row["messages"] = decision["messages"]
-                        elif row.get("agent_metadata") is not None and "split" not in row["agent_metadata"]:
-                            # BASE conversion may retain lineage without a full agent episode.
-                            row["source_document"] = list(document_ids(row))
-                            del row["agent_metadata"]
-                        keys = guard.check(row, validation, test=split == "test")
+                        keys = guard.check(row, validation, test=split == "test",
+                                           allow_agent_lineage_only=name == "base")
                         if name == "base" and row.get("turns") is not None:
                             decision = classify_lccc_turns(row["turns"])
                             if decision["status"] != "accepted":

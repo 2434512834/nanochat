@@ -378,9 +378,20 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
     check_teacher_inputs(planned)
     view = spec.get("parquet_view")
     sessions = session_audit.enabled(spec)
-    if sessions and view is None and any(s["mode"] == "base" or
+    formal = spec.get("formal_window", {})
+    strict_lifecycle = formal.get("strict_data_isolation", False)
+    if sessions and view is None and not strict_lifecycle and any(s["mode"] == "base" or
             (s["mode"] == "sft" and "local_recipe" not in s) for s in planned):
         raise ValueError("Session isolation requires a bound Parquet view for BASE or Parquet SFT")
+    if strict_lifecycle and any("qwen4_teacher" in stage for stage in planned):
+        raise ValueError("Strict data isolation requires a checkpoint with verified Teacher ancestry")
+
+    def verify_exposure(checked):
+        if strict_lifecycle:
+            from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+            require_strict_history(checkpoint_history(checked))
+
     if view is not None:
         from scripts.text_inventory import verify_view
         verify_view(Path(view["directory"]), view)
@@ -436,6 +447,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                                                     verify_all_shards=True)
                 if meta["checkpoint_id"] != entry["checkpoint_id"]:
                     raise ValueError("Completed cycle checkpoint changed")
+                verify_exposure(meta)
             journal.finish([root / name for name in ("best.json", "promoted.json", "training_candidates.json",
                                                       "training.sha256") if (root / name).is_file()])
             return best
@@ -532,10 +544,14 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
         if window is not None and spec["formal_window"]["source"]:
             from nanochat.training_ops.formal_window import candidate
 
-            inherited = checkpoint_history(candidate(spec["formal_window"]["source"]))
+            source_meta = candidate(spec["formal_window"]["source"])
+            verify_exposure(source_meta)
+            inherited = checkpoint_history(source_meta)
             if inherited["unverified_checkpoints"]:
                 raise ValueError(f"Production data exposure ancestry is unverified: {inherited['unverified_checkpoints']}")
             extra["history"] = inherited
+        if strict_lifecycle:
+            extra["current_sources"] = formal.get("exposure_sources", ())
         local_stages = [s for s in stages if "local_recipe" in s]
         local = local_stages[0] if local_stages else None
         if local:
@@ -663,6 +679,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
             mode = stage["mode"]
             checked = _verify_candidate_checkpoint(output, step, purpose="model", verify_all_shards=True)
             require_eligible(checked)
+            verify_exposure(checked)
             uid = checked["checkpoint_id"]
             if "continual_config" in spec and not checked.get("continual"):
                 raise ValueError(f"{mode} checkpoint missing continual validation")
@@ -788,6 +805,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                     checked = _verify_candidate_checkpoint(output, checkpoint["step"], purpose="model",
                                                            verify_all_shards=True)
                 require_eligible(checked)
+                verify_exposure(checked)
                 if checkpoint_record(output, checkpoint["step"], checked) != checkpoint:
                     raise ValueError(f"Committed stage {index} checkpoint changed")
                 if entry["mode"] == "base":
@@ -840,6 +858,7 @@ def run_cycle(spec, run_native, evaluate, gate_rejected, *, admission=None, laun
                                                            verify_all_shards=True)
                     require_eligible(restored)
                     require_eligible(checked)
+                    verify_exposure(checked)
                     checkpoint = checkpoint_record(output, restored["step"], checked)
                     if checkpoint["checkpoint_id"] != restored["checkpoint_id"]:
                         raise ValueError("Formal promotion checkpoint changed")

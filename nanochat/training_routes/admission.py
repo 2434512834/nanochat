@@ -6,8 +6,8 @@ import math
 import re
 import unicodedata
 
-from data.document_identity import DOCUMENT_FIELDS, document_ids
-from data.session_identity import SESSION_FIELDS, compact_hash, session_keys
+from data.document_identity import DOCUMENT_FIELDS, document_ids, identity_value, lineage_keys
+from data.session_identity import compact_hash, session_keys
 
 
 def _unique_object(pairs):
@@ -233,18 +233,20 @@ class SplitGuard:
         self.session_isolation = session_isolation
         self.documents_only = documents_only
 
-    def check(self, row, validation, *, test=False):
+    def check(self, row, validation, *, test=False, allow_agent_lineage_only=False):
         if test:
             if not validation or row.get("split", "test") not in ("test", "sealed_test", "ood"):
                 raise ValueError("Test identity must belong to a held-out Test partition")
         else:
             validate_declared_split(row, validation)
-        keys = {("document", value) for value in document_ids(row)}
         if self.documents_only:
-            self._register(keys, validation)
+            self._register({("document", value) for value in document_ids(row)}, validation)
             return
+        keys = lineage_keys(row, extended=self.session_isolation)
         messages = None
         agent = row.get("agent_metadata")
+        if allow_agent_lineage_only and isinstance(agent, dict) and "split" not in agent:
+            agent = None  # A converted BASE document can carry only source-document lineage.
         if agent is not None:
             allowed = ("test", "sealed_test", "ood") if test else ("dev",) if validation else ("train",)
             declared = agent.get("split") if isinstance(agent, dict) else None
@@ -257,7 +259,7 @@ class SplitGuard:
                         raise ValueError(f"Inconsistent agent {field}")
                     namespace = {"group_id": "group", "semantic_cluster": "semantic_cluster",
                                  "counterfactual_group": "counterfactual"}.get(field, "sample")
-                    keys.add((namespace, str(value).strip()))
+                    keys.add((namespace, identity_value(agent, field, value, parent=row)))
         if self.mode == "cpt" and "order_id" in row:
             order = row["order_id"]
             if type(order) not in (str, int) or not str(order).strip():
@@ -288,23 +290,12 @@ class SplitGuard:
                 if agent is not None:
                     variants = variants[:1]
                 keys.update(("reward_question", item) for item in variants)
-        fields = {"group_id": "group", "parent_id": "sample", "sample_id": "sample",
-                  "semantic_cluster": "semantic_cluster"}
         if self.session_isolation:
             keys.update(_session_keys(row, messages))
             if self.mode == "dpo" and isinstance(row.get("chosen"), list):
                 context = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
                 for branch in preference_trajectories(row):
                     keys.update(_session_keys(row, context + branch))
-            fields.update(dict.fromkeys(SESSION_FIELDS, "conversation"))
-            fields.update(family_id="group", counterfactual_group="group", counterfactual_group_id="group",
-                          problem_id="problem_id")
-        for field, namespace in fields.items():
-            value = row.get(field)
-            if value is not None:
-                if type(value) not in (str, int) or not str(value).strip():
-                    raise ValueError(f"Invalid {field}")
-                keys.add((namespace, str(value).strip()))
         self._register(keys, validation)
         if self.session_isolation:
             return keys

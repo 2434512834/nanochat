@@ -1,5 +1,7 @@
 """Cross-entry-point regressions for local data and provenance."""
 
+import json
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -51,3 +53,164 @@ def test_fingerprinting_only_cannot_claim_complete_scan(tmp_path):
     report = audit_split_isolation(tmp_path, check_text=False)
     assert report["status"] == "NOT_VERIFIED"
     assert not report["complete"]
+
+
+def test_casefold_is_explicit_for_case_sensitive_corpora(tmp_path):
+    write_splits(tmp_path, train=[{"text": "Example Key A"}], val=[{"text": "example key a"}])
+    assert audit_split_isolation(tmp_path)["passed"]
+    audited = audit_split_isolation(tmp_path, casefold=True)
+    assert audited["status"] == "FAIL" and audited["counts"]["casefold"] == 1
+
+
+def test_fragment_containment_and_short_greetings_are_distinguished(tmp_path):
+    from nanochat.lifecycle_isolation import scan_fragments
+
+    excerpt = "仅供最终验证的上下文片段包含独特问题与完整作答以及对应引证"
+    write_splits(tmp_path, train=[{"text": "亲爱的您好。前置章节。" + excerpt + "。后续章节。"}],
+                 val=[{"text": "您好。今天有风。"}], test=[{"text": excerpt}])
+    shards = audit_split_isolation(tmp_path)["shards"]
+    matches = scan_fragments(shards)
+    assert matches["candidate_pairs"] == 1
+    assert matches["candidates"][0]["first"][0] == "test"
+    assert matches == scan_fragments(list(reversed(shards)))
+    assert matches["below_window"] == 1
+    with pytest.raises(ValueError, match="limit"):
+        scan_fragments(shards, max_docs=2)
+
+
+def approved_corpus(tmp_path, *, name="sample"):
+    from data.parquet.convert_to_parquet import convert_datasets
+    from nanochat.lifecycle_isolation import audit_corpus
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for split, text in {
+        "train": "Pretraining examples about restoring antique timepieces.",
+        "val": "Review how honey bees locate flowers across a meadow.",
+        "test": "Held-out geometric puzzles with entirely unique drawings.",
+    }.items():
+        (source / f"{split}.jsonl").write_text(json.dumps({"text": text, "origin": split}) + "\n", encoding="utf-8")
+    config = {"datasets": [{"name": name, "path": "source", "document_id_field": "origin",
+                            "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")}}]}
+    convert_datasets(config, tmp_path, tmp_path / "out")
+    root, proof = tmp_path / "out" / name, tmp_path / "proof"
+    assert audit_corpus(root, proof)["status"] == "PASS"
+    return root, proof
+
+
+@pytest.mark.parametrize("artifact", ["shard", "manifest", "near-review"])
+def test_report_binds_mutations_after_admission(tmp_path, artifact):
+    from nanochat.lifecycle_isolation import bind_report
+
+    root, proof = approved_corpus(tmp_path)
+    report = proof / "split_isolation_report.json"
+    inventory = audit_split_isolation(root, check_text=False)
+    assert bind_report(report, inventory)["status"] == "PASS"
+    if artifact == "shard":
+        path = next((root / "train").glob("*.parquet"))
+        pq.write_table(pa.table({"text": ["Changed after admission"]}), path)
+    elif artifact == "manifest":
+        with (root / "manifest.json").open("a", encoding="utf-8") as stream:
+            stream.write("\n")
+    else:
+        (proof / "near_duplicate_review.jsonl").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed|differs"):
+        bind_report(report, audit_split_isolation(root, check_text=False))
+
+
+def test_sealed_keys_block_model_selection_without_the_raw_test(tmp_path):
+    from nanochat.lifecycle_isolation import bind_report
+    from nanochat.training_routes.admission import prompt_key
+    from nanochat.training_routes.data_exposure import base_records, check_sources, require_test_independence
+
+    root, proof = approved_corpus(tmp_path)
+    inventory = audit_split_isolation(root, check_text=False)
+    records = base_records({"shards": inventory["shards"],
+                            "lifecycle": {"dataset": bind_report(proof / "split_isolation_report.json", inventory)}})
+    test_sources = [row for row in records if row["data_role"] == "SEALED_FINAL_TEST"]
+    next((root / "test").glob("*.parquet")).unlink()
+    held = set()
+    check_sources(test_sources, held, train=False)
+    with pytest.raises(ValueError, match="Reserved Test"):
+        require_test_independence({("prompt", prompt_key("Held-out geometric puzzles with entirely unique drawings."))}, held)
+    assert any(row["data_role"] == "TOKENIZER_TRAIN" for row in records)
+
+
+def test_strict_ancestry_rechecks_independent_audit_dependencies(tmp_path):
+    from nanochat.lifecycle_isolation import bind_report
+    from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+    root, proof = approved_corpus(tmp_path)
+    inventory = audit_split_isolation(root, check_text=False)
+    dataset = bind_report(proof / "split_isolation_report.json", inventory)
+    saved = {"checkpoint_id": "qualified-base", "training_data_identity": {
+        "shards": inventory["shards"], "isolation": {"complete": True},
+        "lifecycle": {"dataset": dataset, "tokenizer": {"status": "PASS"}},
+    }}
+    history = checkpoint_history(saved)
+    require_strict_history(history)
+    with (proof / "fragment_report.json").open("a", encoding="utf-8") as stream:
+        stream.write("\n")
+    with pytest.raises(ValueError, match="dependency changed"):
+        require_strict_history(history)
+
+
+def test_formal_base_uses_the_same_admission_and_sealed_sources(tmp_path):
+    from nanochat.training_ops.formal_recipe import _bind_isolation
+    from scripts.training_cli import base_parser
+
+    root, proof = approved_corpus(tmp_path, name="base")
+    report = proof / "split_isolation_report.json"
+    stage = {"mode": "base", "args": ["--dataset-path=data/base"]}
+    spec = {"stages": [stage], "training_ops": {"data_quality": {"isolation_reports": {"base": str(report)}}},
+            "formal_window": {"strict_data_isolation": True}}
+    _bind_isolation(spec, root.parent)
+    args = base_parser().parse_args(stage["args"])
+    assert args.strict_data_isolation and args.data_isolation_report == str(report)
+    assert args.dataset_path == [str(root)]
+    sources = spec["formal_window"]["exposure_sources"]
+    assert [row["representation"] for row in sources if row["data_role"] == "SEALED_FINAL_TEST"] == ["protected_keys"]
+    assert all("/test/" not in row["path"] for row in sources)
+
+
+def test_checkpoint_detects_a_changed_stage_exposure(tmp_path):
+    from dataclasses import asdict
+    from nanochat.checkpoint_manager import CheckpointError, load_checkpoint, save_checkpoint
+    from nanochat.training_routes.data_exposure import PROTOCOL
+    from test_checkpoint_manager import checkpoint_weights_fixture, make_tokenizer, small_config
+
+    tokenizer = make_tokenizer()
+    exposure = {"protocol": PROTOCOL, "strict": True, "complete": True, "sources": []}
+    parent = {"checkpoint_dir": str(tmp_path / "parent"), "step": 100, "checkpoint_id": "a" * 32}
+    save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tokenizer), None,
+                    {"model_config": asdict(small_config(tokenizer)), "local_data_exposure": exposure,
+                     "data_exposure_parent": parent}, tokenizer=tokenizer)
+    load_checkpoint(tmp_path, 1, "cpu")
+    path = tmp_path / "meta_000001.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["local_data_exposure"]["complete"] = False
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(CheckpointError, match="stage data exposure SHA-256 mismatch"):
+        load_checkpoint(tmp_path, 1, "cpu")
+
+
+@pytest.mark.parametrize("role", ["TOKENIZER_TRAIN", "TEACHER_TRAIN", "REPLAY_TRAIN"])
+def test_upstream_training_roles_are_checked(role, tmp_path):
+    from nanochat.dataset_isolation import checked_sha256
+    from nanochat.training_routes.admission import prompt_key
+    from nanochat.training_routes.data_exposure import check_sources, source_record
+
+    row = tmp_path / "history.jsonl"
+    row.write_text('{"text":"Same protected example"}\n', encoding="utf-8")
+    source = source_record(row, checked_sha256(row)[0], role, "cpt")
+    check_sources([source], {("prompt", prompt_key("Separate evaluation"))}, train=True)
+    with pytest.raises(ValueError, match=f"Historical {role}.*Validation leakage"):
+        check_sources([source], {("prompt", prompt_key("Same protected example"))}, train=True)
+
+
+def test_unknown_checkpoint_cannot_enter_strict_history():
+    from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+    history = checkpoint_history({"checkpoint_id": "legacy"})
+    with pytest.raises(ValueError, match="ancestry is unverified"):
+        require_strict_history(history)

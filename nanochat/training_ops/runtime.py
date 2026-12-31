@@ -60,6 +60,8 @@ def cycle_environment(spec, root):
     env = {"NANOCHAT_OPS_PLAN": str(root / "plan.json"),
            "NANOCHAT_OPS_DIGEST": digest(spec),
            "NANOCHAT_TOKENIZER_SHA256": spec["training_ops"]["tokenizer"]["sha256"]}
+    if spec.get("formal_window", {}).get("strict_data_isolation"):
+        env["NANOCHAT_STRICT_DATA_ISOLATION"] = "1"
     previous = {k: os.environ.get(k) for k in env}
     try:
         os.environ.update(env)

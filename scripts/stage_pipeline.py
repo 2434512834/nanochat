@@ -216,8 +216,9 @@ def run_pipeline(path, *, on_promotion=None):
     if "checkpoint_id" in source and source["checkpoint_id"] != source_meta["checkpoint_id"]:
         raise ValueError("Pipeline source checkpoint changed")
     history = checkpoint_history(source_meta) if audit_requested else None
-    if history and history["unverified_checkpoints"] and any("stage_contract" in stage for stage in stages):
-        raise ValueError(f"Production data exposure ancestry is unverified: {history['unverified_checkpoints']}")
+    if history and any("stage_contract" in stage for stage in stages):
+        from nanochat.training_routes.data_exposure import require_strict_history
+        require_strict_history(history)
     checked = (audit_stage_splits(stages, cases, session_isolation=True, history=history)
                if audit_requested else {})
     if gate or matrix:
@@ -301,6 +302,8 @@ def run_pipeline(path, *, on_promotion=None):
                 command.extend(["--parallel", "data"])
             if checked:
                 command.extend(["--expected-data-sha256", json.dumps(data_sha256, sort_keys=True)])
+            if "stage_contract" in stage:
+                command.append("--strict-data-isolation")
             subprocess.run(command + stage.get("args", []), check=True)
 
         metadata = _verify_candidate_checkpoint(output, step, purpose="model", verify_all_shards=stage["_formal"])

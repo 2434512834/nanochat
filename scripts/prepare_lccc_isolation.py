@@ -156,18 +156,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--source-manifest", type=Path)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("The dataset output already exists")
     if sha256_file(args.archive) != ARCHIVE_SHA256:
         parser.error("LCCC archive SHA256 changed")
+    if args.source_manifest is not None and args.source_manifest.exists():
+        parser.error("The source manifest output already exists")
+    with ZipFile(args.archive) as source:
+        members = {entry.filename: entry.file_size for entry in source.infolist()}
     selected, rejected, duplicates = select(args.archive)
+    if sha256_file(args.archive) != ARCHIVE_SHA256:
+        parser.error("LCCC archive changed while selecting the acceptance data")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as temp:
         stage = Path(temp) / "dataset"
         stage.mkdir()
         publish(stage, selected, rejected, duplicates)
         stage.rename(args.output)
+    if args.source_manifest is not None:
+        source = {"dataset": DATASET, "revision": REVISION, "url": "https://www.modelscope.cn/datasets/OmniData/LCCC",
+                  "source_name": "raw/LCCC-base-split.zip", "license_label": "LCCC Custom",
+                  "license_evidence": "ModelScope historical source manifest",
+                  "local_archive": str(args.archive.resolve()), "bytes": args.archive.stat().st_size,
+                  "sha256": ARCHIVE_SHA256, "members": members}
+        with args.source_manifest.open("x", encoding="utf-8") as stream:
+            json.dump(source, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
     print(json.dumps({split: len(rows) for split, rows in selected.items()}))
 
 

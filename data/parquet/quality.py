@@ -394,6 +394,7 @@ def near_duplicate_full_scan(
     max_index_postings: int = 5_000_000,
     max_index_shingles: int = 5_000_000,
     max_candidate_comparisons: int = 10_000_000,
+    output_dir: str | Path | None = None,
 ) -> dict:
     """Scan all cross-split pairs using an exact-recall Jaccard prefix filter.
 
@@ -404,6 +405,7 @@ def near_duplicate_full_scan(
     that is reported as truncated and likewise cannot pass split-audit.
     """
     import pyarrow.parquet as pq
+    from nanochat.dataset_isolation import checked_sha256, shard_stat
 
     if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
             or not math.isfinite(threshold) or not 0 < threshold <= 1):
@@ -413,20 +415,25 @@ def near_duplicate_full_scan(
     if any(type(value) is not int or value < 1 for value in limits):
         raise ValueError("full-scan resource limits must be positive integers")
     directory = Path(dataset_dir).resolve()
-    verify_manifest(directory)
     manifest_path = directory / "manifest.json"
+    manifest_digest, manifest_stamp = checked_sha256(manifest_path)
     manifest = parse_training_row(manifest_path.read_text(encoding="utf-8"))
+    inventory = listed_shards(manifest.get("splits"))
+    stamps = {shard: shard_stat(directory / shard) for shard in inventory}
+    verify_manifest(directory)
     if not {"train", "val", "test"}.issubset(manifest["splits"]):
         raise ValueError("full-scan requires train, val and test splits")
-    candidate_path = directory / "near_duplicate_review.jsonl"
-    report_path = directory / "near_duplicate_report.json"
+    output = directory if output_dir is None else Path(output_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    candidate_path = output / "near_duplicate_review.jsonl"
+    report_path = output / "near_duplicate_report.json"
     if candidate_path.exists() or report_path.exists():
         raise FileExistsError("near-duplicate report already exists for this dataset version")
 
     heldout = []
     postings = defaultdict(list)
     posting_count = shingle_count = compared = comparisons = candidates = written = 0
-    temporary = directory / f".near_duplicate_review.{uuid4().hex}.tmp"
+    temporary = output / f".near_duplicate_review.{uuid4().hex}.tmp"
     ratio = Fraction(str(threshold))
     # Any fixed order gives the same prefix-filter recall. Visit rare held-out
     # shingles first so common Wikipedia phrases do not flood the candidate set.
@@ -442,8 +449,10 @@ def near_duplicate_full_scan(
                         frequency_rows += 1
                         shingles = _character_shingles(text)
                         frequency_entries += len(shingles)
-                        if frequency_rows > max_index_docs or frequency_entries > max_index_shingles:
-                            raise ValueError("full-scan held-out prefix order exceeds the index limits")
+                        if frequency_rows > max_index_docs:
+                            raise ValueError("full-scan held-out prefix order exceeds max_index_docs")
+                        if frequency_entries > max_index_shingles:
+                            raise ValueError("full-scan held-out prefix order exceeds max_index_shingles")
                         frequency.update(shingles)
 
     def shingle_order(shingle):
@@ -514,10 +523,14 @@ def near_duplicate_full_scan(
         expected_rows = sum(info["rows"] for info in manifest["splits"].values())
         if compared != expected_rows:
             raise ValueError("full-scan did not cover every manifest row")
+        if (checked_sha256(manifest_path) != (manifest_digest, manifest_stamp)
+                or {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")} != inventory
+                or any(shard_stat(directory / shard) != stamp for shard, stamp in stamps.items())):
+            raise ValueError("Dataset changed during the full near-duplicate scan")
         report = {
             "method": FULL_SCAN_METHOD,
             "prefix_order": "held-out-document-frequency-then-lexical",
-            "source_manifest_sha256": sha256_file(manifest_path),
+            "source_manifest_sha256": manifest_digest,
             "threshold": threshold, "max_docs": max_docs, "max_pairs": max_pairs,
             "min_chars": 1, "max_chars": max_chars,
             "max_index_docs": max_index_docs,
@@ -531,9 +544,10 @@ def near_duplicate_full_scan(
             "skipped_short": 0, "skipped_long": 0,
             "candidate_pairs": candidates, "review_pairs": written,
             "review_truncated": candidates > written,
+            "status": "INCOMPLETE" if candidates > written else "NEEDS_REVIEW" if candidates else "PASS",
             "auto_removed": 0, "manual_review_required": True,
         }
-        return _publish_near_review(directory, temporary, report)
+        return _publish_near_review(output, temporary, report)
     finally:
         temporary.unlink(missing_ok=True)
         temporary.with_suffix(".json").unlink(missing_ok=True)

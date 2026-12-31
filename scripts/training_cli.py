@@ -138,6 +138,8 @@ def base_parser():
                         help="optional per-rank SQLite directory for exact successful-update sample exposure audit")
     parser.add_argument("--reject-cross-split-duplicates", action=argparse.BooleanOptionalAction, default=True,
                         help="scan BASE splits for duplicate text (default on); off still binds shard hashes")
+    parser.add_argument("--data-isolation-report", help="Use an independently audited and sealed dataset")
+    parser.add_argument("--strict-data-isolation", action="store_true", help="Require the independent isolation proof")
     parser.add_argument("--independent-documents", action=argparse.BooleanOptionalAction, default=None,
                         help="Protect independent documents packed in one row, with continuous RoPE positions")
     # FP8 training
@@ -336,6 +338,8 @@ def sft_parser():
     parser.add_argument("--tokenized-cache-dir", help="Optional directory for persistent rendered SFT examples")
     parser.add_argument("--reject-cross-split-duplicates", action="store_true",
                         help="require a local converted manifest and reject normalized exact duplicates across splits")
+    parser.add_argument("--data-isolation-report", help="Require an independently audited local SFT dataset")
+    parser.add_argument("--strict-data-isolation", action="store_true", help="Require complete data exposure ancestry")
     parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
     parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
     parser.add_argument("--sft-shuffle-seed", type=int, default=42, help="seed for reproducible fixed-step SFT epoch permutations")

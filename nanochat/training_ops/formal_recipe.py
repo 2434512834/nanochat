@@ -144,6 +144,8 @@ def compile_window(window):
     formal = dict(base_template=deepcopy(base), source=source, context=context,
                   selected=[k for k in selected if k in TRAIN],
                   slots=[k for k in window.slots if k.split("-")[0] in TRAIN])
+    if config["format"] == "formal-window-v2":
+        formal["strict_data_isolation"] = True
     plan = window.root / "cycle" / "plan.json"
     legacy = (window.resume and plan.is_file() and
               not any("stage_contract" in stage for stage in read(plan)["stages"]))
@@ -188,7 +190,7 @@ def compile_window(window):
             recipe = operations.get("sft", {}).get("recipe")
             if recipe:
                 sft_cycle.bind(stage, recipe, conditional_embedding=config.get("conditional_embedding", False))
-            elif source or config.get("conditional_embedding"):
+            elif (source and not formal.get("strict_data_isolation")) or config.get("conditional_embedding"):
                 raise ValueError("SFT after an imported parent or with controls requires a frozen local recipe")
         else:
             stage = deepcopy(config.get("native", {}).get(key, defaults.get(mode)))
@@ -282,6 +284,10 @@ def admit(window, spec):
         model = preview_model(args, tok.get_vocab_size(), args.compute_dtype).config
     else:
         meta = candidate(source)
+        if formal.get("strict_data_isolation"):
+            from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+            require_strict_history(checkpoint_history(meta))
         if meta["tokenizer"]["sha256"] != ops["tokenizer"]["sha256"]:
             raise ValueError("Imported model and tokenizer differ")
         model = model_config_from_checkpoint(meta)
@@ -291,8 +297,10 @@ def admit(window, spec):
         view, manifest = prepare_exact_view(Path(config["data_root"]), window.root / "views", cases,
                                             base_only=not stage or recipe is not None)
         bind_view(spec, view, manifest)
-        if session_audit.enabled(spec):
-            launch_text.check_inputs(spec, check_parquet=False)
+    if formal.get("strict_data_isolation"):
+        _bind_isolation(spec, config["data_root"])
+    if "parquet_view" in spec and session_audit.enabled(spec):
+        launch_text.check_inputs(spec, check_parquet=False)
     root = Path(spec["run_dir"])
     context = mid_train.check_context(spec.get("mid_training", {"stages": []}),
                                      formal.get("mid_input_context", args.max_seq_len))
@@ -326,3 +334,48 @@ def admit(window, spec):
     restored = admission._restore(root, spec, ops)
     return dict(status="READY_WITH_WARNINGS", resources=resources, sources=sources, sft=sft, resume=restored,
                 plan_sha256=digest(spec), warnings=["Capacity is estimated. Lease completion is not guaranteed."])
+
+
+def _bind_isolation(spec, data_root):
+    """Use the proved originals for training and the hashes of Test for promotion gates."""
+    from nanochat.dataset_isolation import audit_split_isolation
+    from nanochat.lifecycle_isolation import bind_report
+    from nanochat.training_routes.data_exposure import base_records, source_record
+
+    view = spec.get("parquet_view")
+    reports = spec["training_ops"].get("data_quality", {}).get("isolation_reports", {})
+    sources = []
+    proofs = {}
+    for stage in spec["stages"]:
+        mode = stage["mode"]
+        if mode not in ("base", "sft"):
+            continue
+        name, option = ("base", "dataset-path") if mode == "base" else ("dialogue", "sft-dataset-path")
+        directory = (Path(data_root) / name).resolve()
+        inventory = audit_split_isolation(directory, check_text=False)
+        proof = bind_report(reports[mode], inventory)
+        if view is not None:
+            original = {name + "/" + Path(row["path"]).relative_to(directory).as_posix(): row["sha256"]
+                        for row in inventory["shards"]}
+            staged = {key: digest for key, digest in view["shards"].items() if key.startswith(name + "/")}
+            if original != staged:
+                raise ValueError(f"The staged {mode.upper()} view differs from its complete source isolation report")
+        if mode == "base":
+            sources.extend(base_records({"shards": inventory["shards"], "lifecycle": {"dataset": proof}}))
+        else:
+            roles = {"train": "STAGE_TRAIN", "val": "STAGE_VALIDATION"}
+            sources.extend(source_record(row["path"], row["sha256"], roles[row["split"]], "distill",
+                                         representation="dialogue_parquet") for row in inventory["shards"]
+                           if row["split"] in roles)
+            sealed = proof["sealed_test_keys"]
+            sources.append(source_record(sealed["path"], sealed["sha256"], "SEALED_FINAL_TEST", "cpt",
+                                         representation="protected_keys"))
+        proofs[mode] = proof
+        _replace(stage, option, str(directory))
+        _replace(stage, "data-isolation-report", proof["report"]["path"])
+        if "--strict-data-isolation" not in stage["args"]:
+            stage["args"].append("--strict-data-isolation")
+    spec["formal_window"]["dataset_proofs"] = proofs
+    spec["formal_window"]["exposure_sources"] = sources
+    if view is not None:
+        view["sealed_test_sources"] = [row for row in sources if row["data_role"] == "SEALED_FINAL_TEST"]

@@ -141,6 +141,8 @@ def main(mode):
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--expected-data-sha256", type=parse_training_row, default=argparse.SUPPRESS,
                         help=argparse.SUPPRESS)
+    parser.add_argument("--strict-data-isolation", action="store_true",
+                        help="Require verified tokenizer and training ancestry before admitting this stage")
     parser.add_argument("--max-seq-len", type=int)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
@@ -587,10 +589,13 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         parser.error("Overlap width exceeds all validation documents")
     from nanochat.training_routes.data_exposure import (
         PROTOCOL, TEST_ROLES, TRAIN_ROLES, checkpoint_history, check_sources, native_record,
-        require_test_independence, source_record,
+        require_strict_history, require_test_independence, source_record,
     )
 
+    strict = getattr(args, "strict_data_isolation", False) or os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1"
     history = checkpoint_history(source) if guard and args.data_guard != "off" else None
+    if strict:
+        require_strict_history(history)
     auxiliary_sources = []
     auxiliary_known = True
     protected_test = set()
@@ -599,6 +604,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     if meta is not None and meta.get("checkpoint_id") != source["checkpoint_id"]]
         for teacher in teachers:
             exposure = checkpoint_history(teacher)
+            if strict:
+                require_strict_history(exposure)
             auxiliary_known &= not exposure["unverified_checkpoints"]
             for item in exposure["sources"]:
                 role = "TEACHER_TRAIN" if item["data_role"] in TRAIN_ROLES else item["data_role"]
@@ -606,13 +613,13 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                                                        representation=item["representation"]))
         if reward_path:
             exposure = head.get("data_exposure", {})
-            auxiliary_known &= exposure.get("protocol") == PROTOCOL
+            auxiliary_known &= exposure.get("protocol") == PROTOCOL and (not strict or exposure.get("strict") is True)
             auxiliary_sources.extend(exposure.get("sources", ()))
         history["sources"].extend(auxiliary_sources)
         check_sources((item for item in history["sources"] if item["data_role"] in TEST_ROLES),
                       protected_test, train=False)
         require_test_independence(guard.held_out, protected_test)
-        check_sources(history["sources"], guard.held_out, train=True)
+        check_sources(history["sources"], guard.held_out | protected_test, train=True)
         guard.held_out.update(protected_test)
         check_sources((item for item in history["sources"] if item["data_role"] not in TEST_ROLES),
                       guard.held_out, train=False)
@@ -632,6 +639,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             require_test_independence(continual_selection, protected_test)
         auxiliary_sources.extend(continual_sources)
         auxiliary_known &= (continual.contract.get("teacher") or {}).get("checkpoint_id", source["checkpoint_id"]) == source["checkpoint_id"]
+    if strict and not auxiliary_known:
+        raise ValueError("Strict data isolation requires verified Reward and Replay teacher exposure")
     train, train_identity = load_split("train", encode)
     if mode == "cpt" and args.selection_manifest is not None:
         from nanochat.corpus.difference import bind_selection
@@ -787,6 +796,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                       "complete": args.data_guard != "off" and auxiliary_known,
                       "sources": [native_record(name, row["path"], row["sha256"], mode)
                                   for name, row in inputs.items() if name != "schedule"] + auxiliary_sources}
+    if strict:
+        local_exposure["strict"] = True
+        settings["strict_data_isolation"] = True
     if hasattr(args, "stage_kind"):
         from nanochat.training_ops.formal_registry import REGISTRY
         binding["stage_identity"] = REGISTRY[args.stage_kind].identity()
@@ -1158,8 +1170,15 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             model.train()
             last_saved_step = completed
             last_saved_at = time.monotonic()
+            measure_updates = (mode == "cpt" and device.type == "cuda" and group.size == 1
+                               and os.environ.get("NANOCHAT_MEASURE_CUDA") == "1")
             for update in range(completed + 1, args.steps + 1):
                 step = update - 1
+                if measure_updates:
+                    torch.cuda.synchronize(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                    update_started = time.monotonic()
+                    measured_loss = torch.zeros((), device=device, dtype=torch.float32)
                 stopping, budget_stopped = stop_flags(
                     signals.requested,
                     budget_guard is not None and not budget_guard.can_start_step(args.budget_expected_step_seconds),
@@ -1269,6 +1288,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                             raise ValueError(f"Nonfinite training loss on update {update}")
                         if evidence:
                             evidence.supervised(loss, weight / total_weight, examples[i])
+                        if measure_updates:
+                            measured_loss.add_(loss.detach().float(), alpha=weight / total_weight)
                         (loss * (weight / total_weight)).backward()
                 if adaptive:
                     for name in sorted(success):
@@ -1314,6 +1335,17 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                         retention = candidate["best"]
                 else:
                     optimizer.step(**step_options)
+                if measure_updates:
+                    torch.cuda.synchronize(device)
+                    print(json.dumps({
+                        "event": "update",
+                        "step": update,
+                        "valid_targets": int(total_weight),
+                        "loss_per_target": measured_loss.item(),
+                        "step_seconds": time.monotonic() - update_started,
+                        "peak_allocated": torch.cuda.max_memory_allocated(device),
+                        "peak_reserved": torch.cuda.max_memory_reserved(device),
+                    }, allow_nan=False), flush=True)
                 if mode == "rlvr" and joint and args.joint_rollout_audit:
                     for report in metrics["tasks"].values():
                         report["successful_updates"] = args.policy_epochs if report["active_groups"] else 0

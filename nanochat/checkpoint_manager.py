@@ -350,6 +350,18 @@ def _training_data_identity_sha256(metadata):
     return _state_sha256(identity)
 
 
+def _stage_data_exposure_sha256(metadata):
+    version = metadata.get("data_exposure_binding_version")
+    if version is None:
+        return None
+    exposure = metadata.get("local_data_exposure")
+    stage = metadata.get("stage_training") or {}
+    parent = stage.get("source") or metadata.get("sft_parent") or metadata.get("data_exposure_parent")
+    if version != 1 or not isinstance(exposure, dict) or exposure.get("strict") is not True or not parent:
+        raise ValueError("Invalid strict stage data exposure binding")
+    return _state_sha256({"exposure": exposure, "parent": parent, "reference": stage.get("reference")})
+
+
 def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_data,
                         tokenizer, digest, ranks, model_binding):
     model_name = f"model_{step:06d}.pt"
@@ -374,7 +386,10 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
         os.replace(snapshot_stage, snapshot_path)
     _sync_directory(tokenizer_dir)
 
+    if (meta_data.get("local_data_exposure") or {}).get("strict") is True:
+        meta_data = {**meta_data, "data_exposure_binding_version": 1}
     data_identity_sha256 = _training_data_identity_sha256(meta_data)
+    exposure_sha256 = _stage_data_exposure_sha256(meta_data)
     # Dataset identity alone cannot detect a valid-looking edit to a saved
     # cursor or pending document offset. Bind the exact replay state as well.
     replay = meta_data.get("dataloader") if ranks else None
@@ -393,6 +408,7 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
         "tokenizer_sha256": digest,
         "model_config_sha256": model_binding["model_config_sha256"],
         **({"training_data_identity_sha256": data_identity_sha256} if data_identity_sha256 else {}),
+        **({"stage_data_exposure_sha256": exposure_sha256} if exposure_sha256 else {}),
         **replay_bindings,
         "model_state_dict": model_data,
     })
@@ -660,10 +676,13 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
         raise _checkpoint_error(directory, step, "model tokenizer SHA-256 mismatch between weights and metadata")
     try:
         data_identity_sha256 = _training_data_identity_sha256(metadata)
+        exposure_sha256 = _stage_data_exposure_sha256(metadata)
     except ValueError as error:
         raise _checkpoint_error(directory, step, str(error)) from error
     if model_data.get("training_data_identity_sha256") != data_identity_sha256:
         raise _checkpoint_error(directory, step, "training data identity SHA-256 mismatch between weights and metadata")
+    if model_data.get("stage_data_exposure_sha256") != exposure_sha256:
+        raise _checkpoint_error(directory, step, "stage data exposure SHA-256 mismatch between weights and metadata")
     if verify_replay and metadata["optimizer_ranks"]:
         if model_data.get(EXECUTION_VERSION_FIELD) != metadata.get(EXECUTION_VERSION_FIELD):
             raise _checkpoint_error(directory, step, "training execution version binding differs")

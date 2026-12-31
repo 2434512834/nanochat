@@ -6,8 +6,7 @@ from collections import OrderedDict
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from data.document_identity import DOCUMENT_COLUMNS
-from data.session_identity import SESSION_FIELDS
+from data.document_identity import LINEAGE_COLUMNS
 from data.text_signals import has_visible_text
 from nanochat.dataset import get_parquet_paths
 from nanochat.tokenizer import render_complete_assistant_prefix
@@ -19,8 +18,8 @@ ROW_GROUP_CACHE_BYTES = 64 * 1024 * 1024
 class LCCC(Task):
     def __init__(self, dataset_path, split, *, include_identity=False, **kwargs):
         super().__init__(**kwargs)
-        self._identity_fields = (*SESSION_FIELDS, *DOCUMENT_COLUMNS, "source_id", "group_id", "family_id",
-                                 "parent_id", "semantic_cluster") if include_identity else ()
+        self._identity_fields = (tuple(field for field in (*LINEAGE_COLUMNS, "dataset_revision", "identity_basis")
+                                       if field != "sample_id") if include_identity else ())
         self._groups = []
         self._group_columns = []
         self._group_ends = []

@@ -721,6 +721,12 @@ optimizer.set_gradient_policy(args.max_grad_norm)
 watch_updates(optimizer)
 
 # SFT data mixture and DataLoader
+prior_admission = (meta.get("local_data_exposure") or {}).get("admission") if resuming else None
+isolation_report_path = args.data_isolation_report or (prior_admission or {}).get("report", {}).get("path")
+strict_data = bool(isolation_report_path or args.strict_data_isolation
+                   or os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1")
+if strict_data and (not isolation_report_path or not args.sft_dataset_path or test_eval_steps):
+    parser.error("Strict SFT requires a local isolation report and external sealed Test evaluation")
 validation_partition = None
 public_mix = False
 if local_mix:
@@ -812,7 +818,7 @@ if public_mix:
     ])
 elif args.verifiable_task_dir and test_eval_steps:
     datasets["test"] = verified["test"]
-elif args.sft_dataset_path and (test_eval_steps or (Path(args.sft_dataset_path) / "test").is_dir()):
+elif args.sft_dataset_path and not strict_data and (test_eval_steps or (Path(args.sft_dataset_path) / "test").is_dir()):
     datasets["test"] = LCCC(args.sft_dataset_path, "test", include_identity=True)
 
 validation_rows = val_eval_steps * args.device_batch_size * ddp_world_size
@@ -1174,6 +1180,14 @@ from nanochat.training_routes.data_exposure import PROTOCOL, source_record
 audit_status = [None, None, None, None]
 if master_process:
     try:
+        admission = None
+        if strict_data:
+            from nanochat.dataset_isolation import audit_split_isolation
+            from nanochat.lifecycle_isolation import bind_report
+
+            admission = bind_report(isolation_report_path, audit_split_isolation(args.sft_dataset_path, check_text=False))
+            if resuming and admission != prior_admission:
+                raise ValueError("SFT isolation proof differs from the checkpoint")
         started = time.monotonic()
         audit_status[0], reused = audit_sft_splits(
             build_packer("train"), build_packer("val"),
@@ -1195,20 +1209,34 @@ if master_process:
             print0(f"SFT Base exposure audit: {audit_status[2]['status']}")
         if args.sft_dataset_path:
             from nanochat.dataset_isolation import checked_sha256
-            from nanochat.training_routes.data_exposure import checkpoint_history, check_sources
+            from nanochat.training_routes.data_exposure import (
+                TEST_ROLES, checkpoint_history, check_sources, require_strict_history, require_test_independence,
+            )
 
             roles = {"train": "STAGE_TRAIN", "val": "STAGE_VALIDATION", "test": "PUBLIC_TEST"}
             sources = [source_record(path, checked_sha256(path)[0], roles[split], "distill",
                                      representation="dialogue_parquet")
                        for split, dataset in datasets.items() for path in sorted({p for p, _ in dataset._groups})]
-            if not resuming:
+            if admission is not None:
+                protected = admission["sealed_test_keys"]
+                sources.append(source_record(protected["path"], protected["sha256"], "SEALED_FINAL_TEST", "cpt",
+                                             representation="protected_keys"))
+            if not resuming or strict_data:
                 history = checkpoint_history(meta)
+                if strict_data:
+                    require_strict_history(history)
                 held = set()
-                check_sources(sources, held, train=False)
+                check_sources((item for item in sources if item["data_role"] not in TEST_ROLES), held, train=False)
+                reserved = set()
+                check_sources((item for item in [*sources, *history["sources"]] if item["data_role"] in TEST_ROLES),
+                              reserved, train=False)
+                require_test_independence(held, reserved)
+                held.update(reserved)
                 check_sources(history["sources"], held, train=True)
                 check_sources(history["sources"], held, train=False)
                 check_sources(sources, held, train=True)
-            audit_status[3] = {"protocol": PROTOCOL, "complete": "test" in datasets, "sources": sources}
+            audit_status[3] = {"protocol": PROTOCOL, "complete": strict_data or "test" in datasets, "sources": sources,
+                               **({"strict": True, "admission": admission} if strict_data else {})}
     except Exception as error:
         audit_status[1] = f"{type(error).__name__}: {error}"
 if ddp:

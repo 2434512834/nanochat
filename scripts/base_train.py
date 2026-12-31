@@ -590,16 +590,55 @@ if resuming:
         parser.error("Unsupported checkpoint FFN width policy")
     if args.dataset_path is None:
         args.dataset_path = saved_user_config.get("dataset_path")
+    prior_lifecycle = (meta_data.get("training_data_identity") or {}).get("lifecycle")
+    if prior_lifecycle is not None and args.data_isolation_report is None:
+        args.data_isolation_report = prior_lifecycle["dataset"]["report"]["path"]
     check_offline_resources()
 
 
 def audit_training_data(resume_metadata=None):
+    strict = bool(args.data_isolation_report or args.strict_data_isolation
+                  or os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1")
+    if strict and (not args.data_isolation_report or not args.reject_cross_split_duplicates):
+        raise ValueError("Strict BASE data isolation requires --data-isolation-report and enabled isolation")
     report, snapshot = admit_base_dataset(
         args.dataset_path, Path(base_dir) / "data_quality" / output_dirname,
         continual_config=args.continual_config,
-        check_text=args.reject_cross_split_duplicates,
+        check_text=args.reject_cross_split_duplicates and not strict,
     )
     identity = dataset_identity(report)
+    train = report["splits"]["train"]
+    if strict:
+        from nanochat.lifecycle_isolation import bind_report
+        from nanochat.tokenizer import read_tokenizer_manifest
+
+        proof = bind_report(args.data_isolation_report, report)
+        if resume_metadata is None:
+            try:
+                manifest = read_tokenizer_manifest(get_tokenizer_dir(args.tokenizer_dir))
+            except OSError as error:
+                raise ValueError("Strict BASE requires a tokenizer with fitted Train provenance") from error
+            if (manifest.get("sampling_policy", {}).get("data_isolation") != proof
+                    or manifest.get("tokenizer_snapshot_sha256") != tokenizer_sha256(tokenizer)
+                    or not manifest.get("sampled_text_stream_sha256")):
+                raise ValueError("Tokenizer training provenance differs from the BASE isolation proof")
+            tokenizer_proof = {
+                "status": "PASS", "snapshot_sha256": tokenizer_sha256(tokenizer),
+                "sampled_text_stream_sha256": manifest["sampled_text_stream_sha256"],
+                "training_policy_sha256": manifest["identity_sha256"],
+            }
+        else:
+            prior = resume_metadata.get("training_data_identity", {}).get("lifecycle", {})
+            tokenizer_proof = prior.get("tokenizer", {})
+            if (tokenizer_proof.get("status") != "PASS"
+                    or tokenizer_proof.get("snapshot_sha256") != tokenizer_sha256(tokenizer)):
+                raise ValueError("Strict BASE resume requires checkpoint-bound tokenizer data provenance")
+        identity["lifecycle"] = {"dataset": proof, "tokenizer": tokenizer_proof}
+        identity["isolation"].update(complete=True, passed=True)
+        identity["splits"] = proof["splits"]
+        train = proof["splits"]["train"]
+    else:
+        print0("BASE tokenizer data isolation: NOT_VERIFIED")
     validation_fingerprint = report["validation_data_fingerprint"]
     if resume_metadata is not None:
         saved_identity = resume_metadata.get("training_data_identity")
@@ -611,7 +650,7 @@ def audit_training_data(resume_metadata=None):
               or resume_metadata.get("validation_data_fingerprint") != validation_fingerprint):
             identity_error = "Dataset identity differs from the checkpoint (Train, Val, optional Test, or Manifest)."
         raise_if_distributed_loader_error(identity_error, "BASE resume refused")
-    return snapshot, identity, validation_fingerprint, report["splits"]["train"]
+    return snapshot, identity, validation_fingerprint, train
 
 
 if resuming:

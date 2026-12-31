@@ -197,6 +197,7 @@ def main():
         p.add_argument("--" + key, required=True)
     from nanochat.training_routes.admission import parse_training_row
     p.add_argument("--expected-data-sha256", type=parse_training_row, help=argparse.SUPPRESS)
+    p.add_argument("--strict-data-isolation", action="store_true")
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--feature-batch-size", type=int, default=1,
                    help="Maximum number of independent sequences per frozen model forward")
@@ -214,12 +215,31 @@ def main():
         raise ValueError("Reward training inputs differ from the split audit")
     mode = "cpt" if a.kind == "quality" else "dpo"
     guard = SplitGuard(mode, include_documents=True, reward=True, session_isolation=True)
-    for rows, held in ((validation, True), (train, False)):
-        for row in rows:
-            guard.check(row, held)
+    for row in validation:
+        guard.check(row, True)
+    strict = a.strict_data_isolation or os.environ.get("NANOCHAT_STRICT_DATA_ISOLATION") == "1"
+    if not strict:
+        for row in train:
+            guard.check(row, False)
     model, tok, meta = build_model(a.source_dir, a.source_step, torch.device(a.device), "eval")
     if not meta.get("checkpoint_id"):
         raise ValueError("Expected versioned source")
+    if strict:
+        from nanochat.training_routes.data_exposure import (
+            TEST_ROLES, check_sources, checkpoint_history, require_strict_history, require_test_independence,
+        )
+
+        history = checkpoint_history(meta)
+        require_strict_history(history)
+        protected = set()
+        check_sources((item for item in history["sources"] if item["data_role"] in TEST_ROLES),
+                      protected, train=False)
+        require_test_independence(guard.held_out, protected)
+        guard.held_out.update(protected)
+        check_sources(history["sources"], guard.held_out, train=True)
+        check_sources(history["sources"], guard.held_out, train=False)
+        for row in train:
+            guard.check(row, False)
     process_stats = {"train": {}, "validation": {}}
 
     def extract(rows, split):
@@ -236,7 +256,7 @@ def main():
     prompts = [text for r in train + validation
                for text in questions(r["text" if a.kind == "quality" else "prompt"], key=lambda value: value)]
     result.update(source=meta["checkpoint_id"], inputs=hashes, kind=a.kind,
-                  data_exposure={"protocol": PROTOCOL, "sources": [
+                  data_exposure={"protocol": PROTOCOL, "strict": strict, "sources": [
                       native_record(label, getattr(a, label), digest, mode, reward=True)
                       for label, digest in role_hashes.items()]},
                   prompts=[prompt_key(text).hex() for text in prompts],

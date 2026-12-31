@@ -142,6 +142,8 @@ def sampling_inputs(dataset_paths, root_ids=None):
             path = Path(value)
             relative = Path(os.path.abspath(path)).relative_to(root_path).as_posix()
             resolved = path.resolve()
+            if (root / "train").is_dir() and not resolved.is_relative_to(resolved_root / "train"):
+                raise ValueError(f"Tokenizer shard is outside its declared Train partition: {path}")
             if not resolved.is_relative_to(resolved_root):
                 raise ValueError(f"Tokenizer shard is outside declared root {root_id!r}: {path}")
             key = root_id, relative
@@ -365,6 +367,7 @@ def main(argv=None):
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
     parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
+    parser.add_argument("--data-isolation-report", type=Path, help="Require a byte-bound Train admission proof")
     parser.add_argument("--retrain", action="store_true", help="Require a new --output-dir")
     parser.add_argument("--verify-sampled-stream", action="store_true",
                         help="Replay the sampler on a reusable tokenizer and verify its recorded input stream")
@@ -403,6 +406,16 @@ def main(argv=None):
 
 def _train_or_reuse(args, directory):
     paths, stamps, input_identity = sampling_inputs(args.dataset_path, args.dataset_root_id)
+    admission = None
+    if args.data_isolation_report:
+        from nanochat.dataset_isolation import audit_split_isolation
+        from nanochat.lifecycle_isolation import bind_report
+
+        admission = bind_report(args.data_isolation_report, audit_split_isolation(args.dataset_path, check_text=False))
+        admitted_paths = {Path(row["path"]).resolve() for row in admission["train_shards"]}
+        if len(paths) != len(admitted_paths) or {path.resolve() for path in paths} != admitted_paths:
+            raise ValueError("Tokenizer input shards differ from the admitted Train partition")
+        _check_shard_stamps(paths, stamps)
     budgets = quota_budgets(args.quotas_json, args.max_chars)
     packages = ("tiktoken",) if args.mode == "character" else ("rustbpe", "tiktoken")
     encoding_versions = {name: version(name) for name in packages}
@@ -414,6 +427,7 @@ def _train_or_reuse(args, directory):
     policy = {
         "sampling_policy_version": SAMPLING_POLICY_VERSION,
         **input_identity,
+        **({"data_isolation": admission} if admission is not None else {}),
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
         "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.mode == "character" else SPLIT_PATTERN,
@@ -467,6 +481,10 @@ def _train_or_reuse(args, directory):
     train_time = time.perf_counter() - started
     print(f"Training time: {train_time:.2f}s")
     _check_shard_stamps(paths, stamps)
+    if admission is not None and bind_report(
+        args.data_isolation_report, audit_split_isolation(args.dataset_path, check_text=False)
+    ) != admission:
+        raise ValueError("Tokenizer admission changed during fitting")
     if budgets is not None:
         shortfalls = {label: budget - stats["by_quota"][label] for label, budget in budgets.items()
                       if stats["by_quota"][label] < budget}

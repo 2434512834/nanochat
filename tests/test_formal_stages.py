@@ -78,7 +78,8 @@ def test_production_profile_checks_order_parent_and_missing_assets(tmp_path):
     target = tmp_path / "profile.json"
     config["run_dir"] = str(tmp_path / "run")
     target.write_text(json.dumps(config), encoding="utf8")
-    with pytest.raises(ValueError, match=r"native\.distill.*native\.dpo.*tokenizer\.sha256.*sft\.recipe"):
+    with pytest.raises(ValueError, match=r"native\.distill.*native\.dpo.*tokenizer\.sha256"
+                                         r".*isolation_reports\.base.*isolation_reports\.sft"):
         formal_stages.main(["--run", "--config", str(target)])
     assert not Path(config["run_dir"]).exists()
     with pytest.raises(ValueError, match="cannot omit"):

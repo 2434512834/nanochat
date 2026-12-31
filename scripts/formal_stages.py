@@ -119,10 +119,16 @@ def production_selection(config):
     for key in ("directory", "sha256"):
         if not operations.get("tokenizer", {}).get(key):
             missing.append(f"operations.tokenizer.{key}")
-    if "sft" in selected and not operations.get("sft", {}).get("recipe"):
-        missing.append("operations.sft.recipe")
+    reports = operations.get("data_quality", {}).get("isolation_reports", {})
+    if not isinstance(reports, dict) or set(reports) - {"base", "sft"} or any(
+            not isinstance(path, str) or not path for path in reports.values()):
+        raise ValueError("Expected data_quality.isolation_reports with BASE and SFT report paths")
+    missing.extend(f"operations.data_quality.isolation_reports.{mode}" for mode in ("base", "sft")
+                   if mode in selected and mode not in reports)
     if missing:
         raise ValueError(f"Missing production asset bindings: {', '.join(missing)}")
+    if "sft" in selected and operations.get("sft", {}).get("recipe"):
+        raise ValueError("Production SFT requires a proof-bound Parquet dataset to verify its training inputs")
 
 
 def invoke(folder, module, argv, *, env=None, timeout=None):
@@ -336,6 +342,10 @@ def run(config, resume, argv):
             record = approved_source(root / (config.get("candidate_selection", "best") + ".json"))
             if record not in read(root / "training_candidates.json")["candidates"]:
                 raise ValueError("Invalid selection outside the promoted pool")
+            if config["format"] == "formal-window-v2":
+                from nanochat.training_routes.data_exposure import checkpoint_history, require_strict_history
+
+                require_strict_history(checkpoint_history(candidate(record)))
         for key in selected:
             if key in MODEL_STAGES:
                 model_action(window, key, record, trained)
