@@ -447,11 +447,11 @@ def mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_en
 
 def supervision_labels(source_info):
     """Return stable task and source labels for a committed logical item."""
+    if "path" in source_info:
+        return source_info.get("task", "LCCC"), source_info["path"]
     if "task" in source_info:
         task = source_info["task"]
         return task, f"{task}:mixture_instance={source_info['task_instance']}"
-    if "path" in source_info:
-        return "LCCC", source_info["path"]
     return "unlabeled", str(source_info)
 
 

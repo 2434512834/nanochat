@@ -9,10 +9,21 @@ import pyarrow.parquet as pq
 from data.document_identity import LINEAGE_COLUMNS
 from data.text_signals import has_visible_text
 from nanochat.dataset import get_parquet_paths
+from nanochat.training_routes.admission import parse_training_row
 from nanochat.tokenizer import render_complete_assistant_prefix
 from tasks.common import Task
 
 ROW_GROUP_CACHE_BYTES = 64 * 1024 * 1024
+MESSAGES_COLUMN = "messages_json"
+
+
+def parquet_dialogue(row):
+    if MESSAGES_COLUMN in row:
+        conversation = parse_training_row(row[MESSAGES_COLUMN])
+        messages = conversation["messages"]
+        return {"status": "accepted", "reason_code": "complete", "messages": messages,
+                "original_turns": len(messages), "retained_turns": len(messages), "task": conversation["task"]}
+    return classify_lccc_turns(row["turns"])
 
 
 class LCCC(Task):
@@ -23,16 +34,25 @@ class LCCC(Task):
         self._groups = []
         self._group_columns = []
         self._group_ends = []
+        self.structured = False
         num_rows = 0
         for path in get_parquet_paths(split, dataset_path):
             with pq.ParquetFile(path) as parquet:
                 schema = parquet.schema_arrow
                 turns_type = schema.field("turns").type if "turns" in schema.names else None
-                if turns_type is None or not pa.types.is_list(turns_type) or not pa.types.is_string(turns_type.value_type):
-                    raise ValueError(f"{path} needs a list<string> turns column. Convert LCCC with --preserve-turns.")
+                structured = (MESSAGES_COLUMN in schema.names
+                              and pa.types.is_string(schema.field(MESSAGES_COLUMN).type))
+                if not structured and (turns_type is None or not pa.types.is_list(turns_type)
+                                       or not pa.types.is_string(turns_type.value_type)):
+                    raise ValueError(f"{path} needs a list<string> turns or structured chat column. "
+                                     "Convert LCCC with --preserve-turns.")
+                if self._groups and structured != self.structured:
+                    raise ValueError("Cannot mix structured and LCCC dialogue shards within one split")
+                self.structured = structured
                 for group_index in range(parquet.num_row_groups):
                     num_rows += parquet.metadata.row_group(group_index).num_rows
-                    columns = [name for name in ("turns", "sample_id", "source_file", "source_position",
+                    columns = [name for name in (MESSAGES_COLUMN if structured else "turns",
+                                                 "sample_id", "source_file", "source_position",
                                                  "expected_behavior", *self._identity_fields)
                                if name in schema.names]
                     self._groups.append((path, group_index))
@@ -55,6 +75,8 @@ class LCCC(Task):
         if decision["status"] != "accepted":
             return None
         result = {"messages": decision["messages"]}
+        if "task" in decision:
+            result["task"] = decision["task"]
         if self._identity_fields:
             result.update(decision["source_identity"])
         if "expected_behavior" in decision:
@@ -88,7 +110,7 @@ class LCCC(Task):
         start = self._group_ends[group - 1] if group else 0
         local_row = index - start
         row = table.slice(local_row, 1).to_pylist()[0]
-        decision = classify_lccc_turns(row["turns"])
+        decision = parquet_dialogue(row)
         if self._identity_fields:
             decision["source_identity"] = {field: row[field] for field in (
                 *self._identity_fields, "sample_id", "source_file", "source_position",

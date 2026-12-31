@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 
 from data.parquet.quality import sha256_file
 from nanochat.training_routes.admission import parse_training_row
-from scripts.fetch_training_corpora import validate, verify
+from scripts.fetch_training_corpora import PROFILES, validate, verify
 
 TINY_CATEGORIES = {"中文文章": "zh_education", "英文网页": "web_en", "数学": "math", "代码": "code",
                    "百科": "encyclopedia", "古文和公版书": "classics", "论文": "papers", "合成": "synthetic",
@@ -90,13 +90,24 @@ def adapt(row, kind):
         turns = [{k: v for k, v in message.items() if k != "reasoning_content"}
                  if isinstance(message, dict) and message.get("reasoning_content") == ""
                  else message for message in turns]
-    if set(row) != {"conversations"} or not _plain(turns):
+    if set(row) != {"conversations"} or not _plain(turns) or any(
+        message["role"] == "assistant" and "<tool_call>" in message["content"] for message in turns
+    ):
         keys = set(row)
         if isinstance(turns, list):
             for message in turns:
                 if isinstance(message, dict):
                     keys.update(message)
-        if keys.intersection({"tool_calls", "tools", "function_call", "tool_call_id"}):
+        if keys.intersection({"tool_calls", "tools", "function_call", "tool_call_id"}) or (
+            isinstance(turns, list) and any(
+                isinstance(message, dict) and (
+                    message.get("role") in ("tool", "function", "observation")
+                    or (message.get("role") == "assistant" and isinstance(message.get("content"), str)
+                        and "<tool_call>" in message["content"])
+                )
+                for message in turns
+            )
+        ):
             return "tools", None
         return ("reasoning" if "reasoning_content" in keys else "other_schema"), None
     label = "multi_turn" if sum(m["role"] == "assistant" for m in turns) > 1 else "single_turn"
@@ -104,7 +115,8 @@ def adapt(row, kind):
 
 
 def _jsonl(path, dest):
-    kind = {"dpo.jsonl": "dpo", "sft_t2t_mini.jsonl": "sft", "COIG-CQIA-full.jsonl": "coig"}.get(path.name)
+    kind = {"dpo.jsonl": "dpo", "sft_t2t_mini.jsonl": "sft", "sft_t2t.jsonl": "sft",
+            "COIG-CQIA-full.jsonl": "coig"}.get(path.name)
     stats = Counter()
     with ExitStack() as stack:
         files = {}
@@ -119,7 +131,7 @@ def _jsonl(path, dest):
                 payload = record if record else {"reason": category}
                 payload["source_line"] = number
                 files[name].write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-            elif path.name == "agent_rl.jsonl":
+            elif path.name in ("agent_rl.jsonl", "agent_rl_math.jsonl", "rlaif.jsonl"):
                 category = "agent" if isinstance(row.get("conversations"), list) and "gt" in row else "review"
             else:
                 text = row.get("completion" if path.name.startswith("wikipedia") else "text")
@@ -128,12 +140,12 @@ def _jsonl(path, dest):
     return stats
 
 
-def build(root, output):
+def build(root, output, profile="legacy"):
     root, output = Path(root).resolve(), Path(output).absolute()
     source = root / "sources.json"
     digest = sha256_file(source)
     jobs = json.loads(source.read_bytes())
-    validate(root, jobs)
+    validate(root, jobs, profile)
     output.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(output) + ".lock", timeout=0), tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         if output.exists() or output.is_symlink():
@@ -180,5 +192,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--profile", choices=PROFILES, default="legacy")
     args = parser.parse_args()
-    build(args.root, args.output)
+    build(args.root, args.output, args.profile)

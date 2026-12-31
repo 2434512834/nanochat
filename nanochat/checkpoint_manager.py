@@ -1253,6 +1253,46 @@ def _base_terminal_tasks(metadata):
                                       ("preview", "sample_every")) if config.get(field, -1) > 0}
 
 
+def base_terminal_step(metadata):
+    """A declared packed-epoch limit can end Base before the LR horizon."""
+    planned = (metadata.get("training_schedule") or {}).get("num_iterations")
+    budget = metadata.get("budget_state") or {}
+    if ((metadata.get("user_config") or {}).get("finalize_at_epoch_cap") is True
+            and (budget.get("state") or {}).get("reason") == "max_epoch"):
+        from nanochat.training_ops.resource_budget import _read_state
+
+        state = _read_state(budget)
+        step = metadata["step"]
+        if (state["stage"] != "base" or state["pending"] is not None or state["stage_updates"] != step
+                or "max_epoch" not in state["config"] or not 0 < step <= planned):
+            raise ValueError("Base epoch completion does not match the committed training budget")
+        return step
+    return planned
+
+
+def mark_base_epoch_completion(checkpoint_dir, step, checkpoint_id, budget, *, rank, distributed):
+    """Bind the epoch stop if the same step was already saved periodically."""
+    directory = Path(checkpoint_dir).resolve()
+    problem = [None]
+    if rank == 0:
+        try:
+            with FileLock(str(directory / f".step_{step:06d}.lock")):
+                metadata = _read_metadata(directory, step)
+                if metadata["checkpoint_id"] != checkpoint_id:
+                    raise ValueError("Base epoch completion checkpoint identity differs")
+                metadata["budget_state"] = budget
+                if base_terminal_step(metadata) != step:
+                    raise ValueError("Missing Base epoch completion evidence")
+                metadata["optimization_run"].update(status="evaluation_pending", updates_complete=True)
+                _replace_base_metadata(directory, step, metadata, operation="epoch")
+        except Exception as error:
+            problem[0] = f"{type(error).__name__}: {error}"
+    if distributed:
+        dist.broadcast_object_list(problem, src=0)
+    if problem[0]:
+        raise CheckpointError(f"Base epoch completion could not be bound: {problem[0]}")
+
+
 def record_base_evaluation(checkpoint_dir, step, *, checkpoint_id, stage, result=None, error=None,
                            rng_states=None):
     """Persist terminal quality progress against the committed training boundary."""
@@ -1265,7 +1305,7 @@ def record_base_evaluation(checkpoint_dir, step, *, checkpoint_id, stage, result
                 metadata = _read_metadata(directory, step)
                 optimization = metadata["optimization_run"]
                 if (metadata["checkpoint_id"] != checkpoint_id
-                        or step != metadata["training_schedule"]["num_iterations"]
+                        or step != base_terminal_step(metadata)
                         or optimization.get("terminal_work_complete")
                         or stage not in _base_terminal_tasks(metadata)):
                     raise ValueError("evaluation progress does not match the pending Base checkpoint")
@@ -1315,7 +1355,7 @@ def finalize_base_checkpoint(checkpoint_dir, step, *, checkpoint_id, evaluation,
                 if metadata["checkpoint_id"] != checkpoint_id:
                     raise ValueError("terminal completion checkpoint identity differs")
                 total = metadata.get("training_schedule", {}).get("num_iterations")
-                if (type(total) is not int or step > total or terminal is not (step == total)
+                if (type(total) is not int or step > total or terminal is not (step == base_terminal_step(metadata))
                         or (not terminal and final_evaluation_complete)
                         or "sft_resume" in metadata or "rl_resume" in metadata):
                     raise ValueError("Base completion does not match the scheduled step")

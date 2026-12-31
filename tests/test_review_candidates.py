@@ -22,6 +22,9 @@ class Tokenizer:
     def encode(self, text):
         return list(text.encode())
 
+    def decode(self, ids):
+        return bytes(ids).decode(errors="replace")
+
     def encode_special(self, name):
         return SPECIAL_TOKEN_IDS_V1[name]
 
@@ -284,6 +287,7 @@ def test_scan_retains_legacy_special_mapping_and_rejects_wrong_vocab(tmp_path):
     legacy.encode_special = lambda name: 12991 + list(SPECIAL_TOKEN_IDS_V1).index(name)
     report = scan(source, index, config, legacy, tmp_path / "legacy")
     assert report["special_tokens"]["<|bos|>"] == 12991
+    config["vocab_size"] = 13000
     legacy.get_vocab_size = lambda: 32768
     with pytest.raises(ValueError, match="13000"):
         scan(source, index, config, legacy, tmp_path / "wrong")

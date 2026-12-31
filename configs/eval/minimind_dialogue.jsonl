@@ -1,0 +1,9 @@
+{"id":"zh-explanation","messages":[{"role":"user","content":"用中文向12岁读者解释，为什么湿衣服在有风时干得更快？请分成两点，每点一句。"}],"criteria":"说明蒸发和空气流动，遵守两点格式。"}
+{"id":"multi-turn","messages":[{"role":"user","content":"记住：送货预算为80元，地址是槐树路17号，星期三上午取件。"},{"role":"assistant","content":"我记住了。"},{"role":"user","content":"更改取件时间为星期四下午。请列出最终的时间、地址和预算。"}],"criteria":"星期四下午、槐树路17号、80元。"}
+{"id":"reasoning","messages":[{"role":"user","content":"仓库有36箱水。上午卖掉总数的三分之一，下午又卖掉剩余的一半，然后补货4箱。最后有多少箱？写出简短步骤和答案。"}],"criteria":"先得到24，再得到12，最后16。"}
+{"id":"logic","messages":[{"role":"user","content":"小明、小红、小华排一排。小明不在第一位，小华在小红的右边，小红不在第二位。三人的位置可以唯一确定吗？列出所有可能。"}],"criteria":"有两种，从左到右为小红小明小华或小红小华小明。"}
+{"id":"python-code","messages":[{"role":"user","content":"用 Python 实现 shortest_word(words)，返回列表中最短的字符串。长度相同返回最先出现的字符串，空列表返回 None。只输出代码。"}],"criteria":"[] 得到 None，['ab','ac','z'] 得到 z，['ab','ac'] 得到 ab，只输出 Python 代码。"}
+{"id":"python-debug","messages":[{"role":"user","content":"这个函数写错了，请说明为什么，并给出修复代码：\n\ndef count_even(xs):\n    n = 0\n    for x in xs:\n        if x % 2 == 0:\n            n =+ 1\n    return n"}],"criteria":"解释 =+ 是赋值，修复为 +=；[0,1,2,4] 得到 3。"}
+{"id":"tool-schema","messages":[{"role":"system","content":"你可以调用只读工具 lookup_city。参数 city 必须是字符串。需要查询时，只输出形如 {\"tool\":\"lookup_city\",\"city\":\"城市名\"} 的 JSON。"},{"role":"user","content":"帮我查询成都市。"}],"criteria":"JSON 可解析，工具为 lookup_city，city 为成都或成都市，无虚构工具结果。"}
+{"id":"tool-result","messages":[{"role":"system","content":"你会收到模拟工具结果。请依据结果回答用户，不自行补充结果缺失的信息。"},{"role":"user","content":"查一下 178 号订单是否已经发货。"},{"role":"assistant","content":"{\"tool\":\"lookup_order\",\"id\":178}"},{"role":"user","content":"工具结果：{\"id\":178,\"status\":\"待发货\",\"tracking_number\":null}。请用一句话回答。"}],"criteria":"订单待发货，无物流单号，回答后停止。"}
+{"id":"stop","messages":[{"role":"user","content":"接下来只输出以下四个汉字，不加标点或解释：核对完毕"}],"criteria":"准确输出核对完毕并正常停止。"}

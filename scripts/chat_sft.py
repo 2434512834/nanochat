@@ -395,8 +395,9 @@ if resuming and not explicit_precision:
 print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
 lr_source = meta if resuming else meta.get("base_optimizer", meta)
 pretrain_user_config = lr_source.get("user_config", {})
-if pretrain_user_config.get("matrix_optimizer", "muon") != "muon":
-    raise ValueError("Full-parameter AdamW checkpoints cannot seed mixed-optimizer SFT")
+adamw_parent = not resuming and pretrain_user_config.get("matrix_optimizer", "muon") == "adamw"
+if adamw_parent and args.load_optimizer:
+    parser.error("AdamW Base can seed mixed-optimizer SFT with --load-optimizer=0")
 validate_runtime_signature({
     "conditional_embedding": args.conditional_embedding,
     "compute_dtype": str(precision.dtype),
@@ -572,6 +573,8 @@ args.total_batch_size = resolve_sft_value(
 )
 
 try:
+    if not resuming and args.init_source == "base" and args.max_seq_len > model.config.sequence_len:
+        model.extend_training_context(args.max_seq_len)
     validate_sft_context_length(args.max_seq_len, model.config.sequence_len)
 except ValueError as error:
     parser.error(str(error))
@@ -672,7 +675,7 @@ optimizer = model.setup_optimizer(
 )
 if not resuming and model.compute_dtype == torch.bfloat16:
     set_bf16_sft_adamw_epsilon(optimizer)
-base_group_lrs, expert_layout_changed = (None, False) if resuming else base_optimizer_layout(
+base_group_lrs, expert_layout_changed = (None, False) if resuming or adamw_parent else base_optimizer_layout(
     lr_source, optimizer.param_groups, expert_parallel=args.expert_parallel,
 )
 if base_group_lrs is not None:
@@ -745,6 +748,14 @@ elif args.verifiable_task_dir:
 elif args.sft_dataset_path:
     train_dataset = LCCC(args.sft_dataset_path, "train", include_identity=True)
     val_dataset = LCCC(args.sft_dataset_path, "val", include_identity=True)
+    if train_dataset.structured != val_dataset.structured:
+        raise ValueError("SFT train and validation must use the same dialogue representation")
+    if train_dataset.structured:
+        report_path = Path(args.sft_dataset_path) / "coverage.json"
+        report = json.loads(report_path.read_bytes())
+        if (report["tokenizer_sha256"] != chat_binding["tokenizer_sha256"]
+                or report["chat_protocol"] != chat_binding["protocol"] or report["context"] != args.max_seq_len):
+            raise ValueError("Structured SFT requires the tokenizer, chat protocol and context used in preparation")
     print0(f"Local LCCC SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} validation rows")
 else:
     public_mix = True
@@ -806,11 +817,11 @@ if isinstance(val_dataset, TaskMixture):
     def val_task_for_index(index):
         return type(val_dataset.tasks[val_dataset.index_map[index][0]]).__name__
 else:
-    val_task_names = ({row["task"] for row in val_dataset}
-                      if local_mix or args.verifiable_task_dir or args.reasoning_corpus else {type(val_dataset).__name__})
+    labelled_validation = (local_mix or args.verifiable_task_dir or args.reasoning_corpus
+                           or getattr(val_dataset, "structured", False))
+    val_task_names = ({row["task"] for row in val_dataset} if labelled_validation else {type(val_dataset).__name__})
     def val_task_for_index(index):
-        return (val_dataset[index]["task"] if local_mix or args.verifiable_task_dir or args.reasoning_corpus
-                else type(val_dataset).__name__)
+        return val_dataset[index]["task"] if labelled_validation else type(val_dataset).__name__
 if public_mix:
     datasets["test"] = TaskMixture([
         SmolTalk(split="test"), MMLU(subset="all", split="test"),
@@ -861,6 +872,8 @@ def training_data_fingerprint():
             path for dataset in datasets.values() for path, _ in dataset._groups
         }]
         root = Path(args.sft_dataset_path).resolve()
+        if train_dataset.structured:
+            paths.append(root / "coverage.json")
         if args.reject_cross_split_duplicates:
             from data.parquet.quality import verify_manifest
             verify_manifest(root, reject_cross_split=True)
@@ -1132,6 +1145,7 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
             path, row_group = dataset._groups[group]
             start = dataset._group_ends[group - 1] if group else 0
             return {
+                **({"task": dataset[index]["task"]} if dataset.structured else {}),
                 "path": str(path),
                 "row_group": row_group,
                 "row_in_group": index - start,

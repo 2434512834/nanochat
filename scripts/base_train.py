@@ -55,11 +55,13 @@ from nanochat.common import (print0, DummyWandb, print_banner,
                              resolve_precision_policy, apply_precision_policy, is_ddp_initialized)
 from nanochat.tokenizer import get_tokenizer, get_tokenizer_dir, get_token_bytes, tokenizer_artifact_info
 from nanochat.checkpoint_manager import (
+    base_terminal_step,
     finalize_base_checkpoint,
     load_checkpoint_with_tokenizer,
     load_optimizer_checkpoint,
     optimizer_restore_guard,
     model_config_from_checkpoint,
+    mark_base_epoch_completion,
     publish_checkpoint_labels,
     record_base_evaluation,
     save_checkpoint,
@@ -111,6 +113,8 @@ print_banner()
 # CLI arguments
 parser = base_parser()
 parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
+parser.add_argument("--finalize-at-epoch-cap", action="store_true", default=None,
+                    help="Evaluate and finish normally at the configured packed-data epoch cap")
 parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
 parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
 args = parse_data_profile(parser, "base")
@@ -702,6 +706,10 @@ if args.long_doc_fraction is not None and not 0 <= args.long_doc_fraction <= 1:
     parser.error("--long-doc-fraction must be between 0 and 1")
 monitor_context = bool(args.context_overlap or args.long_doc_fraction is not None)
 packed_epoch_budget = "max_epoch" in ops_config.get("training_budget", {})
+if args.finalize_at_epoch_cap is None:
+    args.finalize_at_epoch_cap = bool(resuming and meta_data.get("user_config", {}).get("finalize_at_epoch_cap"))
+if args.finalize_at_epoch_cap and (not packed_epoch_budget or args.eval_every <= 0):
+    parser.error("--finalize-at-epoch-cap requires max_epoch and Base validation")
 if packed_epoch_budget and not resuming:
     if args.track_packed_refs is False:
         parser.error("max_epoch requires packed reference tracking")
@@ -1448,7 +1456,7 @@ if resuming:
     if meta_data["total_batch_size"] != total_batch_size:
         raise ValueError("Cannot restore the training data order with a different total_batch_size.")
     dataloader_resume_state_dict = saved_shuffle_states[ddp_rank]
-evaluation_only = resuming and args.resume_from_step == num_iterations
+evaluation_only = resuming and args.resume_from_step == base_terminal_step(meta_data)
 with measure_phase("data_init"):
     use_prefetch = not evaluation_only and (
         args.prefetch if args.prefetch is not None else device_type == "cuda" and prefetch.SUPPORTED
@@ -2027,8 +2035,8 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "status": run_status,
                 "eligible_for_full_schedule_ranking": run_status == "complete" and final_evaluation_complete,
                 "final_evaluation_complete": final_evaluation_complete,
-                "updates_complete": step == num_iterations,
-            "terminal_work_complete": False,
+                "updates_complete": last_step,
+                "terminal_work_complete": False,
                 "budget": (
                     budget_snapshot(run_status, reserve_save=True)
                     if budget_guard is not None else None
@@ -2101,7 +2109,9 @@ while True:
         and not budget_guard.can_start_step(0.0 if last_step else max_observed_step_seconds),
         device=device, distributed=distributed,
     )
-    budget_stopped = budget_stopped or controls.reason is not None
+    epoch_complete = args.finalize_at_epoch_cap and controls.reason == "max_epoch" and step > 0
+    last_step = last_step or epoch_complete or evaluation_only
+    budget_stopped = budget_stopped or (controls.reason is not None and not epoch_complete)
     signal_stopped = signal_stopped or bool(health and health.stop_requested)
     grid_pause = bool(grid_chunk and not last_step and step - first_step >= grid_chunk)
     save_now = step != last_checkpoint_saved_step and not (signal_stopped and step == first_step) and (
@@ -2117,7 +2127,7 @@ while True:
     )
     # A terminal checkpoint is recoverable regardless of quality work. An
     # interrupted intermediate checkpoint may also need its scheduled evaluation.
-    replay_quality = (resume_quality_work and step == first_step) or (save_now and last_step)
+    replay_quality = (resume_quality_work and step == first_step) or (save_now and last_step) or epoch_complete
     already_evaluated = resuming and step == first_step and not replay_quality
     eval_now = (args.eval_every > 0 and not (budget_stopped or signal_stopped or already_evaluated)
                 and (last_step or (not args.eval_final_only and step % args.eval_every == 0)))
@@ -2146,6 +2156,10 @@ while True:
         checkpoint_id = save_training_boundary(
             run_status if signal_stopped or budget_stopped else "evaluation_pending",
         )
+    elif epoch_complete and not (signal_stopped or budget_stopped):
+        mark_base_epoch_completion(checkpoint_dir, step, checkpoint_id,
+                                   controls.metadata(mark_save=False)["budget_state"],
+                                   rank=ddp_rank, distributed=distributed)
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if eval_now and last_step and "validation" in terminal_results:

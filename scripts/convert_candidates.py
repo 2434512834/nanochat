@@ -80,8 +80,10 @@ def _rows(path, expected):
 def _options(config):
     required = {"source_sha256", "index_sha256", "kinds", "max_seq_len", "min_reasoning_chars",
                 "seed", "dev_permyriad", "quality"}
-    if set(config) != required:
+    if required - config.keys() or config.keys() - required - {"vocab_size"}:
         raise ValueError("Missing or unexpected candidate configuration field")
+    if "vocab_size" in config and (type(config["vocab_size"]) is not int or config["vocab_size"] < 1):
+        raise ValueError("Invalid expected vocabulary size")
     kinds = config["kinds"]
     if (not isinstance(kinds, list) or not kinds or not all(k in ("reasoning", "tools") for k in kinds)
             or len(kinds) != len(set(kinds)) or type(config["seed"]) is not int
@@ -110,10 +112,13 @@ def _group(questions, config):
 def scan(source, index, config, tokenizer, output):
     options = _options(config)
     specials = {k: tokenizer.encode_special(k) for k in SPECIAL_TOKENS}
-    if (tokenizer.get_vocab_size() != 13000 or tokenizer.get_bos_token_id() != specials["<|bos|>"]
+    size = tokenizer.get_vocab_size()
+    if size != config.get("vocab_size", size):
+        raise ValueError(f"Expected {config['vocab_size']} tokenizer entries, got {size}")
+    if (tokenizer.get_bos_token_id() != specials["<|bos|>"]
             or len(set(specials.values())) != len(specials)
-            or any(type(v) is not int or not 0 <= v < 13000 for v in specials.values())):
-        raise ValueError("Expected the 13000-token tokenizer and distinct bound special IDs")
+            or any(type(v) is not int or not 0 <= v < size for v in specials.values())):
+        raise ValueError("Expected distinct bound special IDs within the tokenizer vocabulary")
     source_sha, index_sha = config["source_sha256"], config["index_sha256"]
     reasons, categories = defaultdict(Counter), Counter()
     with _publish(output, [(source, source_sha), (index, index_sha)]) as stage:

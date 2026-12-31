@@ -180,15 +180,17 @@ def _rows(source):
     if representation == "dialogue_parquet":
         # The constructor scans all shards in a directory, so use the exact file instead.
         import pyarrow.parquet as pq
-        from tasks.lccc import classify_lccc_turns
+        from tasks.lccc import MESSAGES_COLUMN, parquet_dialogue
 
         with pq.ParquetFile(path) as parquet:
-            fields = ("turns", *LINEAGE_COLUMNS)
+            chat_column = MESSAGES_COLUMN if MESSAGES_COLUMN in parquet.schema_arrow.names else "turns"
+            fields = (chat_column, *LINEAGE_COLUMNS)
             columns = [name for name in fields if name in parquet.schema_arrow.names]
             for batch in parquet.iter_batches(columns=columns, batch_size=2048):
                 for row in batch.to_pylist():
-                    decision = classify_lccc_turns(row.pop("turns"))
+                    decision = parquet_dialogue(row)
                     if decision["status"] == "accepted":
+                        del row[chat_column]
                         yield {**row, "messages": decision["messages"]}
     else:
         with path.open("rb") as stream:

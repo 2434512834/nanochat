@@ -67,7 +67,7 @@ def _require_final_label(directory, step, metadata):
 def _require_base_final(directory, step, metadata):
     state = metadata.get("optimization_run") or {}
     bpb = metadata.get("val_bpb")
-    if ((metadata.get("training_schedule") or {}).get("num_iterations") != step
+    if (checkpoints.base_terminal_step(metadata) != step
             or state.get("status") != "complete" or state.get("terminal_work_complete") is not True
             or state.get("final_evaluation_complete") is not True
             or type(bpb) not in (float, int) or not math.isfinite(bpb) or bpb < 0
@@ -84,7 +84,7 @@ def _require_base_final(directory, step, metadata):
                 or type(details.get("scored_bytes")) is not int or details["scored_bytes"] <= 0):
             raise ValueError("Base terminal evidence does not match the required evaluations")
     manifest = _run_manifest(directory, "base", metadata)
-    if (manifest["effective_config"]["num_iterations"] != step
+    if (manifest["effective_config"]["num_iterations"] != metadata["training_schedule"]["num_iterations"]
             or manifest["data_fingerprints"]["validation"] != metadata["validation_data_fingerprint"]):
         raise ValueError("Base completion schedule or validation data differs from the publishing attempt")
 

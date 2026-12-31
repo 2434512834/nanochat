@@ -43,6 +43,7 @@ class GPTConfig:
     long_window: int | None = None
     short_window: int | None = None
     embedding_precision: str = "A"
+    tie_word_embeddings: bool = False
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
     first_dense_layers: int = 0
@@ -159,6 +160,8 @@ def validate_model_config(config, *, allow_legacy_float16=False):
         raise ValueError("use_mla must be a boolean")
     if type(config.conditional_embedding) is not bool:
         raise ValueError("conditional_embedding must be a boolean")
+    if type(config.tie_word_embeddings) is not bool:
+        raise ValueError("tie_word_embeddings must be a boolean")
     variant = config.attention_variant
     if variant is not None:
         if variant not in VARIANTS or config.use_mla or config.qsa_budget is not None or config.dsa_top_k is not None:

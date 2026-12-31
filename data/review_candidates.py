@@ -144,7 +144,7 @@ def _tools(value):
     return definitions, validators
 
 
-def _calls(turn, validators, seen):
+def _calls(turn, validators, seen, *, allow_preamble=False):
     body = turn.get("content")
     fields = [key for key in ("tool_calls", "function_call") if turn.get(key) not in (None, "", [])]
     tagged = _CALL_TAG.fullmatch(body) if isinstance(body, str) else None
@@ -157,7 +157,9 @@ def _calls(turn, validators, seen):
         return []
     if raw == []:
         return []
-    _check(tagged or body in (None, ""), "mixed_call_text")
+    _check(tagged or body in (None, "") or (
+        allow_preamble and isinstance(body, str) and "<tool_call>" not in body
+    ), "mixed_call_text")
     items = raw if isinstance(raw, list) else [raw]
     _check(1 <= len(items) <= 4, "invalid_call_count")
     calls = []
@@ -181,7 +183,20 @@ def _calls(turn, validators, seen):
     return calls
 
 
-def _trajectory(row, turns):
+def _tool_reply(turn, reply, minimum, *, preamble=""):
+    reasoning = turn.get("reasoning_content", "")
+    _check(isinstance(reasoning, str), "misplaced_reasoning")
+    if not reasoning and not preamble:
+        return reply
+    try:
+        reasoning = normalize_part_text("\n".join(text for text in (reasoning, preamble) if text))
+    except ValueError as exc:
+        raise Reject("invalid_reasoning_section") from exc
+    _check(len(reasoning) >= minimum, "short_reasoning")
+    return [dict(type="reasoning", text=reasoning), dict(type="final", text=reply)]
+
+
+def _trajectory(row, turns, minimum, *, allow_preamble=False):
     menu = row.get("tools")
     messages, seen, events = [], set(), []
     first = 0
@@ -209,7 +224,7 @@ def _trajectory(row, turns):
     expected = "user"
     for i, turn in enumerate(turns[first:], first):
         role = turn.get("role")
-        _check(turn.get("reasoning_content", "") == "", "mixed_tool_reasoning")
+        _check(role == "assistant" or turn.get("reasoning_content", "") == "", "misplaced_reasoning")
         fields = turn.keys() - {"role", "content", "reasoning_content"}
         body = turn.get("content")
         if pending:
@@ -234,17 +249,19 @@ def _trajectory(row, turns):
             expected = "assistant"
             continue
         _check(not fields - {"tool_calls", "function_call"}, "unknown_assistant_field")
-        calls = _calls(turn, validators, seen)
+        calls = _calls(turn, validators, seen, allow_preamble=allow_preamble)
         if not calls:
             _check("<tool_call>" not in _text(body), "malformed_call")
-            messages.append(_message("assistant", serialize(dict(tool="finish", answer=body))))
+            reply = serialize(dict(tool="finish", answer=body))
+            messages.append(_message("assistant", _tool_reply(turn, reply, minimum)))
             expected = "user"
             continue
         pending = {key: action["tool"] for key, action in calls}
         observations = {}
         actions = [action for _, action in calls]
         event = actions[0] if len(actions) == 1 else dict(tool="batch", calls=actions)
-        messages.append(_message("assistant", serialize(event)))
+        preamble = body.strip() if allow_preamble and isinstance(body, str) and not _CALL_TAG.fullmatch(body) else ""
+        messages.append(_message("assistant", _tool_reply(turn, serialize(event), minimum, preamble=preamble)))
         events.extend(dict(call_id=k, name=a["tool"]) for k, a in calls)
     _check(not pending and expected == "user" and events, "incomplete_tool_episode")
     return messages, dict(calls=events, arguments="schema_checked", observations="unverified")
@@ -255,12 +272,34 @@ def prompts(row):
     for i, message in enumerate(row["messages"]):
         if message["role"] == "user" and not message.get("metadata", {}).get("observation"):
             prompt = required_text(message["content"], "question")
-            if isinstance(row["messages"][i + 1]["content"], list):
+            if row.get("task") == "reasoning" and isinstance(row["messages"][i + 1]["content"], list):
                 prompt = prompt.removesuffix("\n\n" + MODE_INSTRUCTIONS["steps"])
             yield prompt
 
 
-def convert(row, kind, tokenizer, *, quality, max_seq_len, min_reasoning_chars):
+def _fit_reasoning(converted, tokenizer, sequence_tokens, capacity, minimum):
+    """Keep a complete sentence prefix and the original answer on single-turn examples."""
+    messages = converted["messages"]
+    if sum(message["role"] == "assistant" for message in messages) != 1:
+        return False
+    section = messages[-1]["content"][0]
+    reasoning = section["text"]
+    encoded = tokenizer.encode(reasoning)
+    available = capacity - (sequence_tokens - len(encoded))
+    if available <= 0:
+        return False
+    prefix = tokenizer.decode(encoded[:available]).rstrip("\ufffd")
+    if not reasoning.startswith(prefix):
+        return False
+    end = max((match.end() for match in re.finditer(r"[。！？]|[.!?](?=\s|$)|\n+", prefix)), default=0)
+    shortened = reasoning[:end].strip()
+    if len(shortened) < minimum or shortened == reasoning:
+        return False
+    section["text"] = shortened
+    return True
+
+
+def convert(row, kind, tokenizer, *, quality, max_seq_len, min_reasoning_chars, fit_for_training=False):
     turns = row.get("conversations")
     allowed = {"conversations", "tools"} if kind == "tools" else {"conversations"}
     _check(kind in ("tools", "reasoning") and not row.keys() - allowed, "unsupported_record")
@@ -269,7 +308,7 @@ def convert(row, kind, tokenizer, *, quality, max_seq_len, min_reasoning_chars):
     if kind == "reasoning":
         messages, checks = _reasoning(turns, min_reasoning_chars)
     else:
-        messages, checks = _trajectory(row, turns)
+        messages, checks = _trajectory(row, turns, min_reasoning_chars, allow_preamble=fit_for_training)
     converted = dict(task=kind, messages=messages, checks=checks, semantic_status="unverified")
     issues = set()
     text, _ = content(converted, None, issues)
@@ -279,6 +318,11 @@ def convert(row, kind, tokenizer, *, quality, max_seq_len, min_reasoning_chars):
     if violations:
         raise Reject(violations[0])
     ids, mask, _ = render_supervised_conversation(tokenizer, converted)
+    if (kind == "reasoning" and fit_for_training and len(ids) > max_seq_len + 1
+            and _fit_reasoning(converted, tokenizer, len(ids), max_seq_len + 1, min_reasoning_chars)):
+        untrimmed = len(ids)
+        ids, mask, _ = render_supervised_conversation(tokenizer, converted)
+        converted["cropped"] = untrimmed - len(ids)
     _check(len(ids) <= max_seq_len + 1, "overlong")
     _check(ids[-1] == tokenizer.encode_special("<|assistant_end|>") and mask[-1] and any(mask[1:-1]),
            "incomplete_supervision")

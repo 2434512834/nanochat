@@ -98,6 +98,23 @@ def _supervised_cross_entropy(logits, targets, reduction, *, softcapped=False):
     return F.cross_entropy(logits, targets, ignore_index=-1, reduction=reduction)
 
 
+class TiedOutput(Linear):
+    """Project with the input table, which owns the sole checkpoint parameter."""
+
+    def __init__(self, embedding):
+        nn.Module.__init__(self)
+        self.in_features = embedding.embedding_dim
+        self.out_features = embedding.num_embeddings
+        self.bias = None
+        # Keep the reference outside the registered submodules so state_dict
+        # and optimizers see the embedding only at its canonical path.
+        self._embedding = (embedding,)
+
+    @property
+    def weight(self):
+        return self._embedding[0].weight
+
+
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -260,7 +277,8 @@ class GPT(ModelStats, nn.Module):
             self.enable_conditional_embedding()
         self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.qwen_gated_streams else None
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
-        self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        self.lm_head = (TiedOutput(self.transformer.wte) if config.tie_word_embeddings
+                        else Linear(config.n_embd, padded_vocab_size, bias=False))
         self.lm_head.fp32_backward = True
         if config.text_profile == "plain":
             self.ngram = self.backout_layer = None
@@ -392,7 +410,9 @@ class GPT(ModelStats, nn.Module):
         if self.control_embedding is not None:
             torch.nn.init.zeros_(self.control_embedding)
         # Embedding and unembedding
-        if self.config.text_profile == "qwen4":
+        if self.config.tie_word_embeddings:
+            torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.02)
+        elif self.config.text_profile == "qwen4":
             torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.02)
             torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         else:
@@ -542,6 +562,24 @@ class GPT(ModelStats, nn.Module):
         if self.config.position is not None or self.config.qsa_dynamic_rope:
             return rotary_limits(self.config)[1]
         return min(self.cos.size(1), self.sin.size(1))
+
+    def extend_training_context(self, length):
+        """Adopt the longer training window reserved by a full-attention Base model."""
+        from dataclasses import replace
+
+        config = self.config
+        position = config.position
+        if (position is None or position.max_position_embeddings is None
+                or length > position.max_position_embeddings or config.window_pattern != "L"
+                or config.long_window is not None):
+            raise ValueError(f"SFT context {length} exceeds the Base training context "
+                             f"{config.sequence_len} without a matching full-attention RoPE reservation")
+        extended = replace(config, sequence_len=length)
+        validate_model_config(extended)
+        self.grow_rotary_cache(length)
+        self.config = extended
+        self.window_sizes = self._compute_window_sizes(extended)
+        self._revision.invalidate()
 
     def check_qsa_rotary_stream(self):
         # Each request owns its pages, but all requests share these growing
