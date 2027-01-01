@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_gpu:
+        description: Run CUDA regressions on a configured self-hosted GPU runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  WANDB_MODE: disabled
+  NANOCHAT_OFFLINE: "1"
+  HF_HUB_OFFLINE: "1"
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - name: Install locked CPU environment
+        run: uv sync --locked --python ${{ matrix.python }} --extra cpu --extra hf --group dev
+      - name: Check formatting, source, and launchers
+        run: |
+          .venv/bin/ruff check nanochat scripts data eval advanced_llm tests experiments tasks rsi
+          .venv/bin/ruff format --check nanochat/__main__.py nanochat/data_profile.py scripts/run_training.py
+          test "$(git ls-files '*.sh' | sort)" = "$(printf '%s\n' runs/a100.sh runs/a800.sh runs/consumer.sh)"
+          bash -n runs/a100.sh
+          bash -n runs/a800.sh
+          bash -n runs/consumer.sh
+      - name: Run CPU regressions
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/test_data_profile.py tests/test_training_config.py tests/test_model_config.py \
+            tests/test_gpu_profiles.py tests/test_training_launchers.py tests/test_launch_text.py \
+            tests/test_checkpoint_manager.py tests/test_checkpoint_selection.py tests/test_dataloader_resume.py \
+            tests/test_kv_cache_gpt.py tests/test_gqa_fp64_reference.py tests/test_lora.py \
+            tests/test_quantization_native.py tests/test_continual.py tests/test_review_candidates.py \
+            tests/test_catalog_specialists.py tests/test_validation_runner.py tests/test_training_resource_ops.py \
+            tests/test_data_lifecycle_isolation.py tests/test_lifecycle_review.py data/tests data/data_auditor/tests
+      - name: Verify CPU compiled embedding
+        run: .venv/bin/python -m pytest -q tests/test_phase5_embedding.py
+      - name: Verify CPU training, recovery and inference
+        if: matrix.python == '3.10'
+        run: .venv/bin/python -m nanochat smoke --device-type cpu --mode smoke
+
+  gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu
+    runs-on: [self-hosted, linux, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --extra gpu --group dev
+      - run: .venv/bin/python -m nanochat train gpu auto check
+      - run: .venv/bin/python -m pytest -q tests/test_gpu_integration_regressions.py tests/test_kv_cache_gpt.py
+      - run: .venv/bin/python -m nanochat smoke --device-type cuda --mode smoke

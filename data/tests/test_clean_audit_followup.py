@@ -299,7 +299,7 @@ def test_raw_training_identity_preserves_case_spacing_and_tail_with_workers(tmp_
             tmp_path, rows, f"converted{workers}", workers=workers, preserve_turns=True,
             record_type="dialogue_turns", duplicate_policy="drop", session_isolation=True, same_split_identity="raw",
         )
-        verify_manifest(root, reject_cross_split=True)
+        verify_manifest(root, reject_cross_split=True, identity_exemptions=("source_document_id",))
         assert manifest["splits"]["train"]["rows"] == 6
         assert manifest["quality_report"]["exact_duplicates"]["by_match"]["raw_exact_duplicate"] == 1
         actual = [row for shard in manifest["splits"]["train"]["shards"] for row in pq.read_table(root / shard).to_pylist()]

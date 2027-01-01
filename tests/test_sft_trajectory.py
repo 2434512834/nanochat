@@ -267,7 +267,7 @@ def test_rendered_tail_cannot_leak_into_validation(tmp_path, tail):
     with pytest.raises(ValueError, match="rendered SFT overlap"):
         check_lccc_splits(data, tokenizer, 64)
     result = _run(args, root)
-    assert result.returncode != 0 and "rendered SFT overlap" in result.stderr
+    assert result.returncode != 0 and "Validation leakage: shared prompt" in result.stderr
     assert not list(root.glob("chatsft_checkpoints/*/model_*.pt"))
 
 

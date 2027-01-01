@@ -41,10 +41,11 @@ class TinyEngine:
     fail_second_attempt = False
     signal_first = False
 
-    def __init__(self, model, tokenizer, context_policy):
+    def __init__(self, model, tokenizer, context_policy, *, qsa_paged_cache=None):
         self.context_policy = context_policy
         self.model = model
         self.tokenizer = tokenizer
+        self.qsa_paged_cache = qsa_paged_cache
 
     def generate_batch(self, tokens, *, num_samples, max_tokens, temperature,
                        top_k, enable_tools, seed=None, return_metadata=False, action_logp_observer=None):

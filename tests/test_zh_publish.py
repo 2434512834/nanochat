@@ -135,7 +135,10 @@ def test_full_cycle_copies_only_the_bound_tokenizer(tmp_path):
     spec = {"args": [f"--vocab-size={tok.get_vocab_size()}"]}
     assert sft_cycle.prepare_zh_tokenizer(stage, spec, cycle)
     assert (original / "tokenizer.json").read_bytes() == (cycle / "tokenizer/tokenizer.json").read_bytes()
-    make_tokenizer("rank").save(cycle / "tokenizer")
+    different = make_tokenizer("rank")
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        different.save(cycle / "tokenizer")
+    (cycle / "tokenizer/tokenizer.json").write_bytes(different.to_snapshot_bytes())
     with pytest.raises(ValueError, match="SHA-256"):
         sft_cycle.prepare_zh_tokenizer(stage, spec, cycle)
 

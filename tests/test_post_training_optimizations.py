@@ -311,11 +311,18 @@ def _rank_failure_worker(rank, url):
         model.expert_parallel = True
         seq = torch.tensor([[1, 2]])
         batch = (seq, seq, None)
-        for other in ([], [(seq, torch.full_like(seq, -1), None)]):
-            with pytest.raises(ValueError, match="expert-parallel"):
+        for other, expected in (([(seq, seq[:, :1], None)], "aligned 2D tensors"),
+                                ([(seq, torch.full_like(seq, -2), None)], "only use -1")):
+            with pytest.raises(ValueError, match=expected):
                 evaluate_sft_metrics(model, [batch] if rank == 0 else other, 1,
                                      torch.ones(5, dtype=torch.long), 4)
         assert not model.inputs
+        for other in ([], [(seq, torch.full_like(seq, -1), None)]):
+            model.inputs.clear()
+            result = evaluate_sft_metrics(model, [batch] if rank == 0 else other, 1,
+                                          torch.ones(5, dtype=torch.long), 4)
+            assert result["valid_targets"] == 2
+            assert len(model.inputs) == 1
         model.expert_parallel = False
         result = evaluate_sft_metrics(model, [batch] if rank == 0 else [], 1,
                                       torch.ones(5, dtype=torch.long), 4)

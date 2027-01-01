@@ -5,7 +5,6 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
-import subprocess
 from tempfile import NamedTemporaryFile
 import unicodedata
 
@@ -15,6 +14,7 @@ from data.document_identity import IDENTITY_VERSION, LINEAGE_COLUMNS
 from data.parquet.quality import FULL_SCAN_METHOD, SPLIT_IDENTITY_FIELDS, near_duplicate_full_scan, verify_manifest
 from data.session_identity import compact_hash, compact_text, session_keys
 from nanochat.dataset_isolation import NORMALIZATION_VERSION, audit_split_isolation, checked_sha256
+from nanochat.run_identity import git_revision, source_fingerprint
 from nanochat.training_routes.admission import SplitGuard, parse_training_row, prompt_key
 
 
@@ -126,9 +126,10 @@ def _sealed_keys(shards):
 def audit_corpus(directory, output, *, casefold=False):
     directory, output = Path(directory), Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    root = Path(__file__).resolve().parents[1]
     exact = audit_split_isolation(directory, casefold=casefold)
-    report = {"protocol": PROTOCOL, "git_commit": commit, "status": exact["status"],
+    report = {"protocol": PROTOCOL, "git_commit": git_revision(root), "status": exact["status"],
+              "source_sha256": source_fingerprint(root)["sha256"],
               "normalization": NORMALIZATION_VERSION, "identity_protocol": IDENTITY_VERSION,
               "casefold": casefold, "corpus": corpus_binding(exact),
               "splits": exact["splits"], "counts": exact.get("counts", {}),

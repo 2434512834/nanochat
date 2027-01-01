@@ -14,9 +14,9 @@ from nanochat.training_routes.admission import parse_training_row
 
 def _read_profile(path):
     options = parse_training_row(path.read_bytes())
-    base = options.pop("base", None)
-    if base is None:
+    if "base" not in options:
         return options
+    base = options.pop("base")
     if not isinstance(base, str) or Path(base).name != base or not base.endswith(".json"):
         raise ValueError("base must name a JSON profile beside this file")
     shared = parse_training_row(path.with_name(base).read_bytes())

@@ -26,4 +26,4 @@ def stage_selector(profile, requested):
     """Resolve advisory profiles against each loaded model's native config."""
     if not profile or requested not in (None, "auto"):
         return {}
-    return {"attention_selector": partial(choose, profile, requested)}
+    return {"attention_selector": partial(choose, profile, None)}

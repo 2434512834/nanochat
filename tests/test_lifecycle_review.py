@@ -8,11 +8,11 @@ from scripts.launch_text import main
 
 @pytest.mark.parametrize("family", ["a100", "a800"])
 def test_sm80_default_stays_eager(family):
-    from nanochat.gpu_profiles.ampere_sm80 import profile
+    from nanochat.gpu_profiles.detect import lookup
     from nanochat.gpu_profiles.policy import resolve
     from scripts.training_cli import base_parser
     args = base_parser().parse_args(["--device-batch-size=2"])
-    _, switches = resolve(args, profile(family), 4)
+    _, switches = resolve(args, lookup(family), 4)
     assert {switches[k] for k in ("cuda_graph", "compile_projection", "compile_rmsnorm")} == {"off"}
 
 

@@ -14,6 +14,7 @@ from experiments.tool_call import record, training_pairs
 from experiments.stats_cold_start import stats_case
 from experiments.tool_cold_start import task
 from nanochat.dataloader import _dataset_signature
+from nanochat.task_cache_integrity import file_sha256 as sha
 
 
 OUT = Path("outputs")
@@ -30,11 +31,6 @@ STAGES = [
 
 def read(path):
     return json.loads(path.read_bytes())
-
-
-def sha(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def compact(text):

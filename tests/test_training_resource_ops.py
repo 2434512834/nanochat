@@ -4,6 +4,7 @@ from dataclasses import asdict
 from datetime import timedelta
 import errno
 import json
+from pathlib import Path
 
 from filelock import Timeout
 import pytest
@@ -254,6 +255,17 @@ def test_resource_cli_fails_closed_on_duplicate_fields(tmp_path):
     source = tmp_path / "invalid.json"
     source.write_bytes(b'{"device":"cpu","device":"cuda"}')
     assert main(["preflight", "--config", str(source), "--checkpoint-dir", str(tmp_path)]) == 2
+
+
+def test_sm80_resource_recipes_share_architecture_but_keep_device_budgets():
+    from scripts.training_resources import _read_profile
+
+    directory = Path(__file__).resolve().parents[1] / "configs/training/resources"
+    a100, a800 = (_read_profile(directory / f"{name}.json") for name in ("a100", "a800"))
+    assert a100["model_config"] == a800["model_config"]
+    assert a100["schedule"] == a800["schedule"]
+    assert (a100["gpu_profile"], a800["gpu_profile"]) == ("a100", "a800")
+    assert (a100["training_budget"]["max_gpu_hours"], a800["training_budget"]["max_gpu_hours"]) == (12, 7)
 
 
 def test_oom_is_a_terminal_diagnosis_with_exact_batch_candidates():

@@ -1042,8 +1042,11 @@ else:
     param_counts = model.num_scaling_params()
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    if finite_epoch_limit is None:
+        num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     isolation_snapshot, training_data_identity, validation_data_fingerprint, train_split = audit_training_data()
-    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
+    if finite_epoch_limit is not None:
+        num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
     with measure_phase("model_init"):
         if expert_group is not None:

@@ -1,7 +1,7 @@
 # Million-token document acceptance
 
 For the separate real-data LCCC Dense BASE acceptance, see
-[LCCC BASE acceptance](lccc_base_acceptance.md). That run used ModelScope
+[LCCC BASE acceptance](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/lccc_base_acceptance.md). That run used ModelScope
 `OmniData/LCCC` revision `f10e2a940db862dd744a4f92faa4c90f58f4c567`,
 downloaded only `raw/LCCC-base-split.zip`, retained Train/Validation/Test
 boundaries, and removed 31,342 detected cross-split overlaps in derived data.
@@ -15,7 +15,7 @@ Train rows, 128 Validation rows and 128 Test rows from that existing source.
 It reads row batches until each requested count is reached, retains the
 accepted source fields and split boundaries, counts tokens with the trained
 project tokenizer, and writes source and output SHA256 identities. See
-[single-GPU upgrade report](training_upgrade_single_gpu.md) and
+[single-GPU upgrade report](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/training_upgrade_single_gpu.md) and
 [selection JSON](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/training_upgrade_subset_actual.json). This small sample is
 for pipeline verification and cannot support quality promotion.
 
@@ -30,7 +30,7 @@ independent Gutenberg record (ID 10, the King James Bible) supplies the CPT
 `val/` split and held-out retrieval background. Its provenance is in
 `gutenberg_val_actual.json`.
 
-On the cloud host, the source is under `/hy-tmp/gutenberg`. The observed GPT-2
+Set the local Gutenberg directory, for example `data-local/gutenberg`. The observed GPT-2
 token count is **1,686,351**, giving 1,686,350 adjacent next-token targets. The
 source reports `Public Domain`. The recorded text SHA256 is
 `40e61efb7fe4a9c74ef843fd900634e6e06e62e619cd0cca2bfccfbf85b616da`.
@@ -40,8 +40,8 @@ The observed Parquet SHA256 is
 Reproduce the preparation from the repository root:
 
 ```bash
-python -m scripts.prepare_gutenberg_long /hy-tmp/gutenberg
-python -m scripts.prepare_gutenberg_long /hy-tmp/gutenberg \
+python -m scripts.prepare_gutenberg_long data-local/gutenberg
+python -m scripts.prepare_gutenberg_long data-local/gutenberg \
   --document-id 10 --split val --min-tokens 1
 ```
 
@@ -52,8 +52,8 @@ and compares standard checkpoints after an uninterrupted run and a new process
 started from the first committed update.
 
 ```bash
-data=/hy-tmp/gutenberg
-work=/hy-tmp/long-accept
+data=data-local/gutenberg
+work=outputs/long-accept
 for length in 8192 32768 131072 524288; do
   python -m scripts.accept_real_long_context \
     --data "$data" --work "$work" --length "$length" --steps 2 --compare-resume
@@ -69,7 +69,7 @@ python -m scripts.bench_data_context \
 for mode in off miss hit resume verify; do
   python -m scripts.accept_real_cpt_cache \
     --data "$data" --tokenizer "$work/tokenizer" \
-    --work /hy-tmp/cpt-cache-accept --mode "$mode"
+    --work outputs/cpt-cache-accept --mode "$mode"
 done
 python -m scripts.bench_bf16_gradient_reference
 python -m pytest -q tests/test_prepare_gutenberg_long.py \
@@ -86,7 +86,7 @@ and replay results.
 The later single-GPU Run3 acceptance used the existing 16,384-entry LCCC
 tokenizer snapshot (`1cc33265e9b2c944cb4ad2e32e868fb6d58c098e71a37e742e2db8a0da86b7d6`).
 On Gutenberg ID 100 it produced 4,631,982 consecutive tokens. See
-[Run3 acceptance](final_acceptance.md) for the recorded results and limitations.
+[Run3 acceptance](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/final_acceptance.md) for the recorded results and limitations.
 
 The recorded cloud run used an RTX 3090 and a legacy PyTorch 2.4 image with
 compatibility shims for two API calls; project-required PyTorch is 2.9.1.
@@ -135,6 +135,6 @@ same SHA256 over input, target, and document-ID tensors. Results are in
 The cloud image did not initially satisfy the project's PyTorch 2.9.1 pin.
 Its upgrade download and a subsequent test plus 1M step job were left in the
 `codex-work` tmux session (`torch` and `post_upgrade` windows). The pending
-outputs are `/hy-tmp/post-upgrade-tests.log`, `/hy-tmp/long-29.jsonl`, and
+outputs are `post-upgrade-tests.log`, `long-29.jsonl`, and
 their corresponding `.exit` files. These pending checks are not counted as
 passes in `long_context_actual.json`.

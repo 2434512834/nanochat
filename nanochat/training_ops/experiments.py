@@ -13,7 +13,7 @@ from uuid import uuid4
 from filelock import FileLock
 
 from nanochat.local_recipe import digest
-from nanochat.run_identity import _write_json_atomic, _git_revision, git_context, source_fingerprint
+from nanochat.run_identity import _write_json_atomic, git_context, git_revision, source_fingerprint
 from nanochat.training_routes.admission import parse_training_row
 
 
@@ -61,7 +61,7 @@ def experiment(root, spec, admission, args):
     if type(limit) is not int or limit < 0 or failures > limit:
         raise ValueError("Retry limit reached. Inspect the error and the last healthy checkpoint.")
     repo = Path(__file__).resolve().parents[2]
-    commit = _git_revision(repo)
+    commit = git_revision(repo)
     config = dict(stages=spec["stages"], mid_training=spec.get("mid_training"))
     if "formal_window" in spec:
         config["formal_window"] = spec["formal_window"]

@@ -155,11 +155,14 @@ def _write_source_tar(root: Path, staged: Path, entries: list[dict]) -> None:
         os.fsync(stream.fileno())
 
 
-def _git_revision(root: Path) -> str | None:
-    result = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=root, text=True,
-        capture_output=True, check=False,
-    )
+def git_revision(root: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True,
+            capture_output=True, check=False,
+        )
+    except FileNotFoundError:
+        return None
     return result.stdout.strip() if result.returncode == 0 else None
 
 
@@ -244,7 +247,7 @@ class RunRecorder:
             "attempt_id": self.attempt_id,
             "phase": self.phase,
             "started_at_utc": _utc_now(),
-            "git_commit": _git_revision(source_root),
+            "git_commit": git_revision(source_root),
             **git_context(source_root),
             "source_fingerprint": source["sha256"],
             "source_files": source["files"],

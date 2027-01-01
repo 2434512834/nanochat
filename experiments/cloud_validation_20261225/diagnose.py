@@ -1,7 +1,7 @@
 """Read-only development diagnostics. No benchmark answers are used in training."""
 from collections import Counter
-import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -13,14 +13,14 @@ import zipfile
 import pyarrow.parquet as pq
 
 from data import capability_tasks as tasks
-from data.parquet.quality import normalized_hash, evaluate_quality
+from data.parquet.quality import normalized_hash, evaluate_quality, sha256_file
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.prepare_formal_data import mid_rows
 
-ARCHIVE = Path("/hy-tmp/datasets/LongBench/5afff9c4ce0cc52104d7eb8c5ea4888846931041/data.zip")
+ARCHIVE = Path(os.getenv("NANOCHAT_LONGBENCH_ARCHIVE", "data-local/LongBench/data.zip"))
 SHA = "cb45b11a4133c6bc1d6a44b0f8e701335ff1e543195db1103472e575857f7f64"
-LCCC = Path("/hy-tmp/datasets/LCCC-Base/parquet/lccc_base")
-BPE = Path("/hy-tmp/lccc-bpe/tokenizer")
+LCCC = Path(os.getenv("NANOCHAT_DATASET_DIR", "data-local/parquet/lccc_base"))
+BPE = Path(os.getenv("NANOCHAT_TOKENIZER_DIR", "data-local/tokenizer"))
 CODE = re.compile(r"G[0-9]{6}([UVZ])[0-9]{2}")
 
 
@@ -116,8 +116,8 @@ def data():
             result["targets"]={name:sum(sum(tok.render_conversation(dict(messages=m))[1]) for m in messages)
                                for name,messages in sources.items() if len(messages)==1000}
     result["train_val_overlap"] = len(hashes[0]&hashes[1])
-    with ARCHIVE.open("rb") as f:
-        assert hashlib.file_digest(f,"sha256").hexdigest()==SHA
+    if sha256_file(ARCHIVE) != SHA:
+        raise ValueError("DuReader archive checksum differs")
     with zipfile.ZipFile(ARCHIVE) as z:
         for task in ["passage_retrieval_zh","multifieldqa_zh","dureader","vcsum","lsht"]:
             lengths = sorted(len(tok.encode(json.loads(line)["context"])) for line in z.open("data/"+task+".jsonl"))
