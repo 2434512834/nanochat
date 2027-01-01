@@ -160,6 +160,10 @@ def test_streaming_http_entry_point(chunk_size):
         inference.start()
         connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
         try:
+            connection.request("GET", "/")
+            page = connection.getresponse()
+            assert page.status == 200
+            assert b"Inference Performance" in page.read()
             connection.request("POST", "/generate", '{"prompt":"hello","prompt":"override"}')
             rejected = connection.getresponse()
             assert rejected.status == 400
@@ -176,6 +180,22 @@ def test_streaming_http_entry_point(chunk_size):
             output, = [json.loads(line) for line in reply.read().splitlines()]
             assert output["finish_reason"] in ("length", "eos", "bos")
             assert output["time_to_first_token"] > 0 and isinstance(output["text"], str)
+            connection.request("POST", "/generate?stream=text", json.dumps({"prompt": "hello", "max_new_tokens": 4}))
+            reply = connection.getresponse()
+            assert reply.status == 200
+            events = [json.loads(line) for line in reply.read().splitlines()]
+            assert all(isinstance(event["text"], str) for event in events)
+            performance = events[-1]["performance"]
+            assert performance["prompt_tokens"] == len(tokenizer.render_next_turn("hello"))
+            assert performance["generated_tokens"] == sum(
+                event["finish_reason"] not in ("eos", "bos") for event in events
+            )
+            assert performance["peak_vram_bytes"] is None
+            if performance["generated_tokens"] > 1:
+                assert performance["decode_tpot_ms"] > 0
+            if performance["generated_tokens"]:
+                assert performance["ttft_ms"] > 0
+                assert performance["generation_tokens_per_second"] > 0
         finally:
             connection.close()
             worker.stop.set()

@@ -106,10 +106,10 @@ def auxiliary_loss(model, states, labels, depth, bos, document_ids=None, *, coun
     # A valid prediction must not cross even one transition on its way to
     # the target, including when the final document reuses the starting ID.
     transitions = None if document_ids is None else document_ids[:, 1:] != document_ids[:, :-1]
-    if transitions is None:
-        starts = labels.eq(bos)
-    else:
-        starts = torch.cat((torch.ones_like(transitions[:, :1]), transitions), dim=1)
+    # A BOS label is the next input token, so the hidden state at that
+    # label's position still belongs to the preceding document.
+    boundaries = labels[:, :-1].eq(bos) if transitions is None else transitions
+    starts = torch.cat((torch.ones_like(labels[:, :1], dtype=torch.bool), boundaries), dim=1)
     segments = starts.cumsum(1, dtype=torch.int32)
     teacher_ids = labels[:, :-1].clamp_min(0)
     total = 0

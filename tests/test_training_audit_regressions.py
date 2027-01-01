@@ -1,4 +1,4 @@
-"""Run explicitly from repo root with python -m pytest docs/audit_20261215/test_audit.py."""
+"""Regression cases from the 2026-12-15 training audit."""
 import math
 import pytest
 from nanochat.training_routes.lr_schedule import get_lr_multiplier

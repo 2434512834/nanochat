@@ -19,11 +19,6 @@ def choose(profile, requested, config, dtype):
         return "sdpa"
     if dtype != torch.bfloat16:
         return "sdpa"
-    # A100/A800 use external FA2 as their high-performance baseline. The H100
-    # profile similarly opts into FA3. Other cards use native SDPA dispatch
-    # unless their profile explicitly names SDPA as the baseline.
-    if profile is not None and profile.name in ("a100a800", "h100"):
-        return profile.attention
     return "sdpa" if profile is not None and profile.attention == "sdpa" else "auto"
 
 

@@ -90,7 +90,7 @@ else
     uv=$(command -v uv || true)
     [[ -n $uv ]] || uv="$HOME/.local/bin/uv"
     [[ -x $uv ]] || fail 'Install uv or set NANOCHAT_4060_PYTHON to the prepared CUDA environment.'
-    "$uv" sync --frozen --extra gpu --extra fa2 --inexact
+    "$uv" sync --frozen --extra gpu --inexact
     python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
     convert_python=("$uv" run --no-project --with-requirements data/requirements.txt python)
 fi

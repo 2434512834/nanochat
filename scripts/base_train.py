@@ -26,7 +26,6 @@ import math
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from importlib.util import find_spec
 
 import wandb
 import torch
@@ -1126,11 +1125,8 @@ if (not resuming and not cli_supplied("full_sequence_backend")
         and gpu_profile.name == "4060" and device.type == "cuda" and not distributed
         and precision.dtype == torch.bfloat16 and not args.independent_documents
         and model.config.text_profile == "native"):
-    if args.attention in (*RECURRENT, "gdn+qsa"):
-        args.full_sequence_backend = "fla" if find_spec("fla") else "torch"
-        if args.full_sequence_backend == "torch":
-            print0("FLA is unavailable. Using the whole-sequence torch recurrent backend.")
-    elif args.attention in VARIANTS and args.attention not in ("swa-gqa", *REFERENCE):
+    if (args.attention in (*RECURRENT, "gdn+qsa")
+            or (args.attention in VARIANTS and args.attention not in ("swa-gqa", *REFERENCE))):
         args.full_sequence_backend = "torch"
 if args.full_sequence_backend:
     if args.attention not in (*VARIANTS, "gdn+qsa", "dsa") or args.attention in ("swa-gqa", *REFERENCE):

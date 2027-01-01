@@ -6,7 +6,7 @@ KVCache 保存注意力层的历史状态，以便推理时复用已有计算。
 
 import torch
 import torch.nn.functional as F
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from threading import RLock
 from dataclasses import asdict, dataclass
 from nanochat.assistant_response import ToolEvent
@@ -381,6 +381,22 @@ class _PrefixCache:
         self.used = 0
         self.revision = None
         self.hits = self.misses = self.reused_tokens = 0
+        self.longest_reuse = self.evictions = self.snapshot_bytes_written = 0
+        self.miss_reasons = Counter()
+        self.save_skips = Counter()
+
+    def stats(self):
+        with self.lock:
+            requests = self.hits + self.misses
+            return dict(requests=requests, hits=self.hits, misses=self.misses,
+                        hit_rate=self.hits / requests if requests else None,
+                        reused_tokens=self.reused_tokens,
+                        average_hit_tokens=self.reused_tokens / self.hits if self.hits else None,
+                        longest_reuse=self.longest_reuse, entries=len(self.entries),
+                        capacity_bytes=self.capacity, used_bytes=self.used,
+                        utilization=self.used / self.capacity, evictions=self.evictions,
+                        snapshot_bytes_written=self.snapshot_bytes_written,
+                        miss_reasons=dict(self.miss_reasons), save_skips=dict(self.save_skips))
 
     def clear(self):
         with self.lock:
@@ -393,34 +409,48 @@ class _PrefixCache:
         # Keep snapshots on their creating stream so eviction cannot race GPU reads.
         stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
         autocast = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
-        namespace = (scope, device, dest.k_cache.dtype, stream, autocast)
+        namespace = (scope, device, dest.k_cache.dtype, stream, autocast,
+                     getattr(model, "attention_backend", None), getattr(model, "compute_dtype", None))
         with self.lock:
             if model.training:
                 self.clear()
+                self.misses += 1
+                self.miss_reasons["training"] += 1
                 return None
             tensors = (*model.parameters(), *model.buffers())
             if any(t.is_inference() for t in tensors):
                 # Inference tensors have no mutation counter.
                 self.clear()
+                self.misses += 1
+                self.miss_reasons["unversioned_tensors"] += 1
                 return None
             revision = (id(model), getattr(model, "_cache_owner", None), repr(model.config),
                         tuple((id(t), t._version) for t in tensors))
+            changed = self.revision is not None and self.revision != revision
             if self.revision != revision:
                 self.clear()
                 self.revision = revision
             best = None
             length = 0
+            same_namespace = False
             for key in self.entries:
                 owner, prefix = key
-                if owner == namespace and length < len(prefix) <= len(tokens) and tokens[:len(prefix)] == prefix:
+                if owner != namespace:
+                    continue
+                same_namespace = True
+                if length < len(prefix) <= len(tokens) and tokens[:len(prefix)] == prefix:
                     best, length = key, len(prefix)
             if best is not None:
                 dest.prefill(self.entries[best][0])
                 self.entries.move_to_end(best)
                 self.hits += 1
                 self.reused_tokens += length
+                self.longest_reuse = max(self.longest_reuse, length)
             else:
                 self.misses += 1
+                reason = ("revision_changed" if changed else "empty" if not self.entries else
+                          "prefix_mismatch" if same_namespace else "namespace_mismatch")
+                self.miss_reasons[reason] += 1
             return self.revision, namespace, length
 
     def save(self, revision, namespace, tokens, source):
@@ -431,17 +461,26 @@ class _PrefixCache:
         size += sum(t.nbytes for state in source.hybrid.values() for t in state)
         key = (namespace, tokens)
         with self.lock:
-            if revision is not self.revision or size > self.capacity or key in self.entries:
+            if revision is not self.revision:
+                self.save_skips["stale_revision"] += 1
+                return
+            if size > self.capacity:
+                self.save_skips["capacity"] += 1
+                return
+            if key in self.entries:
+                self.save_skips["already_saved"] += 1
                 return
             while self.used + size > self.capacity:
                 _, (_, removed) = self.entries.popitem(last=False)
                 self.used -= removed
+                self.evictions += 1
             snapshot = KVCache(1, source.n_heads, length, source.head_dim, source.n_layers,
                                source.k_cache.device, source.k_cache.dtype, latent=source.latent,
                                kv_layers=source.kv_layers, single_kv_head=source.single_kv_head)
             snapshot.prefill(source)
             self.entries[key] = (snapshot, size)
             self.used += size
+            self.snapshot_bytes_written += size
 
 
 class Engine:
@@ -468,7 +507,7 @@ class Engine:
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
                        mtp_draft_cache=False, control_level=None, repetition_penalty=1.0,
-                       full_prefix=False):
+                       full_prefix=False, mtp_draft_tokens=1):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -477,6 +516,8 @@ class Engine:
         Supply a trusted, server-derived per-user cache_scope to opt in. Never use
         client-supplied scopes. prefix_length selects a stable shared boundary.
         Clear engine.prefix_cache before untracked weight changes (e.g. .data).
+        Callers opting into mtp_draft_tokens > 1 must verify that the model
+        was trained for at least that many MTP horizons.
         full_prefix uses a whole-prefix forward for each active row on each
         step, matching the single-sequence input layout of GPT.generate.
         """
@@ -523,6 +564,10 @@ class Engine:
             raise TypeError("pure_llm_mode must be bool")
         if type(mtp_draft_cache) is not bool or (mtp_draft_cache and not speculative):
             raise ValueError("mtp_draft_cache requires speculative decoding")
+        if type(mtp_draft_tokens) is not int or not 1 <= mtp_draft_tokens <= 3:
+            raise ValueError("mtp_draft_tokens must be between 1 and 3")
+        if mtp_draft_tokens > 1 and (not speculative or mtp_draft_cache):
+            raise ValueError("Multi-token MTP requires speculative decoding without draft cache")
         if pure_llm_mode:
             enable_tools = False
         if not stop_on_terminal and enable_tools:
@@ -575,7 +620,8 @@ class Engine:
             from nanochat.mtp_decode import verified_tokens
             cache = KVCache(batch_size=1, seq_len=len(tokens) + max_tokens - 1, device=device, dtype=dtype,
                             **kv_model_kwargs)
-            output = verified_tokens(self.model, tokens, cache, max_tokens, cache_draft=mtp_draft_cache)
+            output = verified_tokens(self.model, tokens, cache, max_tokens, cache_draft=mtp_draft_cache,
+                                     draft_tokens=mtp_draft_tokens)
             for count, token in enumerate(output, 1):
                 reason = None
                 if stop_on_terminal and token in (assistant_end, bos):
@@ -616,7 +662,8 @@ class Engine:
                 # Finish this request's growth before recording that revision.
                 self.model.check_qsa_rotary_stream()
                 self.model.grow_rotary_cache(len(tokens) + max_tokens - 1)
-            restored = cache.restore(self.model, scope, prefix, kv_cache_prefill) if prefix else None
+            restored = (observe_phase("prefix_restore", lambda: cache.restore(self.model, scope, prefix, kv_cache_prefill))
+                        if prefix else None)
             if restored is not None:
                 revision, namespace, start = restored
                 if start < len(prefix):
@@ -624,7 +671,7 @@ class Engine:
                         end = min(start + size, len(prefix))
                         self.model.forward(ids[:, start:end], kv_cache=kv_cache_prefill, logits_mode="none", **control)
                         start = end
-                    cache.save(revision, namespace, prefix, kv_cache_prefill)
+                    observe_phase("prefix_save", lambda: cache.save(revision, namespace, prefix, kv_cache_prefill))
             while start + size < len(tokens):
                 self.model.forward(ids[:, start:start + size], kv_cache=kv_cache_prefill, logits_mode="none", **control)
                 start += size

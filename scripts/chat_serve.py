@@ -5,9 +5,12 @@ from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import BoundedSemaphore, Event, Thread
 import time
+
+import torch
 
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.continuous_batch import ContinuousBatch
@@ -24,6 +27,7 @@ class _Stream:
     settings: dict = field(default_factory=dict)
     events: Queue = field(default_factory=Queue)
     disconnected: Event = field(default_factory=Event)
+    peak_vram_bytes: int | None = field(default=None, init=False)
 
 
 class _Worker:
@@ -36,6 +40,8 @@ class _Worker:
 
     def run(self):
         streams = {}
+        device = getattr(self.scheduler, "device", None)
+        monitor_vram = device is not None and device.type == "cuda"
         while not self.stop.is_set():
             for request_id, stream in list(streams.items()):
                 if stream.disconnected.is_set():
@@ -65,7 +71,14 @@ class _Worker:
             if not streams:
                 continue
             try:
-                for event in self.scheduler.tick():
+                if monitor_vram:
+                    torch.cuda.reset_peak_memory_stats(device)
+                events = self.scheduler.tick()
+                if monitor_vram:
+                    peak = torch.cuda.max_memory_allocated(device)
+                    for stream in streams.values():
+                        stream.peak_vram_bytes = max(stream.peak_vram_bytes or 0, peak)
+                for event in events:
                     streams[event.request_id].events.put(asdict(event))
                     if event.finish_reason:
                         del streams[event.request_id]
@@ -89,8 +102,20 @@ class _Worker:
 
 def _handler(worker, tokenizer, max_new_tokens):
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            page = Path(__file__).with_name("chat_serve.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
         def do_POST(self):
-            if self.path != "/generate":
+            stream_text = self.path == "/generate?stream=text"
+            if self.path != "/generate" and not stream_text:
                 self.send_error(404)
                 return
             try:
@@ -130,6 +155,7 @@ def _handler(worker, tokenizer, max_new_tokens):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 tokens = []
+                last_token_seconds = None
                 while True:
                     try:
                         event = stream.events.get(timeout=.1)
@@ -140,10 +166,23 @@ def _handler(worker, tokenizer, max_new_tokens):
                     reason = event.get("finish_reason")
                     if "token_id" in event and reason not in ("eos", "bos"):
                         tokens.append(event["token_id"])
+                        last_token_seconds = event["elapsed_seconds"]
                     if "result" in event:
                         event["text"] = event["result"]["content"]
-                    elif reason:
+                    elif reason or (stream_text and "token_id" in event):
                         event["text"] = tokenizer.decode(tokens)
+                    if reason:
+                        first = event["time_to_first_token"] if tokens else None
+                        decode_seconds = last_token_seconds - first if len(tokens) > 1 else 0
+                        total_seconds = last_token_seconds or 0
+                        event["performance"] = {
+                            "prompt_tokens": len(stream.tokens),
+                            "generated_tokens": len(tokens),
+                            "ttft_ms": first * 1000 if first is not None else None,
+                            "decode_tpot_ms": decode_seconds * 1000 / (len(tokens) - 1) if decode_seconds > 0 else None,
+                            "generation_tokens_per_second": len(tokens) / total_seconds if total_seconds > 0 else None,
+                            "peak_vram_bytes": stream.peak_vram_bytes,
+                        }
                     self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
                     self.wfile.flush()
                     if reason or "error" in event:
@@ -200,6 +239,7 @@ def main():
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port),
                              _handler(worker, tokenizer, args.max_new_tokens)) as server:
+        print(f"Inference page: http://localhost:{server.server_port}", flush=True)
         thread.start()
         try:
             server.serve_forever()

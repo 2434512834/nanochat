@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from eval import infer_bench
+from eval.infer_regression import MATCH_FIELDS, compare_reports, distribution
 
 
 @pytest.mark.parametrize("num_tokens", [1, *range(2, 10), 10, 2048])
@@ -228,3 +229,16 @@ def test_prefill_events_bracket_exactly_one_engine_forward(monkeypatch):
 
     assert infer_bench.bench_prefill_forward(engine, [1, 2]) == pytest.approx(0.0025)
     assert calls == ["record", "forward", "record"]
+
+
+def test_regression_checks_environment_and_trial_evidence():
+    thresholds = dict(regression_percent=5., memory_percent=5., min_throughput=0.,
+                      min_improvement_percent=0.)
+    before = dict.fromkeys(MATCH_FIELDS, "same")
+    before.update(sweep=[], prefill={"gpu_forward_samples_sec": [1.] * 5})
+    after = dict(before, prefill={"gpu_forward_samples_sec": [1.2] * 5})
+    assert compare_reports(before, after, **thresholds)["status"] == "FAIL"
+    after["prefill"]["gpu_forward_samples_sec"] = [1.2] * 4 + [.9]
+    assert compare_reports(before, after, **thresholds)["status"] == "WARNING"
+    assert compare_reports(before, dict(after, gpu="other"), **thresholds)["status"] == "INCONCLUSIVE"
+    assert not distribution([1.] * 19)["tail_sample_adequate"]["p95"]

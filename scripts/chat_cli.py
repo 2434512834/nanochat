@@ -5,6 +5,9 @@ from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict
 import json
 import sys
+from time import perf_counter
+
+import torch
 
 from nanochat.assistant_response import AssistantResponseParser
 from nanochat.attention_report import hybrid_execution
@@ -21,16 +24,84 @@ from nanochat.reasoning.answer_verification import arithmetic_goal, verify_arith
 from nanochat.reasoning.protocol import ANSWER_MODES, condition_prompt
 
 
-def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settings, goal):
+class InferencePerformance:
+    """Measure one generation attempt at the iterator boundary."""
+
+    def __init__(self, device, prompt_tokens):
+        self.device = torch.device(device)
+        self.prompt_tokens = prompt_tokens
+        self.generated_tokens = 0
+        self.first = None
+        self.last = 0.0
+        self.peak = None
+        self.baseline = None
+
+    def synchronize(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps":
+            torch.mps.synchronize()
+
+    def measure(self, steps):
+        self.synchronize()
+        if self.device.type == "cuda":
+            self.baseline = torch.cuda.memory_allocated(self.device)
+            torch.cuda.reset_peak_memory_stats(self.device)
+        steps = iter(steps)
+        elapsed = 0.0
+        while True:
+            start = perf_counter()
+            try:
+                step = next(steps)
+            except StopIteration:
+                self.synchronize()
+                break
+            self.synchronize()
+            elapsed += perf_counter() - start
+            # The mask identifies model-sampled tokens, including EOS/BOS,
+            # and excludes calculator tokens injected into the stream.
+            if step.active_mask[0] and step.token_masks[0]:
+                self.generated_tokens += 1
+                if self.first is None:
+                    self.first = elapsed
+                self.last = elapsed
+            yield step
+        if self.baseline is not None:
+            self.peak = torch.cuda.max_memory_allocated(self.device)
+
+    def print_summary(self, *, file):
+        ttft = self.first
+        tpot = None
+        if ttft is not None and self.generated_tokens > 1:
+            tpot = (self.last - ttft) / (self.generated_tokens - 1)
+        speed = f"{self.generated_tokens / self.last:.2f} tokens/s" if self.last > 0 else "N/A"
+        vram = "N/A"
+        if self.peak is not None:
+            vram = (f"{self.peak / (1 << 20):.2f} MiB "
+                    f"(baseline {self.baseline / (1 << 20):.2f} MiB, "
+                    f"+{(self.peak - self.baseline) / (1 << 20):.2f} MiB)")
+        print("\nInference Performance", file=file)
+        print("---------------------", file=file)
+        print(f"Prompt Tokens:       {self.prompt_tokens}", file=file)
+        print(f"Generated Tokens:    {self.generated_tokens}", file=file)
+        print("TTFT:                " + (f"{ttft * 1000:.2f} ms" if ttft is not None else "N/A"), file=file)
+        print("Decode TPOT:         " + (f"{tpot * 1000:.2f} ms" if tpot is not None else "N/A"), file=file)
+        print(f"Generation Speed:    {speed}", file=file)
+        print(f"Peak VRAM:           {vram}", file=file)
+
+
+def verified_arithmetic_response(engine, tokenizer, prompt, retry_prompt, settings, goal, *, generate_steps=None):
     """Use the remaining generation budget for at most one evidence-triggered retry."""
     def generate(tokens, budget):
         parser = AssistantResponseParser(tokenizer, enable_tools=settings["enable_tools"], stream=False,
                                          answer_mode="direct")
-        for step in engine.generate_steps(tokens, **{**settings, "max_tokens": budget}):
+        for step in generate_steps(tokens, **{**settings, "max_tokens": budget}):
             parser.feed(step)
         parser.close()
         return parser.response
 
+    if generate_steps is None:
+        generate_steps = engine.generate_steps
     first = generate(prompt, settings["max_tokens"])
     status = verify_arithmetic_answer(goal, first.content)
     spent = len(first.raw_token_ids)
@@ -65,6 +136,7 @@ def main(argv=None):
     parser.add_argument("-g", "--model-tag", help="Model tag to load")
     parser.add_argument("-s", "--step", type=int, help="Step to load")
     parser.add_argument("-p", "--prompt", help="Prompt the model, get a single response back")
+    parser.add_argument("--show-performance", action="store_true", help="Show inference performance per response")
     parser.add_argument("--system", default="", help="Optional system instruction for the first turn")
     parser.add_argument("--answer-mode", choices=ANSWER_MODES, default="chat")
     parser.add_argument("--verify-arithmetic", action="store_true",
@@ -76,6 +148,8 @@ def main(argv=None):
     parser.add_argument("--enable-tools", type=int, choices=(0, 1), help="Override tool execution")
     parser.add_argument("--speculative", action="store_true", help="Use verified MTP on a greedy, tool-free native checkpoint")
     parser.add_argument("--mtp-draft-cache", action="store_true", help="Cache the speculative MTP draft attention state")
+    parser.add_argument("--mtp-draft-tokens", type=int, choices=(1, 2, 3), default=1,
+                        help="Maximum recursive MTP drafts per verification (requires matching training depth)")
     parser.add_argument("--json", action="store_true", help="Emit the full structured one-shot response")
     parser.add_argument("--device-type", default="", choices=("cuda", "cpu", "mps"),
                         help="Device type for evaluation (default: autodetect)")
@@ -111,6 +185,8 @@ def run_chat(args, parser):
         parser.error("--repetition-penalty requires ordinary native decoding")
     if args.mtp_draft_cache and not args.speculative:
         parser.error("--mtp-draft-cache requires --speculative")
+    if args.mtp_draft_tokens > 1 and (not args.speculative or args.mtp_draft_cache):
+        parser.error("--mtp-draft-tokens > 1 requires --speculative without --mtp-draft-cache")
     if args.speculative and (args.prefix_cache_mib or args.prefill_chunk_size):
         parser.error("--speculative requires the native engine with ordinary prefill")
     if args.prefix_cache_mib < 0:
@@ -149,6 +225,10 @@ def run_chat(args, parser):
             **({"prepack_qkv": True} if args.prepack_qkv else {}),
             **({"moe_skip_empty": True} if args.moe_skip_empty else {}),
         )
+        if args.mtp_draft_tokens > 1:
+            trained_depth = ((meta or {}).get("user_config") or {}).get("mtp_depth")
+            if type(trained_depth) is not int or trained_depth < args.mtp_draft_tokens:
+                parser.error("Checkpoint does not record sufficient MTP training depth")
         policy = getattr(model, "context_policy", None) or resolve_context_policy(model.config, meta)
         options = {"prefix_cache_bytes": args.prefix_cache_mib << 20} if args.prefix_cache_mib else {}
         engine = Engine(model, tokenizer, policy, **options)
@@ -168,6 +248,8 @@ def run_chat(args, parser):
         print(f"Top-p sampling threshold {args.top_p}", file=sys.stderr)
     if args.speculative:
         generation_kwargs["speculative"] = True
+        if args.mtp_draft_tokens > 1:
+            generation_kwargs["mtp_draft_tokens"] = args.mtp_draft_tokens
         if args.mtp_draft_cache:
             generation_kwargs["mtp_draft_cache"] = True
     if args.prefix_cache_mib:
@@ -221,6 +303,16 @@ def run_chat(args, parser):
 
         if not args.json:
             print("\nAssistant: ", end="", flush=True)
+        performance = []
+
+        def generate_steps(tokens, **settings):
+            steps = engine.generate_steps(tokens, **settings)
+            if not args.show_performance:
+                return steps
+            measurement = InferencePerformance(device, len(tokens))
+            performance.append(measurement)
+            return measurement.measure(steps)
+
         try:
             goal = arithmetic_goal(user_input) if args.verify_arithmetic else None
             if goal is not None:
@@ -239,6 +331,7 @@ def run_chat(args, parser):
 
                 response, verification = verified_arithmetic_response(
                     engine, tokenizer, candidate_tokens, retry_prompt, generation_kwargs, goal,
+                    generate_steps=generate_steps,
                 )
                 if args.json:
                     result = asdict(response) if response is not None else {"content": ""}
@@ -247,6 +340,8 @@ def run_chat(args, parser):
                     print(response.content)
                 else:
                     print("[未得到通过整数校验的答案]")
+                for measurement in performance:
+                    measurement.print_summary(file=sys.stderr if args.json else output)
                 if one_shot:
                     return 0 if response is not None else 3
                 if response is not None:
@@ -256,7 +351,7 @@ def run_chat(args, parser):
                 tokenizer, enable_tools=generation.enable_tools, stream=not args.json,
                 answer_mode=args.answer_mode, max_steps=args.max_steps,
             )
-            for step in engine.generate_steps(candidate_tokens, **generation_kwargs):
+            for step in generate_steps(candidate_tokens, **generation_kwargs):
                 chunk = response_parser.feed(step)
                 if chunk:
                     print(chunk, end="", flush=True)
@@ -292,6 +387,8 @@ def run_chat(args, parser):
             print("QSA execution " + json.dumps(hybrid_execution(model)), file=sys.stderr)
         if not args.json:
             print()
+        for measurement in performance:
+            measurement.print_summary(file=sys.stderr if args.json else output)
         if one_shot:
             return 3 if args.answer_mode != "chat" and not response.content else 0
         # Replay the original model and tool tokens. The synthetic ending belongs

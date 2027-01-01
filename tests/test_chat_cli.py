@@ -44,6 +44,37 @@ def test_one_shot_treats_commands_as_text_and_reserves_assistant_end(prompt, mon
     assert chat_cli.main([*args, "-m", "19"]) == 2
     assert "25 tokens, above context limit 24" in capsys.readouterr().out
     assert calls == [(prompt_ids, 18)]
+    assert chat_cli.main([*args, "-m", "18", "--show-performance", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["content"] == "A"
+    assert "Generated Tokens:    1" in captured.err
+    assert "Decode TPOT:         N/A" in captured.err
+
+
+def test_inference_performance_excludes_stream_consumer_time(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(chat_cli, "perf_counter", lambda: now)
+
+    def steps():
+        nonlocal now
+        now += 0.125
+        yield GenerationStep([65], [1], [True], [True], [None], [1])
+        now += 0.0625
+        yield GenerationStep([66], [0], [True], [True], [None], [2])
+        now += 0.0625
+        yield GenerationStep([67], [1], [True], [False], ["length"], [3])
+
+    performance = chat_cli.InferencePerformance("cpu", 5)
+    for _ in performance.measure(steps()):
+        now += 10
+    performance.print_summary(file=chat_cli.sys.stdout)
+    output = capsys.readouterr().out
+    assert "Prompt Tokens:       5" in output
+    assert "Generated Tokens:    2" in output
+    assert "TTFT:                125.00 ms" in output
+    assert "Decode TPOT:         125.00 ms" in output
+    assert "Generation Speed:    8.00 tokens/s" in output
+    assert "Peak VRAM:           N/A" in output
 
 
 def test_empty_explicit_prompt_is_a_usage_error(monkeypatch, capsys):

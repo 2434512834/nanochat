@@ -57,6 +57,13 @@ def test_scoped_prefix_reuse(model, monkeypatch):
     cache.capacity = 1
     run("alice")
     assert not cache.entries
+    stats = cache.stats()
+    assert stats["requests"] == stats["hits"] + stats["misses"]
+    assert stats["longest_reuse"] == 4
+    assert stats["evictions"] == 1
+    assert stats["miss_reasons"]["revision_changed"] == 1
+    assert stats["save_skips"]["capacity"] == 1
+    assert stats["used_bytes"] == 0
 
 
 def test_explicit_prefix_boundary(model):

@@ -55,6 +55,21 @@ nanochat_ampere_base() {
     fi
 
     local tokenizer_dir
+    local attention_backend=${NANOCHAT_TRAIN_ATTENTION_BACKEND:-auto}
+    local deterministic_args=()
+    local fa2_deterministic_default=off
+    if [[ $attention_backend == fa2 ]]; then fa2_deterministic_default=on; fi
+    case ${FA2_DETERMINISTIC:-$fa2_deterministic_default} in
+        on)
+            if [[ $attention_backend != fa2 ]]; then
+                echo "FA2_DETERMINISTIC=on requires NANOCHAT_TRAIN_ATTENTION_BACKEND=fa2." >&2
+                return 2
+            fi
+            deterministic_args+=(--fa2-deterministic)
+            ;;
+        off) ;;
+        *) echo "FA2_DETERMINISTIC must be on or off." >&2; return 2 ;;
+    esac
     tokenizer_dir=$(realpath -e -- "$NANOCHAT_TOKENIZER_DIR")
     nanochat_training_environment existing
     "$python" - "$gpu" "$NPROC_PER_NODE" "$tokenizer_dir" <<'PY'
@@ -63,8 +78,6 @@ import sys
 
 import torch
 import torch.distributed as dist
-from flash_attn import flash_attn_func, flash_attn_varlen_func
-import triton
 
 from nanochat.gpu_profiles.detect import resolve
 from nanochat.tokenizer import RustBPETokenizer
@@ -104,12 +117,6 @@ PY
     if [[ -n ${TRAIN_PROFILE_DIR:-} ]]; then
         profile_args+=(--train-profile-dir="$TRAIN_PROFILE_DIR" --train-profile-steps="${TRAIN_PROFILE_STEPS:-3}")
     fi
-    local deterministic_args=()
-    case ${FA2_DETERMINISTIC:-on} in
-        on) deterministic_args+=(--fa2-deterministic) ;;
-        off) ;;
-        *) echo "FA2_DETERMINISTIC must be on or off." >&2; return 2 ;;
-    esac
     local rope_args=()
     if [[ ${ROPE_MODE:-native} != native ]]; then
         echo 'Only native RoPE is supported' >&2
@@ -139,7 +146,7 @@ PY
     "${launch[@]}" -m scripts.base_train \
         "${ffn_args[@]}" \
         --device-type=cuda --gpu-model="$gpu" --compute-dtype=bfloat16 \
-        --attention=mha --attention-backend=fa2 \
+        --attention=mha --attention-backend="$attention_backend" \
         "${deterministic_args[@]}" --embedding-precision="${EMBEDDING_PRECISION:-A}" \
         "${rope_args[@]}" \
         --full-sequence-backend=standard --window-pattern=L \

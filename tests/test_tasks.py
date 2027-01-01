@@ -134,6 +134,27 @@ def test_lccc_reads_row_groups_and_keeps_complete_replies(tmp_path):
     assert lccc[0]["messages"][0]["content"] == "你好"
 
 
+def test_lccc_serializes_concurrent_row_group_eviction(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import pickle
+
+    train = tmp_path / "train"
+    train.mkdir()
+    turns = [[f"question {index}", f"answer {index}"] for index in range(48)]
+    pq.write_table(pa.table({"turns": turns}), train / "part.parquet", row_group_size=1)
+    monkeypatch.setattr("tasks.lccc.ROW_GROUP_CACHE_BYTES", 110)
+    dataset = LCCC(tmp_path, "train")
+    indexes = [(index * 17) % len(turns) for index in range(512)]
+
+    def answer(index):
+        return dataset[index]["messages"][-1]["content"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(answer, indexes)) == [turns[index][-1] for index in indexes]
+    assert dataset._cached_bytes == sum(table.nbytes for table in dataset._row_group_cache.values())
+    assert pickle.loads(pickle.dumps(dataset))[7] == dataset[7]
+
+
 def test_lccc_decisions_trace_tail_trim_and_rejections(tmp_path):
     train = tmp_path / "train"
     train.mkdir()

@@ -109,6 +109,49 @@ def test_base_final_accepts_single_checkpoint_dataset_path_list(tmp_path, monkey
         final_checkpoint(root, "base", "fixture", tmp_path, data_dir=tmp_path / "foreign")
 
 
+def test_minimind_dialogue_uses_tokenizer_eos_when_generation_config_omits_it(tmp_path, monkeypatch):
+    import torch
+
+    from eval import fixed_scoring
+    from nanochat import engine
+    from scripts import minimind_eval
+
+    fixture = tmp_path / "dialogue.jsonl"
+    fixture.write_text('{"id":"question","messages":[{"role":"user","content":"Hello"}]}\n', encoding="utf-8")
+    args = SimpleNamespace(dialogue=fixture, output_tokens=4)
+    native_tokenizer = SimpleNamespace(render_for_completion=lambda _: [1])
+    baseline_tokenizer = SimpleNamespace(
+        eos_token_id=2, pad_token_id=0,
+        apply_chat_template=lambda *args, **kwargs: torch.tensor([[1]]),
+        decode=lambda ids, **kwargs: "answer" if ids == [9, 2] else "unexpected",
+    )
+
+    def generate(**kwargs):
+        assert kwargs["eos_token_id"] == 2
+        assert kwargs["pad_token_id"] == 0
+        return torch.tensor([[1, 9, 2]])
+
+    baseline = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=None), generate=generate)
+    monkeypatch.setattr(engine, "Engine", lambda model, tokenizer: object())
+    monkeypatch.setattr(fixed_scoring, "collect_generation", lambda *args, **kwargs: {"finish_reason": "length"})
+    report = minimind_eval.dialogue(args, None, native_tokenizer, baseline, baseline_tokenizer, torch.device("cpu"), 8)
+    assert report["finishes"]["minimind/eos"] == 1
+    assert report["cases"][0]["minimind"]["completion"] == "answer"
+
+
+def test_minimind_paired_accuracy_counts_disagreements_on_same_documents():
+    from scripts.minimind_eval import paired_accuracy
+
+    native = {"task": [{"doc_id": i, "doc_hash": str(i), "acc": score} for i, score in enumerate([1, 0, 1, 1])]}
+    baseline = {"task": [{"doc_id": i, "doc_hash": str(i), "acc": score} for i, score in enumerate([0, 1, 0, 1])]}
+    assert paired_accuracy(native, baseline) == {
+        "task": {"acc": {"n": 4, "nanochat_only": 2, "minimind_only": 1, "difference": 0.25}}
+    }
+    baseline["task"].reverse()
+    with pytest.raises(ValueError, match="Benchmark inputs differ"):
+        paired_accuracy(native, baseline)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="MiniMind launchers execute in WSL/Linux Bash")
 def test_minimind_launchers_select_profile_and_resume_without_fresh_options(tmp_path):
     repo = Path(__file__).resolve().parents[1]

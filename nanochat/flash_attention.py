@@ -1,6 +1,6 @@
 """统一选择和调用显式 FA2/FA3/FA4 与 PyTorch SDPA 注意力后端。
 
-默认 auto 仅使用 PyTorch SDPA 自动分派；硬件 Profile 可以指定 FA2 等默认值。
+默认 auto 使用 PyTorch SDPA 自动分派，外部注意力后端由配置显式选择。
 本模块集中处理后端加载、预检、张量形状及 KV 缓存约定。
 """
 import logging

@@ -87,3 +87,43 @@ def test_mtp_at_last_rotary_position(limit, cached):
     expected = list(engine.generate_steps(prompt, **args))
     assert len(expected) == limit
     assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_cache=cached, **args)) == expected
+    for count in (2, 3):
+        assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_tokens=count, **args)) == expected
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize("profile", ["native", "qwen4"])
+def test_recursive_drafts_verify_and_resume(device, count, profile, monkeypatch):
+    torch.manual_seed(59)
+    tokenizer = make_tokenizer()
+    hybrid = dict(qsa_budget=8, attention_layout="grouped-qsa", ngram_buckets=37) if profile == "qwen4" else {}
+    config = GPTConfig(n_layer=4, n_head=4, n_kv_head=4, n_embd=32, sequence_len=32,
+                       vocab_size=tokenizer.get_vocab_size(), compute_dtype="float32",
+                       mtp_attention=True, text_profile=profile, **hybrid)
+    model = GPT(config).to(device).eval()
+    model.init_weights()
+    model.configure_attention_backend(device, "sdpa")
+    for block in model.transformer.h:
+        torch.nn.init.normal_(block.attn.c_proj.weight, std=.04)
+    engine = Engine(model, tokenizer)
+    prompt = [10, 21, 32, 43]
+    args = dict(max_tokens=13, temperature=0, enable_tools=False, stop_on_terminal=False)
+    expected = list(engine.generate_steps(prompt, **args))
+    spec = dict(speculative=True, mtp_draft_tokens=count)
+    assert list(engine.generate_steps(prompt, **spec, **args)) == expected
+    for mismatch in (None, *range(count)):
+        seen = []
+
+        def controlled(model, states, teachers, width):
+            start = states.size(1) - len(prompt) + 1
+            candidates = [step.token_ids[0] for step in expected[start:start + width]]
+            if not seen and mismatch is not None:
+                candidates[mismatch] = (candidates[mismatch] + 1) % config.vocab_size
+            seen.append(start)
+            return teachers.new_tensor([candidates])
+
+        monkeypatch.setattr(mtp_decode, "recursive_drafts", controlled)
+        assert list(engine.generate_steps(prompt, **spec, **args)) == expected
+        assert seen[1] == (count + 2 if mismatch is None else mismatch + 3)

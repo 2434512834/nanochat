@@ -147,13 +147,32 @@ def benchmark(args, model, tokenizer, metadata, official, official_tok, device, 
     options = dict(tasks=args.tasks, limit=args.limit, num_fewshot=args.num_fewshot,
                    apply_chat_template=True, log_samples=True, bootstrap_iters=1000)
     current, reference = [simple_evaluate(model=runner, **options) for runner in (native, baseline)]
-    for task, records in current["samples"].items():
-        if ([(r["doc_id"], r["doc_hash"]) for r in records] !=
-                [(r["doc_id"], r["doc_hash"]) for r in reference["samples"][task]]):
-            raise ValueError(f"Benchmark inputs differ for {task}")
+    paired = paired_accuracy(current["samples"], reference["samples"])
     return dict(lm_eval=version("lm_eval"), tasks=args.tasks, limit=args.limit, num_fewshot=args.num_fewshot,
                 context=capacity, native_truncated_requests=native.truncated,
-                nanochat=current["results"], minimind=reference["results"])
+                nanochat=current["results"], minimind=reference["results"], paired_accuracy=paired)
+
+
+def paired_accuracy(current, reference):
+    if current.keys() != reference.keys():
+        raise ValueError("Benchmark tasks differ between models")
+    paired = {}
+    for task, records in current.items():
+        other = reference[task]
+        if ([(r["doc_id"], r["doc_hash"]) for r in records] !=
+                [(r["doc_id"], r["doc_hash"]) for r in other]):
+            raise ValueError(f"Benchmark inputs differ for {task}")
+        metrics = {}
+        for name in ("acc", "acc_norm"):
+            scores = [(left.get(name), right.get(name)) for left, right in zip(records, other, strict=True)]
+            if scores and all(left in (0, 1) and right in (0, 1) for left, right in scores):
+                local_only = sum(left > right for left, right in scores)
+                reference_only = sum(right > left for left, right in scores)
+                metrics[name] = dict(n=len(scores), nanochat_only=local_only, minimind_only=reference_only,
+                                     difference=(local_only - reference_only) / len(scores))
+        if metrics:
+            paired[task] = metrics
+    return paired
 
 
 @torch.inference_mode()
@@ -162,6 +181,15 @@ def dialogue(args, model, tokenizer, official, official_tok, device, capacity):
     from eval.fixed_scoring import collect_generation
 
     engine = Engine(model, tokenizer)
+    eos = official.generation_config.eos_token_id
+    if eos is None:
+        eos = official_tok.eos_token_id
+    if eos is None:
+        raise ValueError("MiniMind baseline is missing an EOS token")
+    stop_tokens = {eos} if isinstance(eos, int) else set(eos)
+    pad = official_tok.pad_token_id
+    if pad is None:
+        pad = min(stop_tokens)
     rows, seen, finishes = [], set(), Counter()
     with args.dialogue.open("rb") as stream:
         for raw in stream:
@@ -181,10 +209,8 @@ def dialogue(args, model, tokenizer, official, official_tok, device, capacity):
                                                enable_tools=False)
             generated = official.generate(input_ids=official_prompt, attention_mask=torch.ones_like(official_prompt),
                                           max_new_tokens=args.output_tokens, do_sample=False,
-                                          pad_token_id=official_tok.eos_token_id)
+                                          eos_token_id=eos, pad_token_id=pad)
             tail = generated[0, official_prompt.shape[-1]:].tolist()
-            eos = official.generation_config.eos_token_id
-            stop_tokens = {eos} if isinstance(eos, int) else set(eos or [])
             stop = "eos" if tail and tail[-1] in stop_tokens else "length"
             for name, reason in (("nanochat", native_result["finish_reason"]), ("minimind", stop)):
                 finishes[f"{name}/{reason}"] += 1

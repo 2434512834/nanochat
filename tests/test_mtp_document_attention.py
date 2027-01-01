@@ -97,6 +97,17 @@ def test_mtp_ignored_windows_keep_connected_gradients():
         assert grad is not None and grad.eq(0).all()
 
 
+def test_bos_label_boundary_matches_input_document_ids():
+    net = _model()
+    # Input tokens are [BOS, 2, 3, BOS, 4, 5, 6, 7].
+    labels = torch.tensor([[2, 3, 0, 4, 5, 6, 7, 8]])
+    documents = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1]])
+    hidden = torch.randn(1, labels.size(1), 32)
+    implicit = auxiliary_loss(net, hidden, labels, 3, 0, count_targets=True)
+    explicit = auxiliary_loss(net, hidden, labels, 3, 0, documents, count_targets=True)
+    torch.testing.assert_close(implicit, explicit, rtol=0, atol=0)
+
+
 def test_base_mtp_remains_enabled_on_resume(tmp_path):
     from nanochat.checkpoint_manager import build_model
     from test_base_signal_resume import _make_tokenizer, _periodic_args, _run_training

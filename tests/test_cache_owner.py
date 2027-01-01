@@ -104,6 +104,27 @@ def test_engine_retires_stale_prefix(device, change):
     assert engine.prefix_cache.hits == 2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prefix_snapshots_are_scoped_to_cuda_streams():
+    from test_engine import ByteTokenizer
+
+    model = _model("cuda")
+    engine = Engine(model, ByteTokenizer(), prefix_cache_bytes=65536)
+    options = dict(cache_scope="test", temperature=0, max_tokens=2, enable_tools=False)
+    prompt = [1, 2, 3, 4]
+    expected = engine.generate_batch(prompt, **options)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert engine.generate_batch(prompt, **options) == expected
+        assert engine.generate_batch(prompt, **options) == expected
+    torch.cuda.current_stream().wait_stream(stream)
+    assert engine.generate_batch(prompt, **options) == expected
+    stats = engine.prefix_cache.stats()
+    assert stats["miss_reasons"] == {"empty": 1, "namespace_mismatch": 1}
+    assert stats["hits"] == 2
+
+
 @pytest.mark.parametrize("partial", [False, True], ids=["complete", "partial-failure"])
 def test_engine_rejects_subtree_reload_during_generation(device, partial):
     from test_engine import ByteTokenizer

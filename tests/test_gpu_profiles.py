@@ -57,7 +57,7 @@ def test_hardware_policy(name, key, sm, batch, backend, fp8):
     assert memory.select_microbatch(profile, 32768, 1024, 1, 32) == batch
     assert memory.select_microbatch(profile, 3072, 1024, 1, 32) == 1
     cfg = GPTConfig()
-    advisory = backend if key in ("a100", "a800", "h100") or backend == "sdpa" else "auto"
+    advisory = "sdpa" if backend == "sdpa" else "auto"
     assert attention.choose(profile, None, cfg, torch.bfloat16) == advisory
     assert attention.choose(profile, "auto", cfg, torch.bfloat16) == "auto"
     assert attention.choose(profile, "sdpa", cfg, torch.bfloat16) == "sdpa"

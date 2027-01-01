@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from collections import OrderedDict
+from threading import Lock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -65,6 +66,17 @@ class LCCC(Task):
         self._file_path = None
         self._row_group_cache = OrderedDict()
         self._cached_bytes = 0
+        self._row_group_lock = Lock()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_row_group_lock")
+        state.update(_file=None, _file_path=None, _row_group_cache=OrderedDict(), _cached_bytes=0)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._row_group_lock = Lock()
 
     def num_examples(self):
         return self._group_ends[-1]
@@ -88,6 +100,14 @@ class LCCC(Task):
         if not 0 <= index < self.num_examples():
             raise IndexError(index)
         group = bisect_right(self._group_ends, index)
+        with self._row_group_lock:
+            table = self._read_row_group(group)
+        start = self._group_ends[group - 1] if group else 0
+        local_row = index - start
+        row = table.slice(local_row, 1).to_pylist()[0]
+        return self._describe_row(row, group, local_row)
+
+    def _read_row_group(self, group):
         path, group_index = self._groups[group]
         table = self._row_group_cache.get(group)
         if table is None:
@@ -106,10 +126,10 @@ class LCCC(Task):
                 self._cached_bytes += table.nbytes
         else:
             self._row_group_cache.move_to_end(group)
+        return table
 
-        start = self._group_ends[group - 1] if group else 0
-        local_row = index - start
-        row = table.slice(local_row, 1).to_pylist()[0]
+    def _describe_row(self, row, group, local_row):
+        path, group_index = self._groups[group]
         decision = parquet_dialogue(row)
         if self._identity_fields:
             decision["source_identity"] = {field: row[field] for field in (

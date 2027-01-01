@@ -36,11 +36,14 @@ Examples:
 
 import argparse
 import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 import platform
 import json
 import math
+import subprocess
 import time
+from uuid import uuid4
 import torch
 
 from nanochat.attention_report import package_version
@@ -51,6 +54,7 @@ from nanochat.engine import Engine
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.fp8 import Float8Linear
 from nanochat.gpt import Linear
+from eval.infer_regression import compare_reports, distribution, markdown_report, workload_samples
 
 # -----------------------------------------------------------------------------
 # Measurement
@@ -157,7 +161,7 @@ def latency_summary(requests):
 
 
 def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature,
-                   *, mode="natural", diagnostic=False):
+                   *, mode="natural", diagnostic=False, cache_scope=None, prefix_length=None):
     """Measure one full request, including the first token and early exits."""
     if decode_tokens < 1:
         raise ValueError("decode_tokens must be positive for an inference benchmark")
@@ -186,6 +190,7 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
         temperature=temperature, stop_on_terminal=(mode == "natural"),
         enable_tools=(mode == "natural"),
         **({"phase_observer": observe_phase} if diagnostic else {}),
+        **({"cache_scope": cache_scope, "prefix_length": prefix_length} if cache_scope is not None else {}),
     )
     counts = dict(valid_output_tokens=0, visible_output_tokens=0,
                   terminal_tokens=0, sampled_tokens=0, forced_tokens=0)
@@ -284,11 +289,79 @@ def build_prompt(tokenizer, num_tokens):
 
 # -----------------------------------------------------------------------------
 
+def bench_prefix_cache(engine, prompt, decode_tokens, capacity, trials, warmup):
+    """A/B latency with the same model and interleaved identical request shapes."""
+    cached = Engine(engine.model, engine.tokenizer, engine.context_policy,
+                    prefix_cache_bytes=capacity, qsa_paged_cache=engine.qsa_paged_cache)
+    cache = cached.prefix_cache
+    def variant(token):
+        return (token + 1) % engine.model.config.vocab_size
+
+    short = max(1, (len(prompt) - 1) // 2)
+    cases = {
+        "identical": (prompt, len(prompt) - 1),
+        "shared_long": (prompt[:-1] + [variant(prompt[-1])], len(prompt) - 1),
+        "shared_short": (prompt[:short] + [variant(prompt[short]), *prompt[short + 1:]], short),
+        "unrelated": ([variant(prompt[0]), *prompt[1:]], len(prompt) - 1),
+    }
+    generation = dict(max_tokens=decode_tokens, temperature=0., stop_on_terminal=False, enable_tools=False)
+
+    def measure(target, tokens, **kwargs):
+        return bench_generate(target, tokens, 1, decode_tokens, 0., mode="fixed", **kwargs)
+
+    results = {}
+    for name, (tokens, prefix_length) in cases.items():
+        scope = dict(cache_scope="infer-bench", prefix_length=prefix_length)
+        pairs = []
+        for trial in range(-warmup, trials):
+            cache.clear()
+            measure(cached, prompt, **scope)
+            if trial % 2:
+                on = measure(cached, tokens, **scope)
+                off = measure(engine, tokens)
+            else:
+                off = measure(engine, tokens)
+                on = measure(cached, tokens, **scope)
+            if trial >= 0:
+                pairs.append({"off": off, "on": on})
+        cache.clear()
+        measure(cached, prompt, **scope)
+        before = cache.stats()
+        diagnostic = measure(cached, tokens, diagnostic=True, **scope)
+        after = cache.stats()
+        matched_output = (cached.generate_batch(tokens, **generation, **scope)
+                          == engine.generate_batch(tokens, **generation))
+        if not matched_output:
+            raise RuntimeError(f"Greedy output differs with prefix cache in {name}")
+        results[name] = {
+            "prefix_length": prefix_length,
+            "probe_hit": after["hits"] > before["hits"],
+            "reused_tokens": after["reused_tokens"] - before["reused_tokens"],
+            "greedy_output_matches": matched_output,
+            "net_ttft_saved_sec": distribution([p["off"]["ttft"] - p["on"]["ttft"] for p in pairs]),
+            "net_request_saved_sec": distribution([p["off"]["request_time"] - p["on"]["request_time"]
+                                                   for p in pairs]),
+            "phase_diagnostic": diagnostic,
+            "pairs": pairs,
+        }
+    stats = cache.stats()
+    cache.clear()
+    return {"workloads": results, "cache": stats,
+            "note": "Paired off minus on includes copy overhead. Phase diagnostics are timed separately."}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Inference benchmark")
     parser.add_argument("--output", type=Path, help="Save a new JSON report")
     parser.add_argument("--compare-with", type=Path, help="Compare with a matching JSON report")
+    parser.add_argument("--comparison-markdown", type=Path, help="Save the comparison table as Markdown")
+    parser.add_argument("--max-regression-percent", type=float, default=5.)
+    parser.add_argument("--max-memory-growth-percent", type=float, default=5.)
+    parser.add_argument("--min-throughput", type=float, default=0., help="Minimum aggregate output tokens/s")
+    parser.add_argument("--min-improvement-percent", type=float, default=0., help="Optional improvement target")
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per workload")
+    parser.add_argument("--prefix-bench-mib", type=int, default=0, help="Run a paired prefix cache experiment")
+    parser.add_argument("--scheduler-bench", action="store_true", help="Run continuous batching policy comparisons")
     parser.add_argument("--diagnostic-trace", action="store_true",
                         help="After the timed sweep, run one instrumented trace per configuration")
     add_attention_backend_argument(parser)
@@ -305,8 +378,18 @@ def main():
                         help="Complete warmed requests per configuration (default: 3)")
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     args = parser.parse_args()
+    thresholds = dict(regression_percent=args.max_regression_percent,
+                      memory_percent=args.max_memory_growth_percent, min_throughput=args.min_throughput,
+                      min_improvement_percent=args.min_improvement_percent)
+    if any(not math.isfinite(value) or value < 0 for value in thresholds.values()):
+        parser.error("regression thresholds must be finite and non-negative")
+    if args.comparison_markdown and (not args.compare_with or args.comparison_markdown.exists()
+                                     or args.comparison_markdown.resolve() == (args.output and args.output.resolve())):
+        parser.error("comparison-markdown requires a baseline and a separate new file")
     if args.warmup < 1 or (args.output and args.output.exists()):
         parser.error("warmup must be positive and output must be a new file")
+    if args.prefix_bench_mib < 0 or (args.prefix_bench_mib and args.prompt_tokens < 2):
+        parser.error("prefix benchmark requires nonnegative capacity and at least two prompt tokens")
     baseline = json.loads(args.compare_with.read_text(encoding="utf-8")) if args.compare_with else None
     if (args.prompt_tokens < 1 or args.decode_tokens < 1 or args.trials < 2
             or not math.isfinite(args.temperature) or args.temperature < 0):
@@ -325,16 +408,19 @@ def main():
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     assert ddp_world_size == 1, "infer_bench is a single GPU benchmark, run without torchrun"
 
+    runtime_options = {"qsa_overrides": qsa_inference_overrides(args) or {},
+                       "resident_weights": args.resident_weights}
     model, tokenizer, meta = load_inference_model(
         args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag, step=args.step,
         diagnostic_checkpoint=args.diagnostic_checkpoint, checkpoint_id=args.checkpoint_id,
         inference_context_len=args.inference_context_len, inference_dtype=args.inference_dtype,
         context_validation_report=args.context_validation_report,
         attention_backend=args.attention_backend,
-        qsa_overrides=qsa_inference_overrides(args) or None,
+        qsa_overrides=runtime_options["qsa_overrides"] or None,
     )
     config = model.config
     engine = Engine(model, tokenizer)
+    runtime_options["qsa_paged_cache"] = engine.qsa_paged_cache
 
     # Respect the checkpoint's selected runtime context policy.
     context_limit = engine.context_policy.runtime_max_len
@@ -386,7 +472,16 @@ def main():
     print("=" * 100)
 
     # Everything printed above also goes into the final JSON line for scripts
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                                         text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
     payload = {
+        "benchmark_id": uuid4().hex,
+        "measured_at": datetime.now(timezone.utc).isoformat(),
+        "git_commit": commit,
+        "runtime_options": runtime_options,
         "source": args.source,
         "checkpoint_id": meta.get("checkpoint_id"),
         "model_tag": args.model_tag,
@@ -406,7 +501,7 @@ def main():
             "flash_attn": package_version("flash-attn"),
             "kernels": package_version("kernels"),
         },
-        "cuda_capability": torch.cuda.get_device_capability(device),
+        "cuda_capability": list(torch.cuda.get_device_capability(device)),
         "compiled": hasattr(model, "_orig_mod"),
         # None (not Infinity) for unknown GPUs, so the last line stays valid JSON
         "peak_bandwidth_bytes_per_sec": peak_bw,
@@ -476,6 +571,7 @@ def main():
         "gpu_forward_sec": round(prefill_time, 6),
         "gpu_forward_p95_sec": percentile(prefill_samples, .95),
         "gpu_forward_samples_sec": prefill_samples,
+        "distribution": distribution(prefill_samples),
         "estimated_flops": prefill_flops,
     }
 
@@ -568,6 +664,9 @@ def main():
                 "raw_requests": requests,
                 "synthetic": mode == "fixed",
             })
+            payload["sweep"][-1]["distributions"] = {
+                name: distribution(samples) for name, samples in workload_samples(payload["sweep"][-1]).items()
+            }
 
     if args.diagnostic_trace:
         payload["diagnostic_traces"] = [
@@ -576,12 +675,28 @@ def main():
                               args.temperature, mode=mode, diagnostic=True)}
             for batch_size in batch_sizes for mode in modes
         ]
+    if args.prefix_bench_mib:
+        if len(prompt_tokens) < 2:
+            parser.error("prefix benchmark needs at least two prompt tokens after context clamping")
+        payload["prefix_cache"] = bench_prefix_cache(engine, prompt_tokens, args.decode_tokens,
+                                                    args.prefix_bench_mib << 20, args.trials, args.warmup)
+    if args.scheduler_bench:
+        if args.decode_tokens < 2:
+            parser.error("scheduler benchmark needs at least two decode tokens")
+        from eval.scheduler_bench import benchmark_scheduler
+        payload["scheduler"] = benchmark_scheduler(engine, prompt_tokens, args.decode_tokens, args.trials, args.warmup)
 
     # The last line of stdout is the machine-readable version of the whole run
     print("-" * len(header))
     if baseline is not None:
-        payload["comparison"] = {"baseline": str(args.compare_with),
-                                 "workloads": compare_sweeps(baseline, payload)}
+        comparison = compare_reports(baseline, payload, **thresholds)
+        payload["comparison"] = {"baseline": str(args.compare_with), **comparison}
+        markdown = markdown_report(comparison)
+        print(markdown)
+        if args.comparison_markdown:
+            args.comparison_markdown.parent.mkdir(parents=True, exist_ok=True)
+            with args.comparison_markdown.open("x", encoding="utf-8") as stream:
+                stream.write(markdown)
     encoded = json.dumps(payload, allow_nan=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -590,6 +705,7 @@ def main():
     print(encoded)
 
     compute_cleanup()
+    return 1 if payload.get("comparison", {}).get("status") == "FAIL" else 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

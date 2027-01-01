@@ -32,6 +32,7 @@ export MINIMIND_TAG="${MINIMIND_TAG:-minimind-$profile-64m}"
 export NANOCHAT_BASE_DIR="$(realpath -m "${NANOCHAT_BASE_DIR:-$work/checkpoints}")"
 export HF_HOME="${HF_HOME:-$work/huggingface}"
 device="${MINIMIND_DEVICE_TYPE:-cuda}"
+attention_backend="${MINIMIND_ATTENTION_BACKEND:-sdpa}"
 official="${MINIMIND_OFFICIAL_DIR:-$repo/../official}"
 
 mkdir -p "$work"
@@ -96,7 +97,7 @@ run_stage() {
         elif [[ -n "$parent_id" ]]; then
             train_options=(--init-checkpoint-id "$parent_id")
         fi
-        if ! bash runs/minimind_64m.sh "$phase" "$work" --device-type="$device" --attention-backend=sdpa \
+        if ! bash runs/minimind_64m.sh "$phase" "$work" --device-type="$device" --attention-backend="$attention_backend" \
             "${train_options[@]}" >> "$work/$phase.log" 2>&1; then
             echo "$phase failed, see $work/$phase.log" >&2
             return 1
