@@ -47,7 +47,11 @@ def test_no_compensation_and_no_drift():
 def test_prepare():
     row = dict(question="一加一", A="1", B="2", C="3", D="4", answer="B")
     assert convert("ceval", row, 1)["answer"] == "B"
-    assert convert("gsm8k", dict(question="q", answer="result #### 1,002"), 1)["answer"] == "1002"
+    case = convert("gsm8k", dict(question="q", answer="result\n#### 1,002"), 1)
+    assert case["answer"] == "1002" and case["metric"] == "gsm8k_final"
+    assert "####" in case["messages"][0]["content"]
+    with pytest.raises(ValueError, match="GSM8K reference"):
+        convert("gsm8k", dict(question="q", answer="#### 1,02"), 1)
     assert convert("aime", dict(problem="q", answer=0), 2)["answer"] == "0"
     assert convert("bbh", dict(input="q", target="yes"), 1)["answer"] == "yes"
     assert convert("mmlu_pro", dict(question="q", options=["a", "b"], answer_index=0), 1)["answer"] == "A"

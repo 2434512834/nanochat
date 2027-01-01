@@ -1011,6 +1011,8 @@ class Runner:
             targets = [
                 "tests/test_delta_chunk.py::test_cuda_bf16_chunk_against_fp32_scan",
                 "tests/test_qsa_triton.py::test_indexed_and_block_gradients_against_fp32",
+                "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-compact-cuda]",
+                "tests/test_qsa_backends.py::test_full_qsa_model[True-bfloat16-compact-cuda]",
                 "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-triton]",
                 "tests/test_qsa_backends.py::test_full_qsa_model[False-bfloat16-triton-blocks]",
             ]
@@ -1020,6 +1022,7 @@ class Runner:
             publish_json(scope, {
                 "scope": "additional_single_device_cuda_backends",
                 "cuda": ["Native GDN and KDA CUDA chunks vs FP32 scan", "QSA Triton vs explicit FP32 indexed attention",
+                         "QSA Compact BF16 CUDA models in native and reference graph modes",
                          "QSA Triton compact and block BF16 models vs reference graph"],
                 "pytest": {"counts": counts, "targets": targets},
                 "remaining_backends": ["Optional FLA and FlashAttention packages require their own evidence"],

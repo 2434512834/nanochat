@@ -231,28 +231,32 @@ def test_dynamic_rope_uneven_chunks_and_boundaries(backend):
     assert qsa_execution(m) == {"3": backend}
 
 
-@pytest.mark.parametrize("backend,block_layout", [
-    pytest.param("compact", False, id="compact"),
-    pytest.param("triton", False, id="triton"),
-    pytest.param("triton", True, id="triton-blocks"),
+@pytest.mark.parametrize("backend,block_layout,device,dtype", [
+    pytest.param(backend, block_layout, device, dtype, id=f"{dtype}-{name}")
+    for name, backend, block_layout, device, dtypes in (
+        ("compact", "compact", False, "cpu", ("float32", "bfloat16")),
+        ("compact-cuda", "compact", False, "cuda", ("bfloat16",)),
+        ("triton", "triton", False, "cuda", ("float32", "bfloat16")),
+        ("triton-blocks", "triton", True, "cuda", ("float32", "bfloat16")),
+    ) for dtype in dtypes
 ])
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("reference_graph", [False, True])
-def test_full_qsa_model(monkeypatch, backend, block_layout, dtype, reference_graph):
-    cuda = backend == "triton"
-    if cuda and (not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8):
+def test_full_qsa_model(monkeypatch, backend, block_layout, device, dtype, reference_graph):
+    if device == "cuda" and (not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8):
         pytest.skip("Requires SM80+")
-    device = "cuda" if cuda else "cpu"
+    if device == "cuda" and dtype == "bfloat16" and not torch.cuda.is_bf16_supported(including_emulation=False):
+        pytest.skip("Requires native CUDA BF16")
     options = dict(compute_dtype=dtype, text_profile="qwen4" if reference_graph else "native",
                    attention_layout="grouped-qsa" if reference_graph else "standard",
                    qsa_reference_graph=reference_graph, n_kv_head=2, n_embd=64, qsa_budget=12)
     ref = _model(device, **options, qsa_attention_backend="reference")
     fast = _model(device, **options, qsa_attention_backend=backend,
-                  qsa_index_backend="triton" if cuda else "tiled", qsa_index_tile=16,
+                  qsa_index_backend="triton" if backend == "triton" else "tiled", qsa_index_tile=16,
                   qsa_selected_backward=True, qsa_compact_indices=True,
                   qsa_index_reuse=True, qsa_streaming_topk=True)
     fast.transformer.h[3].attn.block_layout = block_layout
     fast.load_state_dict(ref.state_dict())
+    assert fast.cos.device.type == device and fast.cos.dtype == getattr(torch, dtype)
     x = torch.randint(32, (2, 67), device=device)
     pos = torch.arange(67, device=device)
     docs = ((pos >= 7) & (pos < 29)).long().expand(2, -1)

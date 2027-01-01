@@ -28,6 +28,7 @@ from eval.eval_protocol import renderer_record, context_band, summarize_bands, t
 from nanochat.engine import Engine
 from eval.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES
 from eval.fixed_scoring import (
+    GSM8K_FINAL_RULE,
     NUMERIC_LAST_RULE,
     SCORING_RULES_VERSION,
     case_groups,
@@ -41,6 +42,7 @@ from eval.fixed_scoring import (
     summarize_results,
     validate_split_audit,
 )
+from eval.numeric_answers import last_decimal
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.generation_config import (
     FIXED_EVAL_GENERATION_DEFAULTS, add_generation_arguments, resolve_generation_config,
@@ -195,6 +197,7 @@ def main(argv=None):
                 **renderer_record(tokenizer=tokenizer),
                 "history_encoding": "original_tokens_v1" if args.history == "self" else "reference_text_v1",
                 "scorer_sha256": sha256_file(inspect.getfile(score_case)),
+                "numeric_answer_parser_sha256": sha256_file(inspect.getfile(last_decimal)),
                 "generation": {"temperature": generation_config.temperature, "top_k": generation_config.top_k,
                                "num_samples": generation_config.num_samples, "seed": generation_config.seed,
                                "max_new_tokens": generation_config.max_new_tokens,
@@ -210,7 +213,9 @@ def main(argv=None):
                     "rules_version": SCORING_RULES_VERSION,
                     "answer_projection": "assistant_text",
                     "legacy_exact_v1": "Unicode NFC and outer whitespace trim",
-                    NUMERIC_LAST_RULE: "last signed decimal, including fullwidth signs and digits",
+                    NUMERIC_LAST_RULE: "last signed decimal, including valid grouping and fullwidth digits",
+                    "numeric_last_v2": "historical last signed decimal without digit grouping",
+                    GSM8K_FINAL_RULE: "one marked final decimal; acceptance also requires an EOS stop",
                     "literal_v2": "raw string equality",
                     "nfc_trim_v2": "Unicode NFC and outer whitespace trim",
                     "zh_short_v2": "NFC, outer trim, at most one final Chinese sentence mark",

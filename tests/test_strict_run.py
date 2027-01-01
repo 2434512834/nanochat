@@ -5,6 +5,8 @@ import pytest
 
 from eval import strict_run as runner
 from eval import strict
+from eval.fixed_scoring import summarize_results
+from eval.prepare import convert
 
 
 def prepare(folder, split, policy, selection=None):
@@ -83,3 +85,35 @@ def test_dataset_checks(tmp_path):
         runner.dataset(tmp_path, "gsm8k", "a"*64, 2)
     with pytest.raises(ValueError, match="Missing dataset"):
         runner.pin(tmp_path, "dev")
+
+
+def test_gsm8k_acceptance_requires_both_final_marker_and_eos(tmp_path, monkeypatch):
+    cases = [convert("gsm8k", dict(question=f"Question {index}", answer="42"), index)
+             for index in range(4)]
+    responses = zip(("#### 42", "#### 42", "I do not know, the intermediate result was 42", "#### 43"),
+                    ("eos", "length", "eos", "bos"), strict=True)
+    predictions, generation = {}, {}
+    for case, (completion, reason) in zip(cases, responses, strict=True):
+        predictions[case["id"]] = completion
+        generation[case["id"]] = dict(
+            completion=completion, finish_reason=reason, visible_output_tokens=3, generated_tokens=3,
+            repeated_3gram_ratio=0., replacement_character_count=0, tool_tokens=0,
+            tool_call_count=0, tool_success_count=0, tool_failure_count=0,
+        )
+    report = summarize_results(cases, predictions, generation_info=generation)
+    stats = report["gsm8k_final"]
+    assert (stats["numeric_diagnostic_correct"], stats["format_valid"], stats["marked_correct"]) == (3, 3, 2)
+    assert (stats["completed_eos"], stats["truncated"], stats["stopped_bos"]) == (2, 1, 1)
+    assert stats["acceptance_correct"] == 1
+    assert report["items"][1]["normalized_correct"] is True
+    assert report["items"][1]["acceptance_correct"] is False
+    evaluated = tmp_path / "evaluated.json"
+    detail = tmp_path / "detail.json"
+    monkeypatch.setattr(runner, "evaluate_dev", lambda *_: evaluated)
+    evaluated.write_text(json.dumps(report))
+    entry = {"dir": "unused", "step": 0, "checkpoint_id": "unused"}
+    assert runner.fixed("gsm8k", cases, entry, "cpu", detail) == .25
+    assert strict.read(detail)["gsm8k_final"] == stats
+    evaluated.write_text(json.dumps(summarize_results(cases, predictions)))
+    with pytest.raises(ValueError, match="terminal evidence"):
+        runner.fixed("gsm8k", cases, entry, "cpu", None)

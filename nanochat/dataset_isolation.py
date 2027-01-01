@@ -40,6 +40,32 @@ def checked_sha256(path):
     return digest, before
 
 
+def fingerprint_sft_files(root, paths, *, partition=None):
+    """Compute the byte fingerprint stored in SFT checkpoint metadata."""
+    paths = sorted(paths)
+    if not paths or any(not path.is_file() for path in paths):
+        raise FileNotFoundError("SFT source shards or manifests are missing; cannot bind resume state to data")
+    root = Path(root).resolve()
+    digest = hashlib.sha256()
+    if partition is not None:
+        partition_bytes = json.dumps(partition, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest.update(b"sft_validation_partition_v1")
+        digest.update(len(partition_bytes).to_bytes(4, "big"))
+        digest.update(partition_bytes)
+    for path in paths:
+        before = shard_stat(path)
+        relative_name = str(path.resolve().relative_to(root)).encode("utf-8")
+        digest.update(len(relative_name).to_bytes(4, "big"))
+        digest.update(relative_name)
+        digest.update(before[2].to_bytes(8, "big"))
+        with path.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+        if shard_stat(path) != before:
+            raise ValueError(f"SFT data changed during fingerprinting: {path}")
+    return digest.hexdigest()
+
+
 def split_inventory(data_dir):
     directories = list(_dataset_directories(data_dir))
     return {
@@ -78,12 +104,20 @@ def _continual_documents(path):
             if not line.strip():
                 continue
             row = parse_training_row(line)
+            keys = lineage_keys(row)
             if "text" in row:
                 text = row["text"]
+                turns = row.get("turns")
             else:
                 messages = distill_messages(dict(row, teacher="continual"))
                 text = "\n".join(turn["content"] for turn in messages)
-            yield _DocumentRecord(text, tuple(sorted(lineage_keys(row))))
+                dialogue = [turn for turn in messages if turn.get("role") in ("user", "assistant")]
+                roles = [turn["role"] for turn in dialogue]
+                turns = ([turn["content"] for turn in dialogue]
+                         if roles and roles == ["user", "assistant"] * (len(roles) // 2) else None)
+            if turns:
+                keys.add(("session", session_hash(turns)))
+            yield _DocumentRecord(text, tuple(sorted(keys)))
 
 
 def document_fingerprints(text):

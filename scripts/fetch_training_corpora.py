@@ -121,13 +121,15 @@ def verify(path, job):
         raise ValueError(f"size or SHA256 mismatch for {job['relative']}")
 
 
-def resolve_minimind_training_sources(root, profile):
-    """Verify and select the two training inputs in the flat or download layout."""
+def resolve_minimind_training_sources(root, profile, *, include_rlaif=False):
+    """Verify and select the requested training inputs in the flat or download layout."""
     if profile not in ("minimind-mini", "minimind-full"):
         raise ValueError(f"Unknown MiniMind training corpus profile: {profile}")
     root = Path(root).resolve(strict=True)
     files = {name: path for name, path in inventory(profile)[MINI].items()
              if path.startswith(("base/", "sft/"))}
+    if include_rlaif:
+        files["rlaif.jsonl"] = inventory("minimind-full")[MINI]["rlaif.jsonl"]
     manifest = root / "sources.json"
     if manifest.is_symlink():
         raise ValueError("unexpected inventory link")

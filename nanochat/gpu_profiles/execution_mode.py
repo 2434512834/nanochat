@@ -28,14 +28,15 @@ def resolve_execution_args(args, *, base=False, saved=None, argv=None):
 
     mode = canonical(getattr(args, "execution_mode", None))
     argv = sys.argv[1:] if argv is None else argv
-    old_flags = _supplied("--cuda-graph", argv) or _supplied("--compile-graph-model", argv)
-    if mode is not None and old_flags:
+    legacy_options = [name for name in ("cuda_graph", "compile_graph_model")
+                      if _supplied("--" + name.replace("_", "-"), argv)]
+    if mode is not None and legacy_options:
         raise ValueError("--execution-mode conflicts with --cuda-graph and --compile-graph-model")
     if saved is not None:
         previous = canonical(saved.get("execution_mode"))
         if mode is not None and mode != previous:
             raise ValueError("--execution-mode differs from the checkpoint training request")
-        if previous is not None and old_flags:
+        if previous is not None and any(getattr(args, name) != saved.get(name) for name in legacy_options):
             raise ValueError("Legacy Graph flags cannot override the checkpoint execution mode")
         if previous is None and "cuda_graph" in saved:
             if _supplied("--cuda-graph", argv) and args.cuda_graph != saved["cuda_graph"]:

@@ -16,10 +16,15 @@ import random
 import numpy as np
 import torch
 
-from nanochat.chat_protocol import SFT_RESUME_VERSION, UnsupportedChatFieldError
+from nanochat.chat_protocol import (
+    SFT_RESUME_VERSION, UnsupportedChatFieldError, render_complete_supervised_prefix, validate_chat_fields,
+)
 from nanochat.reasoning.protocol import REGION_IDS, REGION_SCHEMA_VERSION
 from nanochat.run_identity import record_run_event
 from nanochat.supervised_loss import supervised_example_error
+
+
+DEFAULT_MAX_SFT_CHARS = 100_000
 
 
 def resolve_sft_packing_policy(requested, saved=None):
@@ -443,6 +448,40 @@ def mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_en
     if any(flag and not allowed for flag, allowed in zip(flags, mask, strict=True)):
         raise ValueError("Answer span is outside supervised targets")
     return ids, mask, [REGION_IDS["answer"] if flag else region for flag, region in zip(flags, regions)], cropped
+
+
+def render_sft_example(tokenizer, conversation, capacity, assistant_end, *, task,
+                       verifiable=False, reasoning=False, agent_recipe=False, max_chars=DEFAULT_MAX_SFT_CHARS):
+    """Render an example with the same token, mask and region contract for training and audit."""
+    source_chars = 0
+    for message in conversation["messages"]:
+        if not isinstance(message, dict):
+            validate_chat_fields(conversation)
+        content = message.get("content")
+        if isinstance(content, str):
+            source_chars += len(content)
+        elif isinstance(content, list):
+            source_chars += sum(len(part["text"]) for part in content
+                                if isinstance(part, dict) and isinstance(part.get("text"), str))
+        if source_chars > max_chars:
+            validate_chat_fields(conversation)
+            raise OversizedConversationError("SFT conversation exceeds character cap")
+
+    if agent_recipe and "agent_skip" in conversation:
+        from nanochat.training_ops.recipe_sources import render_agent
+
+        ids, mask, regions, _ = render_agent(tokenizer, conversation)
+        if len(ids) > capacity or ids[-1] != assistant_end:
+            raise ValueError("Incomplete Agent trajectory in frozen recipe")
+        return ids, mask, regions, 0
+
+    rendered = render_complete_supervised_prefix(tokenizer, conversation, capacity, assistant_end)
+    if rendered and rendered[3]:
+        from data.capability_tasks import VERSION as capability_task_version
+
+        if reasoning or conversation.get("generator_version") == capability_task_version:
+            return None  # Keep the full problem or memory episode.
+    return mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_end, verifiable=verifiable)
 
 
 def supervision_labels(source_info):

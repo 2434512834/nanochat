@@ -1,9 +1,11 @@
 from dataclasses import replace
 import hashlib
+import json
 import pytest
 import torch
 from torch.nn.functional import linear
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.chat_protocol import chat_protocol_record
 from nanochat.context_policy import resolve_context_policy
 from nanochat.quantization import (
     QuantizationConfig as Policy,
@@ -75,11 +77,11 @@ def test_nonfinite(val):
         activation(torch.tensor([val]))
 
 
-def model(kv=1):
+def model(kv=1, sequence_len=128):
     torch.manual_seed(7)
     tok = make_tokenizer()
     cfg = GPTConfig(
-        sequence_len=128,
+        sequence_len=sequence_len,
         vocab_size=tok.get_vocab_size(),
         n_layer=1,
         n_head=2,
@@ -161,6 +163,86 @@ def test_artifact(tmp_path, bad):
         f.write(b"X")
     with pytest.raises(ValueError):
         artifact.load(path, expected=digest)
+
+
+def test_artifact_preserves_inference_policy_and_reads_legacy(tmp_path):
+    m, tok = model(sequence_len=8)
+    parameters = convert(m, C)
+    meta = dict(
+        tokenizer=dict(sha256=hashlib.sha256(tok.to_snapshot_bytes()).hexdigest(),
+                       versions=tok.get_encoding_versions()),
+        checkpoint_id="a" * 32,
+        checkpoint_manifest={"files": [dict(path="model_x", sha256="b" * 64)]},
+        context_policy={"runtime_max_len": 6},
+        chat_protocol=chat_protocol_record(),
+    )
+    path = tmp_path / "packed"
+    artifact.publish(path, m, tok, meta, C, parameters)
+    packed, tokenizer, _ = artifact.load(path)
+    packed.context_policy.check_request(4, 2, model=packed)
+    with pytest.raises(ValueError, match="above context limit 6"):
+        packed.context_policy.check_request(4, 3, model=packed)
+    assert validation.benchmark(packed, C, 1, 4, steps=2, repeats=1, warmup=0)["status"] == "UNSUPPORTED"
+    assert validation.benchmark(packed, C, 1, 4, steps=1, repeats=1, warmup=0)["steps"] == 1
+    with pytest.raises(ValueError, match="above context limit 6"):
+        validation.measure(packed, tokenizer, [[1] * 7])
+    assert tokenizer.chat_protocol_version == meta["chat_protocol"]["version"]
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["chat_protocol"] == meta["chat_protocol"]
+    for update, message in [
+        ({"context_policy": {"train_context_len": 8, "runtime_max_len": 9}}, "runtime_max_len"),
+        ({"context_policy": {"train_context_len": 8, "runtime_max_len": True}}, "runtime_max_len"),
+        ({"chat_protocol": {"version": 999}}, "chat protocol"),
+    ]:
+        manifest_path.write_bytes(artifact.dump({**manifest, **update}))
+        with pytest.raises(ValueError, match=message):
+            artifact.load(path)
+    legacy = dict(manifest, format_version=1)
+    del legacy["context_policy"], legacy["chat_protocol"]
+    manifest_path.write_bytes(artifact.dump(legacy))
+    old, _, _ = artifact.load(path)
+    assert old.context_policy.runtime_max_len == 8
+
+    long_meta = {**meta, "context_policy": {"runtime_max_len": 12, "validated_context_len": 12,
+                                          "validation_record": {}}}
+    long_path = tmp_path / "long"
+    m.context_policy = resolve_context_policy(m.config, long_meta)
+    artifact.publish(long_path, m, tok, long_meta, C, parameters)
+    long, _, _ = artifact.load(long_path)
+    assert long.context_policy.runtime_max_len == 8
+
+
+@pytest.mark.parametrize("field", ["ids", "text_hashes", None])
+def test_quantize_checks_calibration_overlap_before_fitting(tmp_path, monkeypatch, field):
+    from types import SimpleNamespace
+    from scripts import quantize
+
+    m, tok = model()
+    c = replace(C, calibration_samples=1)
+    calibration_path = tmp_path / "calibration.jsonl"
+    monkeypatch.setattr(quantize, "ROOT", tmp_path)
+    observed = []
+    monkeypatch.setattr(ptq, "capture", lambda model, tokens: observed.append(tokens))
+    for split, sample_id, sample in (
+        ("calibration", "sample-c", "Hello calibration"),
+        ("development", "sample-d", "Separate development"),
+        ("final", "sample-c" if field == "ids" else "sample-f",
+         "ＨＥＬＬＯ　calibration" if field == "text_hashes" else "Different final text"),
+    ):
+        (tmp_path / (split + ".jsonl")).write_text(
+            json.dumps(dict(split=split, id=sample_id, text=sample)) + "\n", encoding="utf-8",
+        )
+    if field == "text_hashes":
+        with pytest.raises(ValueError, match=f"calibration vs final: overlapping quantization data \\({field}\\)"):
+            quantize.prepare(SimpleNamespace(calibration=calibration_path), c, m, tok, {})
+        assert observed == []
+    else:
+        _, _, calibration = quantize.prepare(SimpleNamespace(calibration=calibration_path), c, m, tok, {})
+        assert len(observed) == 1
+        assert calibration["ids"] == ["sample-c"] and len(calibration["text_hashes"]) == 1
+        with pytest.raises(ValueError, match="missing corpus identity evidence"):
+            ptq.require_disjoint({"ids": ["legacy"]}, calibration, description="legacy")
 
 
 def test_alias():

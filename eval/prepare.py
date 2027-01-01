@@ -8,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .capabilities import CATALOG, LOWER
-from .fixed_scoring import load_suite, sha256_file
+from .fixed_scoring import GSM8K_FINAL_METRIC, load_suite, sha256_file
+from .numeric_answers import gsm8k_reference
 
 CHOICE = {"ceval", "cmmlu", "mmlu_pro", "gpqa_diamond"}
 
@@ -63,7 +64,13 @@ def convert(name, row, index, seed=42):
             if name in ("ceval", "cmmlu")
             else "\nReply with the option letter only."
         )
-    elif name in ("gsm8k", "aime"):
+    elif name == "gsm8k":
+        question = row.get("problem", question)
+        answer = format(gsm8k_reference(str(answer)), "f")
+        case["metric"] = GSM8K_FINAL_METRIC
+        if isinstance(question, str) and question.strip():
+            question += "\nOn the final line, write #### followed by the numeric answer."
+    elif name == "aime":
         question = row.get("problem", question)
         if answer is None:
             raise ValueError("Missing numeric answer")

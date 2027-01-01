@@ -108,6 +108,32 @@ def test_bos_label_boundary_matches_input_document_ids():
     torch.testing.assert_close(implicit, explicit, rtol=0, atol=0)
 
 
+def test_masked_overlap_keeps_real_teacher_context(monkeypatch):
+    net = _model()
+    inputs = torch.tensor([[0, 9, 10, 11, 12, 13, 14, 15]])
+    targets = torch.tensor([[-1, -1, 11, 12, 13, 14, 15, 16]])
+    recorded = []
+    actual_loss = net._training_loss
+
+    def record_loss(states, labels, reduction):
+        recorded.append((states.detach(), labels))
+        return actual_loss(states, labels, reduction)
+
+    monkeypatch.setattr(net, "_training_loss", record_loss)
+    with torch.no_grad():
+        net(inputs, targets, loss_reduction="sum", mtp_depth=3, mtp_bos=0)
+        hidden = net(inputs, logits_mode="hidden")
+        expected = hidden
+        assert len(recorded) == 4
+        for horizon, (actual, labels) in enumerate(recorded[1:], 1):
+            teachers = inputs[:, horizon:]
+            assert labels[:, :2].eq(-1).all()
+            expected = net.mtp_layer(expected[:, :-1], net.transformer.wte(teachers),
+                                     torch.zeros_like(teachers), net.cos[:, :teachers.size(1)],
+                                     net.sin[:, :teachers.size(1)])
+            torch.testing.assert_close(actual, expected)
+
+
 def test_base_mtp_remains_enabled_on_resume(tmp_path):
     from nanochat.checkpoint_manager import build_model
     from test_base_signal_resume import _make_tokenizer, _periodic_args, _run_training

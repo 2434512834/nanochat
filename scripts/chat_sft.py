@@ -44,12 +44,11 @@ from nanochat.common import (print0, DummyWandb, get_base_dir,
                              resolve_precision_policy, apply_precision_policy)
 from nanochat.tokenizer import get_token_bytes
 from nanochat.chat_protocol import (
-    SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding, render_complete_supervised_prefix,
-    require_training_chat_binding, validate_chat_fields,
+    SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding, require_training_chat_binding,
 )
 from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, publish_checkpoint_labels, save_checkpoint, tokenizer_sha256
 from nanochat.checkpoint_manager import _sync_directory, _verify_bound_tokenizer_snapshot, optimizer_restore_guard
-from nanochat.dataset_isolation import shard_stat
+from nanochat.dataset_isolation import fingerprint_sft_files
 from eval.loss_eval import evaluate_sft_metrics
 from nanochat.reasoning.protocol import CHAT_REGION_NAMES, REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import (
@@ -80,17 +79,16 @@ from eval.gsm8k import GSM8K
 from tasks.lccc import LCCC
 from eval.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
-from data.capability_tasks import VERSION as CAPABILITY_TASK_VERSION
 from data.verifiable_tasks import load_sft_splits
 from nanochat.mix_calibration import frozen_task_map, normalized_content_hash, summarize_content_exposures
 from scripts.chat_sft_core import (
-    ConversationPacker, OversizedConversationError, advance_early_stopping,
+    ConversationPacker, advance_early_stopping,
     base_optimizer_layout, capture_training_rng, inherited_base_lr_scale, initial_early_stop_state,
     update_objective_ema,
     effective_token_scale, peak_learning_rates,
     record_sft_event, resolve_sft_packing_policy, resolve_sft_value, restore_training_rng,
     set_bf16_sft_adamw_epsilon,
-    split_task_holdout, supervision_labels, mark_verifiable_answer, validate_resume_metadata,
+    render_sft_example, split_task_holdout, supervision_labels, validate_resume_metadata,
     validate_sft_final_eval_report, validation_capacity,
 )
 from scripts.chat_sft_offline import require_sft_offline_resources
@@ -420,16 +418,15 @@ if device_type == "cuda":
 source_budget = (meta.get("sft_budget") if resuming
                  else meta.get("optimization_run", {}).get("budget"))
 if source_budget is not None:
-    if not resuming:
-        ledger_path = Path(meta["checkpoint_dir"]) / "budget_ledger.json"
-        if ledger_path.exists():
-            import json
-            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if not math.isclose(ledger["total_gpu_seconds"], source_budget["total_gpu_seconds"]):
-                raise ValueError("Base checkpoint and campaign budget ledger disagree")
-            source_budget["used_gpu_seconds"] = max(
-                source_budget["used_gpu_seconds"], ledger["used_gpu_seconds"],
-            )
+    ledger_name = "sft_budget_ledger.json" if resuming else "budget_ledger.json"
+    ledger_path = Path(meta["checkpoint_dir"]) / ledger_name
+    if ledger_path.exists():
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if not math.isclose(ledger["total_gpu_seconds"], source_budget["total_gpu_seconds"]):
+            raise ValueError("Checkpoint and campaign budget ledger disagree")
+        source_budget["used_gpu_seconds"] = max(
+            source_budget["used_gpu_seconds"], ledger["used_gpu_seconds"],
+        )
     saved_cap_hours = source_budget["total_gpu_seconds"] / 3600
     if args.gpu_budget_hours is not None and args.gpu_budget_hours != saved_cap_hours:
         parser.error("--gpu-budget-hours conflicts with the source campaign cap")
@@ -925,30 +922,9 @@ def training_data_fingerprint():
             ])
         paths = [path for directory in dict.fromkeys(source_dirs)
                  for path in (*directory.glob("*.parquet"), directory / "manifest.json")]
-    if not paths or any(not path.is_file() for path in paths):
-        raise FileNotFoundError("SFT source shards or manifests are missing; cannot bind resume state to data")
-    digest = hashlib.sha256()
     # Only the public partition selects training and validation data.
     # A local RL holdout proof is generated from this fingerprint after admission.
-    if public_mix:
-        partition_bytes = json.dumps(
-            validation_partition, sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")
-        digest.update(b"sft_validation_partition_v1")
-        digest.update(len(partition_bytes).to_bytes(4, "big"))
-        digest.update(partition_bytes)
-    for path in sorted(paths):
-        before = shard_stat(path)
-        relative_name = str(path.resolve().relative_to(root)).encode("utf-8")
-        digest.update(len(relative_name).to_bytes(4, "big"))
-        digest.update(relative_name)
-        digest.update(before[2].to_bytes(8, "big"))
-        with path.open("rb") as source:
-            while chunk := source.read(1024 * 1024):
-                digest.update(chunk)
-        if shard_stat(path) != before:
-            raise ValueError(f"SFT data changed during fingerprinting: {path}")
-    return digest.hexdigest()
+    return fingerprint_sft_files(root, paths, partition=validation_partition if public_mix else None)
 
 # Same-named shards on separate mounts must have the same contents on every rank.
 try:
@@ -1114,36 +1090,13 @@ def build_packer(split, buffer_size=100, repeat=None, packing_policy=None):
     capacity = args.max_seq_len + 1
     assistant_end = assistant_end_id
     def render(conversation, index):
-        source_chars = 0
-        for message in conversation["messages"]:
-            content = message.get("content")
-            if isinstance(content, str):
-                source_chars += len(content)
-            elif isinstance(content, list):
-                source_chars += sum(len(part["text"]) for part in content
-                                    if isinstance(part, dict) and isinstance(part.get("text"), str))
-            if source_chars > args.max_sft_chars:
-                validate_chat_fields(conversation)
-                raise OversizedConversationError("SFT conversation exceeds character cap")
-        # Keep only complete assistant replies and account for every dropped
-        # token after the last complete reply that fits this context.
-        if local_mix and "agent_skip" in conversation:
-            from nanochat.training_ops.recipe_sources import render_agent
-            ids, mask, regions, _ = render_agent(tokenizer, conversation)
-            if len(ids) > capacity or ids[-1] != assistant_end:
-                raise ValueError("Incomplete Agent trajectory in frozen recipe")
-            return ids, mask, regions, 0
-        rendered = render_complete_supervised_prefix(tokenizer, conversation, capacity, assistant_end)
-        if rendered and rendered[3] and (
-            args.reasoning_corpus or conversation.get("generator_version") == CAPABILITY_TASK_VERSION
-        ):
-            return None  # Keep the full problem or memory episode.
         if isinstance(dataset, TaskMixture):
             task = type(dataset.tasks[dataset.index_map[index][0]]).__name__
         else:
             task = type(dataset).__name__
-        return mark_verifiable_answer(rendered, conversation, task, tokenizer, assistant_end,
-                                      verifiable=bool(args.verifiable_task_dir))
+        return render_sft_example(tokenizer, conversation, capacity, assistant_end, task=task,
+                                  verifiable=bool(args.verifiable_task_dir), reasoning=bool(args.reasoning_corpus),
+                                  agent_recipe=bool(local_mix), max_chars=args.max_sft_chars)
     def source_info(index):
         if local_mix:
             row = dataset[index]
@@ -1941,14 +1894,6 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped)
         if budget_guard is not None else None
     )
-    if budget_snapshot is not None:
-        budget_snapshot["used_gpu_seconds"] = min(
-            budget_snapshot["total_gpu_seconds"],
-            budget_snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
-        )
-        budget_snapshot["remaining_gpu_seconds"] = max(
-            0.0, budget_snapshot["total_gpu_seconds"] - budget_snapshot["used_gpu_seconds"],
-        )
     curriculum_meta = {}
     if local_mix and "curriculum" in recipe["spec"].get("allocation", {}):
         from nanochat.training_ops.curriculum import checkpoint_curriculum
@@ -2041,6 +1986,18 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         tokenizer_verified=meta["tokenizer_verified"],
     )
     publish_checkpoint_labels(checkpoint_dir, step, best_metric=best_metric)
+    if budget_guard is not None:
+        ledger_error = [None]
+        if master_process:
+            try:
+                elapsed_budget = budget_guard.snapshot(completed_steps=step, budget_stopped=budget_stopped)
+                _write_json_atomic(Path(checkpoint_dir) / "sft_budget_ledger.json", elapsed_budget)
+            except Exception as error:
+                ledger_error[0] = f"{type(error).__name__}: {error}"
+        if ddp:
+            dist.broadcast_object_list(ledger_error, src=0)
+        if ledger_error[0] is not None:
+            raise RuntimeError(f"Cannot persist SFT budget ledger: {ledger_error[0]}")
     controls.timing("checkpoint", ops_save_started)
     record_run_event(
         "checkpoint", step=step, checkpoint_dir=checkpoint_dir,

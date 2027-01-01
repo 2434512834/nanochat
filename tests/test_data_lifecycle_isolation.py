@@ -48,6 +48,23 @@ def test_tokenizer_rejects_alias_to_protected_partition(tmp_path):
         sampling_inputs([tmp_path])
 
 
+def test_tokenizer_rejects_alias_to_flat_validation_shard(tmp_path):
+    validation = tmp_path / "val.parquet"
+    pq.write_table(pa.table({"text": ["reserved for validation"]}), validation)
+    (tmp_path / "train.parquet").symlink_to(validation)
+    with pytest.raises(ValueError, match="Tokenizer shard.*held-out"):
+        sampling_inputs([tmp_path])
+
+
+@pytest.mark.parametrize("split", ["val", "test"])
+def test_tokenizer_rejects_hardlink_to_protected_shard(tmp_path, split):
+    write_splits(tmp_path, **{split: [{"text": "reserved for evaluation"}]})
+    (tmp_path / "train").mkdir()
+    (tmp_path / "train" / "part.parquet").hardlink_to(tmp_path / split / "part.parquet")
+    with pytest.raises(ValueError, match="Tokenizer shard.*held-out"):
+        sampling_inputs([tmp_path])
+
+
 def test_fingerprinting_only_cannot_claim_complete_scan(tmp_path):
     write_splits(tmp_path, train=[{"text": "content"}], val=[{"text": "content"}])
     report = audit_split_isolation(tmp_path, check_text=False)

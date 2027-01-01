@@ -123,6 +123,22 @@ def _sft_record(row, tokenizer, context, quality, *, traits=None):
     return kind, record, None
 
 
+def prepared_row_coverage(record):
+    """Distinguish an accepted tool menu from a completed call-and-observation episode."""
+    tool_menu = record["task"] in ("tools", "reasoning_tools")
+    calls = len(record["checks"]["calls"]) if tool_menu else 0
+    # A batch can contain multiple calls and a single serialized observation turn.
+    observations = sum(message.get("metadata", {}).get("observation") is True
+                       for message in record["messages"]) if tool_menu else 0
+    executed = int(bool(calls and observations))
+    return dict(inputs=record["inputs"], supervised=record["supervised"],
+                cropped_rows=int(bool(record.get("cropped"))), cropped_tokens=record.get("cropped", 0),
+                original_final_retained=record["original_final_retained"],
+                tool_menu_rows=int(tool_menu), accepted_tool_calls=calls, accepted_tool_observations=observations,
+                executable_tool_episodes=executed, complete_tool_episodes=executed,
+                finish_only_tool_rows=int(tool_menu and not calls))
+
+
 def _split_keys(record):
     # Match the training stage's exact, compact and transcript identities.
     guard = SplitGuard("distill", include_documents=True, session_isolation=True)
@@ -141,6 +157,10 @@ def _assign_sft(db, keys, proposed, val_full):
         return None, "validation_group_overflow"
     db.executemany("INSERT OR IGNORE INTO prompts VALUES (?, ?)", ((key, split) for key in keys))
     return split, None
+
+
+def _valid_text(text):
+    return isinstance(text, str) and "\x00" not in text and bool(unicodedata.normalize("NFKC", text).strip())
 
 
 def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
@@ -172,9 +192,12 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
                     rejected[kind][reason] += 1
                     continue
                 messages = record["messages"]
-                keys = _split_keys(record)
                 text = "\n".join(turn["content"] if isinstance(turn["content"], str)
                                  else "\n".join(part["text"] for part in turn["content"]) for turn in messages)
+                if not _valid_text(text):
+                    rejected[kind]["empty_or_invalid_text"] += 1
+                    continue
+                keys = _split_keys(record)
                 sample.update(text=text, messages_json=json.dumps({"messages": messages, "task": kind},
                               ensure_ascii=False, separators=(",", ":")),
                               source_file=source.name, source_position=number)
@@ -182,8 +205,7 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
                 kind = "text"
                 seen[kind] += 1
                 text = row.get("text")
-                if (not isinstance(text, str) or "\x00" in text
-                        or not unicodedata.normalize("NFKC", text).strip()):
+                if not _valid_text(text):
                     rejected[kind]["empty_or_invalid_text"] += 1
                     continue
                 keys = [compact_hash(text)]
@@ -200,11 +222,7 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
                     rejected[kind][reason] += 1
                     continue
                 val_rows += split == "val"
-                coverage[split][kind].update(inputs=record["inputs"], supervised=record["supervised"],
-                                             cropped_rows=bool(record.get("cropped")),
-                                             cropped_tokens=record.get("cropped", 0),
-                                             original_final_retained=record["original_final_retained"],
-                                             complete_tool_episodes=int(kind in ("tools", "reasoning_tools")))
+                coverage[split][kind].update(prepared_row_coverage(record))
                 region_counts[split][kind].update(record["region_target_counts"])
                 if number % 4096 == 0:
                     db.commit()

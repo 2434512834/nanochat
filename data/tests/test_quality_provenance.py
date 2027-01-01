@@ -226,7 +226,12 @@ def test_split_audit_rejects_shared_source_group_across_explicit_splits(tmp_path
     config = {"datasets": [{"name": "sample", "path": "source", "group_field": "family",
                             "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")}}]}
     convert_datasets(config, tmp_path, tmp_path / "output")
-    report = audit_split_contamination(tmp_path / "output" / "sample")
+    directory = tmp_path / "output" / "sample"
+    assert verify_manifest(directory)["status"] == "ok"
+    with pytest.raises(ValueError, match="Source group identity crosses dataset splits"):
+        verify_manifest(directory, reject_cross_split=True)
+    assert main(["verify", "--dataset-dir", str(directory), "--reject-cross-split"]) == 1
+    report = audit_split_contamination(directory)
     assert report["group_audit_available"]
     assert report["group_cross_split_count"] == 1
     assert report["status"] == "fail"

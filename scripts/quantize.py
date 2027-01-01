@@ -43,12 +43,25 @@ def backends(model):
     }
 
 
+def evaluation_partitions():
+    development = ptq.corpus_identities(ROOT / "development.jsonl", "development")
+    final = ptq.corpus_identities(ROOT / "final.jsonl", "final")
+    ptq.require_disjoint(development, final, description="development vs final")
+    return {"development": development, "final": final}
+
+
+def check_calibration_partitions(calibration):
+    if calibration is not None:
+        for split, evidence in evaluation_partitions().items():
+            ptq.require_disjoint(calibration, evidence, description=f"calibration vs {split}")
+
+
 @torch.inference_mode()
 def signature(model, tok, c, prompt, steps):
     device = model.get_device()
     ids = tok.encode(prompt, prepend=tok.get_bos_token_id())
     model.context_policy.check_request(len(ids), steps, model=model)
-    cache = make_cache(model, 1, len(ids) + steps, c.kv_cache_dtype)
+    cache = make_cache(model, 1, len(ids) + steps - 1, c.kv_cache_dtype)
     x = torch.tensor([ids], device=device)
     out = []
     h = hashlib.sha256()
@@ -95,8 +108,9 @@ def prepare(args, c, model, tok, meta):
             args.calibration or ROOT / "calibration.jsonl",
             tok,
             c,
-            length=min(model.config.sequence_len, 256),
+            length=min(model.config.sequence_len, model.context_policy.runtime_max_len, 256),
         )
+        check_calibration_partitions(calibration)
         inputs = ptq.capture(model, tokens)
     return c, convert(model, c, inputs, frozen), calibration
 
@@ -176,8 +190,9 @@ def run(a):
                 a.calibration or ROOT / "calibration.jsonl",
                 tok,
                 c,
-                length=min(256, model.config.sequence_len),
+                length=min(256, model.config.sequence_len, model.context_policy.runtime_max_len),
             )
+            check_calibration_partitions(data)
             get = ptq.capture(model, tokens)
             return dict(
                 data=data,
@@ -219,6 +234,24 @@ def run(a):
         ]
     elif a.action == "compare":
         tokens, split = ptq.samples(ROOT / (a.split + ".jsonl"), tok, c, a.split)
+        other = "final" if a.split == "development" else "development"
+        other_evidence = ptq.corpus_identities(ROOT / (other + ".jsonl"), other)
+        ptq.require_disjoint(split, other_evidence, description=f"{a.split} vs {other}")
+        if a.artifact:
+            raw_report = (a.artifact / "report.json").read_bytes()
+            if hashlib.sha256(raw_report).hexdigest() != meta["files"]["report.json"]:
+                raise ValueError("Artifact report differs from its manifest")
+            quant_report = json.loads(raw_report)
+            calibration = quant_report["calibration"]
+            if calibration is not None and not isinstance(calibration, dict):
+                raise ValueError("Invalid artifact calibration provenance")
+            if (calibration.get("sha256") if isinstance(calibration, dict) else None) != meta["calibration_sha256"]:
+                raise ValueError("Artifact calibration identity differs from its manifest")
+            if c.method in ("gptq", "awq", "smoothquant") and calibration is None:
+                raise ValueError("Artifact is missing calibration provenance")
+        if calibration is not None:
+            ptq.require_disjoint(calibration, split, description=f"calibration vs {a.split}")
+            ptq.require_disjoint(calibration, other_evidence, description=f"calibration vs {other}")
         ref, rtok, rm = source(a, QuantizationConfig())
         if (
             rm["checkpoint_id"] != identity
@@ -245,6 +278,8 @@ def run(a):
 def search(a, c):
     ref, tok, _ = source(a, QuantizationConfig())
     tokens, split = ptq.samples(ROOT / "development.jsonl", tok, c, "development")
+    ptq.require_disjoint(split, ptq.corpus_identities(ROOT / "final.jsonl", "final"),
+                         description="development vs final")
     baseline, logits = validation.measure(ref, tok, tokens)
     configs = (
         [replace(c, target_modules=(name,), overrides={}) for name in selection(ref, c)]
@@ -259,7 +294,9 @@ def search(a, c):
             torch.cuda.reset_peak_memory_stats(dev)
         start = time.monotonic()
         model, tok, meta = source(a, cfg)
-        effective, layers, _ = prepare(a, cfg, model, tok, meta)
+        effective, layers, calibration = prepare(a, cfg, model, tok, meta)
+        if calibration is not None:
+            ptq.require_disjoint(calibration, split, description="calibration vs development")
         quality, _ = validation.measure(
             model, tok, tokens, logits, effective.kv_cache_dtype
         )

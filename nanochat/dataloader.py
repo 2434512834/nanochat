@@ -929,7 +929,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenized_cache = TokenizedCache(
                 _resources, tokenized_cache_dir, dataset=dataset_signature,
                 tokenizer=tokenizer_sha256(tokenizer),
-                preprocessing={"bos": tokenizer.get_bos_token_id(), "max_document_chars": max_document_chars,
+                preprocessing={"bos": bos_token, "reject_body_bos": True, "max_document_chars": max_document_chars,
                                "max_document_tokens": max_document_tokens},
             )
         config = {
@@ -1059,12 +1059,15 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         if max_document_tokens is not None and len(tokens) > max_document_tokens:
             reject_sample(ref, "overlong_tokens", f"{len(tokens)} > {max_document_tokens}")
             return False
-        for token in tokens:
+        for index, token in enumerate(tokens):
             # Native tokenizer IDs are plain ints. Retain the full integral
             # contract for external tokenizers, including rejection of bool.
             if ((type(token) is not int and (isinstance(token, bool) or not isinstance(token, numbers.Integral)))
                     or token < 0 or (vocab_size is not None and token >= vocab_size)):
                 reject_sample(ref, "invalid_token_sequence", "Token ID is outside the tokenizer vocabulary")
+                return False
+            if index and token == bos_token:
+                reject_sample(ref, "invalid_token_sequence", "Tokenizer emitted BOS inside the document body")
                 return False
         return True
 

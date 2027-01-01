@@ -83,6 +83,61 @@ def test_audit_rejections_are_local_and_distinguishable(tok):
     assert all("tokens" not in r and "messages" not in r for r in rows)
 
 
+@pytest.mark.parametrize("task,content,verifiable,want", [
+    ("GSM8K", [{"type": "text", "text": "Add the values.\n#### 25,000"}], False, "25,000"),
+    ("Local", "甲😀", True, "甲😀"),
+    ("Local", "普通回答", False, ""),
+])
+def test_audit_uses_training_answer_masks_and_weights(tok, task, content, verifiable, want):
+    from nanochat.reasoning.protocol import REGION_IDS
+    from scripts.chat_sft_core import render_sft_example
+
+    conversation = pair("问题", content)
+    end = tok.encode_special("<|assistant_end|>")
+    ids, mask, regions, _ = render_sft_example(tok, conversation, 160, end, task=task, verifiable=verifiable)
+    weights = resolve_region_weights("token_weighted", overrides=["answer=3", "end=2"])
+    report, = audit([conversation], tok, 160, weights, detail=True, task=task, verifiable=verifiable)
+    assert [token["token_id"] for token in report["tokens"]] == ids
+    assert [token["loss_mask"] for token in report["tokens"]] == mask
+    assert [REGION_IDS[token["region"]] for token in report["tokens"]] == regions
+    answer = [token for token in report["tokens"] if token["region"] == "answer"]
+    assert tok.decode([token["target_id"] for token in answer]) == want
+    assert all(token["loss_weight"] == 3 for token in answer)
+    assert report["region_target_counts"].get("answer", 0) == len(answer)
+    assert report["region_weight_sums"].get("answer", 0) == 3 * len(answer)
+    assert report["region_weight_sums"]["end"] == 2
+
+
+def test_empty_supervision_cli_has_nonzero_status_and_preserves_evidence(tmp_path, monkeypatch):
+    from scripts import audit_supervision
+
+    (tmp_path / "train.jsonl").touch()
+    report = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(audit_supervision, "get_tokenizer",
+                        lambda *_: pytest.fail("an empty split should fail before loading a tokenizer"))
+    assert audit_supervision.main(["jsonl", str(tmp_path), str(report)]) == 1
+    record = json.loads(report.read_text(encoding="utf-8"))
+    assert record["rejection_reason"] == "empty_dataset" and record["supervised_tokens"] == 0
+
+
+def test_audit_accepts_json_tool_regions_only_in_declared_assistant_turns(tok):
+    from nanochat.agent.protocol import TOOL_ACTION_FORMAT, serialize
+    from nanochat.chat_protocol import render_supervised_conversation
+    from scripts.audit_supervision import roles
+
+    row = pair("Read note", serialize({"action": {"tool": "read", "path": "note.txt"}}))
+    row["messages"][-1]["metadata"] = {"tool_action_format": TOOL_ACTION_FORMAT}
+    report, = audit([row], tok, 160, resolve_region_weights("uniform"), detail=True)
+    assert report["region_target_counts"]["tool_call"] > 0
+    assert report["region_target_counts"]["tool_argument"] > 0
+    assert all(token["role"] == "assistant" for token in report["tokens"]
+               if token["region"] in ("tool_call", "tool_argument"))
+    ids, _, regions = render_supervised_conversation(tok, row)
+    del row["messages"][-1]["metadata"]
+    with pytest.raises(ValueError, match="assistant/tool_call"):
+        roles(tok, ids, regions, row["messages"])
+
+
 def test_matrix_rejects_equivalent_rendered_prompts(tok):
     from eval.training_matrix import select
     case = dict(id="v", split="dev", messages=pair("问题", "甲")["messages"][:1])

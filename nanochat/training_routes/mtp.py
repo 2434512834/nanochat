@@ -99,7 +99,7 @@ def future_labels(labels, depth, bos, *, transitions=None):
         yield future.masked_fill(~valid, -1)
 
 
-def auxiliary_loss(model, states, labels, depth, bos, document_ids=None, *, count_targets=False):
+def auxiliary_loss(model, states, labels, depth, bos, document_ids=None, *, input_ids=None, count_targets=False):
     if model.mtp_layer is None:
         raise ValueError("MTP requires a dedicated attention decoder")
     # A, B, A are three distinct segments, just as in the packed trunk.
@@ -108,10 +108,13 @@ def auxiliary_loss(model, states, labels, depth, bos, document_ids=None, *, coun
     transitions = None if document_ids is None else document_ids[:, 1:] != document_ids[:, :-1]
     # A BOS label is the next input token, so the hidden state at that
     # label's position still belongs to the preceding document.
-    boundaries = labels[:, :-1].eq(bos) if transitions is None else transitions
+    observed_next = labels[:, :-1] if input_ids is None else input_ids[:, 1:]
+    boundaries = observed_next.eq(bos) if transitions is None else transitions
     starts = torch.cat((torch.ones_like(labels[:, :1], dtype=torch.bool), boundaries), dim=1)
     segments = starts.cumsum(1, dtype=torch.int32)
-    teacher_ids = labels[:, :-1].clamp_min(0)
+    # Overlap targets are masked to avoid counting them twice, but their
+    # real tokens still condition later positions through MTP attention.
+    teacher_ids = torch.where(labels[:, :-1].eq(-1), observed_next, labels[:, :-1]).clamp_min(0)
     total = 0
     valid_targets = 0
     for index, targets in enumerate(future_labels(labels, depth, bos, transitions=transitions)):

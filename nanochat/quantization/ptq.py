@@ -4,11 +4,12 @@ import hashlib
 import random
 import torch
 import torch.nn.functional as F
+from data.session_identity import compact_hash
 from nanochat.training_routes.admission import read_jsonl_snapshot
 from .codec import encode, decode, limits, parameters, normalized, groups, pack4
 
 
-def samples(path, tok, c, split="calibration", length=256):
+def _corpus(path, split):
     raw = path.read_bytes()
     rows = list(read_jsonl_snapshot(raw, path))
     if (
@@ -25,6 +26,30 @@ def samples(path, tok, c, split="calibration", length=256):
         or len({r["id"] for r in rows}) != len(rows)
     ):
         raise ValueError("Invalid sample identity or split")
+    return raw, rows
+
+
+def _identities(rows):
+    return {"ids": [r["id"] for r in rows],
+            "text_hashes": [compact_hash(r["text"]) for r in rows]}
+
+
+def corpus_identities(path, split):
+    _, rows = _corpus(path, split)
+    return _identities(rows)
+
+
+def require_disjoint(before, after, *, description):
+    for evidence in (before, after):
+        records = evidence.get("text_hashes") if isinstance(evidence, dict) else None
+        if not isinstance(records, list) or not records or not all(isinstance(v, str) and len(v) == 64 for v in records):
+            raise ValueError(f"{description}: missing corpus identity evidence")
+    if set(before["text_hashes"]).intersection(after["text_hashes"]):
+        raise ValueError(f"{description}: overlapping quantization data (text_hashes)")
+
+
+def samples(path, tok, c, split="calibration", length=256):
+    raw, rows = _corpus(path, split)
     if split == "calibration":
         rows = random.Random(c.seed).sample(rows, c.calibration_samples)
     tokens = [tok.encode(r["text"])[:length] for r in rows]
@@ -37,7 +62,7 @@ def samples(path, tok, c, split="calibration", length=256):
         source=path.name,
         sha256=hashlib.sha256(raw).hexdigest(),
         seed=c.seed,
-        ids=[r["id"] for r in rows],
+        **_identities(rows),
         length=length,
         count=len(rows),
         tokens=sum(map(len, tokens)),

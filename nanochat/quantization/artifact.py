@@ -7,6 +7,7 @@ import tempfile
 import torch
 from nanochat.gpt import GPT
 from nanochat.tokenizer import RustBPETokenizer
+from nanochat.chat_protocol import checkpoint_chat_protocol
 from nanochat.context_policy import resolve_context_policy
 from nanochat.model_config import bind_model_config, parse_model_config
 from nanochat.training_routes.admission import parse_training_row
@@ -51,6 +52,15 @@ def publish(dest, model, tok, meta, c, report, calibration=None):
     dest = Path(dest)
     if dest.exists() or dest.is_symlink():
         raise FileExistsError(dest)
+    source_policy = resolve_context_policy(model.config, meta)
+    active_policy = getattr(model, "context_policy", source_policy)
+    # Validation attached to the source weights does not attest the packed model.
+    context_policy = {
+        "train_context_len": source_policy.train_context_len,
+        "runtime_max_len": min(source_policy.train_context_len, source_policy.runtime_max_len,
+                               active_policy.runtime_max_len),
+    }
+    protocol = checkpoint_chat_protocol(meta)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         path = Path(tmp) / "packed"
@@ -77,7 +87,7 @@ def publish(dest, model, tok, meta, c, report, calibration=None):
         if hashes["tokenizer.json"] != meta["tokenizer"]["sha256"]:
             raise ValueError("Tokenizer changed")
         data = dict(
-            format_version=1,
+            format_version=2,
             source_checkpoint_id=meta["checkpoint_id"],
             source_model_sha256=next(
                 v["sha256"]
@@ -89,6 +99,8 @@ def publish(dest, model, tok, meta, c, report, calibration=None):
             files=hashes,
             calibration_sha256=calibration["sha256"] if calibration else None,
             config=c.document(),
+            context_policy=context_policy,
+            chat_protocol=protocol,
         )
         (path / "manifest.json").write_bytes(dump(data))
         if dest.exists():
@@ -114,8 +126,9 @@ def load(directory, device="cpu", expected=None):
         "index.json",
         "packed_weights.bin",
     }
+    version = manifest.get("format_version")
     if (
-        manifest["format_version"] != 1
+        type(version) is not int or version not in (1, 2)
         or set(manifest["files"]) != names
         or {p.name for p in path.iterdir()} != names | {"manifest.json"}
         or any(p.is_symlink() for p in path.iterdir())
@@ -127,6 +140,21 @@ def load(directory, device="cpu", expected=None):
     if cfg != manifest["config"] or c.qat_enabled or not c.enabled:
         raise ValueError("Invalid inference config")
     config = parse_model_config(read("model_config.json"), require_digest=True)
+    if version == 2:
+        policy = manifest.get("context_policy")
+        if (not isinstance(policy, dict) or set(policy) != {"train_context_len", "runtime_max_len"}
+                or "chat_protocol" not in manifest):
+            raise ValueError("Invalid artifact inference policy")
+        context_policy = resolve_context_policy(config, {"context_policy": policy,
+                                                          "checkpoint_id": manifest["source_checkpoint_id"]})
+        protocol = manifest["chat_protocol"]
+        if protocol is not None:
+            checkpoint_chat_protocol({"chat_protocol": protocol})
+    else:
+        if "context_policy" in manifest or "chat_protocol" in manifest:
+            raise ValueError("Legacy artifact contains unsupported inference policy fields")
+        context_policy = resolve_context_policy(config)
+        protocol = None
     if config.compute_dtype != c.compute_dtype:
         raise ValueError("Compute dtype mismatch")
     if manifest["tokenizer"]["sha256"] != manifest["files"]["tokenizer.json"]:
@@ -136,6 +164,8 @@ def load(directory, device="cpu", expected=None):
         versions=manifest["tokenizer"]["versions"],
         expected_vocab_size=config.vocab_size,
     )
+    if protocol is not None:
+        tok.chat_protocol_version = protocol["version"]
     device = torch.device(device)
     from nanochat.common import resolve_precision_policy, apply_precision_policy
 
@@ -217,5 +247,5 @@ def load(directory, device="cpu", expected=None):
     model.load_state_dict(template, strict=True, assign=True)
     model.init_rotary_embeddings()
     model.configure_attention_backend(device, "sdpa")
-    model.context_policy = resolve_context_policy(model.config)
+    model.context_policy = context_policy
     return model.eval().requires_grad_(False), tok, c

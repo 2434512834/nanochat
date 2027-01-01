@@ -14,25 +14,10 @@ Working 50 minutes, she earned 0.2 x 50 = $<<0.2*50=10>>10.
 Notice that GSM8K uses tool calls inside << >> tags.
 """
 
-from decimal import Decimal
 import re
+
+from eval.numeric_answers import gsm8k_final_answer as extract_answer
 from tasks.common import Task, load_hub_dataset
-
-
-GSM_RE = re.compile(r"####[ \t]*(-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)")
-def extract_answer(completion):
-    """
-    Read one unambiguous final-answer line. An earlier ``####`` followed by a
-    different conclusion is not a valid final answer for reward purposes.
-    """
-    lines = completion.strip().splitlines()
-    if not lines or completion.count("####") != 1:
-        return None
-    markers = [line.strip() for line in lines if line.lstrip().startswith("####")]
-    if len(markers) != 1 or markers[0] != lines[-1].strip():
-        return None
-    match = GSM_RE.fullmatch(markers[0])
-    return Decimal(match.group(1).replace(",", "")) if match else None
 
 
 class GSM8K(Task):

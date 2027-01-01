@@ -22,7 +22,8 @@ def test_preflight_requires_loadable_dependencies(monkeypatch, tmp_path, failure
 
     monkeypatch.setattr(preflight, "import_module", probe)
     result = preflight.run(ctx)
-    assert "kernels" in seen and "torch" in seen
+    assert {"kernels", "torch", "yaml"}.issubset(seen)
+    assert "pyyaml" not in seen
     if failure:
         assert result["status"] == "BLOCKED"
         assert "Cannot import kernels 0.11.7" in result["reason"]

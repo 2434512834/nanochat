@@ -29,11 +29,19 @@ def bind_workflow(work, profile, tag, checkpoints, *, resume=False):
             stream.write("\n")
 
 
+def _prepared_shards(output):
+    from nanochat.dataset import get_parquet_paths
+
+    test_dir = output / "test"
+    if test_dir.is_dir() or test_dir.is_symlink():
+        raise ValueError(f"Unexpected Test split in prepared MiniMind artifact: {output}")
+    return [Path(filename) for split in ("train", "val") for filename in get_parquet_paths(split, output)]
+
+
 def verified_prepared(output, source, tokenizer_dir=None, *, context=768,
                       seed=42, dev_permyriad=100, max_dev_rows=2048, binding=None):
     from nanochat.agent.protocol import TOOL_ACTION_FORMAT
     from nanochat.chat_protocol import chat_protocol_record
-    from nanochat.dataset import get_parquet_paths
     from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
     from scripts.prepare_minimind import converter_sha256
 
@@ -51,7 +59,7 @@ def verified_prepared(output, source, tokenizer_dir=None, *, context=768,
                         tool_action_format=TOOL_ACTION_FORMAT)
     if any(report.get(key) != value for key, value in expected.items()):
         raise ValueError(f"Prepared MiniMind artifact has different source or conversion settings: {output}")
-    shards = [Path(filename) for split in ("train", "val") for filename in get_parquet_paths(split, output)]
+    shards = _prepared_shards(output)
     actual = {shard.relative_to(output).as_posix(): sha256_file(shard) for shard in shards}
     if actual != report.get("files"):
         raise ValueError(f"Prepared MiniMind artifact has different Parquet contents or splits: {output}")
@@ -102,7 +110,45 @@ def final_checkpoint(root, stage, tag, tokenizer_dir, *, parent_id=None, data_di
                         for shard in shards}
             if recorded != expected:
                 raise ValueError(f"Final MiniMind Base checkpoint uses different Parquet shards: {directory}")
+        elif stage == "sft":
+            from nanochat.dataset_isolation import fingerprint_sft_files
+
+            paths = [*_prepared_shards(data_dir), data_dir / "coverage.json"]
+            recorded = (checkpoint.metadata.get("sft_resume") or {}).get("data_fingerprint")
+            if recorded != fingerprint_sft_files(data_dir, paths):
+                raise ValueError(f"Final MiniMind SFT checkpoint uses different prepared data: {directory}")
     return checkpoint
+
+
+def verified_evaluation(output, profile, checkpoint_id, step, tokenizer_sha, *, dialogue=None):
+    """Reuse a comparison only for the exact workflow protocol and model identity."""
+    from scripts import minimind_eval as evaluator
+
+    if output.is_symlink() or not output.is_file():
+        raise ValueError(f"Expected a regular MiniMind evaluation report: {output}")
+    report = json.loads(output.read_bytes())
+    expected = {
+        "evaluation_protocol": evaluator.EVALUATION_PROTOCOL,
+        "evaluation_code_sha256": sha256_file(Path(evaluator.__file__)),
+        "evaluation_mode": "dialogue" if dialogue else "benchmark",
+        "evaluation_precision": "float32", "nanochat_checkpoint": checkpoint_id, "nanochat_step": step,
+        "nanochat_tokenizer_sha256": tokenizer_sha, "baseline_profile": profile,
+        "baseline_revision": evaluator.ZERO_REVISION if profile == "zero" else evaluator.BASELINE_REVISION,
+        "baseline_weights_sha256": evaluator.ZERO_SHA256 if profile == "zero" else evaluator.BASELINE_FILES["model.safetensors"],
+        "baseline_tokenizer_sha256": evaluator.BASELINE_FILES["tokenizer.json"],
+        "baseline_template_sha256": evaluator.BASELINE_FILES["chat_template.jinja"],
+    }
+    if dialogue:
+        expected.update(dialogue_sha256=sha256_file(dialogue), output_tokens=128, tools_enabled=False)
+    else:
+        expected.update(tasks=list(evaluator.TASKS), limit=None, num_fewshot=0, default_generation_output_tokens=128)
+    error = f"MiniMind evaluation report does not match this checkpoint and evaluation request: {output}"
+    if not isinstance(report, dict) or any(key not in report or report[key] != value for key, value in expected.items()):
+        raise ValueError(error)
+    result_fields = {"cases": list, "finishes": dict} if dialogue else {"nanochat": dict, "minimind": dict}
+    if any(not isinstance(report.get(key), kind) or not report[key] for key, kind in result_fields.items()):
+        raise ValueError(error)
+    return report
 
 
 def main():
@@ -111,6 +157,7 @@ def main():
     sources = subparsers.add_parser("sources")
     sources.add_argument("root", type=Path)
     sources.add_argument("profile", choices=("zero", "full"))
+    sources.add_argument("--rlaif", action="store_true")
     workflow = subparsers.add_parser("bind")
     workflow.add_argument("work", type=Path)
     workflow.add_argument("profile", choices=("zero", "full"))
@@ -122,6 +169,17 @@ def main():
     prepared.add_argument("source", choices=tuple(PINS))
     prepared.add_argument("--tokenizer-dir", type=Path)
     prepared.add_argument("--binding", type=Path)
+    rlaif = subparsers.add_parser("verify-rlaif")
+    rlaif.add_argument("output", type=Path)
+    rlaif.add_argument("--protect-sft-val", type=Path)
+    rlaif.add_argument("--protect-questions", type=Path)
+    evaluation = subparsers.add_parser("verify-evaluation")
+    evaluation.add_argument("output", type=Path)
+    evaluation.add_argument("profile", choices=("zero", "full"))
+    evaluation.add_argument("checkpoint_id")
+    evaluation.add_argument("step", type=int)
+    evaluation.add_argument("--tokenizer-dir", type=Path, required=True)
+    evaluation.add_argument("--dialogue", type=Path)
     final = subparsers.add_parser("final")
     final.add_argument("checkpoints", type=Path)
     final.add_argument("stage", choices=("base", "sft"))
@@ -132,15 +190,29 @@ def main():
     args = parser.parse_args()
     if args.command == "sources":
         profile = "minimind-mini" if args.profile == "zero" else "minimind-full"
-        paths = resolve_minimind_training_sources(args.root, profile)
+        paths = resolve_minimind_training_sources(args.root, profile, include_rlaif=args.rlaif)
         print(paths["base"])
         print(paths["sft"])
+        if args.rlaif:
+            print(paths["rlaif"])
     elif args.command == "bind":
         bind_workflow(args.work, args.profile, args.tag, args.checkpoints, resume=args.resume)
     elif args.command == "verify-prepared":
         report = verified_prepared(args.output, args.source, args.tokenizer_dir, binding=args.binding)
         if args.tokenizer_dir:
             print(json.dumps(report["coverage"]["train"], ensure_ascii=False))
+    elif args.command == "verify-rlaif":
+        from scripts.prepare_downloads import verify_prepared_rlaif
+
+        report = verify_prepared_rlaif(args.output, PINS["rlaif.jsonl"],
+                                       protect_sft_val=args.protect_sft_val, protect_questions=args.protect_questions)
+        print(json.dumps({"rlaif_data": report["split"], "training_ready": report["training_ready"]}))
+    elif args.command == "verify-evaluation":
+        from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
+
+        tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+        verified_evaluation(args.output, args.profile, args.checkpoint_id, args.step,
+                            tokenizer_sha256(tokenizer), dialogue=args.dialogue)
     else:
         checkpoint = final_checkpoint(args.checkpoints, args.stage, args.tag, args.tokenizer,
                                       parent_id=args.parent_id, data_dir=args.data_dir)

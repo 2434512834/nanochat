@@ -39,6 +39,27 @@ def read_batches(loader, count):
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_tokenizer_bos_in_document_body_is_rejected(tmp_path, cached):
+    class BodyBOSTokenizer(SyntheticTokenizer):
+        def to_snapshot_bytes(self):
+            return b"body-bos-test"
+
+        def encode(self, documents, *, prepend, num_threads):
+            return [[prepend, 1, prepend, 2] for _ in documents]
+
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["document"]}), split / "data.parquet")
+    with closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        BodyBOSTokenizer(), 1, 3, "val", device="cpu", data_dir=tmp_path,
+        buffer_size=1, tokenizer_batch_size=1, independent_documents=True,
+        tokenized_cache_dir=tmp_path / "cache" if cached else None,
+    )) as loader:
+        with pytest.raises(ValueError, match="BOS inside the document body"):
+            next(loader)
+
+
 def test_persistent_tokenized_cache_is_equivalent_and_versioned(tmp_path):
     class CountingTokenizer(SyntheticTokenizer):
         def __init__(self, version):

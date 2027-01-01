@@ -238,6 +238,8 @@ def test_regression_checks_environment_and_trial_evidence():
     before.update(sweep=[], prefill={"gpu_forward_samples_sec": [1.] * 5})
     after = dict(before, prefill={"gpu_forward_samples_sec": [1.2] * 5})
     assert compare_reports(before, after, **thresholds)["status"] == "FAIL"
+    after["prefill"]["gpu_forward_samples_sec"] = [1.2] * 4 + [1.01]
+    assert compare_reports(before, after, **thresholds)["status"] == "WARNING"
     after["prefill"]["gpu_forward_samples_sec"] = [1.2] * 4 + [.9]
     assert compare_reports(before, after, **thresholds)["status"] == "WARNING"
     assert compare_reports(before, dict(after, gpu="other"), **thresholds)["status"] == "INCONCLUSIVE"

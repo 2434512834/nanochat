@@ -10,4 +10,4 @@ id	risk	related_tests
 4.4.9	滑窗 KV Cache 无效读取历史数据。	attention_fallback.test_gpu_cached_read_only_sliding_window kv_cache_gpt.test_chunked_cache_state_matches_each_full_prefix_across_short_window
 4.4.10	Chunked Prefill 边界错误。	kv_cache_gpt.test_chunked_and_single_token_cached_logits_match_full_sequence kv_cache_gpt.test_failed_chunk_can_be_retried
 4.4.11	Smear 跨 Chunk 状态丢失。	kv_cache_gpt.test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear kv_cache_gpt.test_none_updates_cache_and_smear_before_following_decode
-4.4.12	GQA/QKV 投影尺寸假设错误。	attention_fallback.test_gqa attention_fallback.test_gqa_kvcache_chunk
+4.4.12	GQA/QKV 投影尺寸假设错误。	attention_fallback.test_causal_attention attention_fallback.test_gqa_kvcache_chunk

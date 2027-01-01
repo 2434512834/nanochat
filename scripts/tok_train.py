@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 import regex
 import torch
 
-from nanochat.dataset import _dataset_directories, add_dataset_path_argument, get_parquet_paths
+from nanochat.dataset import DATASET_SPLITS, _dataset_directories, _parquet_files, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
     CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, JIEBA_DEFAULT_DICTIONARY_SHA256, JIEBA_PRETOKENIZER_V2,
     RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKEN_REGISTRY_VERSION, TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
@@ -121,6 +121,21 @@ def _may_use_fallback_source(path):
         return True
 
 
+def _held_out_shard_ids(roots):
+    """Identify held-out files, including aliases of the same physical shard."""
+    identities = set()
+    for root in roots:
+        if any((root / split).is_dir() for split in DATASET_SPLITS):
+            paths = chain.from_iterable(_parquet_files(root / split, recursive=True) for split in ("val", "test"))
+        else:
+            # Flat datasets reserve the last shard in filename order for validation.
+            paths = _parquet_files(root)[-1:]
+        for path in paths:
+            stat = os.stat(path)
+            identities.add((stat.st_dev, stat.st_ino))
+    return identities
+
+
 def sampling_inputs(dataset_paths, root_ids=None):
     """Bind the precise shard order, physical files and effective source labels."""
     roots = list(_dataset_directories(dataset_paths))
@@ -134,6 +149,7 @@ def sampling_inputs(dataset_paths, root_ids=None):
     else:
         root_ids = ["local:" + canonical_sha256(root.resolve().as_posix()) for root in roots]
 
+    held_out = _held_out_shard_ids(roots)
     paths, stamps, ordered, labels, resolved_shards = [], [], [], [], {}
     for root, root_id in zip(roots, root_ids):
         resolved_root = root.resolve()
@@ -146,6 +162,9 @@ def sampling_inputs(dataset_paths, root_ids=None):
                 raise ValueError(f"Tokenizer shard is outside its declared Train partition: {path}")
             if not resolved.is_relative_to(resolved_root):
                 raise ValueError(f"Tokenizer shard is outside declared root {root_id!r}: {path}")
+            stamp = _file_stamp(path.stat())
+            if stamp[:2] in held_out:
+                raise ValueError(f"Tokenizer shard aliases a held-out shard: {path}")
             key = root_id, relative
             if key in resolved_shards:
                 if resolved_shards[key] != resolved:
@@ -153,7 +172,7 @@ def sampling_inputs(dataset_paths, root_ids=None):
                 raise ValueError(f"Duplicate tokenizer shard mapping for {root_id!r}: {relative}")
             resolved_shards[key] = resolved
             paths.append(path)
-            stamps.append(_file_stamp(path.stat()))
+            stamps.append(stamp)
             ordered.append((root_id, relative, file_record(path)["sha256"]))
             if _may_use_fallback_source(path):
                 labels.append((root_id, relative, _fallback_source(path)))

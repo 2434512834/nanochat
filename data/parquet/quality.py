@@ -17,6 +17,7 @@ import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from contextlib import closing
 from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
@@ -226,6 +227,53 @@ def _verify_row_counts(manifest, shard_rows):
     require(manifest.get("rows_read"), total + rejected, "rows_read")
 
 
+def _split_identity_audit(directory, splits):
+    """Count represented identities and conflicts without retaining rows in memory."""
+    import pyarrow.parquet as pq
+
+    identity_columns = ("group_id", "source_document_id")
+    represented_rows = Counter()
+    missing_columns = set()
+    with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as temporary_dir:
+        index = Path(temporary_dir) / "identities.sqlite3"
+        with closing(sqlite3.connect(index)) as connection, connection:
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA cache_size=-16384")
+            connection.execute(
+                "CREATE TABLE identities (field TEXT, id TEXT, split TEXT NOT NULL, conflict INTEGER DEFAULT 0, "
+                "PRIMARY KEY (field, id)) WITHOUT ROWID"
+            )
+            for split, info in splits.items():
+                for shard in info["shards"]:
+                    with pq.ParquetFile(directory / shard) as parquet:
+                        available = set(parquet.schema_arrow.names)
+                        columns = [name for name in identity_columns if name in available]
+                        missing_columns.update(set(identity_columns) - available)
+                        if not columns:
+                            continue
+                        for batch in parquet.iter_batches(batch_size=4096, columns=columns):
+                            for name, values in batch.to_pydict().items():
+                                identities = [str(value) for value in values if value]
+                                represented_rows[name] += len(identities)
+                                connection.executemany(
+                                    "INSERT INTO identities (field, id, split) VALUES (?, ?, ?) "
+                                    "ON CONFLICT (field, id) DO UPDATE SET conflict = 1 "
+                                    "WHERE split != excluded.split AND conflict = 0",
+                                    ((name, identity, split) for identity in identities),
+                                )
+            conflicts = dict(connection.execute(
+                "SELECT field, count(*) FROM identities WHERE conflict = 1 GROUP BY field"
+            ))
+    total = sum(info["rows"] for info in splits.values())
+    return {
+        "group_cross_split_count": conflicts.get("group_id", 0),
+        "group_audit_available": 0 < represented_rows["group_id"] == total and "group_id" not in missing_columns,
+        "document_cross_split_count": conflicts.get("source_document_id", 0),
+        "document_audit_available": 0 < represented_rows["source_document_id"] == total,
+    }
+
+
 def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False,
                     shard_sha256=None) -> dict:
     """Read every shard and compare its bytes and size with the manifest.
@@ -279,6 +327,11 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
         raise ValueError("Missing exact cross-split audit")
     if reject_cross_split and cross_split:
         raise ValueError(f"{cross_split} exact duplicates cross dataset splits")
+    if reject_cross_split:
+        identities = _split_identity_audit(directory, manifest["splits"])
+        for kind in ("group", "document"):
+            if conflicts := identities[f"{kind}_cross_split_count"]:
+                raise ValueError(f"Source {kind} identity crosses dataset splits ({conflicts} conflicting IDs)")
     return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
 
 
@@ -562,8 +615,6 @@ def audit_split_contamination(
     or truncated candidate pairs. Such a report cannot certify its split.
     Review labels are kept separately from the immutable candidate report.
     """
-    import pyarrow.parquet as pq
-
     directory = Path(dataset_dir).resolve()
     verify_manifest(directory)
     manifest_path = directory / "manifest.json"
@@ -572,63 +623,7 @@ def audit_split_contamination(
     exact_report = manifest.get("quality_report", {}).get("exact_duplicates", {})
     exact = remaining_cross_split_count(exact_report)
 
-    # Optional group_id binds a complete source document, dialogue or question
-    # family. No group identity is inferred from matching answers alone.
-    group_rows = 0
-    group_rows_total = 0
-    group_columns_missing = []
-    document_rows = 0
-    with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as temporary_dir:
-        connection = sqlite3.connect(Path(temporary_dir) / "groups.sqlite3")
-        try:
-            connection.execute("PRAGMA journal_mode=OFF")
-            connection.execute("PRAGMA synchronous=OFF")
-            connection.execute("PRAGMA cache_size=-16384")
-            connection.execute("CREATE TABLE source_groups (group_id TEXT PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID")
-            connection.execute("CREATE TABLE group_conflicts (group_id TEXT PRIMARY KEY) WITHOUT ROWID")
-            connection.execute("CREATE TABLE source_documents (document_id TEXT PRIMARY KEY, split TEXT NOT NULL) WITHOUT ROWID")
-            connection.execute("CREATE TABLE document_conflicts (document_id TEXT PRIMARY KEY) WITHOUT ROWID")
-            with connection:
-                for split, info in manifest["splits"].items():
-                    for shard in info["shards"]:
-                        parquet = pq.ParquetFile(directory / shard)
-                        if "source_document_id" in parquet.schema_arrow.names:
-                            for batch in parquet.iter_batches(batch_size=4096, columns=["source_document_id"]):
-                                for document_id in batch.column(0).to_pylist():
-                                    if not document_id:
-                                        continue
-                                    document_rows += 1
-                                    inserted = connection.execute(
-                                        "INSERT OR IGNORE INTO source_documents VALUES (?, ?)", (document_id, split))
-                                    if not inserted.rowcount:
-                                        previous = connection.execute(
-                                            "SELECT split FROM source_documents WHERE document_id = ?",
-                                            (document_id,)).fetchone()[0]
-                                        if previous != split:
-                                            connection.execute("INSERT OR IGNORE INTO document_conflicts VALUES (?)",
-                                                               (document_id,))
-                        if "group_id" not in parquet.schema_arrow.names:
-                            group_columns_missing.append(shard)
-                            continue
-                        for batch in parquet.iter_batches(batch_size=4096, columns=["group_id"]):
-                            for group_id in batch.column(0).to_pylist():
-                                group_rows_total += 1
-                                if not group_id:
-                                    continue
-                                group_rows += 1
-                                group_id = str(group_id)
-                                inserted = connection.execute(
-                                    "INSERT OR IGNORE INTO source_groups VALUES (?, ?)", (group_id, split))
-                                if not inserted.rowcount:
-                                    previous = connection.execute(
-                                        "SELECT split FROM source_groups WHERE group_id = ?", (group_id,)).fetchone()[0]
-                                    if previous != split:
-                                        connection.execute(
-                                            "INSERT OR IGNORE INTO group_conflicts VALUES (?)", (group_id,))
-            group_conflicts_count = connection.execute("SELECT COUNT(*) FROM group_conflicts").fetchone()[0]
-            document_conflicts_count = connection.execute("SELECT COUNT(*) FROM document_conflicts").fetchone()[0]
-        finally:
-            connection.close()
+    identities = _split_identity_audit(directory, manifest["splits"])
 
     near_report_path = directory / "near_duplicate_report.json"
     near_available = near_report_path.is_file()
@@ -685,9 +680,6 @@ def audit_split_contamination(
     reviewed_distinct = sum(value == "distinct" for value in decisions.values())
     reviewed_leakage = sum(value == "leakage" for value in decisions.values())
     pending = len(candidates) - len(decisions)
-    group_audit_available = bool(group_rows) and group_rows == group_rows_total and not group_columns_missing
-    expected_rows = sum(info["rows"] for info in manifest["splits"].values())
-    document_audit_available = document_rows > 0 and document_rows == expected_rows
     near_method = near_report.get("method") if near_report is not None else None
     near_parameters_valid = bool(
         near_report is not None
@@ -742,8 +734,10 @@ def audit_split_contamination(
         and all(type(near_report.get(k)) is int and near_report[k] == 0
                 for k in ("skipped_short", "skipped_long"))
     )
-    failed = bool(exact or group_conflicts_count or document_conflicts_count or reviewed_leakage)
-    complete = near_scope_complete and (group_audit_available or document_audit_available)
+    failed = bool(
+        exact or identities["group_cross_split_count"] or identities["document_cross_split_count"] or reviewed_leakage
+    )
+    complete = near_scope_complete and (identities["group_audit_available"] or identities["document_audit_available"])
     status = "fail" if failed else ("pass" if complete and pending == 0 else "needs_review")
     return {
         "schema_version": 1,
@@ -751,10 +745,7 @@ def audit_split_contamination(
         "source_manifest_sha256": fingerprint,
         "exact_cross_split_count": exact,
         "exact_cross_split_detected_count": exact_report.get("cross_split", 0),
-        "group_cross_split_count": group_conflicts_count,
-        "group_audit_available": group_audit_available,
-        "document_cross_split_count": document_conflicts_count,
-        "document_audit_available": document_audit_available,
+        **identities,
         "near_cross_split_candidates": len(candidates),
         "near_reviewed_distinct": reviewed_distinct,
         "near_reviewed_leakage": reviewed_leakage,

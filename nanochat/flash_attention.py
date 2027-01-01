@@ -632,11 +632,12 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), *, backend=None
                              "Use SDPA, or the GPT FA2 variable-length route with document offsets.")
         if backend is not None and backend not in NATIVE_SDPA:
             _record_fallback(backend.name, "packed document layout requires segmented SDPA", None)
-        backend = {
-            "sdpa": SDPA, "sdpa-auto": SDPA_AUTO, "sdpa-math": SDPA_MATH,
-            "sdpa-flash": SDPA_FLASH, "sdpa-efficient": SDPA_EFFICIENT,
-            "sdpa-fa2": SDPA_FA2,
-        }.get(requested, SDPA_AUTO)
+        if backend not in NATIVE_SDPA:
+            backend = {
+                "sdpa": SDPA, "sdpa-auto": SDPA_AUTO, "sdpa-math": SDPA_MATH,
+                "sdpa-flash": SDPA_FLASH, "sdpa-efficient": SDPA_EFFICIENT,
+                "sdpa-fa2": SDPA_FA2,
+            }.get(requested, SDPA_AUTO)
         if document_ids is not None:
             if _document_mask is not None:
                 raise ValueError("Supply either document_ids or a prebuilt document mask.")

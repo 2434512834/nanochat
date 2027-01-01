@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import fetch_training_corpora as corpora
-from scripts.minimind_workflow import bind_workflow, final_checkpoint, verified_prepared
+from scripts.minimind_workflow import bind_workflow, final_checkpoint, verified_evaluation, verified_prepared
 
 
 def test_sources_support_existing_flat_manifest_and_reject_layout_conflict(tmp_path, monkeypatch):
@@ -41,6 +41,26 @@ def test_sources_support_existing_flat_manifest_and_reject_layout_conflict(tmp_p
     manifest.write_text(json.dumps(records))
     with pytest.raises(ValueError, match="source manifest entry"):
         corpora.resolve_minimind_training_sources(tmp_path, "minimind-mini")
+
+
+def test_rlaif_source_is_optional_pinned_and_uses_download_layout(tmp_path, monkeypatch):
+    profile = "minimind-mini"
+    for name in (*corpora.inventory(profile)[corpora.MINI], "rlaif.jsonl"):
+        data = (name + "\n").encode()
+        monkeypatch.setitem(corpora.PINS, name, hashlib.sha256(data).hexdigest())
+        monkeypatch.setitem(corpora.SIZES, name, len(data))
+        if name != "rlaif.jsonl":
+            (tmp_path / name).write_bytes(data)
+    assert set(corpora.resolve_minimind_training_sources(tmp_path, profile)) == {"base", "sft"}
+    with pytest.raises(FileNotFoundError, match="rlaif.jsonl"):
+        corpora.resolve_minimind_training_sources(tmp_path, profile, include_rlaif=True)
+    reference = tmp_path / corpora.inventory("minimind-full")[corpora.MINI]["rlaif.jsonl"]
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(b"rlaif.jsonl\n")
+    assert corpora.resolve_minimind_training_sources(tmp_path, profile, include_rlaif=True)["rlaif"] == reference
+    reference.write_bytes(b"X" * corpora.SIZES["rlaif.jsonl"])
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        corpora.resolve_minimind_training_sources(tmp_path, profile, include_rlaif=True)
 
 
 def test_workflow_resume_requires_same_profile_and_checkpoint_identity(tmp_path):
@@ -81,6 +101,14 @@ def test_prepared_reuse_checks_snapshot_and_parquet_bytes(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="workflow snapshot"):
         verified_prepared(output, source.name, dev_permyriad=5000, binding=binding)
     coverage.write_bytes(original)
+    test_dir = output / "test"
+    test_dir.mkdir()
+    extra = test_dir / "part-000.parquet"
+    extra.write_bytes((output / "val" / "part-000.parquet").read_bytes())
+    with pytest.raises(ValueError, match="Unexpected Test split"):
+        verified_prepared(output, source.name, dev_permyriad=5000, binding=binding)
+    extra.unlink()
+    test_dir.rmdir()
     (output / "train" / "part-000.parquet").write_bytes(b"invalid shard")
     with pytest.raises(ValueError, match="Parquet contents"):
         verified_prepared(output, source.name, dev_permyriad=5000, binding=binding)
@@ -107,6 +135,44 @@ def test_base_final_accepts_single_checkpoint_dataset_path_list(tmp_path, monkey
     assert final_checkpoint(root, "base", "fixture", tmp_path, data_dir=data_dir) is checkpoint
     with pytest.raises(ValueError, match="different dataset"):
         final_checkpoint(root, "base", "fixture", tmp_path, data_dir=tmp_path / "foreign")
+
+
+def test_sft_final_requires_original_prepared_data_bytes(tmp_path, monkeypatch):
+    from nanochat import checkpoint_selection, tokenizer
+    from nanochat.dataset_isolation import fingerprint_sft_files
+
+    root = tmp_path / "checkpoints"
+    checkpoint_dir = root / "chatsft_checkpoints" / "fixture"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "labels.json").write_text('{"final":{}}')
+    data_dir = tmp_path / "sft"
+    files = {
+        "train/part-000.parquet": b"train fixture",
+        "val/part-000.parquet": b"held-out fixture",
+        "coverage.json": b'{"files":{}}',
+    }
+    legacy_digest = hashlib.sha256()
+    for name, content in sorted(files.items()):
+        path = data_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        legacy_digest.update(len(name).to_bytes(4, "big") + name.encode("utf-8"))
+        legacy_digest.update(len(content).to_bytes(8, "big") + content)
+    fingerprint = legacy_digest.hexdigest()
+    assert fingerprint_sft_files(data_dir, [data_dir / name for name in files]) == fingerprint
+    checkpoint = SimpleNamespace(metadata={
+        "user_config": {"sft_dataset_path": str(data_dir)},
+        "sft_parent_id": "expected-parent",
+        "sft_resume": {"data_fingerprint": fingerprint},
+    })
+    monkeypatch.setattr(checkpoint_selection, "resolve_checkpoint", lambda *_, **__: checkpoint)
+    monkeypatch.setattr(tokenizer.RustBPETokenizer, "from_directory", lambda _: None)
+    monkeypatch.setattr(tokenizer, "tokenizer_sha256", lambda _: "snapshot-hash")
+    args = (root, "sft", "fixture", tmp_path)
+    assert final_checkpoint(*args, data_dir=data_dir, parent_id="expected-parent") is checkpoint
+    (data_dir / "train" / "part-000.parquet").write_bytes(b"other fixture")
+    with pytest.raises(ValueError, match="different prepared data"):
+        final_checkpoint(*args, data_dir=data_dir, parent_id="expected-parent")
 
 
 def test_minimind_dialogue_uses_tokenizer_eos_when_generation_config_omits_it(tmp_path, monkeypatch):
@@ -150,6 +216,45 @@ def test_minimind_paired_accuracy_counts_disagreements_on_same_documents():
     baseline["task"].reverse()
     with pytest.raises(ValueError, match="Benchmark inputs differ"):
         paired_accuracy(native, baseline)
+
+
+def test_cached_evaluation_requires_bound_checkpoint_baseline_and_fixture(tmp_path):
+    from scripts import minimind_eval
+
+    dialogue = tmp_path / "dialogue.jsonl"
+    dialogue.write_text('{"id":"example"}\n')
+    receipt = tmp_path / "report.json"
+    metadata = {"evaluation_protocol": minimind_eval.EVALUATION_PROTOCOL, "evaluation_mode": "dialogue",
+                "evaluation_code_sha256": hashlib.sha256(Path(minimind_eval.__file__).read_bytes()).hexdigest(),
+                "evaluation_precision": "float32", "nanochat_checkpoint": "expected", "nanochat_step": 12,
+                "nanochat_tokenizer_sha256": "tokenizer", "baseline_profile": "zero",
+                "baseline_revision": minimind_eval.ZERO_REVISION, "baseline_weights_sha256": minimind_eval.ZERO_SHA256,
+                "baseline_tokenizer_sha256": minimind_eval.BASELINE_FILES["tokenizer.json"],
+                "baseline_template_sha256": minimind_eval.BASELINE_FILES["chat_template.jinja"],
+                "dialogue_sha256": hashlib.sha256(dialogue.read_bytes()).hexdigest(), "output_tokens": 128,
+                "tools_enabled": False,
+                "cases": [{"id": "example"}], "finishes": {"nanochat/eos": 1}}
+    args = (receipt, "zero", "expected", 12, "tokenizer")
+    receipt.write_text(json.dumps(metadata))
+    assert verified_evaluation(*args, dialogue=dialogue) == metadata
+    for key, value in (("nanochat_checkpoint", "previous"), ("nanochat_step", 11), ("nanochat_tokenizer_sha256", "other"),
+                       ("baseline_weights_sha256", "wrong"), ("evaluation_protocol", "legacy"),
+                       ("evaluation_code_sha256", "previous-evaluator"), ("tools_enabled", True), ("cases", [])):
+        receipt.write_text(json.dumps(dict(metadata, **{key: value})))
+        with pytest.raises(ValueError, match="does not match"):
+            verified_evaluation(*args, dialogue=dialogue)
+    receipt.write_text(json.dumps(metadata))
+    dialogue.write_text('{"id":"changed"}\n')
+    with pytest.raises(ValueError, match="does not match"):
+        verified_evaluation(*args, dialogue=dialogue)
+
+    benchmark = dict(metadata, evaluation_mode="benchmark", tasks=list(minimind_eval.TASKS), limit=None, num_fewshot=0,
+                     default_generation_output_tokens=128, nanochat={"metric": 0.0}, minimind={"metric": 1.0})
+    receipt.write_text(json.dumps(benchmark))
+    assert verified_evaluation(*args) == benchmark
+    receipt.write_text(json.dumps(dict(benchmark, default_generation_output_tokens=8)))
+    with pytest.raises(ValueError, match="does not match"):
+        verified_evaluation(*args)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="MiniMind launchers execute in WSL/Linux Bash")
@@ -214,15 +319,21 @@ def test_zero_workflow_selects_first_sft_final_and_skips_committed_stages(tmp_pa
             if action == "sources":
                 print(Path(values[0]) / "pretrain_t2t_mini.jsonl")
                 print(Path(values[0]) / "sft_t2t_mini.jsonl")
+                if "--rlaif" in values:
+                    print(Path(values[0]) / "rlaif.jsonl")
             elif action == "verify-prepared" and "--tokenizer-dir" in values:
-                print('{"single_turn":{"rows":1},"reasoning":{"rows":1},"tools":{"rows":1}}')
+                print(json.dumps({"single_turn": {"rows": 1}, "reasoning": {"rows": 1},
+                                  "tools": {"rows": 1, "complete_tool_episodes": int(not os.getenv("TEST_FINISH_ONLY"))}}))
+            elif action == "verify-evaluation":
+                if json.loads(Path(values[0]).read_text()).get("nanochat_checkpoint") != values[2]:
+                    sys.exit("Evaluation receipt describes a different checkpoint")
             elif action == "final":
                 root, stage, tag = Path(values[0]), values[1], values[2]
                 if (completed / tag).exists():
                     family = "base_checkpoints" if stage == "base" else "chatsft_checkpoints"
                     print(f"2\\t{tag}-id\\t{root / family / tag}")
-        elif module in ("scripts.tok_train", "scripts.prepare_minimind"):
-            Path(args[args.index("--output-dir" if module == "scripts.tok_train" else "--output") + 1]).mkdir()
+        elif module in ("scripts.tok_train", "scripts.prepare_minimind", "scripts.prepare_downloads"):
+            Path(args[args.index("--output-dir" if module == "scripts.tok_train" else "--output") + 1]).mkdir(exist_ok=True)
         else:
             model_tag = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--model-tag="))
             (completed / model_tag).touch()
@@ -241,3 +352,36 @@ def test_zero_workflow_selects_first_sft_final_and_skips_committed_stages(tmp_pa
     assert [row[0] for row in training] == ["scripts.base_train", "scripts.chat_sft"]
     assert "--init-checkpoint-id" in training[1]
     assert "workflow-test-id" in training[1]
+
+    verified_sft = next(i for i, row in enumerate(rows)
+                        if row[:2] == ["scripts.minimind_workflow", "verify-prepared"] and "--tokenizer-dir" in row)
+    assert verified_sft < rows.index(training[0]), "SFT coverage must be verified before consuming Base GPU time"
+    assert sum(row[0] == "scripts.tok_train" for row in rows) == 2, "Resume must verify the cached tokenizer"
+
+    receipt = work / "dialogue.json"
+    receipt.write_text('{"nanochat_checkpoint":"wrong"}')
+    (work / "benchmark.json").write_text('{"nanochat_checkpoint":"workflow-test-sft-id"}')
+    fake_zero_weights = tmp_path / "fixture.pth"
+    fake_zero_weights.touch()
+    cached = subprocess.run([*command, "--resume", "--evaluate"], cwd=repo,
+                            env=dict(env, MINIMIND_ZERO_WEIGHTS=str(fake_zero_weights)), capture_output=True, text=True)
+    assert cached.returncode != 0 and "different checkpoint" in cached.stdout
+
+    data_work = tmp_path / "prepare only"
+    data_calls = tmp_path / "data-calls.jsonl"
+    protected = tmp_path / "protected questions.jsonl"
+    protected.write_text('{"question":"held out"}\n')
+    data_env = dict(env, NANOCHAT_BASE_DIR=str(data_work / "checkpoints"), TEST_MINIMIND_CALLS=str(data_calls))
+    prepare = [*command[:3], str(data_work), "zero", "--prepare-only", "--prepare-rlaif",
+               "--rlaif-protected-questions", str(protected)]
+    result = subprocess.run(prepare, cwd=repo, env=data_env, capture_output=True, text=True, check=True)
+    assert "Verified MiniMind zero training inputs" in result.stdout
+    data_rows = [json.loads(line) for line in data_calls.read_text().splitlines()]
+    intake = next(row for row in data_rows if row[0] == "scripts.prepare_downloads" and "--rollout-only" in row)
+    verify = next(row for row in data_rows if row[:2] == ["scripts.minimind_workflow", "verify-rlaif"])
+    protection = ["--protect-sft-val", str(data_work / "sft"), "--protect-questions", str(protected)]
+    assert intake[-4:] == verify[-4:] == protection
+    assert not any(row[0] in {"scripts.base_train", "scripts.chat_sft"} for row in data_rows)
+    finish = subprocess.run([*prepare, "--resume"], cwd=repo, env=dict(data_env, TEST_FINISH_ONLY="1"),
+                            capture_output=True, text=True)
+    assert finish.returncode != 0 and "complete executable tool coverage" in finish.stdout

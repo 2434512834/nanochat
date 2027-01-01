@@ -1,12 +1,12 @@
 """On-policy sampling with task-specific verification and scripted observations."""
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal, InvalidOperation
 import random
 import time
 from collections import deque
 
 import torch
 
+from eval.numeric_answers import numeric_reference
 from nanochat.rewards import score, suspicious, validate
 from nanochat.agent.session import Session, transition, validate_interactive
 
@@ -25,11 +25,7 @@ def specification(row, default, gold):
         raise ValueError(f"Unsupported RLVR output mode: {output_mode!r}")
     validate(verifier, history, gold, env)
     if verifier == "numeric_last":
-        try:
-            if not Decimal(gold).is_finite():
-                raise ValueError("Expected finite numeric gold")
-        except InvalidOperation as exc:
-            raise ValueError("Invalid numeric gold") from exc
+        numeric_reference(gold)
     difficulty = row.get("difficulty", 0)
     if type(difficulty) not in (int,float) or not 0 <= difficulty <= 1:
         raise ValueError("difficulty must be in [0,1]")

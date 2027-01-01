@@ -95,9 +95,15 @@ def fixed(name, cases, entry, device, detail):
         stats = report["scoring"]["normalized"]["overall"]
         if stats["total"] != len(cases):
             raise ValueError(f"Incomplete generation for {name}")
+        score = stats["accuracy"]
+        if name == "gsm8k":
+            evidence = report.get("gsm8k_final", {})
+            score = evidence.get("acceptance_accuracy")
+            if evidence.get("termination_evidence") != len(cases) or score is None:
+                raise ValueError("GSM8K acceptance requires terminal evidence for every generation")
         if detail is not None:
             strict.publish(detail, report)
-        return stats["accuracy"]
+        return score
 
 
 def external(path, binding, name, rule, sha, ids):

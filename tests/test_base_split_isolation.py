@@ -68,6 +68,27 @@ def test_split_audit_shares_document_identity_with_continual_replay(tmp_path):
     assert "replay-train.jsonl" in report["error"]
 
 
+def test_replay_dialogue_and_parquet_share_normalized_session_identity(tmp_path):
+    data = tmp_path / "dataset"
+    write_shard(data, "train", ["unrelated primary text"])
+    path = write_shard(data, "val", ["Question\nAnswer"])
+    pq.write_table(pa.table({"text": ["Question\nAnswer"], "turns": [["Question", "Answer"]]}), path)
+    (tmp_path / "replay-train.jsonl").write_text(
+        '{"prompt":"ques tion","response":"ANSWER"}\n', encoding="utf-8",
+    )
+    (tmp_path / "replay-val.jsonl").write_text('{"text":"unrelated replay text"}\n', encoding="utf-8")
+    config = tmp_path / "replay.json"
+    config.write_text(json.dumps({"domains": {"fixture": {
+        "train": "replay-train.jsonl", "validation": "replay-val.jsonl",
+    }}}), encoding="utf-8")
+
+    report = audit_split_isolation(data, continual_config=config)
+    assert report["status"] == "FAIL"
+    assert report["counts"]["cross_split_duplicates"] == 0
+    assert report["identity_coverage"]["conflicts"] == 1
+    assert "replay-train.jsonl" in report["error"]
+
+
 def prepare(tmp_path, *, leaking=False):
     data = tmp_path / "dataset"
     train = ["1+1=2", "2+2=4"] * 8

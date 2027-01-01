@@ -170,7 +170,10 @@ def main(argv=None):
     )
     verify_parser = commands.add_parser("verify", help="Read and verify every Parquet shard against its manifest")
     verify_parser.add_argument("--dataset-dir", required=True, type=Path, help="Converted dataset directory containing manifest.json")
-    verify_parser.add_argument("--reject-cross-split", action="store_true", help="Fail if the exact duplicate audit found cross-split repeats")
+    verify_parser.add_argument(
+        "--reject-cross-split", action="store_true",
+        help="Fail on remaining exact repeats or source groups or documents shared across splits",
+    )
     near_parser = commands.add_parser("near-duplicates", help="Candidate report for manual cross-split review")
     near_parser.add_argument("--dataset-dir", required=True, type=Path)
     near_parser.add_argument("--threshold", type=float, default=0.85)

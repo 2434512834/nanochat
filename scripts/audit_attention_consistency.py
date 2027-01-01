@@ -318,6 +318,20 @@ def paired(a, b):
     return results
 
 
+def paired_violations(results):
+    violations = {}
+    for step, result in results.items():
+        outside = [f"{category}.{name}" for category in ("weights", "gradients", "states", "layers")
+                   for name, row in result[category].items() if row["outside"]]
+        if not (result["reference"]["finite"] and result["candidate"]["finite"]):
+            outside.append("nonfinite_training")
+        if outside:
+            violations[step] = outside
+    if not results:
+        raise ValueError("A numerical gate must contain at least one compared update")
+    return violations
+
+
 def kda_normalization_candidate():
     import fla.ops.kda as kda
 
@@ -350,29 +364,52 @@ def main():
         def emit(row):
             print(json.dumps(row, allow_nan=False), file=output, flush=True)
 
+        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+            emit(dict(status="NOT_RUN", reason="requires native CUDA BF16", exit_code=2))
+            return 2
+        failed = False
+
+        def emit_pair(case, arch, results, **metadata):
+            nonlocal failed
+            violations = paired_violations(results)
+            failed |= bool(violations)
+            emit(dict(case=case, arch=arch, results=results, violations=violations,
+                      status="FAIL" if violations else "PASS", **metadata))
+
         if args.mode == "frontend":
-            emit(kda_frontend())
-            return
+            emit(kda_frontend() | {"acceptance_status": "NOT_RUN", "scope": "frontend formula diagnostics"})
+            return 0
         if args.mode == "kda-norm-candidate":
-            emit(kda_normalization_candidate())
-            return
+            candidates = kda_normalization_candidate()
+            violations = {case: paired_violations(results) for case, results in candidates.items()}
+            code = int(any(violations.values()))
+            emit(candidates | dict(status="FAIL" if code else "PASS", violations=violations, exit_code=code))
+            return code
         if args.mode == "layers":
-            emit(dict(isolated_fa2=attention_reference()))
+            isolated = attention_reference()
+            violations = [f"{case}.{name}" for case, metrics in isolated.items()
+                          for name, result in metrics.items() if result["outside"]]
+            failed |= bool(violations)
+            emit(dict(isolated_fa2=isolated, violations=violations, status="FAIL" if violations else "PASS"))
         for arch, baseline, accelerated in (("mha", "math", "fa2"), ("kda", "scan", "fla")):
             if args.mode == "layers":
                 cfg = dict(length=128, width=512, depth=6, stress=True)
                 ref = run_arm(arch, baseline, **cfg)
                 fast = run_arm(arch, accelerated, **cfg)
-                emit(dict(case="bf16_backends", arch=arch, results=paired(ref, fast)))
+                emit_pair("bf16_backends", arch, paired(ref, fast))
                 high = run_arm(arch, baseline, dtype="float32", **cfg)
-                emit(dict(case="fp32_reference_vs_bf16_reference", arch=arch, results=paired(high, ref)))
+                emit(dict(case="fp32_reference_vs_bf16_reference", arch=arch, results=paired(high, ref),
+                          acceptance_status="NOT_RUN"))
                 graph = run_arm(arch, accelerated, graph=True, **cfg)
-                emit(dict(case="eager_vs_graph", arch=arch, results=paired(fast, graph)))
+                emit_pair("eager_vs_graph", arch, paired(fast, graph))
             else:
                 cfg = dict(length=64, width=128, depth=2, steps=100)
-                emit(dict(case="trajectory", arch=arch, shape=cfg,
-                          results=paired(run_arm(arch, baseline, **cfg), run_arm(arch, accelerated, **cfg))))
+                emit_pair("trajectory", arch, paired(run_arm(arch, baseline, **cfg), run_arm(arch, accelerated, **cfg)),
+                          shape=cfg)
+        code = int(failed)
+        emit(dict(status="FAIL" if failed else "PASS", exit_code=code))
+        return code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

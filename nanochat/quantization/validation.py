@@ -43,6 +43,8 @@ def measure(model, tok, tokens, reference=None, cache_kind="none"):
     nll = correct = count = byte_count = 0
     logits = []
     for row in tokens:
+        # The model sees BOS plus every token except the final target.
+        model.context_policy.check_sequence_len(len(row), model=model, purpose="quantization scoring")
         ids = torch.tensor([[tok.get_bos_token_id()] + row], device=model.get_device())
         cache = (
             make_cache(model, 1, len(row), cache_kind) if cache_kind != "none" else None
@@ -137,7 +139,10 @@ def benchmark(model, c, batch, length, steps=4, repeats=3, warmup=1):
 
     if min(batch, length, steps, repeats) < 1 or warmup < 0:
         raise ValueError("Invalid benchmark dimensions")
-    if length + steps > model.context_policy.runtime_max_len:
+    try:
+        # Prefill emits token one, followed by one emission per decode step.
+        model.context_policy.check_request(length, steps + 1, model=model)
+    except ValueError:
         return dict(status="UNSUPPORTED", batch=batch, length=length)
     ids = (
         (torch.arange(length, device=device) % model.config.vocab_size)

@@ -57,6 +57,7 @@ def _eval_worker(rank, path):
     try:
         class Model:
             calls = 0
+            placeholder_calls = 0
             expert = False
 
             def get_device(self):
@@ -67,6 +68,9 @@ def _eval_worker(rank, path):
                 if self.expert:
                     value = torch.zeros(1)
                     dist.all_reduce(value)
+                    if y.eq(-1).all():
+                        assert x.shape == y.shape == (1, 1) and x.eq(0).all()
+                        self.placeholder_calls += 1
                 return y.float()
 
         model = Model()
@@ -74,17 +78,26 @@ def _eval_worker(rank, path):
         x = torch.ones((1, 4), dtype=torch.long)
         y = x + rank
         uneven = [(x, y)] * (1 + 2 * rank)
-        assert evaluate_bpb(model, uneven, 4, byte_counts) == pytest.approx(1.75 / torch.log(torch.tensor(2.)).item())
+        expected_bpb = pytest.approx(1.75 / torch.log(torch.tensor(2.)).item())
+        assert evaluate_bpb(model, uneven, 4, byte_counts) == expected_bpb
         model.expert = True
         model.calls = 0
+        state = {"batch_metrics": {"documents_started": 1}}
+        uneven_with_stats = [(x, y, state, None) for _ in uneven]
+        metrics = evaluate_bpb(model, uneven_with_stats, 4, byte_counts,
+                               return_details=True, expert_parallel=True)
+        assert metrics == {"bpb": expected_bpb, "scored_bytes": 16,
+                           "unique_documents": 4, "max_batches": 3}
+        assert model.calls == 3
+        assert model.placeholder_calls == (2 if rank == 0 else 0)
+
         with pytest.raises(ValueError, match="same evaluation forwards"):
-            evaluate_bpb(model, uneven, 4, byte_counts, expert_parallel=True)
-        assert model.calls == 1
-        assert evaluate_bpb(model, [(x, y)], 4, byte_counts, expert_parallel=True) > 0
+            evaluate_bpb(model, [(x, y)], 4, byte_counts, expert_parallel=(rank == 0))
+        assert model.calls == 3
         bad = (x, y[:, :1]) if rank == 0 else (x, y)
         with pytest.raises(ValueError, match="rank 0.*aligned"):
             evaluate_bpb(model, [bad], 4, byte_counts, expert_parallel=True)
-        assert model.calls == 2
+        assert model.calls == 3
     finally:
         dist.destroy_process_group()
 

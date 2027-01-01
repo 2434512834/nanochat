@@ -1124,7 +1124,7 @@ class GPT(ModelStats, nn.Module):
                 primary = primary + penalty.to(primary.dtype)
             if mtp_depth:
                 mtp_args = {"count_targets": True} if return_loss_components else {}
-                mtp = auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids,
+                mtp = auxiliary_loss(self, x, targets, mtp_depth, mtp_bos, document_ids, input_ids=idx,
                                      **mtp_args)
                 if return_loss_components:
                     mtp, mtp_targets = mtp

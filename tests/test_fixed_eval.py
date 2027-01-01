@@ -177,7 +177,7 @@ def test_fixed_eval_cli_pins_assistant_projection_in_protocol(tmp_path, monkeypa
     assert fixed_eval.main([*args, "--output", str(output)]) == 0
     current = json.loads(output.read_text(encoding="utf-8"))
     protocol = current["protocol"]
-    assert current["scoring"]["rules_version"] == protocol["settings"]["scoring"]["rules_version"] == 3
+    assert current["scoring"]["rules_version"] == protocol["settings"]["scoring"]["rules_version"] == 4
     assert protocol["settings"]["scoring"]["answer_projection"] == "assistant_text"
     assert "raw_completion" in current["items"][0]["generation"]
     fields = {key: protocol[key] for key in ("suite_sha256", "tokenizer_sha256", "checkpoint_id")}
@@ -216,7 +216,7 @@ def test_versioned_task_rules_report_strict_and_normalized_separately(tmp_path):
         "copy": "Ab 1", "unicode": " e\u0301 ", "zh": " 北京。 ", "number": "−２",
     })
     assert report["overall"] == {"correct": 3, "total": 4, "accuracy": 0.75}
-    assert report["scoring"]["rules_version"] == 3
+    assert report["scoring"]["rules_version"] == 4
     assert report["scoring"]["strict"]["overall"]["correct"] == 0
     assert report["scoring"]["normalized"]["overall"]["correct"] == 3
     assert report["items"][0]["scoring_rule"] == "literal_v2"

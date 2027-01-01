@@ -31,6 +31,16 @@ def test_resume_rejects_graph_switch_and_mode_changes():
         model_execution("eager", saved=saved)
 
 
+def test_resume_accepts_the_original_legacy_flag_after_strict_sft_replay():
+    saved = {"execution_mode": "eager", "cuda_graph": "off"}
+    args = Namespace(execution_mode=None, cuda_graph="off")
+    resolve_execution_args(args, saved=saved, argv=["--cuda-graph=off"])
+    assert (args.execution_mode, args.cuda_graph) == ("eager", "off")
+    with pytest.raises(ValueError, match="cannot override"):
+        resolve_execution_args(Namespace(execution_mode=None, cuda_graph="on"),
+                               saved=saved, argv=["--cuda-graph=on"])
+
+
 def test_native_graph_and_plan_conflicts():
     with pytest.raises(ValueError, match="BASE explicit Graph"):
         resolve_execution_args(Namespace(execution_mode="graph"), argv=[])

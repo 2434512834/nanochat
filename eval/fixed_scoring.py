@@ -25,25 +25,29 @@ import pyarrow.parquet as pq
 
 from data.parquet.quality import FULL_SCAN_METHOD, sha256_file
 from eval.eval_buckets import DEFAULT_LENGTH_EDGES_BYTES, length_bucket
+from eval.numeric_answers import gsm8k_final_answer, gsm8k_reference, last_decimal, numeric_reference
 from nanochat.assistant_response import AssistantResponseParser
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 # Chinese text can touch a number. Never restart after a sign when the
 # signed number itself was excluded (e.g. the exponent in "1e-2").
-_NUMBER = re.compile(
+_LEGACY_NUMBER = re.compile(
     r"(?<![A-Za-z_\d.+-])([-+]?(?:\d+(?:\.\d*)?|\.\d+))([eE][+-]?\d+)?(?![A-Za-z_\d.+-])"
 )
-NUMERIC_LAST_RULE = "numeric_last_v2"
+NUMERIC_LAST_RULE = "numeric_last_v3"
+GSM8K_FINAL_RULE = "gsm8k_final_v1"
+GSM8K_FINAL_METRIC = "gsm8k_final"
 from nanochat.rewards import VERIFIERS, validate as validate_reward
-_METRICS = {"exact", "numeric_last", *VERIFIERS}
+_METRICS = {"exact", "numeric_last", GSM8K_FINAL_METRIC, *VERIFIERS}
 _SLICES = {"fixed", "unseen"}
-SCORING_RULES_VERSION = 3
+SCORING_RULES_VERSION = 4
 SCORING_RULES = {
     "legacy_exact_v1", "literal_v2",
-    "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2", "json_object_v1",
+    "nfc_trim_v2", "zh_short_v2", "decimal_literal_v2", "json_object_v1", "numeric_last_v2",
 }
-_LEGACY_RULES = {"exact": "legacy_exact_v1", "numeric_last": NUMERIC_LAST_RULE}
+_LEGACY_RULES = {"exact": "legacy_exact_v1", "numeric_last": NUMERIC_LAST_RULE,
+                 GSM8K_FINAL_METRIC: GSM8K_FINAL_RULE}
 _LEGACY_RULES.update({name: f"reward_{name}_v2" if name in ("conversation", "fact") else f"reward_{name}_v1"
                       for name in VERIFIERS})
 SCORING_RULES.update(_LEGACY_RULES.values())
@@ -221,13 +225,19 @@ def load_suite(path: str | Path, *, expected_sha256: str):
                 raise ValueError(f"Suite line {line_number}: unknown scoring_rule {rule!r}")
             if not isinstance(case.get("answer"), str) or not case["answer"]:
                 raise ValueError(f"Suite line {line_number}: answer must be nonempty text")
+            if (case["metric"] == GSM8K_FINAL_METRIC) != (rule == GSM8K_FINAL_RULE):
+                raise ValueError(f"Suite line {line_number}: GSM8K metric and scoring rule disagree")
+            if case["metric"] == GSM8K_FINAL_METRIC:
+                gsm8k_reference(case["answer"])
             if case["metric"] == "numeric_last":
                 try:
-                    number = Decimal(case["answer"].strip())
-                except InvalidOperation as error:
+                    if rule == "numeric_last_v2":
+                        if not Decimal(case["answer"].strip()).is_finite():
+                            raise ValueError("Expected a finite numeric answer")
+                    else:
+                        numeric_reference(case["answer"])
+                except (InvalidOperation, ValueError) as error:
                     raise ValueError(f"Suite line {line_number}: invalid numeric answer") from error
-                if not number.is_finite():
-                    raise ValueError(f"Suite line {line_number}: invalid numeric answer")
             if rule == "json_object_v1" and _canonical_object(case["answer"]) is None:
                 raise ValueError(f"Suite line {line_number}: invalid json_object_v1 answer")
             if rule == "decimal_literal_v2" and _decimal_literal_value(case["answer"]) is None:
@@ -439,13 +449,9 @@ def score_completion(metric: str, answer: str, completion: str, *, prompt=(), en
         normalize = lambda value: unicodedata.normalize("NFC", value).strip()
         return normalize(answer) == normalize(completion)
     if metric == "numeric_last":
-        matches = _NUMBER.findall(completion.translate(_NUMERIC_TRANSLATION))
-        if not matches or matches[-1][1]:  # A final exponent is not a plain decimal.
-            return False
-        try:
-            return Decimal(answer.strip()) == Decimal(matches[-1][0])
-        except InvalidOperation as error:
-            raise ValueError(f"Invalid numeric answer: {answer!r}") from error
+        return numeric_reference(answer) == last_decimal(completion)
+    if metric == GSM8K_FINAL_METRIC:
+        return gsm8k_reference(answer) == gsm8k_final_answer(completion)
     raise ValueError(f"Unknown evaluation metric: {metric!r}")
 
 
@@ -476,6 +482,14 @@ def score_case(case: dict, completion: str) -> dict:
     if rule not in SCORING_RULES:
         raise ValueError(f"Unknown scoring rule: {rule!r}")
     strict = answer == completion
+    if (case["metric"] == GSM8K_FINAL_METRIC) != (rule == GSM8K_FINAL_RULE):
+        raise ValueError("GSM8K metric and scoring rule disagree")
+    if rule == GSM8K_FINAL_RULE:
+        expected = gsm8k_reference(answer)
+        observed = gsm8k_final_answer(completion)
+        return {"strict_correct": strict, "normalized_correct": observed == expected, "scoring_rule": rule,
+                "final_format_valid": observed is not None,
+                "numeric_diagnostic_correct": last_decimal(completion) == expected}
     if rule.startswith("reward_"):
         normalized = score_completion(case["metric"], answer, completion, prompt=case.get("messages", ()),
                                       environment=case.get("environment"))
@@ -496,6 +510,9 @@ def score_case(case: dict, completion: str) -> dict:
         expected = _decimal_literal_value(answer)
         observed = _decimal_literal_value(completion)
         normalized = expected is not None and observed is not None and expected == observed
+    elif rule == "numeric_last_v2":
+        matches = _LEGACY_NUMBER.findall(completion.translate(_NUMERIC_TRANSLATION))
+        normalized = bool(matches and not matches[-1][1] and Decimal(answer.strip()) == Decimal(matches[-1][0]))
     else:
         normalized = score_completion("numeric_last", answer, completion)
     return {"strict_correct": strict, "normalized_correct": normalized, "scoring_rule": rule}
@@ -634,6 +651,24 @@ def summarize_results(cases, predictions: dict[str, str], *, prompt_info: dict |
     report = {**normalized_report, "items": items,
               "scoring": {"rules_version": SCORING_RULES_VERSION,
                           "strict": strict_report, "normalized": normalized_report}}
+    gsm8k = [item for item in items if item["metric"] == GSM8K_FINAL_METRIC]
+    if gsm8k:
+        for item in gsm8k:
+            finish = item.get("generation", {}).get("finish_reason")
+            item["acceptance_correct"] = (item["normalized_correct"] and finish == "eos"
+                                          if finish in ("eos", "bos", "length") else None)
+        total = len(gsm8k)
+        finish_counts = Counter(item.get("generation", {}).get("finish_reason") for item in gsm8k)
+        observed = sum(finish_counts[reason] for reason in ("eos", "bos", "length"))
+        metrics = dict(total=total, termination_evidence=observed,
+                       numeric_diagnostic_correct=sum(item["numeric_diagnostic_correct"] for item in gsm8k),
+                       format_valid=sum(item["final_format_valid"] for item in gsm8k),
+                       marked_correct=sum(item["normalized_correct"] for item in gsm8k),
+                       completed_eos=finish_counts["eos"], truncated=finish_counts["length"],
+                       stopped_bos=finish_counts["bos"])
+        metrics["acceptance_correct"] = sum(item["acceptance_correct"] is True for item in gsm8k)
+        metrics["acceptance_accuracy"] = metrics["acceptance_correct"] / total if observed == total else None
+        report[GSM8K_FINAL_METRIC] = metrics
     behaviors = defaultdict(Counter)
     for case, item in zip(cases, items, strict=True):
         if "expected_behavior" not in case:

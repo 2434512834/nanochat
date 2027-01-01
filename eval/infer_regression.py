@@ -62,14 +62,15 @@ def _compare_metric(name, before, after, settings):
     limit = settings["memory_percent"] if name.endswith("_bytes") else settings["regression_percent"]
     # Compare whole-run observations. Frame/row samples within a trial are correlated.
     evidence = min(len(before), len(after)) >= 5
-    separated = max(after) < min(before) if rate else min(after) > max(before)
     floor = settings["min_throughput"] if name == "output_tokens_per_sec" else 0
     target = settings["min_improvement_percent"]
     regression = degradation > limit
     below_floor = floor > 0 and b < floor
     missed_target = target > 0 and improvement < target
     violation = regression or below_floor or missed_target
-    supported = (regression and separated) or (below_floor and max(after) < floor)
+    least_degradation = (100 * (min(before) / max(after) - 1) if rate
+                         else 100 * (min(after) / max(before) - 1))
+    supported = (regression and least_degradation > limit) or (below_floor and max(after) < floor)
     if missed_target:
         best_improvement = (100 * (max(after) / min(before) - 1) if rate
                             else 100 * (max(before) / min(after) - 1))
@@ -119,5 +120,5 @@ def markdown_report(result):
     lines += ["", "Change is current / baseline − 1. Positive changes favor throughput and "
               "negative changes favor latency and memory.",
               "An observed threshold violation needs at least five trials in each run. "
-              "The regression gate requires nonoverlapping trial ranges for relative regressions."]
+              "For relative regressions, even the closest trial bounds must exceed the threshold."]
     return "\n".join(lines) + "\n"

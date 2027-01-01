@@ -31,7 +31,7 @@
       "floor": 0.5
     },
     "gsm8k": {
-      "protocol": "gsm8k-accuracy-v1",
+      "protocol": "gsm8k-final-eos-v2",
       "min_samples": 200,
       "max_regression": 0.02,
       "floor": 0.75
@@ -43,7 +43,7 @@
       "floor": 0.5
     },
     "aime": {
-      "protocol": "aime-accuracy-v1",
+      "protocol": "aime-accuracy-v2",
       "min_samples": 15,
       "max_regression": 0.02,
       "floor": 0.2

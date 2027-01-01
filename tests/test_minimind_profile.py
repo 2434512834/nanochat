@@ -61,11 +61,12 @@ def test_prepared_sft_trains_plain_reasoning_and_tool_episodes(tmp_path):
     candidate["conversations"][1]["content"] = question("calculator", False)
     candidate["conversations"][2]["reasoning_content"] = "先核对公式。"
     original = [dialogue(question("plain", True)), dialogue(question("other", False)),
-                _reason(question("reason", False)), candidate]
+                _reason(question("reason", False)), candidate, dialogue("embedded\x00nul")]
     source = tmp_path / "sft_t2t.jsonl"
     source.write_text("".join(json.dumps(r) + "\n" for r in original), encoding="utf8")
     output = tmp_path / "data"
     summary = prepare(source, output, sha256_file(source), tokenizer=TOK, context=2048, dev_permyriad=5000)
+    assert summary["rejected"]["single_turn"] == {"empty_or_invalid_text": 1}
     assert len(LCCC(output, "val")) == 1
     assert {row["task"] for row in LCCC(output, "train")} == {"single_turn", "reasoning", "reasoning_tools"}
     assert summary["coverage"]["train"]["reasoning_tools"]["supervised"] > 0

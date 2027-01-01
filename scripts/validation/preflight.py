@@ -81,6 +81,7 @@ def run(ctx):
     from .reports import ROOT
     # Read the current dependency list on Python 3.10 too.
     from packaging.requirements import Requirement
+    from packaging.specifiers import SpecifierSet
     try:
         import tomllib
     except ImportError:
@@ -88,15 +89,19 @@ def run(ctx):
             import tomli as tomllib
         except ImportError:
             tomllib = None
-    project = (ROOT / "pyproject.toml").read_text()
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if tomllib:
-        deps = tomllib.loads(project)["project"]["dependencies"]
+        metadata = tomllib.loads(project)["project"]
+        deps = metadata["dependencies"]
+        requires_python = metadata["requires-python"]
     else:
         body = project.split("dependencies = [", 1)[1].split("]", 1)[0]
         deps = ast.literal_eval("[" + body + "]")
+        requires_python = ast.literal_eval(project.split("requires-python = ", 1)[1].splitlines()[0])
     issues, checks = [], {}
-    if sys.version_info < (3, 10) or sys.platform != "linux":
-        issues.append("Python >=3.10 on Linux/WSL required")
+    python_version = ".".join(map(str, sys.version_info[:3]))
+    if not SpecifierSet(requires_python).contains(python_version) or sys.platform != "linux":
+        issues.append(f"Python {requires_python} on Linux/WSL required")
     for spec in [*deps, "pytest>=8.0.0"]:
         req = Requirement(spec)
         try:
@@ -110,7 +115,8 @@ def run(ctx):
         # Installed metadata can survive a partial or --no-deps installation.
         # Probe imports in the isolated validation worker before starting BASE.
         try:
-            import_module(req.name.replace("-", "_"))
+            module = "yaml" if req.name.lower() == "pyyaml" else req.name.replace("-", "_")
+            import_module(module)
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as error:
             issues.append(f"Cannot import {req.name} {version}: {type(error).__name__}: {error}")
     result = {"dependencies": checks, "issues": issues, "metrics": {}}

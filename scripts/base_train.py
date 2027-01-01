@@ -1878,26 +1878,16 @@ def gather_checkpoint_rng():
     return states
 
 
-def budget_snapshot(status, *, reserve_save=False):
+def budget_snapshot(status):
     if budget_guard is None:
         return None
     snapshot = budget_guard.snapshot(completed_steps=step, budget_stopped=status == "budget_stopped")
     snapshot["schedule_complete"] = status == "complete"
-    if reserve_save:
-        # Charge the entire save allowance before the write. A crash during
-        # checkpoint publication cannot cause the next launch to undercount it.
-        snapshot["used_gpu_seconds"] = min(
-            snapshot["total_gpu_seconds"],
-            snapshot["used_gpu_seconds"] + args.budget_reserve_seconds * ddp_world_size,
-        )
-        snapshot["remaining_gpu_seconds"] = max(
-            0.0, snapshot["total_gpu_seconds"] - snapshot["used_gpu_seconds"]
-        )
     return snapshot
 
 
-def _persist_budget_ledger_master(status, *, reserve_save=False):
-    snapshot = budget_snapshot(status, reserve_save=reserve_save)
+def _persist_budget_ledger_master(status):
+    snapshot = budget_snapshot(status)
     if snapshot is None:
         return
     ledger_path = Path(checkpoint_dir) / "budget_ledger.json"
@@ -1912,13 +1902,13 @@ def _persist_budget_ledger_master(status, *, reserve_save=False):
     os.replace(staged_path, ledger_path)
 
 
-def persist_budget_ledger(status, *, reserve_save=False):
+def persist_budget_ledger(status):
     if budget_guard is None:
         return
     error_status = [None]
     if master_process:
         try:
-            _persist_budget_ledger_master(status, reserve_save=reserve_save)
+            _persist_budget_ledger_master(status)
         except Exception as error:
             error_status[0] = f"{type(error).__name__}: {error}"
     if distributed:
@@ -2013,7 +2003,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
     else:
         dataloader_states = [replay_state]
     torch_rng_states = gather_checkpoint_rng()
-    persist_budget_ledger(run_status, reserve_save=True)
+    persist_budget_ledger(run_status)
     ops_save_started = time.monotonic() if controls.timed else None
     if args.train_profile_dir:
         synchronize()
@@ -2081,7 +2071,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "updates_complete": last_step,
                 "terminal_work_complete": False,
                 "budget": (
-                    budget_snapshot(run_status, reserve_save=True)
+                    budget_snapshot(run_status)
                     if budget_guard is not None else None
                 ),
             },

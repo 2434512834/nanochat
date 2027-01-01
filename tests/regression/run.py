@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,14 +43,16 @@ def summarize(rows, xml):
         }
         states = {s for values in tests.values() for s in values}
         if states & {"error", "failure"}:
-            status = "investigate"
+            status, verdict = "investigate", "FAIL"
         elif not tests:
-            status = "unmapped"
-        elif states != {"passed"}:
-            status = "incomplete"
+            status, verdict = "unmapped", "NOT_RUN"
+        elif "missing" in states:
+            status, verdict = "incomplete", "NOT_RUN"
+        elif "skipped" in states:
+            status, verdict = "incomplete", "SKIP"
         else:
-            status = "related_tests_passed"
-        result[key] = dict(risk=row["risk"], status=status, tests=tests,
+            status, verdict = "related_tests_passed", "PASS"
+        result[key] = dict(risk=row["risk"], status=status, verdict=verdict, tests=tests,
                            review_top_k=key in ("4.2.8", "4.4.3"))
     return result
 
@@ -62,20 +65,29 @@ def main():
     print(run, flush=True)
     xml = run / "results.xml"
     command = [sys.executable, "-m", "pytest", "tests", "--junitxml", str(xml)]
-    code = subprocess.call(command, cwd=ROOT)
+    try:
+        pytest_code = subprocess.call(command, cwd=ROOT)
+    except KeyboardInterrupt:
+        pytest_code = 130
+    junit_error = None
     try:
         report = ET.parse(xml).getroot()
-    except (OSError, ET.ParseError):
+        if report.tag not in {"testsuite", "testsuites"}:
+            raise ValueError(f"Unexpected JUnit XML root: {report.tag}")
+    except (OSError, ET.ParseError, ValueError) as error:
         report = ET.Element("missing")
-        code = code or 2
+        junit_error = str(error)
     risks = summarize(rows, report)
+    verdict_counts = Counter(row["verdict"] for row in risks.values())
+    exit_code = 128 - pytest_code if pytest_code < 0 else pytest_code
+    if not exit_code and (junit_error is not None or verdict_counts["PASS"] != len(risks)):
+        exit_code = 2
     (run / "risks.json").write_text(json.dumps(
-        dict(exit_code=code, risks=risks), ensure_ascii=False, indent=2
+        dict(exit_code=exit_code, pytest_exit_code=pytest_code, junit_error=junit_error,
+             verdict_counts=verdict_counts, risks=risks), ensure_ascii=False, indent=2
     ), encoding="utf8")
-    from collections import Counter
-    print(Counter(row["status"] for row in risks.values()))
-    return code or (2 if any(row["status"] in ("incomplete", "investigate")
-                             for row in risks.values()) else 0)
+    print(verdict_counts)
+    return exit_code
 
 
 if __name__ == "__main__":
