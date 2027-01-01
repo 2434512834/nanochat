@@ -52,8 +52,10 @@ def cuda_devices(family, ranks):
         sm = (props.major, props.minor)
         request = "auto" if family == "consumer" else family
         detect.resolve(request, props.name, sm)
-        if family == "consumer" and not detect.normalize(props.name)[:1].isdigit():
-            raise ValueError(f"Expected a consumer GPU, got {props.name}")
+        if family == "consumer":
+            name = detect.normalize(props.name)
+            if not (name[:1].isdigit() or name.startswith("titan ")):
+                raise ValueError(f"Expected a consumer GPU, got {props.name}")
         with torch.cuda.device(index):
             bf16 = sm >= (8, 0) and torch.cuda.is_bf16_supported(including_emulation=False)
         devices.append(dict(name=props.name, memory_bytes=props.total_memory, capability=sm, bf16=bf16))

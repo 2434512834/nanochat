@@ -9,7 +9,7 @@
   },
   "source": {
     "url": "https://modelscope.cn/datasets/ZhipuAI/LongBench/summary",
-    "file": "/hy-tmp/datasets/LongBench/5afff9c4ce0cc52104d7eb8c5ea4888846931041/data.zip",
+    "file": "LongBench/5afff9c4ce0cc52104d7eb8c5ea4888846931041/data.zip",
     "bytes": 113932529,
     "sha256": "cb45b11a4133c6bc1d6a44b0f8e701335ff1e543195db1103472e575857f7f64",
     "use": "Evaluation backgrounds only, not an official LongBench score"

@@ -25,6 +25,7 @@ from filelock import FileLock
 
 from data.text_fields import lookup_field, valid_names
 from data.text_signals import count_control_characters, has_visible_text
+from nanochat.task_cache_integrity import file_sha256 as sha256_file
 from nanochat.training_routes.admission import parse_training_row
 
 NORMALIZATION_VERSION = "nfc-newlines-v1"
@@ -36,14 +37,6 @@ RULE_KEYS = frozenset({"min_chars", "max_chars", "max_replacement_ratio", "max_c
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def sha256_file(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def remaining_cross_split_count(exact_report: Mapping) -> int:

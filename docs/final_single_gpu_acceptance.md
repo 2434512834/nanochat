@@ -4,7 +4,7 @@
 
 本机实际环境为 RTX 4060 Ti 16 GB、PyTorch 2.9.1+cu128、Python 3.10.20 和驱动 621.47。历史正式 Run3 冻结为 RTX 3090 24 GB、PyTorch 2.4.0+cu121、BF16 SDPA eager 和指定的 16,384 词表快照。本机证据的结论适用于实际运行的配置。
 
-本轮证据在 [wsl-local-20261229T133732Z](../outputs/final-single-gpu-acceptance/wsl-local-20261229T133732Z/) 目录。该目录保存源码和产物哈希、工作树补丁、原始退出码、JUnit、逐步轨迹和 41 项验收明细。大文件和模型权重留在独立 Linux 工作目录，证据记录路径和哈希。
+历史运行目录为 `outputs/final-single-gpu-acceptance/wsl-local-20261229T133732Z/`。该目录保存源码和产物哈希、工作树补丁、原始退出码、JUnit、逐步轨迹和 41 项验收明细。运行产物及权重位于原验收环境。
 
 ## 已复核的关键结果
 
@@ -139,7 +139,7 @@ long_archive=$(cat "$e/long-gpu/work-dir.txt")
 | 模型质量 | PARTIAL | 本机损失下降和有限实际评估具备，正式质量与检索泛化未验收 |
 | 暂缓的环境兼容性 | BLOCKED | 缺 3090/Torch 2.4 实机、FA2/FLA 等可选后端 |
 
-正式 BASE、CPT、SFT 和更大规模预训练均等待完整准入。各阶段需要的上游、数据和质量条件见 [训练路线明细](../outputs/final-single-gpu-acceptance/wsl-local-20261229T133732Z/training_routes_matrix.json)。
+正式 BASE、CPT、SFT 和更大规模预训练均等待完整准入。各阶段需要的上游、数据和质量条件记录在验收产物 `training_routes_matrix.json`。
 
 ## 41 项验收明细
 
@@ -187,4 +187,4 @@ long_archive=$(cat "$e/long-gpu/work-dir.txt")
 | A40 | 单卡完整回归 | FAIL | 当前收集 6920，明确排除 41，CPU {'passed': 6230, 'skipped': 639, 'failure': 10}，CUDA 补测 {'passed': 559, 'skipped': 64, 'failure': 3} |
 | A41 | 可复现性 | PASS | 真实退出、日志失败、损坏和漂移检测、阶段依赖和 verify-existing 复核 |
 
-逐项判定标准、源版本、原始退出码、复测命令、证据路径及未解决事项见 [机器可读验收矩阵](../outputs/final-single-gpu-acceptance/wsl-local-20261229T133732Z/acceptance_summary.json)。
+验收产物 `acceptance_summary.json` 记录逐项判定标准、源版本、原始退出码、复测命令、证据路径及未解决事项。

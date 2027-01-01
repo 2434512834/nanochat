@@ -148,4 +148,4 @@ python -m nanochat eval-base --model-tag zh-base --step "$base_step" \
 
 合成语料验收覆盖训练和恢复正确性。模型质量需要在独立数据上评估。FP8、FlashAttention 和可选 Triton 后端依赖具体 GPU 架构与软件版本。发布的模型与语料应随各自的版本、来源、校验和与许可一起分发。
 
-本仓库源自 Andrej Karpathy 的 Nanochat。引用时注明上游项目及本仓库使用的 commit。 [上游 Nanochat](https://github.com/karpathy/nanochat) · [MIT 许可](LICENSE) · [第三方来源](docs/third-party.md) · [贡献指南](CONTRIBUTING.md)
+本仓库源自 Andrej Karpathy 的 Nanochat。引用时注明上游项目及本仓库使用的 commit。 [引用信息](CITATION.cff) · [MIT 许可](LICENSE) · [第三方来源](docs/third-party.md) · [贡献指南](CONTRIBUTING.md) · [发布验收](docs/release-audit.md)

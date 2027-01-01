@@ -196,7 +196,7 @@ def main():
     (work / "gpu-finished.json").write_text(json.dumps(dict(gpu_seconds=time.monotonic() - started,
                                                            base=reference(base_ref), sft=reference(sft_ref))) + "\n")
     baseline = work / "full_sft_zero_768.pth"
-    official = Path("/hy-tmp/nanochat-minimind/official")
+    official = Path(os.getenv("NANOCHAT_MINIMIND_OFFICIAL", work / "official"))
     if baseline.is_file() and remaining() >= 90:
         run("scripts.minimind_eval", [sft_ref.directory, "--step", sft_ref.step, "--baseline", "zero",
                                      "--baseline-dir", official, "--baseline-weights", baseline,

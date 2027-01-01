@@ -43,6 +43,23 @@ def test_strict_fp32_is_compatible_with_automatic_precision(mode):
     assert args.strict_fp32 and args.compute_dtype == "float32"
 
 
+@pytest.mark.parametrize("name", ["NVIDIA GeForce GTX 1660 Ti", "NVIDIA TITAN RTX"])
+def test_consumer_detection_supports_unnamed_turing_profiles(name, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from scripts.run_training import GIB, cuda_devices
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(
+        name=name, major=7, minor=5, total_memory=6 * GIB,
+    ))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    assert cuda_devices("consumer", 1) == [
+        {"name": name, "capability": (7, 5), "memory_bytes": 6 * GIB, "bf16": False}
+    ]
+
+
 def test_gpu_launcher_preserves_config_batch_and_fp32_matmul_mode(tmp_path):
     from nanochat.data_profile import parse_data_profile
     from scripts.run_training import GIB, trainer_args

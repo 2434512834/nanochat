@@ -433,7 +433,7 @@ def test_dpo_preflight_run_identity_and_exact_resume(tmp_path, monkeypatch):
     from scripts import stage_train
     from test_checkpoint_manager import make_tokenizer, small_config
 
-    monkeypatch.setattr(run_identity, "_git_revision", lambda _: None)
+    monkeypatch.setattr(run_identity, "git_revision", lambda _: None)
     tokenizer = make_tokenizer()
     config = small_config(tokenizer)
     config.compute_dtype = "float32"

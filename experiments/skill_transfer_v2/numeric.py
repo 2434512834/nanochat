@@ -1,4 +1,5 @@
 import json,sys,traceback
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import nullcontext
@@ -29,7 +30,7 @@ for backend in (() if 'dsa-only' in sys.argv else ('default','math')):
             if result['status']!='PASS':fail.append(key)
 a=SimpleNamespace(gpu="4060",case="dsa-full",backbone="dsa",backend="sdpa",depth=4,batch=2,length=256,tokens=512,
                   deterministic=True,warmup=5,prefetch=False,tokenizer=root/"tokenizer",
-                  data=root/"lccc" if (root/"lccc").exists() else Path("/mnt/d/data/nanochat/lccc_base"))
+                  data=Path(os.getenv("NANOCHAT_DATASET_DIR", root / "lccc")))
 torch.use_deterministic_algorithms(True)
 measure(a,folder)
 print("failed",fail)

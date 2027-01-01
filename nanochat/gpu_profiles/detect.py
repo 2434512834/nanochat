@@ -11,7 +11,7 @@ MODELS = ("4060", "3090", "4090", "5090", "a100", "a800", "h100")
 
 def normalize(value):
     name = unicodedata.normalize("NFKC", value).strip().lower()
-    name = re.sub(r"^(?:nvidia\s*)?(?:geforce\s*)?(?:rtx[ -]*)?", "", name)
+    name = re.sub(r"^(?:nvidia\s*)?(?:geforce\s*)?(?:(?:rtx|gtx)[ -]*)?", "", name)
     return re.sub(r"^4060\s*ti$", "4060", name)
 
 

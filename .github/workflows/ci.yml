@@ -50,7 +50,8 @@ jobs:
             tests/test_kv_cache_gpt.py tests/test_gqa_fp64_reference.py tests/test_lora.py \
             tests/test_quantization_native.py tests/test_continual.py tests/test_review_candidates.py \
             tests/test_catalog_specialists.py tests/test_validation_runner.py tests/test_training_resource_ops.py \
-            tests/test_data_lifecycle_isolation.py tests/test_lifecycle_review.py data/tests data/data_auditor/tests
+            tests/test_data_lifecycle_isolation.py tests/test_lifecycle_review.py \
+            tests/regression data/tests data/data_auditor/tests
       - name: Verify CPU compiled embedding
         run: .venv/bin/python -m pytest -q tests/test_phase5_embedding.py
       - name: Verify CPU training, recovery and inference

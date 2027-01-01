@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: Cite the repository revision used in your work.
+title: Nanochat
+type: software
+authors:
+  - name: Nanochat contributors
+repository-code: https://github.com/2434512834/nanochat
+license: MIT
+references:
+  - type: software
+    title: nanochat
+    authors:
+      - family-names: Karpathy
+        given-names: Andrej
+    repository-code: https://github.com/karpathy/nanochat
