@@ -28,12 +28,20 @@ SFT_ARGS = [
 ]
 
 
+def recipe_identity(env, profile):
+    architecture = env.get("MINIMIND_ARCHITECTURE", "plain")
+    if architecture not in ("plain", "minimind3"):
+        raise ValueError(f"Unknown MiniMind architecture: {architecture}")
+    suffix = "" if architecture == "plain" else "-minimind3"
+    return architecture, env.get("MINIMIND_TAG", f"minimind-{profile}-64m{suffix}")
+
+
 def stage_command(phase, work, env, flags):
     profile = env.get("MINIMIND_PROFILE") or ("full" if env.get("MINIMIND_TAG") == "minimind-full-64m" else "zero")
     profile = "zero" if profile == "mini" else profile
     if profile not in ("zero", "full"):
         raise ValueError(f"Unknown MiniMind profile: {profile}")
-    tag = env.get("MINIMIND_TAG", f"minimind-{profile}-64m")
+    architecture, tag = recipe_identity(env, profile)
     env.setdefault("NANOCHAT_BASE_DIR", str(work / "checkpoints"))
     env["NANOCHAT_OFFLINE"] = "1"
     resume = "--resume" in flags
@@ -56,7 +64,14 @@ def stage_command(phase, work, env, flags):
         env["NANOCHAT_TRIAL_VOCAB"] = "6400"
         options = [f"--dataset-path={work / 'base'}", f"--model-tag={tag}"]
         if not resume:
-            options += [f"--tokenizer-dir={work / 'tokenizer'}", *BASE_ARGS]
+            train_args = BASE_ARGS
+            if architecture == "minimind3":
+                train_args = [option for option in BASE_ARGS
+                              if not option.startswith(("--text-profile=", "--position="))]
+                train_args.append("--text-profile=minimind3")
+            options += [f"--tokenizer-dir={work / 'tokenizer'}", *train_args]
+        elif architecture == "minimind3":
+            options.append("--text-profile=minimind3")
         return [*command("scripts.base_train"), *options, *flags]
     if phase == "sft-second" and profile != "full":
         raise ValueError("The Zero profile has only one SFT pass")
@@ -102,13 +117,13 @@ def run_locked(args, work, env):
                                                          include_rlaif=args.prepare_rlaif)
     tokenizer = work / "tokenizer"
     checkpoints = Path(env.get("NANOCHAT_BASE_DIR", work / "checkpoints")).resolve()
-    tag = env.get("MINIMIND_TAG", f"minimind-{profile}-64m")
+    architecture, tag = recipe_identity(env, profile)
     env.update(MINIMIND_PROFILE=profile, MINIMIND_TAG=tag, NANOCHAT_BASE_DIR=str(checkpoints))
     env.setdefault("HF_HOME", str(work / "huggingface"))
     official = Path(env.get("MINIMIND_OFFICIAL_DIR", ROOT.parent / "official")).resolve()
     device = env.get("MINIMIND_DEVICE_TYPE", "cuda")
     backend = env.get("MINIMIND_ATTENTION_BACKEND", "sdpa")
-    workflow.bind_workflow(work, profile, tag, checkpoints, resume=args.resume)
+    workflow.bind_workflow(work, profile, tag, checkpoints, resume=args.resume, architecture=architecture)
 
     def call(module, *flags, log=None, cwd=ROOT, child_env=env):
         argv = [*command(module), *map(str, flags)]

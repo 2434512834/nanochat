@@ -11,6 +11,7 @@ import torch
 from nanochat.attention.config import ATTENTION_CHOICES, ATTENTION_KV_HEADS, BLOCKS, BUDGETED, VARIANTS, VENDORS
 from nanochat.engine import KVCache
 from nanochat.attention_report import profile_attention_call
+from nanochat.model_stats import LOGICAL_FLOPS_ESTIMATE
 from nanochat.gpt import GPT, GPTConfig
 
 
@@ -86,6 +87,8 @@ def build_case(name, length, dtype="bfloat16"):
                sparse_budget=cfg.sparse_budget if variant in BUDGETED else None,
                attention_layers=[type(block.attn).__name__ for block in model.transformer.h],
                compute_estimate=model.compute_estimate_report(length),
+               logical_compute_estimate=model.compute_estimate_report(
+                   length, formula=LOGICAL_FLOPS_ESTIMATE, batch_size=tokens.size(0)),
                params=sum(p.numel() for p in model.parameters()))
 
     def train():
@@ -110,8 +113,10 @@ def run(name, length, repeats, *, prefill_chunk_size=None, inference_batch_size=
                decode_compute_estimate=model.compute_estimate_report(length, decode=True))
     if not inference_only:
         with torch.no_grad():
+            logical_flops = row["logical_compute_estimate"]["estimated_flops"]
             row["training_execution"] = profile_attention_call(
                 model, lambda: model(tokens[:, :length], targets=tokens[:, 1:length+1]), requested="sdpa",
+                logical_forward_flops=None if logical_flops is None else logical_flops // 3,
             )
         row["train"] = measure(train, repeats)
         row["train_tps"] = 2000 * length / row["train"]["ms"]

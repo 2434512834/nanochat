@@ -14,7 +14,7 @@ import torch
 from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 
 from nanochat.attention.config import BUDGETED, VARIANTS, VENDORS
-from nanochat.attention_report import hybrid_execution, package_version
+from nanochat.attention_report import hybrid_execution, package_version, profile_attention_call
 from nanochat.gpt import GPT, GPTConfig
 import nanochat.attention.qsa as qsa_source
 import nanochat.attention.dsa as dsa_source
@@ -28,7 +28,10 @@ def main():
     parser.add_argument("--length", type=int, default=1024)
     parser.add_argument("--full", choices=("standard", "torch", "fla"),
                         default="standard")
-    parser.add_argument("--dense", choices=("sdpa", "fa2"), default="sdpa")
+    parser.add_argument("--dense", choices=("sdpa", "sdpa-math", "sdpa-auto", "sdpa-flash", "fa2"), default="sdpa")
+    parser.add_argument("--minimind3", action="store_true", help="Use the 64M MiniMind-3 Dense profile")
+    parser.add_argument("--batch-size", type=int, help="Override the default synthetic batch size")
+    parser.add_argument("--packed-documents", action="store_true", help="Put two isolated documents in each input row")
     parser.add_argument("--qsa", choices=("reference", "compact", "triton"), default="compact")
     parser.add_argument("--dsa", choices=("compact", "indexed"), default="compact")
     parser.add_argument("--refresh", type=float)
@@ -39,14 +42,16 @@ def main():
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
     t = args.length
-    if t < 8 or (t < 4096 and 4096 % t) or min(args.warmup, args.steps) < 2:
-        parser.error("Require T >= 8, a divisor of 4096 for T < 4096, and at least two warmup/measurement steps")
+    if t < 8 or (args.batch_size is None and t < 4096 and 4096 % t) or min(args.warmup, args.steps) < 2:
+        parser.error("Require T >= 8 and two warmup/measurement steps. Provide --batch-size for other lengths.")
+    if (args.minimind3 and args.route != "gqa-4") or (args.batch_size is not None and args.batch_size < 1):
+        parser.error("MiniMind-3 requires gqa-4 and batch size must be positive")
     benchmark(args)
 
 
 def benchmark(args):
     t = args.length
-    b = max(1, 4096 // t)
+    b = args.batch_size or max(1, 4096 // t)
     name = args.route
     config = GPTConfig(
         sequence_len=t, vocab_size=13000, n_layer=4, n_embd=512, n_head=8,
@@ -58,12 +63,16 @@ def benchmark(args):
         qsa_attention_backend=args.qsa if name == "gdn+qsa" else "compact", sparse_budget=128,
         index_refresh_threshold=args.refresh,
     )
+    if args.minimind3:
+        config = GPTConfig(sequence_len=t, vocab_size=6400, n_layer=8, n_embd=768, n_head=8, n_kv_head=4,
+                           ffn_hidden_dim=2432, text_profile="minimind3", tie_word_embeddings=True,
+                           compute_dtype="bfloat16", embedding_precision="C", window_pattern="L")
     torch.manual_seed(1234)
     with redirect_stdout(sys.stderr):
         with torch.device("cuda"):
             model = GPT(config)
             model.init_weights()
-        model.configure_attention_backend("cuda", args.dense)
+        model.configure_attention_backend("cuda", args.dense, packed=args.packed_documents)
     if args.dsa == "indexed" and name != "dsa":
         raise ValueError("Indexed DSA requires the dsa route")
     if name == "dsa" and args.dsa == "indexed" and args.full != "standard":
@@ -73,15 +82,28 @@ def benchmark(args):
     if name == "dsa" and args.dsa == "indexed":
         from nanochat.attention.indexed_train import enable_indexed_training
         enable_indexed_training(model, b, t)
-    optim = mixed_optimizer(model, lr=3e-4)
+    if args.minimind3:
+        with redirect_stdout(sys.stderr):
+            optim = model.setup_optimizer(matrix_optimizer="adamw", adamw_matrix_lr=3e-4, embedding_lr=3e-4)
+    else:
+        optim = mixed_optimizer(model, lr=3e-4)
 
     gen = torch.Generator().manual_seed(1024)
     tokens = torch.randint(config.vocab_size, (b, t + 1), generator=gen)
     x, y = tokens[:, :-1].cuda(), tokens[:, 1:].contiguous().cuda()
+    forward_options = {}
+    if args.packed_documents:
+        docs = (torch.arange(t, device=x.device) >= t // 2).to(torch.int32)
+        forward_options["document_ids"] = docs.expand(b, -1).contiguous()
+        y[:, t // 2 - 1] = -1
     valid = y.numel()
+    if args.packed_documents:
+        valid -= b
     graph_mode = getattr(args, "graph_pair", None)
     graph_step = None
     if graph_mode == "graph":
+        if args.packed_documents:
+            raise ValueError("The benchmark graph path requires unpacked inputs")
         from nanochat.gpu_profiles.graph import GraphedTrainStep, graph_blocker
         launch = SimpleNamespace(cuda_graph="on", fp8=False, continual_config=None,
                                  device_batch_size=b)
@@ -97,9 +119,9 @@ def benchmark(args):
             loss = graph_step(x, y, valid) / valid
         else:
             if graph_mode == "eager":
-                loss = model(x, y, loss_reduction="sum") / valid
+                loss = model(x, y, loss_reduction="sum", **forward_options) / valid
             else:
-                loss = model(x, y)
+                loss = model(x, y, **forward_options)
             loss.backward()
         optim.step()
         return loss.detach()
@@ -152,6 +174,10 @@ def benchmark(args):
         "step_ms": steps_ms, "peak_mib": peak / 2**20, "reserved_mib": reserved / 2**20,
         "first_loss": losses[0].item(), "last_loss": losses[-1].item(),
     }
+    if args.minimind3:
+        row["training_attention"] = profile_attention_call(
+            model, lambda: model(x, y, **forward_options), requested=args.dense, document_mask=args.packed_documents,
+        )
     print(json.dumps(row, allow_nan=False), flush=True)
     if args.trace:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]

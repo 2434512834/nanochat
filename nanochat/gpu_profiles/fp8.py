@@ -12,7 +12,9 @@ class EvaluationLinear(nn.Linear):
 
 def eligible_linear(module, fqn):
     """Base FP8 conversion policy shared by training, probes and evaluation."""
-    return (isinstance(module, nn.Linear) and min(module.in_features, module.out_features) >= 128
+    from nanochat.fp8 import owns_linear_weight
+
+    return (owns_linear_weight(module) and min(module.in_features, module.out_features) >= 128
             and module.in_features % 16 == 0 and module.out_features % 16 == 0)
 
 

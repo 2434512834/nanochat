@@ -66,6 +66,23 @@ def test_dev_state_resume_whole_groups_and_no_test_replay():
         split_guard([dict(parent_id="scene", environment_id="a")], [dict(parent_id="scene", environment_id="b")])
 
 
+@pytest.mark.parametrize("mode", ["steps", "tokens", "dev"])
+def test_curriculum_normalizes_saved_level_without_changing_legacy_config_binding(mode):
+    from nanochat.local_recipe import digest
+
+    config = dict(mode=mode, initial_level="1", basic_level="0", thresholds=[2],
+                  protocol="heldout", promote=.8, retreat=.4)
+    state = dict(Controller(config).state_dict(), level="1", config_sha256=digest(config))
+    controller = Controller(config, state)
+    assert controller.eligible({"difficulty": "1"})
+    result = controller.advance(steps=2, tokens=4,
+                                observation=dict(step=2, split="dev", protocol="heldout", score=.9))
+    assert result["level"] == 2
+    assert Controller(controller.config, result).state_dict() == result
+    assert result["config_sha256"] == digest(controller.config)
+    assert config["initial_level"] == "1"
+
+
 def test_guard_retains_candidate():
     cfg = dict(enabled=True, protected_tasks=["copy", "math"], max_regression=.02,
                min_improvement=.01, promotion_rule="any", rollback_rule="previous")

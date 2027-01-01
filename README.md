@@ -91,6 +91,8 @@ MiniMind 64M 对照训练使用 `python -m scripts.minimind_train all RAW WORK z
 
 精度参数、硬件限制和 checkpoint 规则见 [训练精度说明](docs/training_precision.md)。四组对照实验的命令和结果格式见 [精度实验](docs/precision_experiments.md)，GPU 能力与验证状态见 [GPU 精度矩阵](docs/gpu_precision.md)，测试状态见 [精度测试](docs/testing_precision.md)。
 
+BASE 的 FLOPs 预算、动态长度与架构覆盖范围见 [训练计算预算](docs/training_compute.md)。
+
 ## 本地对话服务
 
 在 WSL 中激活项目虚拟环境，使用训练时的 `NANOCHAT_BASE_DIR`，并选择已发布的 SFT 模型标签。

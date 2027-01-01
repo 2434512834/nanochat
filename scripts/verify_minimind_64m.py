@@ -13,8 +13,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGES = {"base": ("base_checkpoints", "minimind-zero-64m"),
-          "sft": ("chatsft_checkpoints", "minimind-zero-64m-sft")}
+STAGES = {"base": "base_checkpoints", "sft": "chatsft_checkpoints"}
 
 
 def instrumented_python(mode, argv):
@@ -69,7 +68,7 @@ def launch(args, run, phase, label, *, hook=None, resume=None, expected_exit=0):
            if not key.startswith(("MINIMIND_", "NANOCHAT_")) and key not in ("RANK", "WORLD_SIZE", "LOCAL_RANK")}
     from scripts.minimind_train import stage_command
 
-    env.update(MINIMIND_PROFILE="zero",
+    env.update(MINIMIND_PROFILE="zero", MINIMIND_ARCHITECTURE=args.architecture,
                NANOCHAT_BASE_DIR=str(args.output / run), NANOCHAT_PREFETCH_BATCHES="2",
                NANOCHAT_STRICT_REPLAY="1", PYTHONHASHSEED="42", PYTHONDONTWRITEBYTECODE="1",
                CUBLAS_WORKSPACE_CONFIG=":4096:8", OMP_NUM_THREADS="2", HF_HUB_OFFLINE="1", WANDB_MODE="disabled")
@@ -85,6 +84,8 @@ def launch(args, run, phase, label, *, hook=None, resume=None, expected_exit=0):
         options += [f"--compute-dtype={dtype}", "--warmup-steps=2"]
         if phase == "base":
             options += ["--device-batch-size=2", "--total-batch-size=2720", "--eval-tokens=13600", "--prefetch"]
+            if args.fp8:
+                options.append("--fp8")
         else:
             options += ["--device-batch-size=2", "--total-batch-size=1536", "--eval-tokens=15360",
                         "--min-val-examples=1", "--min-val-targets=1"]
@@ -103,8 +104,12 @@ def launch(args, run, phase, label, *, hook=None, resume=None, expected_exit=0):
     return {"command": command, "seconds": seconds, "log": str(log), "exit": result.returncode}
 
 
-def checkpoint(root, stage):
-    return root.joinpath(*STAGES[stage])
+def checkpoint(root, stage, architecture):
+    from scripts.minimind_train import recipe_identity
+
+    family = STAGES[stage]
+    _, tag = recipe_identity({"MINIMIND_ARCHITECTURE": architecture}, "zero")
+    return root / family / (tag if stage == "base" else f"{tag}-sft")
 
 
 def final_step(directory):
@@ -121,11 +126,11 @@ def update_records(directory):
     return sorted(records, key=lambda event: event["step"])
 
 
-def compare_checkpoints(output, stage):
+def compare_checkpoints(output, stage, architecture):
     import torch
 
-    continuous = checkpoint(output / "continuous", stage)
-    resumed = checkpoint(output / "resumed", stage)
+    continuous = checkpoint(output / "continuous", stage, architecture)
+    resumed = checkpoint(output / "resumed", stage, architecture)
     step = final_step(continuous)
     if final_step(resumed) != step:
         raise ValueError(f"{stage} final update differs after resume")
@@ -199,36 +204,43 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("output", type=Path, help="New output directory")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--architecture", choices=("plain", "minimind3"), default="plain")
+    parser.add_argument("--fp8", action="store_true", help="Use FP8 for BASE and BF16 for SFT (CUDA only)")
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
+    if args.fp8 and args.device != "cuda":
+        parser.error("--fp8 requires CUDA")
     args.fixture, args.output = args.fixture.resolve(), args.output.resolve()
     if json.loads((args.fixture / "fixture-manifest.json").read_bytes())["data_kind"] != "synthetic":
         parser.error("A synthetic fixture from prepare_minimind_smoke is required")
     args.output.mkdir()
-    report = {"device": args.device, "fixture": str(args.fixture), "stages": {}, "processes": {}}
+    report = {"device": args.device, "architecture": args.architecture, "base_fp8": args.fp8,
+              "fixture": str(args.fixture), "stages": {}, "processes": {}}
     runs = report["processes"]
     for stage in STAGES:
         runs[f"{stage}-continuous"] = launch(args, "continuous", stage, f"{stage}-continuous")
         runs[f"{stage}-interrupt"] = launch(args, "resumed", stage, f"{stage}-interrupt",
                                               hook="stop-after-update", expected_exit=130 if stage == "base" else 0)
-        interrupted = checkpoint(args.output / "resumed", stage)
+        interrupted = checkpoint(args.output / "resumed", stage, args.architecture)
         if [record["step"] for record in update_records(interrupted)] != [1]:
             raise ValueError(f"{stage} interruption did not stop at the requested update boundary")
         runs[f"{stage}-resume"] = launch(args, "resumed", stage, f"{stage}-resume", resume=1)
-        report["stages"][stage] = compare_checkpoints(args.output, stage)
+        report["stages"][stage] = compare_checkpoints(args.output, stage, args.architecture)
 
     runs["base-final-interrupt"] = launch(args, "pending", "base", "base-final-interrupt",
                                           hook="fail-final-validation", expected_exit=1)
-    pending = checkpoint(args.output / "pending", "base")
+    pending = checkpoint(args.output / "pending", "base", args.architecture)
     before = update_records(pending)
     terminal_step = report["stages"]["base"]["updates"]
-    if before != update_records(checkpoint(args.output / "continuous", "base")):
+    if before != update_records(checkpoint(args.output / "continuous", "base", args.architecture)):
         raise ValueError("Terminal validation fixture changed the Base training updates")
     runs["base-final-resume"] = launch(args, "pending", "base", "base-final-resume", resume=terminal_step)
     if update_records(pending) != before or final_step(pending) != terminal_step:
         raise ValueError("Terminal Base resume committed an update or lost its final label")
     report["stages"]["base"]["terminal_resume_new_updates"] = 0
-    report["tool_inference"] = verify_tool_inference(checkpoint(args.output / "resumed", "sft"), args.device)
+    report["tool_inference"] = verify_tool_inference(
+        checkpoint(args.output / "resumed", "sft", args.architecture), args.device,
+    )
     with (args.output / "training-verification.json").open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

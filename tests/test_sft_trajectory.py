@@ -81,11 +81,16 @@ def _updates(root):
     events = []
     for path in directory.glob("*/*/events.jsonl"):
         events.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+    updates = [row for row in events if row["event"] == "update"]
+    for row in updates:
+        assert row["lm_head_supervised_positions"] == row["valid_targets"]
+        assert row["lm_head_projection_positions"] >= row["valid_targets"]
+        assert row["lm_head_projection_width"] > 0 and row["lm_head_matmul_flops"] > 0
     return sorted(
         [(row["step"], row["valid_targets"], row["loss_nats_sum"],
           row["committed_examples"], row["committed_targets"],
           row["lm_head_sparse_microbatches"], row["lm_head_dense_microbatches"])
-         for row in events if row["event"] == "update"],
+         for row in updates],
     )
 
 

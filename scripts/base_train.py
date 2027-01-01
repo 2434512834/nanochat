@@ -39,6 +39,7 @@ from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, resolve_execut
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.model_config import bind_model_config, legacy_qsa_runtime
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
 from nanochat import prefetch
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
@@ -70,7 +71,7 @@ from eval.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
 from nanochat.training_config import (
     BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, FP8_RECIPE, accumulation_plan, align_base_batch_size,
-    base_batch_lr_scale, flops_budget_steps, head_layout,
+    TrainingComputePlan, base_batch_lr_scale, head_layout,
     validate_distributed_launch,
 )
 from nanochat.training.dispatcher import create_engine
@@ -500,6 +501,12 @@ if resuming:
         if cli_supplied(option) and getattr(args, option) != saved_value:
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen schedule")
         setattr(args, option, saved_value)
+    saved_flops_estimate = saved_schedule.get("flops_estimate", LEGACY_FLOPS_ESTIMATE)
+    if saved_flops_estimate not in TRAINING_FLOPS_ESTIMATES:
+        parser.error("Unsupported checkpoint FLOPs estimate")
+    if cli_supplied("flops_estimate") and args.flops_estimate != saved_flops_estimate:
+        parser.error("--flops-estimate conflicts with the checkpoint's frozen schedule")
+    args.flops_estimate = saved_flops_estimate
     saved_budget = meta_data.get("optimization_run", {}).get("budget")
     if saved_budget is not None:
         ledger_path = Path(checkpoint_dir) / "budget_ledger.json"
@@ -875,7 +882,7 @@ def finite_training_horizon(accumulation):
     return effective_update_steps(rank_batches, accumulation)
 
 
-def resolve_training_horizon(m, batch_size, target_tokens):
+def resolve_training_horizon(compute_plan, target_tokens):
     """Reject a rounded-down zero-step schedule before allocating fresh weights."""
     if finite_epoch_limit is not None and not resuming:
         with measure_phase("finite_epoch_plan"):
@@ -883,7 +890,7 @@ def resolve_training_horizon(m, batch_size, target_tokens):
         if args.num_iterations > 0:
             iterations = min(iterations, args.num_iterations)
         elif args.target_flops > 0:
-            iterations = min(iterations, flops_budget_steps(args.target_flops, m.estimate_flops(), batch_size))
+            iterations = min(iterations, compute_plan.budget_steps(args.target_flops))
         label = "Exact number of valid optimizer windows in the finite Base schedule"
         if iterations == 0:
             parser.error("The finite Base schedule contains no authorized optimizer updates")
@@ -891,17 +898,32 @@ def resolve_training_horizon(m, batch_size, target_tokens):
         iterations = args.num_iterations
         label = "Using user-provided number of iterations"
     elif args.target_flops > 0:
-        iterations = flops_budget_steps(args.target_flops, m.estimate_flops(), batch_size)
+        iterations = compute_plan.budget_steps(args.target_flops)
         label = "Complete updates within estimated FLOPs budget (rounded down)"
     else:
-        iterations = target_tokens // batch_size
+        iterations = target_tokens // compute_plan.batch_size
         label = "Calculated number of iterations from target data:param ratio"
     if iterations < 1:
         parser.error(
             "The requested training horizon yields zero optimizer steps; "
             "increase --target-flops or --target-param-data-ratio, or set --num-iterations."
         )
+    if compute_plan.length_plan is not None:
+        try:
+            compute_plan.length_plan.validate_horizon(iterations)
+        except ValueError as error:
+            parser.error(f"--length-warmup: {error}")
     return iterations, label
+
+
+def build_compute_plan(model, batch_size):
+    if args.length_warmup and (args.mtp_depth or args.experts or args.context_overlap):
+        parser.error("Length warmup requires full attention mode without MTP, experts or overlap")
+    try:
+        return TrainingComputePlan(model, batch_size, args.length_warmup, args.flops_estimate,
+                                   mtp_depth=args.mtp_depth)
+    except ValueError as error:
+        parser.error(str(error))
 
 if expert_group is not None and (args.sample_every > 0 or args.core_metric_every > 0):
     parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
@@ -984,8 +1006,11 @@ if resuming:
     param_counts = model.num_scaling_params()
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
-    num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
-    num_flops_per_token = model.estimate_flops()
+    compute_plan = build_compute_plan(model, total_batch_size)
+    num_iterations, horizon_label = resolve_training_horizon(compute_plan, target_tokens)
+    if ("planned_flops" in saved_schedule
+            and saved_schedule["planned_flops"] != compute_plan.total_cost(num_iterations)):
+        parser.error("Resolved FLOPs plan differs from the checkpoint")
     with measure_phase("checkpoint_load"):
         if expert_group is not None:
             try:
@@ -1042,12 +1067,12 @@ else:
     param_counts = model.num_scaling_params()
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    compute_plan = build_compute_plan(model, total_batch_size)
     if finite_epoch_limit is None:
-        num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
+        num_iterations, horizon_label = resolve_training_horizon(compute_plan, target_tokens)
     isolation_snapshot, training_data_identity, validation_data_fingerprint, train_split = audit_training_data()
     if finite_epoch_limit is not None:
-        num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
-    num_flops_per_token = model.estimate_flops()
+        num_iterations, horizon_label = resolve_training_horizon(compute_plan, target_tokens)
     with measure_phase("model_init"):
         if expert_group is not None:
             partition_experts(model, None, expert_group)
@@ -1259,12 +1284,9 @@ if args.router_balance or args.router_z_loss:
 measure_loss_components = bool(mtp_options)
 if measure_loss_components:
     mtp_options["return_loss_components"] = True
-length_plan = layer_monitor = None
-if args.length_warmup:
-    from nanochat.length_warmup import LengthPlan
-    if args.mtp_depth or args.experts or args.context_overlap:
-        parser.error("Length warmup requires full attention mode without MTP, experts or overlap")
-    length_plan = LengthPlan.parse(args.length_warmup, args.max_seq_len, num_iterations, total_batch_size)
+length_plan = compute_plan.length_plan
+layer_monitor = None
+if length_plan:
     if resuming and meta_data["loop_state"].get("length_state") != length_plan.state(meta_data["step"]):
         parser.error("Invalid sequence length schedule state")
     print0(f"Planned BASE input tokens by length: {length_plan.state(num_iterations)}")
@@ -1359,7 +1381,8 @@ print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
 num_params = param_counts['total']
-print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
+print0(f"Estimated FLOPs per token at maximum context: "
+       f"{compute_plan.row_costs[args.max_seq_len] / args.max_seq_len:e} [{args.flops_estimate}]")
 
 # The batch and accumulation plan were resolved from model shapes before
 # allocating fresh model weights on the GPU. Continue the scaling law policy.
@@ -1633,7 +1656,8 @@ print0(f"{horizon_label}: {num_iterations:,}")
 total_tokens = planned_train_tokens
 print0(f"Total number of training tokens: {total_tokens:,}")
 print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20
-print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
+planned_flops = compute_plan.total_cost(num_iterations)
+print0(f"Total training FLOPs estimate: {planned_flops:e} [{args.flops_estimate}]")
 train_characters = train_split.get("characters")
 train_documents = train_split.get("documents")
 training_budget = {
@@ -1647,6 +1671,9 @@ training_budget = {
     "grad_accum_steps": grad_accum_steps,
     "planned_updates": num_iterations,
     "planned_input_tokens": total_tokens,
+    "flops_estimate": args.flops_estimate,
+    "planned_flops": planned_flops,
+    "flops_attention_layout": "full_rows",
     "optimizer_group_peak_lrs": optimizer_group_initial_lrs,
     "matrix_weight_decay": effective_matrix_decay,
     "train_documents": train_documents,
@@ -1732,29 +1759,9 @@ if continual is not None:
     raise_if_distributed_loader_error(replay_error, "BASE continual data initialization failed")
 first_step = step
 previous_update_seconds = loop_state.get("cumulative_update_seconds") if resuming and step else 0.0
-flops_by_length = {}
-
-
-def flops_rate(length):
-    if length not in flops_by_length:
-        flops_by_length[length] = orig_model.estimate_flops(sequence_len=length)
-    return flops_by_length[length]
-
-
-def projected_update_flops(update):
-    if not length_plan:
-        return total_batch_size * flops_rate(args.max_seq_len)
-    length = length_plan.active(update)
-    full, tail = divmod(args.max_seq_len, length)
-    row_flops = full * length * flops_rate(length) + (tail * flops_rate(tail) if tail else 0)
-    return row_flops * (total_batch_size // args.max_seq_len)
-
-
 modeled_training_flops = (loop_state.get("modeled_training_flops") if resuming else None)
 if modeled_training_flops is None:
-    modeled_training_flops = (sum(int(tokens) * flops_rate(int(length))
-                                  for length, tokens in length_plan.state(step)["input_tokens"].items())
-                              if length_plan else step * projected_update_flops(step))
+    modeled_training_flops = compute_plan.total_cost(step)
 launch_valid_targets = 0
 launch_input_positions = 0
 resume_quality_work = bool(
@@ -1827,6 +1834,7 @@ if master_process:
                 "fp8_recipe": args.fp8_recipe, "attention_backend": backend,
                 "attention_preflight": attention_report,
                 "num_iterations": num_iterations, "train_context_len": model.config.sequence_len,
+                "flops_estimate": args.flops_estimate, "planned_flops": planned_flops,
                 "model_tag": output_dirname,
             },
             data_fingerprints={"train_config_sha256": train_config_digest,
@@ -2048,6 +2056,8 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 **({"strict_replay": True} if strict_replay else {}),
                 **({"strict_eager_model": True} if strict_eager_model else {}),
                 "num_iterations": num_iterations,
+                "flops_estimate": args.flops_estimate,
+                "planned_flops": planned_flops,
                 **({"finite_epoch_limit": finite_epoch_limit} if finite_epoch_limit is not None else {}),
                 "total_batch_size": total_batch_size,
                 "grad_accum_steps": grad_accum_steps,
@@ -2403,7 +2413,7 @@ while True:
         continue
 
     # -------------------------------------------------------------------------
-    update_flops = projected_update_flops(step)
+    update_flops = compute_plan.update_cost(step)
     update_flops_rate = update_flops / total_batch_size
     update_input_positions = total_batch_size
     reserved_samples = total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size
@@ -2465,7 +2475,7 @@ while True:
                 staged_batches.extend((pad_x, pad_y, dummy_state, pad_docs)
                                       for _ in range(window_microsteps - len(staged_batches)))
             update_input_positions = window_microsteps * world_tokens_per_fwdbwd
-            update_flops = update_input_positions * update_flops_rate
+            update_flops = update_input_positions // args.max_seq_len * compute_plan.row_costs[args.max_seq_len]
         x, y, dataloader_state_dict, document_ids = staged_batches[0]
         packed_epoch = int(max_across_ranks([packed_epoch])[0])
     if controls.timed and not controls.reserve(
@@ -2848,7 +2858,8 @@ while True:
     supervised_tok_per_sec = int(valid_targets / dt)
     mfu = modeled_utilization_percent(
         update_flops, dt,
-        gpu_peak_flops * ddp_world_size if gpu_peak_flops is not None else None,
+        gpu_peak_flops * ddp_world_size
+        if gpu_peak_flops is not None and (measure_cuda or isolate_step) else None,
     )
     mfu_text = f"{mfu:.2f}" if mfu is not None else "N/A"
     if steady_steps:
@@ -2978,6 +2989,7 @@ while True:
         fp8_weight_scale_samples=fp8_scale_stats,
         step_seconds=dt, nominal_tokens=update_input_positions,
         modeled_update_flops=update_flops, modeled_training_flops=modeled_training_flops,
+        flops_estimate=args.flops_estimate,
         compiled=step_compile_seconds > 0,
         profiled=bool(args.train_profile_dir),
     )
@@ -3084,6 +3096,7 @@ log_run_event("finished", step=step, status=run_status,
               cumulative_update_seconds=(None if previous_update_seconds is None else
                                          previous_update_seconds + training_window.all_seconds),
               modeled_training_flops=modeled_training_flops,
+              flops_estimate=args.flops_estimate, planned_flops=planned_flops,
               parameter_counts=param_counts, scaling_parameters=num_scaling_params,
               peak_memory_bytes=int(allocated) if device_type == "cuda" else None,
               total_batch_size=total_batch_size, model_width=orig_model.config.n_embd,
@@ -3097,6 +3110,7 @@ if master_process and os.getenv("NANOCHAT_TRIAL_RESULT") and not grid_pause:
         json.dump(dict(tag=output_dirname, params=num_params, scaling_params=num_scaling_params,
                        tokens=step * total_batch_size, steps=step, bpb=val_bpb,
                        estimated_flops=modeled_training_flops,
+                       flops_estimate=args.flops_estimate,
                        active_matmul_params=orig_model.num_matmul_params(),
                        seconds=(None if previous_update_seconds is None else
                                 previous_update_seconds + training_window.all_seconds),

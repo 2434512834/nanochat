@@ -7,7 +7,8 @@ from nanochat.ffn import DEFAULT_FFN_ACTIVATION, resolve_ffn_width
 from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, QSA_DEFAULTS, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
-from nanochat.training_config import head_layout, flops_budget_steps
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE
+from nanochat.training_config import TrainingComputePlan, head_layout
 from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_options
 from nanochat.training_routes.experts import expert_widths
 
@@ -104,14 +105,18 @@ def estimate(args, vocab_size):
         batch = args.device_batch_size * args.max_seq_len
     if batch <= 0 or args.device_batch_size <= 0 or batch % (args.device_batch_size * args.max_seq_len):
         raise ValueError("Preview needs a positive whole number of microbatches")
-    per_token = model.estimate_flops()
-    steps = (flops_budget_steps(args.target_flops, per_token, batch)
+    formula = getattr(args, "flops_estimate", LEGACY_FLOPS_ESTIMATE)
+    compute = TrainingComputePlan(model, batch, getattr(args, "length_warmup", None), formula,
+                                  mtp_depth=getattr(args, "mtp_depth", 0))
+    steps = (compute.budget_steps(args.target_flops)
              if args.target_flops > 0 else args.num_iterations)
     if steps < 1:
         raise ValueError("Budget cannot fund a complete optimizer step")
+    if compute.length_plan is not None:
+        compute.length_plan.validate_horizon(steps)
     result = dict(depth=args.depth, width=model.config.n_embd, heads=model.config.n_head,
                   params=model.num_scaling_params()["total"], active_matmul_params=model.num_matmul_params(),
-                  steps=steps, tokens=steps*batch, estimated_flops=steps*batch*per_token)
+                  steps=steps, tokens=steps*batch, estimated_flops=compute.total_cost(steps), flops_estimate=formula)
     if model.config.experts:
         result.update(expert_widths(model))
     return result

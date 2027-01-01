@@ -2,13 +2,31 @@
 from torch import nn
 
 
-
 LEGACY_FLOPS_ESTIMATE = "matmul-plus-dense-window-v1"
+LOGICAL_FLOPS_ESTIMATE = "logical-training-matmul-v1"
+TRAINING_FLOPS_ESTIMATES = (LEGACY_FLOPS_ESTIMATE, LOGICAL_FLOPS_ESTIMATE)
 
 
 def _window_key_count(left, context_len):
     """A left window counts earlier keys; the current position is also visible."""
     return context_len if left < 0 else min(context_len, left + 1)
+
+
+def _causal_pairs(left, length):
+    width = _window_key_count(left, length)
+    return width * (width + 1) // 2 + (length - width) * width
+
+
+def lm_head_projection_positions(input_positions, supervised_positions, capacity=None):
+    """Count the positions projected by the fixed-capacity SFT loss."""
+    if (type(input_positions) is not int or input_positions < 1 or
+            type(supervised_positions) is not int or not 0 <= supervised_positions <= input_positions):
+        raise ValueError("Invalid input or supervised position count")
+    if capacity is not None and (type(capacity) is not int or capacity < 0):
+        raise ValueError("Invalid sparse LM Head capacity")
+    if capacity and supervised_positions <= capacity < input_positions:
+        return capacity
+    return input_positions
 
 
 class ModelStats:
@@ -38,7 +56,9 @@ class ModelStats:
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
-    def compute_estimate_report(self, context_len=None, *, decode=False):
+    def compute_estimate_report(self, context_len=None, *, decode=False, formula=LEGACY_FLOPS_ESTIMATE,
+                                batch_size=1, document_lengths=None, lm_head_positions=None,
+                                supervised_positions=None, mtp_depth=0, mtp_document_lengths=None):
         """Describe comparable components without assigning fake costs to hybrid kernels."""
         from nanochat.attention.dense import CausalSelfAttention
         from nanochat.attention.gdn import GatedDeltaNet
@@ -48,6 +68,13 @@ class ModelStats:
         length = self.config.sequence_len if context_len is None else context_len
         if type(length) is not int or length < 1 or (not decode and length > self.config.sequence_len):
             raise ValueError("Invalid context length for FLOPs reporting")
+        if formula == LOGICAL_FLOPS_ESTIMATE and not decode:
+            return self._logical_training_report(length, batch_size, document_lengths, lm_head_positions,
+                                                 supervised_positions, mtp_depth, mtp_document_lengths)
+        if (formula != LEGACY_FLOPS_ESTIMATE or batch_size != 1 or document_lengths is not None
+                or lm_head_positions is not None or supervised_positions is not None
+                or mtp_depth or mtp_document_lengths is not None):
+            raise ValueError("Batch and execution inputs require the logical training FLOPs formula")
         matmul_factor, attention_factor = (2, 4) if decode else (6, 12)
         layers = []
         for block, (window, _) in zip(self.transformer.h, self.window_sizes, strict=True):
@@ -80,6 +107,120 @@ class ModelStats:
                     routed_expert_projection_flops=routed, shared_expert_projection_flops=shared,
                     estimated_flops=None if partial else linear + dense,
                     eligible_for_cross_architecture_flops_ranking=False, layers=layers)
+
+    def _logical_training_report(self, length, batch_size, documents, projected, supervised, mtp_depth, mtp_documents):
+        """Integer FLOPs for logical dot products across the input batch."""
+        from nanochat.attention.dense import CausalSelfAttention
+        from nanochat.attention.dsa import DeepSeekSparseAttention
+        from nanochat.attention.gated import GatedSelfAttention
+        from nanochat.attention.gdn import GatedDeltaNet
+        from nanochat.attention.mla import MultiHeadLatentAttention
+        from nanochat.attention.qsa import QwenSparseAttention
+        from nanochat.training_routes.experts import SparseExperts
+
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        if type(mtp_depth) is not int or not 0 <= mtp_depth < length or (mtp_depth and self.mtp_layer is None):
+            raise ValueError("MTP depth must fit the sequence and use a model with an auxiliary decoder")
+        if not mtp_depth and mtp_documents is not None:
+            raise ValueError("MTP document lengths require a positive MTP depth")
+        positions = batch_size * length
+        projected = positions if projected is None else projected
+        if (type(projected) is not int or not 0 <= projected <= positions or
+                (supervised is not None and (type(supervised) is not int or not 0 <= supervised <= projected))):
+            raise ValueError("Invalid LM Head projection or supervision counts")
+        if mtp_depth and projected != positions:
+            raise ValueError("MTP training requires full LM Head projection")
+
+        def segments(rows):
+            if rows is None:
+                return None
+            if (len(rows) != batch_size or any(
+                    not row or any(type(size) is not int or size < 1 for size in row) or sum(row) != length
+                    for row in rows)):
+                raise ValueError("Document segments must partition every batch row")
+            return rows
+
+        documents = segments(documents)
+        mtp_documents = segments(mtp_documents) if mtp_documents is not None else documents
+
+        def pairs(window, size, rows):
+            if rows is None:
+                return batch_size * _causal_pairs(window, size)
+            total = 0
+            for row in rows:
+                remaining = size
+                for segment in row:
+                    used = min(remaining, segment)
+                    if not used:
+                        break
+                    total += _causal_pairs(window, used)
+                    remaining -= used
+            return total
+
+        def projection(module):
+            return 0 if module is None else 6 * positions * self._linear_matmul_params(module)
+
+        breakdown = dict.fromkeys(("attention_projections", "attention_products", "dense_ffn", "router_projection",
+                                   "routed_experts", "shared_experts", "expert_adapters", "other_projections",
+                                   "lm_head", "mtp_projections", "mtp_attention_products", "mtp_lm_head"), 0)
+        layers, unestimated = [], []
+        for index, (block, (window, right)) in enumerate(zip(self.transformer.h, self.window_sizes, strict=True)):
+            attention, mlp = block.attn, block.mlp
+            row = dict(layer=index, kind=type(attention).__name__, pairs=None, unestimated=[])
+            if right == 0 and type(attention) in (CausalSelfAttention, GatedSelfAttention, MultiHeadLatentAttention):
+                row["pairs"] = pairs(window, length, documents)
+                row["projection_flops"] = projection(attention)
+                row["attention_flops"] = 12 * attention.n_head * attention.head_dim * row["pairs"]
+                breakdown["attention_projections"] += row["projection_flops"]
+                breakdown["attention_products"] += row["attention_flops"]
+            elif isinstance(attention, (DeepSeekSparseAttention, QwenSparseAttention)):
+                row["selection_budget"] = getattr(attention, "top_k", getattr(attention, "budget", None))
+                row["unestimated"] = ["attention_projections", "index_scoring", "selection", "sparse_aggregation"]
+            elif isinstance(attention, GatedDeltaNet):
+                row["unestimated"] = ["attention_projections", "recurrent_state_update"]
+            else:
+                row["unestimated"] = ["attention_projections", "attention_kernel"]
+            if isinstance(mlp, SparseExperts):
+                breakdown["router_projection"] += projection(mlp.router)
+                breakdown["routed_experts"] += mlp.k * projection(mlp.experts[0])
+                breakdown["shared_experts"] += projection(mlp.shared) + projection(mlp.shared_gate)
+                breakdown["expert_adapters"] += projection(mlp.down) + projection(mlp.up)
+                row["routed_experts"] = dict(active=mlp.k, global_count=mlp.total_experts,
+                                             resident_count=len(mlp.experts))
+            else:
+                breakdown["dense_ffn"] += projection(mlp)
+            if block.ple is not None:
+                row["unestimated"].append("per_layer_embedding")
+            unestimated.extend(f"layer {index}: {name}" for name in row["unestimated"])
+            layers.append(row)
+        if self.residual_path is not None or self.stream_readout is not None:
+            unestimated.append("residual_stream_mixing")
+        if self.config.text_profile not in ("plain", "qwen4", "minimind3"):
+            breakdown["other_projections"] = 6 * batch_size * (length - 1) * self._linear_matmul_params(self.smear_gate)
+
+        head_width = self.lm_head.out_features
+        head_flops = 6 * self.lm_head.in_features * head_width
+        breakdown["lm_head"] = head_flops * projected
+        if mtp_depth:
+            auxiliary_positions = batch_size * sum(length - offset for offset in range(1, mtp_depth + 1))
+            breakdown["mtp_projections"] = 6 * self._linear_matmul_params(self.mtp_layer) * auxiliary_positions
+            breakdown["mtp_attention_products"] = 12 * self.config.n_embd * sum(
+                pairs(-1, length - offset, mtp_documents) for offset in range(1, mtp_depth + 1)
+            )
+            breakdown["mtp_lm_head"] = head_flops * auxiliary_positions
+        known = sum(breakdown.values())
+        return dict(formula=LOGICAL_FLOPS_ESTIMATE, scope="logical_matmuls_forward_and_backward", phase="train",
+                    context_len=length, batch_size=batch_size, input_positions=positions,
+                    lm_head_positions=projected, supervised_positions=supervised, mtp_depth=mtp_depth,
+                    vocabulary_size=self.config.vocab_size, projection_width=head_width,
+                    document_mask=documents is not None, mtp_document_mask=mtp_documents is not None,
+                    legacy_formula=LEGACY_FLOPS_ESTIMATE, legacy_flops=self.estimate_flops(sequence_len=length) * positions,
+                    breakdown=breakdown, known_flops=known, estimated_flops=None if unestimated else known,
+                    covered_attention_layers=sum(layer["pairs"] is not None for layer in layers),
+                    eligible_for_cross_architecture_flops_ranking=not unestimated, unestimated=unestimated,
+                    excluded=["non_matmul_ops", "kernel_padding", "recomputation", "optimizer", "communication"],
+                    expert_cost_scope="global_work_for_input_batch", layers=layers)
 
     def num_matmul_params(self):
         """
@@ -124,8 +265,7 @@ class ModelStats:
         q = self.config.attention_head_dim
         attn_flops = 0
         for window, _ in self.window_sizes:
-            w = _window_key_count(window, num_tokens)
-            attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
+            attended_tokens = _causal_pairs(window, num_tokens)
             attn_flops += 4 * h * q * attended_tokens
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
         if logits_mode == 'last':
@@ -186,9 +326,11 @@ class ModelStats:
             transformer_matrices += sum(p.numel() for p in self.stream_readout.parameters())
         if self.mtp_layer is not None:
             transformer_matrices += sum(p.numel() for p in self.mtp_layer.parameters())
-        scalars = 0 if self.config.text_profile == "plain" else (
+        scalars = 0 if self.config.text_profile in ("plain", "minimind3") else (
             self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel()
             + self.smear_lambda.numel() + self.backout_lambda.numel())
+        if self.final_norm is not None:
+            transformer_matrices += self.final_norm.weight.numel()
         total = wte + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {

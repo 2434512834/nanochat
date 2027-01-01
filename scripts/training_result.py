@@ -12,6 +12,7 @@ from filelock import FileLock
 
 from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
 from nanochat.checkpoint_selection import resolve_checkpoint
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
 from nanochat.run_identity import _write_json_atomic
 from nanochat.training_routes.admission import parse_training_row
 
@@ -78,7 +79,8 @@ def _sweep_row(root, tag, depth, budget):
     bpb, core, seconds = (event[k] for k in ("validation_bpb", "core_score", "attempt_wall_seconds"))
     if not all(type(value) in (int, float) and math.isfinite(value) for value in (bpb, core, seconds)):
         raise ValueError("sweep metrics must include finite validation BPB, CORE and runtime")
-    batch = meta["training_schedule"]["total_batch_size"]
+    schedule = meta["training_schedule"]
+    batch = schedule["total_batch_size"]
     if (type(batch) is not int or batch <= 0 or type(event["total_batch_size"]) is not int
             or event["total_batch_size"] != batch):
         raise ValueError("sweep effective batch size does not match the checkpoint")
@@ -96,6 +98,16 @@ def _sweep_row(root, tag, depth, budget):
     if (type(updates) is not int or not 0 <= updates <= step or type(attempt_tokens) is not int
             or attempt_tokens != updates * batch or seconds <= 0):
         raise ValueError("invalid sweep attempt duration or token counts")
+    compute = {}
+    if "flops_estimate" in schedule:
+        formula = schedule["flops_estimate"]
+        planned = schedule.get("planned_flops")
+        actual = event.get("modeled_training_flops")
+        if (formula not in TRAINING_FLOPS_ESTIMATES or event.get("flops_estimate") != formula
+                or type(planned) is not int or type(actual) not in (int, float)
+                or not 0 < actual <= planned or (budget is not None and planned > target)):
+            raise ValueError("Sweep FLOPs do not match the checkpoint budget")
+        compute = dict(flops_estimate=formula, planned_flops=planned, modeled_training_flops=actual)
     return {
         "flops_budget": budget, "depth": depth, "model_dim": meta["model_config"]["n_embd"],
         "num_params": params["total"], "num_scaling_params": scaling,
@@ -106,7 +118,7 @@ def _sweep_row(root, tag, depth, budget):
         "val_bpb": bpb, "core_score": core, "train_time_sec": seconds if updates == step else None,
         "attempt_updates": updates, "attempt_tokens": attempt_tokens, "attempt_wall_seconds": seconds,
         "attempt_tokens_per_second": attempt_tokens / seconds,
-        "checkpoint_id": meta["checkpoint_id"], "run_dir": str(root.resolve()),
+        "checkpoint_id": meta["checkpoint_id"], "run_dir": str(root.resolve()), **compute,
     }
 
 
@@ -137,6 +149,11 @@ def _write_results(directory, kind, *, tag=None, row=None):
     completed.mkdir(parents=True, exist_ok=True)
     with FileLock(str(directory / ".results.lock")):
         rows = {path.stem: _verified_row(path, kind) for path in completed.glob("*.json")}
+        formulas = {item.get("flops_estimate", LEGACY_FLOPS_ESTIMATE) for item in rows.values()}
+        if tag is not None:
+            formulas.add(row.get("flops_estimate", LEGACY_FLOPS_ESTIMATE))
+        if len(formulas) > 1:
+            raise ValueError("Sweep results require a common FLOPs estimate")
         if tag is not None:
             if (kind == "scaling") != (row["flops_budget"] is not None):
                 raise ValueError("mismatched sweep kind or budget")
@@ -146,6 +163,8 @@ def _write_results(directory, kind, *, tag=None, row=None):
                 _write_json_atomic(completed / f"{tag}.json", row)
                 rows[tag] = row
         fields = SCALING_FIELDS if kind == "scaling" else SERIES_FIELDS
+        if any("flops_estimate" in item for item in rows.values()):
+            fields += ("flops_estimate", "planned_flops", "modeled_training_flops")
         ordered = sorted(rows.values(), key=lambda item: (float(item["flops_budget"] or 0), item["depth"]))
         temporary = directory / f".results-{uuid4().hex}.csv"
         try:

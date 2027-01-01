@@ -12,6 +12,7 @@ from nanochat.attention.config import (
 from nanochat.dataset import add_dataset_path_argument
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
 from nanochat.ffn import DEFAULT_FFN_EXPANSION, parse_expansion
 from nanochat.training_config import BASE_DEFAULT_DATA_RATIO, FP8_RECIPE
 from nanochat.training_generation import add_training_generation
@@ -171,6 +172,8 @@ def base_parser():
     # Training horizon (only one used, in order of precedence)
     parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
     parser.add_argument("--target-flops", type=float, default=-1.0, help="estimated FLOPs cap, rounded down to complete updates (-1 = disable)")
+    parser.add_argument("--flops-estimate", choices=TRAINING_FLOPS_ESTIMATES, default=LEGACY_FLOPS_ESTIMATE,
+                        help="Versioned BASE budget formula for complete sequence rows")
     parser.add_argument("--target-param-data-ratio", type=float, default=BASE_DEFAULT_DATA_RATIO, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
     # Optimization
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")

@@ -245,6 +245,7 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
         finish_reasons=[row["finish_reason"] for row in rows], **counts,
         peak_vram_allocated=torch.cuda.max_memory_allocated(device),
         peak_vram_reserved=torch.cuda.max_memory_reserved(device),
+        peak_vram_scope="cuda_process_allocator_for_request_batch",
     )
 
 
@@ -663,6 +664,7 @@ def main():
                 "mfu_percent": round(mfu, 4) if mfu is not None else None,
                 "peak_vram_allocated_bytes": peak_allocated,
                 "peak_vram_reserved_bytes": peak_reserved,
+                "peak_vram_scope": "cuda_process_allocator_for_request_batch",
                 "frames": result["frames"],
                 "decode_steps": len(result["step_times"]),
                 "estimated_read_bytes_per_decode_step": bytes_per_step,

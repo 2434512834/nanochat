@@ -2,6 +2,8 @@
 
 对照固定在 MiniMind 默认分支 `6c774d8`、nanochat 默认分支 `489e145` 和本次修复。Dense 模型从随机权重训练，使用 8 层、768 维、头维度 96、8 个查询头、4 个 KV 头、SwiGLU 2432 维、6400 词表和共享嵌入，共 63,897,600 个参数。Base 使用 340 个训练位置并预留 768 个 RoPE 位置供 SFT 使用。[MiniMind 模型配置](https://huggingface.co/jingyaogong/minimind-3/blob/f92512d4cd6142fa9acc0d6022375049a8974bf6/config.json)
 
+设定 `MINIMIND_ARCHITECTURE=minimind3` 可启动独立的 63,912,192 参数 Dense 对照，默认采用以 `-minimind3` 结尾的模型标签。它使用带权重的 RMSNorm（epsilon `1e-6`）、RoPE 前的 Q/K 归一化、标准方向的 RoPE（base `1e6`、容量 32,768），并直接投影原始 logits。训练和推理仍各自执行运行时长度策略。此前的 `plain` 配方沿用原有 checkpoint 和模型标签。对照锁定模型前向方程和主结构，数据、优化器和训练调度使用下文的 Nanochat 配方。[固定版本的 MiniMind 源码](https://github.com/jingyaogong/minimind/blob/6c774d8/model/model_minimind.py)
+
 | 审计项 | MiniMind 默认分支 | nanochat 对照流程 |
 |---|---|---|
 | 语料 | 官方小包和全量数据 | 分开下载，核对发布大小和 SHA-256 |
@@ -65,6 +67,24 @@ python -m scripts.minimind_train sft "$work" --resume --device-type=cuda --atten
 ```
 
 需要逐位检查 CUDA 断点回放时，首次训练和恢复均设置 `NANOCHAT_STRICT_REPLAY=1`。SFT 使用 eager 模型和 eager 优化器更新，并从 checkpoint 继承验证预算和间隔。
+
+### 注意力后端实测
+
+RTX 4060 Ti、BF16、MiniMind-3 Dense、每批 2 行 × 340 位置，预热 4 次并测量 12 次 AdamW 更新。测试使用固定生成的 token，文档隔离组每行分成两个文档。耗时为单次完整更新的 CUDA 事件中位数。
+
+| 后端 | 连续输入 | 文档隔离 | 文档隔离观察到的内核 |
+| --- | ---: | ---: | --- |
+| `sdpa-math` | 41.91 ms | 39.11 ms | Math |
+| `sdpa-auto` | 36.98 ms | 37.26 ms | Math |
+| `sdpa-flash` | 34.16 ms | 不支持 | 无 |
+| `fa2` | 37.51 ms | 40.66 ms | FlashAttention 2 变长内核 |
+
+连续输入下 `sdpa-auto` 观察到 Torch FlashAttention。文档隔离下 `fa2` 峰值分配为约 1,110 MiB，`sdpa-auto` 为约 1,206 MiB。短程结果对应上表的形状及设备。
+
+```bash
+python -m scripts.bench_attention_updates gqa-4 --minimind3 --length 340 --batch-size 2 --warmup 4 --steps 12 --dense sdpa-auto
+python -m scripts.bench_attention_updates gqa-4 --minimind3 --length 340 --batch-size 2 --warmup 4 --steps 12 --dense fa2 --packed-documents
+```
 
 纯对话可保留完整的回复前缀。单轮推理超长时可在原文句子边界缩短过程，保留原始最终答案和结束标记。工具数据仍要求动作、观察和最终回复都完整；带有说明文字的动作保留原说明。查看 `sft/coverage.json` 中的裁剪、保留行、监督位置和分区冲突，再核对训练日志里的实际使用情况。
 

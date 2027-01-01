@@ -101,6 +101,16 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([y1, y2], 3)
 
 
+class LearnedRMSNorm(nn.RMSNorm):
+    """Affine RMSNorm using FP32 statistics and activation-dtype output."""
+
+    def __init__(self, width):
+        super().__init__(width, eps=1e-6)
+
+    def forward(self, x):
+        return F.rms_norm(x.float(), self.normalized_shape, self.weight.float(), self.eps).to(x.dtype)
+
+
 class AttentionBase(nn.Module):
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
@@ -108,7 +118,7 @@ class AttentionBase(nn.Module):
         dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         scale_kwargs = {}
-        if (type(self) is CausalSelfAttention and self.training and kv_cache is None
+        if (type(self) is CausalSelfAttention and self.q_norm is None and self.training and kv_cache is None
                 and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
                 and document_mask is None and _observe_qk is None
                 and (window_size[0] < 0 or window_size[0] >= T - 1)
@@ -181,6 +191,8 @@ class CausalSelfAttention(AttentionBase):
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
+        self.q_norm = LearnedRMSNorm(self.head_dim) if config.text_profile == "minimind3" else None
+        self.k_norm = LearnedRMSNorm(self.head_dim) if self.q_norm is not None else None
 
     @torch.no_grad()
     def prepack_inference_qkv(self, dtype):
@@ -223,6 +235,10 @@ class CausalSelfAttention(AttentionBase):
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
+        if self.q_norm is not None:
+            q = apply_rotary_emb(self.q_norm(q).float(), cos, -sin).to(q.dtype)
+            k = apply_rotary_emb(self.k_norm(k).float(), cos, -sin).to(k.dtype)
+            return q, k, v
         rotary = getattr(self, "rotary_dim", self.head_dim)
         if rotary == self.head_dim:
             q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)

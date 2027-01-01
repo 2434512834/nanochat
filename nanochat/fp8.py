@@ -77,6 +77,27 @@ import torch.nn.functional as F
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
+FP8_OUTPUTS = ("forward", "grad_input", "grad_weight")
+# Per-shape startup bounds for synthetic inputs against the BF16 path.
+STARTUP_FP8_LIMITS = {
+    "max_rms_relative": dict.fromkeys(FP8_OUTPUTS, 0.20),
+    "min_cosine": dict.fromkeys(FP8_OUTPUTS, 0.98),
+}
+
+
+def fp8_error_failures(output, stats, thresholds=None):
+    if stats["nonfinite"]:
+        return [f"nonfinite={stats['nonfinite']}"]
+    if any(stats.get(key) is None or not math.isfinite(stats[key]) for key in ("rms_relative", "cosine")):
+        return ["undefined or nonfinite derived metrics"]
+    if thresholds is None:
+        return []
+    failures = []
+    if stats["rms_relative"] > thresholds["max_rms_relative"][output]:
+        failures.append(f"rms_relative={stats['rms_relative']:.4g} exceeded threshold")
+    if stats["cosine"] < thresholds["min_cosine"][output]:
+        failures.append(f"cosine={stats['cosine']:.4g} below threshold")
+    return failures
 
 
 @torch.no_grad()
@@ -300,16 +321,28 @@ def compare_float8_linear(layer, activations):
         raise ValueError("activations must have shape (rows, layer.in_features)")
 
     def metrics(actual, reference):
-        a, b = actual.float(), reference.float()
-        abs_error = (a - b).abs().flatten()
-        relative = abs_error / b.abs().flatten().clamp_min(1e-3)
-        stride = max(1, (abs_error.numel() + 4095) // 4096)
+        a, b = actual.detach().flatten(), reference.detach().flatten()
+        nonfinite = int((~(torch.isfinite(a) & torch.isfinite(b))).sum().item())
+        stride = max(1, (a.numel() + 4095) // 4096)
+        a, b = a[::stride].double(), b[::stride].double()
+        diff = (a - b).abs()
+        relative = diff / b.abs().clamp_min(1e-3)
+        actual_norm, reference_norm = a.norm().item(), b.norm().item()
+        difference_norm = diff.norm().item()
+        rms_relative = (difference_norm / reference_norm if reference_norm
+                        else 0.0 if not difference_norm else None)
+        cosine = (F.cosine_similarity(a, b, dim=0, eps=0).item() if actual_norm and reference_norm
+                  else float(actual_norm == reference_norm))
         return {
-            "max_abs_error": abs_error.max().item(),
-            "sample_p95_abs_error": torch.quantile(abs_error[::stride], 0.95).item(),
-            "max_relative_error": relative.max().item(),
-            "sample_p95_relative_error": torch.quantile(relative[::stride], 0.95).item(),
-            "nonfinite_count": int((~torch.isfinite(a)).sum().item()),
+            "sample_max_abs_error": diff.max().item(),
+            "sample_p95_abs_error": torch.quantile(diff, 0.95).item(),
+            "sample_max_relative_error": relative.max().item(),
+            "sample_p95_relative_error": torch.quantile(relative, 0.95).item(),
+            "nonfinite_count": nonfinite,
+            "nonfinite": nonfinite,
+            "rms_relative": rms_relative,
+            "cosine": cosine,
+            "sampled_elements": a.numel(),
         }
 
     def saturation_ratio(value):
@@ -323,13 +356,18 @@ def compare_float8_linear(layer, activations):
     with torch.enable_grad():
         x = activations.detach().requires_grad_()
         weight = layer.weight.detach().requires_grad_()
-        fp8_output = _Float8Matmul.apply(x, weight, _to_fp8)
-        fp8_grad_x, fp8_grad_weight = torch.autograd.grad(
-            fp8_output.float().square().mean(), (x, weight),
-        )
         reference_output = F.linear(x, weight.to(x.dtype))
+        if layer.bias is not None:
+            reference_output = reference_output + layer.bias.detach().to(reference_output.dtype)
+        fp8_output = _Float8Matmul.apply(x, weight, getattr(layer, "cast_fp8", _to_fp8))
+        if layer.bias is not None:
+            fp8_output = fp8_output + layer.bias.detach().to(fp8_output.dtype)
+        # Compare both backwards with the same nonzero upstream gradient.
+        generator = torch.Generator(device=x.device).manual_seed(1730)
+        grad = torch.randn(reference_output.shape, device=x.device, dtype=x.dtype, generator=generator)
+        fp8_grad_x, fp8_grad_weight = torch.autograd.grad(fp8_output, (x, weight), grad)
         reference_grad_x, reference_grad_weight = torch.autograd.grad(
-            reference_output.float().square().mean(), (x, weight),
+            reference_output, (x, weight), grad,
         )
     return {
         "forward": metrics(fp8_output, reference_output),
@@ -338,7 +376,7 @@ def compare_float8_linear(layer, activations):
         "e4m3_activation_scale": tensorwise_scale_diagnostics(x, torch.float8_e4m3fn),
         "e4m3_weight_scale": tensorwise_scale_diagnostics(weight, torch.float8_e4m3fn),
         "e5m2_output_gradient_scale": tensorwise_scale_diagnostics(
-            2 * fp8_output.detach().float() / fp8_output.numel(), torch.float8_e5m2),
+            grad, torch.float8_e5m2),
         "sampled_activation_saturation_ratio": saturation_ratio(x),
         "sampled_weight_saturation_ratio": saturation_ratio(weight),
         "sampled_rows": x.shape[0],
@@ -379,13 +417,16 @@ def preflight_float8_training(module, device, compute_dtype):
             x = torch.randn((16, shape[0]), device=device, dtype=compute_dtype,
                             generator=generator)
             comparison = compare_float8_linear(layer, x)
-            if any(comparison[key]["nonfinite_count"] for key in ("forward", "grad_input", "grad_weight")):
-                raise RuntimeError(f"{name} produced nonfinite FP8 output or gradients")
+            failures = [f"{key}: {failure}" for key in FP8_OUTPUTS
+                        for failure in fp8_error_failures(key, comparison[key], STARTUP_FP8_LIMITS)]
+            if failures:
+                raise RuntimeError(f"{name} failed FP8 numerical preflight: {', '.join(failures)}")
             diagnostics[name] = comparison
             checked_shapes.append(shape)
     return {"converted_layers": len(layers), "checked_shapes": checked_shapes,
             "device": str(device), "compute_dtype": str(compute_dtype),
-            "diagnostics": diagnostics, "activation_source": "synthetic normal"}
+            "diagnostics": diagnostics, "activation_source": "synthetic normal",
+            "reference": "bf16", "thresholds": STARTUP_FP8_LIMITS}
 
 
 class Float8LinearConfig:
@@ -419,9 +460,14 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name
             _convert(child, fqn)
-            if isinstance(child, nn.Linear) and not isinstance(child, Float8Linear):
+            if owns_linear_weight(child) and not isinstance(child, Float8Linear):
                 if module_filter_fn is None or module_filter_fn(child, fqn):
                     setattr(mod, name, Float8Linear.from_float(child))
 
     _convert(module)
     return module
+
+
+def owns_linear_weight(module):
+    """A replacement may register a weight only when the original Linear owns it."""
+    return isinstance(module, nn.Linear) and module._parameters.get("weight") is not None

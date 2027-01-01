@@ -191,6 +191,11 @@ def test_streaming_http_entry_point(chunk_size):
                 reply = connection.getresponse()
                 assert reply.status == 200
                 assert json.loads(reply.read())
+            connection.request("GET", "/metrics")
+            reply = connection.getresponse()
+            metrics = json.loads(reply.read())
+            assert reply.status == 200 and metrics["cuda_memory"] is None
+            assert metrics["active_requests"] == metrics["queued_requests"] == 0
 
             endpoint = "/v1/chat/completions"
             headers = {"Content-Type": "application/json"}
@@ -219,6 +224,8 @@ def test_streaming_http_entry_point(chunk_size):
             assert reply.status == 200
             result = json.loads(reply.read())
             assert result["object"] == "chat.completion"
+            assert 0 <= result["nanochat_metrics"]["ttft_seconds"] <= result["nanochat_metrics"]["elapsed_seconds"]
+            assert "cuda_memory" not in result["nanochat_metrics"]
             choice, = result["choices"]
             assert choice["finish_reason"] in ("length", "stop")
             assert result["usage"]["prompt_tokens"] == len(tokenizer.render_for_completion({

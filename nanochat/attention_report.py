@@ -16,7 +16,7 @@ def qsa_execution(model):
             if getattr(block.attn, "last_qsa_backend", None) is not None}
 
 
-def profile_attention_call(model, run, *, requested, document_mask=False):
+def profile_attention_call(model, run, *, requested, document_mask=False, logical_forward_flops=None):
     """Observe one untimed forward; tags distinguish live operators from configuration."""
     layers = [block.attn for block in model.transformer.h]
     markers = {f"nanochat.attention.{i}": i for i in range(len(layers))}
@@ -40,14 +40,18 @@ def profile_attention_call(model, run, *, requested, document_mask=False):
         for name, index in markers.items():
             handles.append(layers[index].register_forward_pre_hook(enter(index, name)))
             handles.append(layers[index].register_forward_hook(exit_layer(index), always_call=True))
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                    with_flops=logical_forward_flops is not None) as trace:
             run()
     finally:
         for handle in handles:
             handle.remove()
     operators = [Counter() for _ in layers]
+    matmul_flops = Counter()
     for event in trace.events():
         op = event.name
+        if op in ("aten::mm", "aten::addmm", "aten::bmm", "aten::baddbmm") and event.flops:
+            matmul_flops[op] += event.flops
         if not ("scaled_dot_product" in op or "flash_attn" in op or "Triton" in op or "triton" in op
                 or op in ("aten::bmm", "aten::topk", "aten::sort", "aten::gather", "aten::einsum")):
             continue
@@ -56,7 +60,7 @@ def profile_attention_call(model, run, *, requested, document_mask=False):
             parent = parent.cpu_parent
         if parent is not None:
             operators[markers[parent.name]][op] += 1
-    return dict(requested=requested, resolved=model.attention_backend,
+    result = dict(requested=requested, resolved=model.attention_backend,
                 document_mask=document_mask, dtype=str(model.compute_dtype),
                 qsa_tie_policy=model.config.qsa_tie_policy if model.config.qsa_budget is not None else None,
                 layers=[dict(layer=i, implementation=type(layer).__name__, operators=dict(operators[i]),
@@ -64,6 +68,13 @@ def profile_attention_call(model, run, *, requested, document_mask=False):
                              qsa=getattr(layer, "last_qsa_backend", None),
                              configured_full_sequence=getattr(layer, "full_sequence_backend", None))
                         for i, layer in enumerate(layers)], compiled=False, graph=False)
+    if logical_forward_flops is not None:
+        covered = sum(matmul_flops.values())
+        result["profiler_matmuls"] = dict(operators=dict(matmul_flops), covered_flops=covered,
+                                          logical_forward_flops=logical_forward_flops,
+                                          covered_minus_logical_flops=covered - logical_forward_flops,
+                                          scope="aten_matmul_events_with_flops")
+    return result
 
 
 def hybrid_execution(model):
@@ -93,7 +104,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
     path = directory / "attention_preflight" / f"rank{rank}-{uuid4().hex}.json"
     report = dict(
         timestamp=datetime.now(timezone.utc).isoformat(), rank=rank, file=path.name,
-        requested=requested, selected=None, device=str(device), dtype=str(model.cos.dtype),
+        requested=requested, selected=None, device=str(device), dtype=str(model.compute_dtype),
         torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
         flash_attn_version=package_version("flash-attn"), kernels_version=package_version("kernels"),
         batch_size=batch_size, sequence_len=config.sequence_len, n_head=config.n_head,

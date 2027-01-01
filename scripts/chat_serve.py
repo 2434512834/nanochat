@@ -35,6 +35,7 @@ class _Worker:
         self.stop = Event()
         self.incoming = Queue(scheduler.max_pending)
         self.slots = BoundedSemaphore(scheduler.max_pending)
+        self.active_requests = 0
 
     def run(self):
         streams = {}
@@ -65,8 +66,10 @@ class _Worker:
                 else:
                     streams[request_id] = stream
             if not streams:
+                self.active_requests = 0
                 continue
             try:
+                self.active_requests = len(streams)
                 events = self.scheduler.tick()
                 for event in events:
                     streams[event.request_id].events.put(asdict(event))
@@ -81,6 +84,7 @@ class _Worker:
                 for request_id in streams:
                     self.scheduler.cancel(request_id)
                 streams.clear()
+            self.active_requests = len(streams)
         for key, stream in streams.items():
             self.scheduler.cancel(key)
             stream.events.put({"error":"Worker stopped"})
@@ -90,7 +94,7 @@ class _Worker:
             self.incoming.get_nowait().events.put({"error":"Worker stopped"})
 
 
-def _handler(worker, tokenizer, max_new_tokens, model_id):
+def _handler(worker, tokenizer, max_new_tokens, model_id, *, inference_weights=None):
     model = {"id": model_id, "object": "model", "created": int(time.time()), "owned_by": "local"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -116,6 +120,20 @@ def _handler(worker, tokenizer, max_new_tokens, model_id):
                 self.respond(200 if ready else 503, {"status": "ok" if ready else "unavailable"})
             elif self.path == "/v1/models":
                 self.respond(200, {"object": "list", "data": [model]})
+            elif self.path == "/metrics":
+                import torch
+
+                device = worker.scheduler.device
+                cuda_memory = None
+                if device.type == "cuda":
+                    cuda_memory = dict(scope="cuda_process_allocator", device=str(device),
+                                       allocated_bytes=torch.cuda.memory_allocated(device),
+                                       peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                                       reserved_bytes=torch.cuda.memory_reserved(device))
+                self.respond(200, dict(active_requests=worker.active_requests,
+                                       queued_requests=worker.incoming.qsize(),
+                                       max_batch_size=worker.scheduler.batch_size,
+                                       cuda_memory=cuda_memory, inference_weights=inference_weights))
             else:
                 self.error(404, "Unknown endpoint")
 
@@ -254,8 +272,16 @@ def _handler(worker, tokenizer, max_new_tokens, model_id):
                     self.error(event.get("status", 500), event["error"])
                 return
             reason = "length" if event["finish_reason"] == "length" else "stop"
+            elapsed = event["elapsed_seconds"]
+            ttft = event["time_to_first_token"]
+            metrics = dict(ttft_seconds=ttft, elapsed_seconds=elapsed, queue_seconds=event["queue_seconds"],
+                           tpot_seconds=max(0., elapsed - ttft) / (completion_tokens - 1)
+                           if completion_tokens > 1 else None,
+                           tokens_per_second=completion_tokens / elapsed if elapsed > 0 else None)
             if streaming:
-                self.send_event(choice({} if chat else "", reason))
+                body = choice({} if chat else "", reason)
+                body["nanochat_metrics"] = metrics
+                self.send_event(body)
                 self.send_event("[DONE]")
             else:
                 body = choice({"role": "assistant", "content": content} if chat else content, reason)
@@ -264,6 +290,7 @@ def _handler(worker, tokenizer, max_new_tokens, model_id):
                     "completion_tokens": completion_tokens,
                     "total_tokens": len(stream.tokens) + completion_tokens,
                 }
+                body["nanochat_metrics"] = metrics
                 self.respond(200, body)
 
     return Handler
@@ -296,7 +323,7 @@ def main():
     if args.max_new_tokens < 1 or not 0 <= args.batch_wait_ms < math.inf:
         parser.error("Token limit must be positive and initial batch wait must be finite and nonnegative")
     _, _, _, _, device = compute_init(args.device_type or autodetect_device_type())
-    model, tokenizer, _ = load_inference_model(
+    model, tokenizer, meta = load_inference_model(
         args.source, device, resident_weights=args.resident_weights, model_tag=args.model_tag,
         diagnostic_checkpoint=args.diagnostic_checkpoint, checkpoint_id=args.checkpoint_id,
         step=args.step, inference_context_len=args.inference_context_len,
@@ -312,7 +339,8 @@ def main():
     worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port),
-                             _handler(worker, tokenizer, args.max_new_tokens, args.model_id or args.model_tag or "nanochat")) as server:
+                             _handler(worker, tokenizer, args.max_new_tokens, args.model_id or args.model_tag or "nanochat",
+                                      inference_weights=meta["inference_weights"])) as server:
         print(f"Inference page: http://localhost:{server.server_port}", flush=True)
         thread.start()
         try:

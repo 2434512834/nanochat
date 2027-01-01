@@ -1,6 +1,7 @@
 import pytest
 
-from scripts.scaling_law import analysis
+from nanochat.model_stats import LOGICAL_FLOPS_ESTIMATE
+from scripts.scaling_law import analysis, frontier
 
 
 def test_scaling_holdout_does_not_fit_held_out_scores():
@@ -15,3 +16,14 @@ def test_scaling_holdout_does_not_fit_held_out_scores():
     changed = analysis(rows, spec, False)
     assert changed["log_bpb_fit"] == reference["log_bpb_fit"]
     assert not changed["holdout"]["passed"]
+
+
+def test_compute_frontier_requires_matching_estimates():
+    rows = {name: dict(target_flops=100, estimated_flops=99, bpb=bpb)
+            for name, bpb in (("reference", 2.0), ("candidate", 1.9))}
+    assert frontier(rows, .02)["100"]["winner"] == "candidate"
+    rows["candidate"]["flops_estimate"] = LOGICAL_FLOPS_ESTIMATE
+    with pytest.raises(ValueError, match="common FLOPs estimate"):
+        frontier(rows, .02)
+    rows["reference"]["flops_estimate"] = LOGICAL_FLOPS_ESTIMATE
+    assert frontier(rows, .02)["100"]["winner"] == "candidate"

@@ -104,3 +104,22 @@ def test_inference_loader_uses_its_own_defaults_and_rejects_training_model(monke
     monkeypatch.setattr(checkpoints, "load_model", load_model)
     with pytest.raises(RuntimeError, match="eval"):
         load_inference_model("base", "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="CUDA BF16 required")
+def test_tied_fp32_head_is_reported_as_shared_without_conversion(monkeypatch):
+    config = GPTConfig(sequence_len=8, vocab_size=128, n_layer=1, n_head=2, n_kv_head=1, n_embd=64,
+                       text_profile="plain", tie_word_embeddings=True, embedding_precision="C",
+                       compute_dtype="bfloat16", window_pattern="L")
+    with torch.device("cuda"):
+        model = GPT(config)
+        model.init_weights()
+    model.configure_attention_backend("cuda", "sdpa")
+    weight = model.transformer.wte.weight
+    monkeypatch.setattr(checkpoints, "load_model", lambda *args, **kwargs: (model.eval(), None, {}))
+    loaded, _, meta = load_inference_model("base", "cuda", inference_dtype="bfloat16")
+    report = meta["inference_weights"]
+    assert loaded.lm_head.weight is weight
+    assert report["lm_head_tied"] and report["lm_head_weight_dtype"] == "torch.float32"
+    assert report["converted_layers"] and "lm_head" not in report["converted_layers"]
+    assert report["attention_backend"] == "sdpa"

@@ -13,6 +13,7 @@ import uuid
 from functools import cache
 from pathlib import Path
 
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
 from nanochat.training_routes.admission import parse_training_row
 
 
@@ -165,10 +166,17 @@ def _delta_stats(values):
     return dict(mean=statistics.mean(values), stdev=statistics.stdev(values) if len(values) > 1 else None)
 
 
+def _shared_compute_formula(rows):
+    formulas = {row.get("flops_estimate", LEGACY_FLOPS_ESTIMATE) for row in rows.values()}
+    if len(formulas) != 1 or not formulas.issubset(TRAINING_FLOPS_ESTIMATES):
+        raise ValueError("Compute comparisons require a common FLOPs estimate")
+
+
 def _matched_comparisons(rows, spec, *, preview=False):
     """Require equal model and token budgets. Negative paired BPB favors the candidate."""
     if set(rows) != {name for name, _ in plan(spec, ablation=True)}:
         raise ValueError("Expected all declared ablation trials and seeds")
+    _shared_compute_formula(rows)
     fields = ("params", "active_matmul_params", "estimated_flops", "steps", "tokens")
     if not preview:
         fields += ("supervised_tokens",)
@@ -198,6 +206,8 @@ def frontier(rows, tolerance):
     """Best measured BPB per target among trials within the declared FLOPs tolerance."""
     if type(tolerance) not in (int,float) or not 0 <= tolerance < 1:
         raise ValueError("Invalid compute tolerance")
+    if rows:
+        _shared_compute_formula(rows)
     result = {}
     for target in sorted({r["target_flops"] for r in rows.values()}):
         group = {k:r for k,r in rows.items() if r["target_flops"] == target}
@@ -395,7 +405,7 @@ def _training_data_contract(meta, options, workers):
 def _verify_planned_trial(row, meta, options):
     """Bind any new or reused BASE trial to the resolved model and horizon."""
     from nanochat.model_config import bind_model_config, parse_model_config
-    from nanochat.training_config import flops_budget_steps
+    from nanochat.training_config import TrainingComputePlan, flops_budget_steps
     from scripts.model_scale import preview_model
 
     schedule = meta["training_schedule"]
@@ -447,14 +457,26 @@ def _verify_planned_trial(row, meta, options):
         micro = meta["device_batch_size"] * config.sequence_len * world
         if micro <= 0 or batch != micro * schedule["grad_accum_steps"]:
             raise ValueError("Trial batch size disagrees with its accumulation and data ranks")
+    formula = getattr(options, "flops_estimate", LEGACY_FLOPS_ESTIMATE)
+    if (schedule.get("flops_estimate", LEGACY_FLOPS_ESTIMATE) != formula
+            or row.get("flops_estimate", LEGACY_FLOPS_ESTIMATE) != formula):
+        raise ValueError("Trial FLOPs estimate differs from the plan")
+    compute = TrainingComputePlan(model, batch, getattr(options, "length_warmup", None), formula,
+                                  mtp_depth=getattr(options, "mtp_depth", 0))
     steps = options.num_iterations
     if steps <= 0:
-        steps = (flops_budget_steps(options.target_flops, model.estimate_flops(), batch)
-                 if options.target_flops > 0 else int(options.target_param_data_ratio * scaling_params) // batch)
+        if options.target_flops <= 0:
+            steps = int(options.target_param_data_ratio * scaling_params) // batch
+        elif "flops_estimate" in schedule:
+            steps = compute.budget_steps(options.target_flops)
+        else:
+            steps = flops_budget_steps(options.target_flops, model.estimate_flops(), batch)
     if schedule["num_iterations"] != steps or row["tokens"] != steps * batch:
         raise ValueError("Trial num_iterations differs from the planned budget")
     expected = dict(params=counts["total"], scaling_params=scaling_params,
-                    active_matmul_params=model.num_matmul_params(), estimated_flops=row["tokens"] * model.estimate_flops())
+                    active_matmul_params=model.num_matmul_params(), estimated_flops=compute.total_cost(steps))
+    if schedule.get("planned_flops", expected["estimated_flops"]) != expected["estimated_flops"]:
+        raise ValueError("Trial planned FLOPs differ from the bound model")
     for key, value in expected.items():
         if type(row.get(key)) is not int or row[key] != value:
             raise ValueError(f"Trial {key} differs from the bound model")

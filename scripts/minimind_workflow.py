@@ -10,16 +10,18 @@ from data.parquet.quality import sha256_file
 from scripts.fetch_training_corpora import PINS, resolve_minimind_training_sources
 
 
-def bind_workflow(work, profile, tag, checkpoints, *, resume=False):
+def bind_workflow(work, profile, tag, checkpoints, *, resume=False, architecture="plain"):
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", tag):
         raise ValueError("invalid MiniMind model tag")
     path = work / "workflow.json"
     if path.is_symlink():
         raise ValueError("unexpected MiniMind workflow manifest link")
     requested = {"version": 1, "profile": profile, "tag": tag, "checkpoints": str(checkpoints.resolve())}
+    if architecture != "plain":
+        requested["architecture"] = architecture
     if path.exists():
         if json.loads(path.read_bytes()) != requested:
-            raise ValueError("MiniMind work directory belongs to a different profile or checkpoint root")
+            raise ValueError("MiniMind work directory belongs to a different profile, architecture or checkpoint root")
         if not resume:
             raise ValueError("MiniMind workflow already exists; use --resume or a new work directory")
     else:

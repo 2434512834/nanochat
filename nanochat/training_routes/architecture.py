@@ -33,8 +33,8 @@ def architecture_options(parser):
                         help="Native dense MHA/GQA sigmoid gate before output projection")
     parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
                         help="Initialization only, never overwrite a loaded residual coefficient.")
-    parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"), default="native",
-                        help="plain uses dense pre-norm blocks without native embedding or residual mixing")
+    parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro", "minimind3"),
+                        default="native", help="Select the text model's normalization, RoPE, and residual rules")
     parser.add_argument("--tie-word-embeddings", action=argparse.BooleanOptionalAction, default=False,
                         help="Share the token embedding with the output projection")
     parser.add_argument("--attention-layout", choices=("standard", "grouped-qsa"), default="standard")
@@ -177,14 +177,18 @@ def validate_extensions(c):
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
             (c.resolved_attention_layout != "grouped-qsa" or c.qsa_budget is None)):
         raise ValueError("qsa_reference_graph requires grouped-qsa GDN+QSA")
-    if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro"):
+    if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro", "minimind3"):
         raise ValueError("Invalid text_profile")
-    if c.text_profile == "plain" and (
+    if c.text_profile in ("plain", "minimind3") and (
             c.use_mla or c.dsa_top_k is not None or c.qsa_budget is not None or c.attention_variant is not None
             or c.experts or c.ngram_buckets or c.mtp_attention
             or c.residual_mode != "standard" or c.residual_span or c.gated_residual
             or c.ffn_activation not in ("swiglu", "relu2") or c.backout_mode != "midpoint"):
-        raise ValueError("plain requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")
+        raise ValueError(f"{c.text_profile} requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")
+    if c.text_profile == "minimind3" and (
+            not c.tie_word_embeddings or c.ffn_activation != "swiglu" or c.attention_dropout or c.conditional_embedding
+            or c.window_pattern.upper() != "L" or c.attention_output_gate):
+        raise ValueError("minimind3 requires tied embeddings, SwiGLU, full causal attention and zero dropout")
     if type(c.qwen_gated_streams) is not bool:
         raise ValueError("qwen_gated_streams must be boolean")
     if c.qwen_gated_streams and (c.text_profile != "qwen4" or c.residual_mode != "standard" or c.residual_span):

@@ -19,7 +19,7 @@ from nanochat.flash_attention import (
     flash_attn as flash_attn, resolve_attention_backend, preflight_attention_backend,
     SDPA, SDPA_AUTO, NATIVE_SDPA, check_cached_attention_backend, packed_document_attention_masks,
 )
-from nanochat.attention.dense import CausalSelfAttention, Linear, apply_rotary_emb as apply_rotary_emb
+from nanochat.attention.dense import CausalSelfAttention, LearnedRMSNorm, Linear, apply_rotary_emb as apply_rotary_emb
 from nanochat.attention.mla import MultiHeadLatentAttention
 from nanochat.attention.dsa import DeepSeekSparseAttention
 from nanochat.attention.gdn import GatedDeltaNet
@@ -152,6 +152,8 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = attention_class(config, layer_idx)(config, layer_idx)
+        self.attn_norm = LearnedRMSNorm(config.n_embd) if config.text_profile == "minimind3" else None
+        self.ffn_norm = LearnedRMSNorm(config.n_embd) if self.attn_norm is not None else None
         self.ple = (LayerNgramEmbedding(config.ngram_buckets, config.n_embd, config.vocab_size, config.ngram_eos_id,
                                         num_streams=4 if config.qwen_gated_streams else 1)
                     if config.text_profile == "qwen4" and layer_idx == 1 and config.ngram_buckets else None)
@@ -174,7 +176,9 @@ class Block(nn.Module):
             read, gain = self.attn_stream(x)
         else:
             read = x
-        attention = self.attn(read if self.attn_stream is not None else normalize(read), cos_sin, window_size, kv_cache,
+        if self.attn_stream is None:
+            read = self.attn_norm(read) if self.attn_norm is not None else normalize(read)
+        attention = self.attn(read, cos_sin, window_size, kv_cache,
                           attention_backend, document_mask, _validated_pos=_validated_pos, **kwargs)
         if self.attn_stream is not None:
             x = x + gain * attention.unsqueeze(-2)
@@ -183,7 +187,7 @@ class Block(nn.Module):
             x = x + attention
             read = x
         if self.mlp_stream is None:
-            read = normalize(read)
+            read = self.ffn_norm(read) if self.ffn_norm is not None else normalize(read)
         routed = report_router and isinstance(self.mlp, SparseExperts)
         extra = (True,) if routed else ()
         result = self.mlp(read, *extra)
@@ -280,7 +284,8 @@ class GPT(ModelStats, nn.Module):
         self.lm_head = (TiedOutput(self.transformer.wte) if config.tie_word_embeddings
                         else Linear(config.n_embd, padded_vocab_size, bias=False))
         self.lm_head.fp32_backward = True
-        if config.text_profile == "plain":
+        self.final_norm = LearnedRMSNorm(config.n_embd) if config.text_profile == "minimind3" else None
+        if config.text_profile in ("plain", "minimind3"):
             self.ngram = self.backout_layer = None
         else:
             self._build_native_mixing(config)
@@ -308,6 +313,8 @@ class GPT(ModelStats, nn.Module):
 
     def enable_conditional_embedding(self):
         """Attach once before optimizer construction, including a fresh SFT from BASE."""
+        if self.config.text_profile == "minimind3":
+            raise ValueError("minimind3 does not support conditional embeddings")
         if self.control_embedding is not None:
             return
         from dataclasses import replace
@@ -357,7 +364,7 @@ class GPT(ModelStats, nn.Module):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
             requested = "sdpa"
-        backend = resolve_attention_backend(device, self.cos.dtype, head_dim, requested, report=report, packed=packed)
+        backend = resolve_attention_backend(device, self.compute_dtype, head_dim, requested, report=report, packed=packed)
         if fa2_single_split:
             from dataclasses import replace
             backend = replace(backend, fa2_single_split=True)
@@ -368,7 +375,7 @@ class GPT(ModelStats, nn.Module):
         if preflight_batch_size is not None and backend.name in (
                 "fa2", "fa3", "fa4", "fa2-torch", "sdpa-flash", "sdpa-efficient", "sdpa-fa2"):
             preflight_attention_backend(
-                backend, device, self.cos.dtype, head_dim, self.config.n_head, self.config.n_kv_head,
+                backend, device, self.compute_dtype, head_dim, self.config.n_head, self.config.n_kv_head,
                 self.window_sizes, batch_size=preflight_batch_size, sequence_len=self.config.sequence_len,
                 report=report,
             )
@@ -405,6 +412,16 @@ class GPT(ModelStats, nn.Module):
         """
 
         self._revision.invalidate()
+        if self.final_norm is not None:
+            for module in self.modules():
+                if isinstance(module, LearnedRMSNorm):
+                    module.reset_parameters()
+                elif isinstance(module, (Linear, nn.Embedding)) and not isinstance(module, TiedOutput):
+                    nn.init.normal_(module.weight, std=0.02)
+            self.init_rotary_embeddings()
+            if self.config.embedding_precision != "C":
+                self.transformer.wte.to(dtype=self.compute_dtype)
+            return
         if self.ngram is not None:
             torch.nn.init.zeros_(self.ngram.weight)
         if self.control_embedding is not None:
@@ -626,9 +643,13 @@ class GPT(ModelStats, nn.Module):
         # calculate the rotation frequencies at each (time, channel) pair
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.to(self.compute_dtype), sin.to(self.compute_dtype)
+        cos, sin = cos.to(self.rotary_dtype), sin.to(self.rotary_dtype)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
         return cos, sin
+
+    @property
+    def rotary_dtype(self):
+        return torch.float32 if self.final_norm is not None else self.compute_dtype
 
     def _compute_window_sizes(self, config):
         return attention_window_sizes(config)
@@ -651,7 +672,10 @@ class GPT(ModelStats, nn.Module):
         layer_tables = [p for block in self.transformer.h if block.ple is not None
                         for p in block.ple.lookup.parameters()]
         table_set = set(layer_tables)
-        matrix_params = [p for p in self.transformer.h.parameters() if p not in table_set]
+        norm_params = ([module.weight for module in self.modules() if isinstance(module, LearnedRMSNorm)]
+                       if self.final_norm is not None else [])
+        nonmatrix_params = table_set | set(norm_params)
+        matrix_params = [p for p in self.transformer.h.parameters() if p not in nonmatrix_params]
         if self.stream_readout is not None:
             matrix_params.extend(self.stream_readout.parameters())
         if self.mtp_layer is not None:
@@ -663,13 +687,13 @@ class GPT(ModelStats, nn.Module):
             embedding_params.append(self.ngram.weight)
         lm_head_params = list(self.lm_head.parameters())
         resid_params, x0_params, smear_params = [], [], []
-        if self.config.text_profile != "plain":
+        if self.config.text_profile not in ("plain", "minimind3"):
             resid_params = [self.resid_lambdas]
             x0_params = [self.x0_lambdas]
             smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
 
         # Preserve the order within each bucket, including the trailing MTP rows.
-        families = (matrix_params, embedding_params, lm_head_params, resid_params, x0_params, smear_params)
+        families = (matrix_params, embedding_params, lm_head_params, resid_params, x0_params, smear_params, norm_params)
         for params in families:
             params[:] = [p for p in params if p.requires_grad]
         trainable = {p for p in self.parameters() if p.requires_grad}
@@ -698,6 +722,9 @@ class GPT(ModelStats, nn.Module):
         if adamw_weight_decay is not None:
             for group in param_groups:
                 group["weight_decay"] = adamw_weight_decay
+        if norm_params:
+            param_groups.append(dict(kind="adamw", params=norm_params, lr=adamw_matrix_lr,
+                                     betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, state_dtype="float32"))
         if matrix_optimizer == "adamw" and matrix_params:
             param_groups.append(dict(
                 kind="adamw", matrix=True, params=matrix_params, lr=adamw_matrix_lr,
@@ -760,7 +787,7 @@ class GPT(ModelStats, nn.Module):
     def _project_logits(self, states):
         """Project selected hidden states with the selected profile's logit rule."""
         logits = self.lm_head(states)[..., :self.config.vocab_size]
-        if self.config.text_profile == "qwen4":
+        if self.config.text_profile in ("qwen4", "minimind3"):
             return logits
         softcap = 15
         logits = logits.float()
@@ -768,7 +795,7 @@ class GPT(ModelStats, nn.Module):
 
     def _projected_ce(self, states, targets, reduction):
         return _supervised_cross_entropy(self._project_logits(states), targets, reduction,
-                                         softcapped=self.config.text_profile != "qwen4")
+                                         softcapped=self.config.text_profile not in ("qwen4", "minimind3"))
 
     def _sparse_supervised_loss(self, states, targets, reduction, capacity, targets_verified=False):
         """Use a fixed projection capacity and fall back to dense when needed.
@@ -905,13 +932,13 @@ class GPT(ModelStats, nn.Module):
             valid = (idx >= 0) & (idx < self.config.vocab_size)
             torch._assert_async(valid.all(), "Input token outside vocabulary")
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
-        assert self.cos.dtype == self.compute_dtype, f"Rotary embeddings must be in {self.compute_dtype}, got {self.cos.dtype}"
+        assert self.cos.dtype == self.rotary_dtype, f"Rotary embeddings must be in {self.rotary_dtype}, got {self.cos.dtype}"
         attention_backend = self._attention_backend
         if attention_backend is None:
             head_dim = self.config.attention_head_dim
             sparse = self.config.dsa_top_k is not None or self.config.qsa_budget is not None
             requested = "sdpa" if sparse or self.config.attention_variant else None
-            attention_backend = resolve_attention_backend(idx.device, self.cos.dtype, head_dim, requested,
+            attention_backend = resolve_attention_backend(idx.device, self.compute_dtype, head_dim, requested,
                                                           packed=document_ids is not None)
         # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
         T0 = 0
@@ -942,7 +969,7 @@ class GPT(ModelStats, nn.Module):
                     or kv_cache.k_cache.device != idx.device or getattr(kv_cache, 'compute_dtype', kv_cache.k_cache.dtype) != self.compute_dtype):
                 raise ValueError("KV cache is incompatible with this model and input")
             prev = kv_cache.prev_embedding
-            if self.config.text_profile == "plain":
+            if self.config.text_profile in ("plain", "minimind3"):
                 if prev is not None:
                     raise ValueError("plain KV cache must not contain prev_embedding")
             elif T0 == 0:
@@ -1005,11 +1032,11 @@ class GPT(ModelStats, nn.Module):
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
-        if self.config.text_profile != "qwen4":
+        if self.config.text_profile not in ("qwen4", "minimind3"):
             x = normalize(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
-        if self.config.text_profile == "plain":
+        if self.config.text_profile in ("plain", "minimind3"):
             next_embedding = None
         elif self.config.text_profile == "qwen4":
             if kv_cache is not None:
@@ -1038,7 +1065,7 @@ class GPT(ModelStats, nn.Module):
         # Forward the trunk of the Transformer
         if self.stream_readout is not None:
             x = x.unsqueeze(-2).expand(-1, -1, 4, -1)
-        x0 = None if self.config.text_profile in ("plain", "qwen4") else x
+        x0 = None if self.config.text_profile in ("plain", "qwen4", "minimind3") else x
         x_backout = None
         penalties = 0
         measured_balance = measured_z_loss = 0
@@ -1064,7 +1091,8 @@ class GPT(ModelStats, nn.Module):
                     and attention_backend.name.startswith("sdpa") and path is None
                     and _can_store_final_kv(block)):
                 kwargs = {} if shared is None else {"shared": shared}
-                block.attn(norm(x), cos_sin, window_size, kv_cache, attention_backend,
+                read = block.attn_norm(x) if block.attn_norm is not None else norm(x)
+                block.attn(read, cos_sin, window_size, kv_cache, attention_backend,
                            _validated_pos=T0, _store_only=True, **kwargs)
                 break
             kwargs = {} if layer_offsets is None else {"fla_offsets": layer_offsets}
@@ -1091,7 +1119,7 @@ class GPT(ModelStats, nn.Module):
             if self.stream_readout is not None:
                 x = self.stream_readout(x)
             if self.stream_readout is None:
-                x = normalize(x)
+                x = self.final_norm(x) if self.final_norm is not None else normalize(x)
             if logits_mode == 'last':
                 x = x[:, -1:, :]
 

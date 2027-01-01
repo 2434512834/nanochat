@@ -10,7 +10,7 @@ from nanochat import checkpoint_manager
 from nanochat.attention.config import QSA_DEFAULTS, QSA_INDEX_BACKENDS, QSA_INFERENCE_BACKENDS
 from nanochat.attention_common import CausalSelfAttention
 from nanochat.common import resolve_precision_policy
-from nanochat.gpt import Linear
+from nanochat.gpt import Linear, TiedOutput
 
 
 def add_inference_weight_arguments(parser):
@@ -94,16 +94,21 @@ def load_inference_model(source, device, *, resident_weights=True, model_tag=Non
     enabled = (resident_weights and model.cos.is_cuda
                and dtype == torch.bfloat16)
     if enabled:
-        if model.cos.dtype != dtype or model.sin.dtype != dtype:
+        if model.cos.dtype != model.rotary_dtype or model.sin.dtype != model.rotary_dtype:
             raise RuntimeError("Rotary dtype does not match inference compute dtype")
         for name, layer in model.named_modules():
-            if isinstance(layer, Linear) and layer.weight.dtype != dtype:
+            if isinstance(layer, Linear) and not isinstance(layer, TiedOutput) and layer.weight.dtype != dtype:
                 layer.to(dtype=dtype)
                 converted.append(name)
     report = {
         "enabled": enabled,
         "compute_dtype": str(dtype),
         "converted_layers": converted,
+        "embedding_weight_dtype": str(model.transformer.wte.weight.dtype),
+        "lm_head_weight_dtype": str(model.lm_head.weight.dtype),
+        "lm_head_tied": isinstance(model.lm_head, TiedOutput),
+        "attention_backend": model.attention_backend,
+        "attention_backend_evidence": "configured_path",
         "parameter_bytes_before": before,
         "parameter_bytes_after": parameter_bytes(),
     }

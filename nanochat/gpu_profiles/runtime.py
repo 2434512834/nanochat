@@ -20,9 +20,9 @@ def configure(model, args, device, distributed, profile, *, remaining_microsteps
             switches[key] = "off"
             setattr(args, key, "off")
             moe_fallbacks[key] = reason
-    if model.config.text_profile == "qwen4" and args.fused_ce == "on":
+    if model.config.text_profile in ("qwen4", "minimind3") and args.fused_ce == "on":
         if requested_ce == "on":
-            raise ValueError("--fused-ce=on applies a logit softcap incompatible with qwen4")
+            raise ValueError(f"--fused-ce=on applies a logit softcap incompatible with {model.config.text_profile}")
         args.fused_ce = switches["fused_ce"] = "off"
     local_attention = bool(profile and profile.name == "4060" and device.type == "cuda"
                            and model.compute_dtype == torch.bfloat16 and not args.fp8

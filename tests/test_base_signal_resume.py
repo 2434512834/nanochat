@@ -468,6 +468,46 @@ def _periodic_args(data, *, validate, steps, save_every):
     ]
 
 
+def test_logical_flops_budget_prices_length_tail_and_resumes(tmp_path):
+    from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, LOGICAL_FLOPS_ESTIMATE
+    from nanochat.tokenizer import get_tokenizer
+    from nanochat.training_config import TrainingComputePlan
+    from scripts.model_scale import preview_model
+    from scripts.training_cli import base_parser
+
+    root = tmp_path / "base"
+    tokenizer_dir = root / "tokenizer"
+    _make_tokenizer(tokenizer_dir)
+    args = _periodic_args(tmp_path / "data", validate=True, steps=4, save_every=1)
+    args.remove("--num-iterations=4")
+    args.append("--length-warmup=steps:0=3,2=8")
+    options = base_parser().parse_args(args)
+    model = preview_model(options, get_tokenizer(tokenizer_dir).get_vocab_size(), "float32")
+    plan = TrainingComputePlan(model, 8, options.length_warmup, LOGICAL_FLOPS_ESTIMATE)
+    target = plan.total_cost(4)
+    assert target // plan.update_cost(2) == 3
+    args.append(f"--target-flops={target}")
+    initial = _run_training([*args, f"--flops-estimate={LOGICAL_FLOPS_ESTIMATE}"],
+                            base_dir=root, send_signal=True, profile=False)
+    assert initial.returncode == 0, initial.stdout + initial.stderr
+    checkpoint = root / "base_checkpoints/periodic"
+    first = json.loads((checkpoint / "meta_000001.json").read_bytes())
+    assert first["training_schedule"]["num_iterations"] == 4
+    assert first["loop_state"]["modeled_training_flops"] == plan.update_cost(0)
+    wrong_formula = _run_training(
+        [*args, "--resume", f"--flops-estimate={LEGACY_FLOPS_ESTIMATE}"],
+        base_dir=root, send_signal=False, profile=False,
+    )
+    assert wrong_formula.returncode == 2
+    assert "--flops-estimate conflicts" in wrong_formula.stderr
+    resumed = _run_training([*args, "--resume"], base_dir=root, send_signal=False, profile=False)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    final = json.loads((checkpoint / "meta_000004.json").read_bytes())
+    assert final["training_schedule"]["flops_estimate"] == LOGICAL_FLOPS_ESTIMATE
+    assert final["training_schedule"]["planned_flops"] == target
+    assert final["loop_state"]["modeled_training_flops"] == target
+
+
 @pytest.mark.parametrize("failure", ["validation", "core", "missing", "preview", "exit", "checkpoint", "finalize", "labels"])
 def test_base_final_quality_failure_keeps_recoverable_weights(tmp_path, monkeypatch, failure):
     root = tmp_path / "base"

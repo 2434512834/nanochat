@@ -94,6 +94,7 @@ from scripts.chat_sft_core import (
 from scripts.chat_sft_offline import require_sft_offline_resources
 from nanochat import local_recipe
 from nanochat.data_profile import parse_data_profile
+from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, lm_head_projection_positions
 from scripts.sft_admission import (
     ADMITTED_DATA_POLICY, STEP_DATA_POLICY,
     combine_admission_plans, prepare_examples, validate_data_budget_policy,
@@ -2459,7 +2460,7 @@ while True:
         local_targets = sum(expected_batch_targets)
         local_examples = sum(len(exposures) for _, _, exposures, _, _ in window)
         sparse_capacity = args.sparse_lm_head_capacity
-        sparse_batches = [sparse_capacity > 0 and count <= sparse_capacity
+        sparse_batches = [lm_head_projection_positions(tokens_per_fwdbwd, count, sparse_capacity) < tokens_per_fwdbwd
                           for count in expected_batch_targets]
         actual_batch_targets = torch.stack([(y != -1).sum() for _, y, _, _, _ in window])
         cpu_counts = [local_targets, local_examples, sum(sparse_batches)]
@@ -2651,6 +2652,8 @@ while True:
         else min(committed_examples / lr_epoch_examples, 1.0)
     )
     actual_input_tokens = len(window) * world_tokens_per_fwdbwd
+    projected_positions = actual_input_tokens - global_sparse_batches * (tokens_per_fwdbwd - sparse_capacity)
+    head = orig_model.lm_head
     processed_input_tokens += actual_input_tokens
     flops_so_far = num_flops_per_token * processed_input_tokens
     if training_window.record_step(dt, compiled=step_compile_seconds > 0,
@@ -2687,6 +2690,11 @@ while True:
         processed_input_tokens=processed_input_tokens,
         lm_head_sparse_microbatches=global_sparse_batches,
         lm_head_dense_microbatches=len(window) * ddp_world_size - global_sparse_batches,
+        lm_head_projection_positions=projected_positions,
+        lm_head_supervised_positions=global_targets,
+        lm_head_projection_width=head.out_features,
+        lm_head_matmul_flops=6 * head.in_features * head.out_features * projected_positions,
+        flops_estimate=LEGACY_FLOPS_ESTIMATE,
         skipped_empty_windows=skipped_empty_windows,
         gradient_stats=optimizer.last_step_stats if step % 10 == 0 else None,
         parameter_update_probe=update_probe_stats,

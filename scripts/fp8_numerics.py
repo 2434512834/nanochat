@@ -27,7 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.common import resolve_precision_policy
-from nanochat.fp8 import Float8Linear, tensorwise_scale_diagnostics
+from nanochat.fp8 import FP8_OUTPUTS as OUTPUTS
+from nanochat.fp8 import Float8Linear, fp8_error_failures, tensorwise_scale_diagnostics
 from nanochat.gpt import GPT
 from nanochat.gpu_profiles.fp8 import eligible_linear
 from nanochat.model_config import GPTConfig, bind_model_config, load_model_config_json
@@ -35,7 +36,6 @@ from nanochat.model_config import GPTConfig, bind_model_config, load_model_confi
 
 SCENARIOS = ("normal", "zero", "extreme", "outlier")
 QUANTILES = (0.5, 0.99)
-OUTPUTS = ("forward", "grad_input", "grad_weight")
 FP8_DTYPES = {
     "input": torch.float8_e4m3fn,
     "weight": torch.float8_e4m3fn,
@@ -212,19 +212,9 @@ def judge_case(case: dict, thresholds: dict | None) -> list[str]:
     failures = []
     for variant, comparisons in case["comparisons"].items():
         for output_name, stats in comparisons.items():
-            if stats["nonfinite"]:
-                failures.append(f"{variant}.{output_name}: nonfinite={stats['nonfinite']}")
-                continue
-            if any(stats.get(key) is None or not math.isfinite(stats[key])
-                   for key in ("rms_relative", "cosine")):
-                failures.append(f"{variant}.{output_name}: undefined or nonfinite derived metrics")
-                continue
-            if thresholds is None or not variant.startswith("fp8"):
-                continue
-            if stats["rms_relative"] > thresholds["max_rms_relative"][output_name]:
-                failures.append(f"{variant}.{output_name}: rms_relative exceeded threshold")
-            if stats["cosine"] < thresholds["min_cosine"][output_name]:
-                failures.append(f"{variant}.{output_name}: cosine below threshold")
+            limits = thresholds if variant.startswith("fp8") else None
+            failures.extend(f"{variant}.{output_name}: {failure}"
+                            for failure in fp8_error_failures(output_name, stats, limits))
     for name, diagnostics in case.get("scale_diagnostics", {}).items():
         if (diagnostics["input_nonfinite"] or
                 not diagnostics["scale_finite_positive"] or

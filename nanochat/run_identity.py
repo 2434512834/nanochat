@@ -42,7 +42,7 @@ ACTUAL_CONFIG_KEYS = (
     "device_type", "world_size", "device_batch_size", "total_batch_size",
     "max_seq_len", "compute_dtype", "fp8", "fp8_recipe", "attention_backend",
     "attention_preflight",
-    "num_iterations", "train_context_len", "model_tag", "gradient_clip_norm",
+    "num_iterations", "train_context_len", "model_tag", "gradient_clip_norm", "flops_estimate", "planned_flops",
     "audit_logp", "audit_logp_update", "audit_trajectories", "policy_probe_every",
     "rollout_temperature", "rollout_top_k", "rollout_max_new_tokens", "rollout_tools",
     "eval_temperature", "eval_top_k", "eval_max_new_tokens", "eval_tools", "eval_seed",

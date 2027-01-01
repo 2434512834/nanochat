@@ -21,13 +21,20 @@ class LengthPlan:
                 if start % batch:
                     raise ValueError("token threshold must align with a successful global update")
                 start //= batch
-            if not 2 <= length <= maximum or not 0 <= start < steps or (
+            if not 2 <= length <= maximum or start < 0 or (
                     stages and (start <= stages[-1][0] or length <= stages[-1][1])):
                 raise ValueError("need increasing context stages within the update budget")
             stages.append((start, length))
         if stages[0][0] or stages[-1][1] != maximum or batch % maximum:
             raise ValueError("need step zero, final maximum and divisible global batch")
-        return cls(tuple(stages), batch, maximum)
+        plan = cls(tuple(stages), batch, maximum)
+        if steps is not None:
+            plan.validate_horizon(steps)
+        return plan
+
+    def validate_horizon(self, steps):
+        if self.stages[-1][0] >= steps:
+            raise ValueError("need increasing context stages within the update budget")
 
     def active(self, step):
         return next(length for start, length in reversed(self.stages) if step >= start)

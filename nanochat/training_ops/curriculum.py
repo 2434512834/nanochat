@@ -40,6 +40,10 @@ class Controller:
             raise ValueError("Unknown curriculum clock")
         initial = _level(config.get("initial_level", 0))
         self.basic = _level(config.get("basic_level", 0))
+        if "initial_level" in config:
+            self.config["initial_level"] = initial
+        if "basic_level" in config:
+            self.config["basic_level"] = self.basic
         self.basic_ratio = _unit(config.get("basic_ratio", .1))
         self.hard_ratio = _unit(config.get("hard_ratio", 0))
         if self.basic > initial or not self.basic_ratio or self.basic_ratio + self.hard_ratio > 1:
@@ -51,16 +55,18 @@ class Controller:
         if mode == "dev" or "retreat" in config:
             if not config.get("protocol") or _unit(config["retreat"]) >= _unit(config["promote"]):
                 raise ValueError("Require independent dev protocol and separated thresholds")
-        binding = digest(config)
+        binding = digest(self.config)
         self.state = (dict(config_sha256=binding, level=initial, steps=0, tokens=0,
                            hard=[], last_dev_step=None, retreats=0) if state is None else deepcopy(state))
         s = self.state
-        if (s["config_sha256"] != binding or _level(s["level"]) < self.basic
+        s["level"] = _level(s["level"])
+        if (s["config_sha256"] not in (binding, digest(config)) or s["level"] < self.basic
                 or not isinstance(s["hard"], list) or any(not isinstance(k, str) for k in s["hard"])
                 or (s["last_dev_step"] is not None and _count(s["last_dev_step"]) > s["steps"])):
             raise ValueError("Invalid or incompatible curriculum checkpoint")
         for k in ("steps", "tokens", "retreats"):
             _count(s[k])
+        s["config_sha256"] = binding
 
     def state_dict(self):
         return deepcopy(self.state)
@@ -251,4 +257,4 @@ def checkpoint_curriculum(plan, step, targets):
     controller = Controller(**policy)
     initial = controller.state_dict()
     current = controller.advance(steps=initial["steps"] + step, tokens=initial["tokens"] + targets)
-    return dict(config=policy["config"], state=current)
+    return dict(config=controller.config, state=current)

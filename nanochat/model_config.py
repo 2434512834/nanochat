@@ -117,6 +117,8 @@ class GPTConfig:
                                       if self.expert_latent_dim else None)
         if isinstance(self.position, dict):
             self.position = RoPEConfig.from_dict(self.position)
+        if self.text_profile == "minimind3" and self.position is None:
+            self.position = RoPEConfig(base=1_000_000, max_position_embeddings=32768)
 
     @property
     def attention_head_dim(self):

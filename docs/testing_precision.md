@@ -1,6 +1,6 @@
 # 精度测试状态
 
-当前工作区没有可导入的 PyTorch 和 pytest。GPU 训练、FP8 GEMM、RTX 4060 性能、Attention/MTP/MoE 和 checkpoint 端到端测试均为 **NOT RUN**。不要把静态语法检查、模型名推断或计划生成视为 GPU 通过。
+核心审计修复使用 WSL、PyTorch 2.9.1+cu128 和 RTX 4060 Ti 验证了 FP8 前向与反向、共享权重与优化器恢复、推理驻留权重，以及 64M Dense 注意力后端的短程 CUDA 更新。跨设备复现、长程训练质量以及其余 Attention、MTP、MoE 组合需要分别登记。64M 对照条件和复现命令见 [MiniMind 对照训练](minimind_comparison.md)。
 
 具备依赖和目标 GPU 后，至少运行：
 

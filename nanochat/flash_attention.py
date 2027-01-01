@@ -178,6 +178,12 @@ def _load_backend(backend, device, capability, report):
     return implementation
 
 
+def _check_packed_sdpa(name):
+    if name in ("sdpa-flash", "sdpa-fa2"):
+        raise ValueError(f"Attention backend {name} cannot apply packed document masks. "
+                         "Use sdpa-auto, sdpa-math, or external fa2 with document offsets.")
+
+
 def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report=None, packed=False):
     """Select the requested backend without probing third-party extensions."""
     if requested is None:
@@ -207,6 +213,8 @@ def resolve_attention_backend(device, dtype, head_dim, requested=None, *, report
     if requested.startswith("sdpa"):
         if torch.device(device).type != "cuda" and requested in ("sdpa-flash", "sdpa-fa2", "sdpa-efficient"):
             raise RuntimeError(f"Attention backend {requested} requires CUDA")
+        if packed:
+            _check_packed_sdpa(requested)
         return resolved(requested)
     device = torch.device(device)
     if device.type != "cuda":
@@ -447,6 +455,8 @@ def _cpu_sdpa_inputs(q, k, v, backend, dropout_p):
 
 def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0, *, backend=None):
     """Causal SDPA whose keys are restricted to the query's packed document."""
+    if backend is not None:
+        _check_packed_sdpa(backend.name)
     sequence_length = q.size(1)
     if k.size(1) != sequence_length or v.size(1) != sequence_length:
         raise ValueError("Document-isolated attention requires equal query/key/value lengths.")
