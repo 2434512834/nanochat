@@ -7,7 +7,8 @@ import time
 
 import torch
 
-from nanochat.engine import KVCache, _sample_next_token
+from nanochat.generation.cache import KVCache, model_cache_options
+from nanochat.generation.sampling import _sample_next_token
 from nanochat.request_sampling import Sampling
 
 
@@ -67,27 +68,11 @@ class ContinuousBatch:
             raise ValueError("max_pending must be at least batch_size")
         self.engine = engine
         self.model = engine.model
-        config = self.model.config
         self.device = self.model.get_device()
-        self.cache_options = dict(
-            num_heads=config.n_kv_head,
-            num_layers=config.n_layer,
-            head_dim=config.attention_head_dim,
-            dtype=self.model.compute_dtype,
-            device=self.device,
+        self.cache_options = {"device": self.device, "dtype": self.model.compute_dtype}
+        self.cache_options.update(
+            model_cache_options(self.model, qsa_paged_cache=engine.qsa_paged_cache)
         )
-        if hasattr(self.model, "kv_cache_options"):
-            self.cache_options.update(self.model.kv_cache_options())
-        else:
-            if hasattr(self.model, "kv_cache_layers"):
-                self.cache_options["kv_layers"] = self.model.kv_cache_layers()
-            self.cache_options["latent"] = getattr(config, "use_mla", False) or getattr(
-                config, "dsa_mla", False
-            )
-        if engine.qsa_paged_cache:
-            if self.model.training:
-                raise ValueError("QSA Paged Cache requires an eval model")
-            self.cache_options["qsa_paged_cache"] = True
         self.bos = engine.tokenizer.get_bos_token_id()
         self.eos = engine.tokenizer.encode_special("<|assistant_end|>")
         self.pending = {}
@@ -126,7 +111,7 @@ class ContinuousBatch:
             if self.cache_options.get("qsa_paged_cache"):
                 raise ValueError("Paged QSA cache does not support KV quantization")
             from nanochat.quantization.cache import row_bytes
-            self.row_bytes = row_bytes(config, kv_dtype, self.model.compute_dtype)
+            self.row_bytes = row_bytes(self.model.config, kv_dtype, self.model.compute_dtype)
 
     def submit(
         self, tokens, max_tokens, *, submitted_at=None, timeout=None, **settings

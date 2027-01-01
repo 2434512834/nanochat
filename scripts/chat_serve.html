@@ -152,7 +152,7 @@ dd span { font-size: 10px; color: #d8c3ff; font-weight: 400; }
           <label>Top P<input form="inference" id="top_p" type="number" min="0" max="1" step="any" value="1"></label>
           <label>Top K<input form="inference" id="top_k" type="number" min="1" step="1" placeholder="不限"></label>
           <label>Seed<input form="inference" id="seed" type="number" min="0" max="9007199254740991" step="1" value="42"></label>
-          <label>Repetition Penalty<input form="inference" id="repetition_penalty" type="number" min="0" step="any" value="1"></label>
+          <label>Repetition Penalty<input form="inference" id="repetition_penalty" type="number" min="0" step="any" value="1.1"></label>
         </div>
         <small>Temperature 为 0 时使用确定性解码。</small>
       </section>
@@ -216,6 +216,18 @@ function setRunning(running) {
   byId("clear").disabled = running || !lastPrompt;
 }
 
+function trimRepeatedEnding(text) {
+  const end = text.trimEnd().length;
+  for (let width = 4; width <= Math.min(64, Math.floor(end / 4)); width += 1) {
+    const start = end - 4 * width;
+    const fragment = text.slice(start, start + width);
+    if (fragment.trim().length >= 3 && text.slice(start, end) === fragment.repeat(4)) {
+      return text.slice(0, start + width).trimEnd();
+    }
+  }
+  return null;
+}
+
 async function readGeneration(reader) {
   let pending = "";
   let generated = 0;
@@ -229,7 +241,11 @@ async function readGeneration(reader) {
       if (!line) continue;
       const chunk = JSON.parse(line);
       if (chunk.error) throw new Error(chunk.error);
-      if (typeof chunk.text === "string") output.textContent = chunk.text;
+      if (typeof chunk.text === "string") {
+        const trimmed = trimRepeatedEnding(chunk.text);
+        output.textContent = trimmed ?? chunk.text;
+        if (trimmed !== null) return "repetition";
+      }
       if (chunk.finish_reason) {
         showPerformance(chunk.performance);
         return chunk.finish_reason;
@@ -277,7 +293,11 @@ form.addEventListener("submit", async (event) => {
       await reader.cancel().catch(() => {});
     }
     byId("measurement").textContent = "本次请求";
-    message(reason === "length" ? "已达到生成长度上限" : "生成完成");
+    if (reason === "repetition") {
+      message("检测到重复输出，已提前停止。");
+    } else {
+      message(reason === "length" ? "已达到生成长度上限" : "生成完成");
+    }
   } catch (error) {
     if (current.signal.aborted) {
       byId("measurement").textContent = "已停止";

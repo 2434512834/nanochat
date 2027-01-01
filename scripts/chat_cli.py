@@ -185,8 +185,8 @@ def run_chat(args, parser):
         parser.error("--repetition-penalty requires ordinary native decoding")
     if args.mtp_draft_cache and not args.speculative:
         parser.error("--mtp-draft-cache requires --speculative")
-    if args.mtp_draft_tokens > 1 and (not args.speculative or args.mtp_draft_cache):
-        parser.error("--mtp-draft-tokens > 1 requires --speculative without --mtp-draft-cache")
+    if args.mtp_draft_tokens > 1 and not args.speculative:
+        parser.error("--mtp-draft-tokens > 1 requires --speculative")
     if args.speculative and (args.prefix_cache_mib or args.prefill_chunk_size):
         parser.error("--speculative requires the native engine with ordinary prefill")
     if args.prefix_cache_mib < 0:

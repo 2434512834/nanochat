@@ -65,11 +65,15 @@ def _compare_metric(name, before, after, settings):
     separated = max(after) < min(before) if rate else min(after) > max(before)
     floor = settings["min_throughput"] if name == "output_tokens_per_sec" else 0
     target = settings["min_improvement_percent"]
-    violation = degradation > limit or (floor and b < floor) or (target and improvement < target)
-    supported = (degradation > limit and separated
-                 or floor and max(after) < floor
-                 or target and (100 * (max(after) / min(before) - 1) if rate else
-                                100 * (max(before) / min(after) - 1)) < target)
+    regression = degradation > limit
+    below_floor = floor > 0 and b < floor
+    missed_target = target > 0 and improvement < target
+    violation = regression or below_floor or missed_target
+    supported = (regression and separated) or (below_floor and max(after) < floor)
+    if missed_target:
+        best_improvement = (100 * (max(after) / min(before) - 1) if rate
+                            else 100 * (max(before) / min(after) - 1))
+        supported = supported or best_improvement < target
     status = "FAIL" if violation and evidence and supported else "WARNING" if violation else "PASS"
     return {**result, "delta": b - a, "change_percent": change, "improvement_percent": improvement,
             "degradation_percent": max(0., degradation), "status": status}

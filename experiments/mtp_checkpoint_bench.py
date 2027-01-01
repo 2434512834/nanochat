@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--depth", type=int, choices=(1, 2, 3), required=True)
+    parser.add_argument("--include-draft-cache", action="store_true")
     parser.add_argument("--prompt", action="append", required=True)
     args = parser.parse_args()
     if args.tokens < 2 or args.repeats < 1:
@@ -32,12 +33,14 @@ def main():
         parser.error("Checkpoint does not record sufficient MTP training depth")
     engine = Engine(model, tokenizer)
     prompts = [tokenizer.encode(prompt, prepend=tokenizer.get_bos_token_id()) for prompt in args.prompt]
-    modes = range(args.depth + 1)
+    modes = [(depth, False) for depth in range(args.depth + 1)]
+    if args.include_draft_cache:
+        modes.extend((depth, True) for depth in range(1, args.depth + 1))
 
-    def run(prompt, depth):
+    def run(prompt, depth, cached):
         steps = engine.generate_steps(
             prompt, max_tokens=args.tokens, temperature=0, enable_tools=False,
-            stop_on_terminal=False, speculative=depth > 0, mtp_draft_tokens=max(depth, 1),
+            stop_on_terminal=False, speculative=depth > 0, mtp_draft_tokens=max(depth, 1), mtp_draft_cache=cached,
         )
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -53,24 +56,28 @@ def main():
         return output, (elapsed, ttft, (elapsed - ttft) / (args.tokens - 1),
                         torch.cuda.max_memory_allocated())
 
-    expected = [run(prompt, 0)[0] for prompt in prompts]
-    for depth in modes[1:]:
+    expected = [run(prompt, *modes[0])[0] for prompt in prompts]
+    for mode in modes[1:]:
         for prompt, reference in zip(prompts, expected):
-            if run(prompt, depth)[0] != reference:
-                raise ValueError(f"MTP-{depth} disagrees with greedy decoding during warmup")
+            if run(prompt, *mode)[0] != reference:
+                raise ValueError(f"MTP mode {mode} disagrees with greedy decoding during warmup")
 
-    timings = {depth: [] for depth in modes}
+    timings = {mode: [] for mode in modes}
     for repeat in range(args.repeats):
+        offset = repeat % len(modes)
         for prompt, reference in zip(prompts, expected):
-            for depth in sorted(modes, key=lambda mode: (mode + repeat) % len(modes)):
-                output, timing = run(prompt, depth)
+            for mode in modes[offset:] + modes[:offset]:
+                output, timing = run(prompt, *mode)
                 if output != reference:
-                    raise ValueError(f"MTP-{depth} disagrees with greedy decoding")
-                timings[depth].append(timing)
+                    raise ValueError(f"MTP mode {mode} disagrees with greedy decoding")
+                timings[mode].append(timing)
     report = {}
-    for depth, rows in timings.items():
+    for (depth, cached), rows in timings.items():
         elapsed, ttft, tpot, peak = zip(*rows)
-        report["baseline" if depth == 0 else f"mtp_{depth}"] = {
+        label = "baseline" if depth == 0 else f"mtp_{depth}"
+        if cached:
+            label += "_cached"
+        report[label] = {
             "tokens_per_second": args.tokens / statistics.median(elapsed),
             "ttft_p50_ms": 1000 * statistics.median(ttft),
             "tpot_p50_ms": 1000 * statistics.median(tpot),

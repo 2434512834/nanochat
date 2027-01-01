@@ -41,7 +41,7 @@ class ObjectDecoder:
 
     def generate(self, model, prefix, budget, *, temperature, seed):
         import torch
-        from nanochat.engine import sample_next_token
+        from nanochat.generation.sampling import sample_next_token
 
         model.context_policy.check_request(len(prefix), budget, model=model)
         device = model.get_device()

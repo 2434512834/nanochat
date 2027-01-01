@@ -3,11 +3,12 @@
 from dataclasses import dataclass, field
 import math
 import torch
-from nanochat.generation_config import validate_prompt_tokens, validate_sampling_config
-from nanochat.engine import (
-    _sample_next_token,
-    validate_top_p,
+from nanochat.generation.sampling import _sample_next_token, repetition_adjusted_scores
+from nanochat.generation_config import (
+    validate_prompt_tokens,
     validate_repetition_penalty,
+    validate_sampling_config,
+    validate_top_p,
 )
 
 
@@ -89,10 +90,7 @@ class Sampling:
             work[ids] -= counts.float() * self.frequency_penalty + self.presence_penalty
         if self.repetition_penalty != 1:
             ids = list(set(prompt).union(self.history))
-            v = work[ids]
-            work[ids] = torch.where(
-                v < 0, v * self.repetition_penalty, v / self.repetition_penalty
-            )
+            work[ids] = repetition_adjusted_scores(work[ids], self.repetition_penalty)
         if len(self.history) < self.min_new_tokens:
             work[list(terminals)] = -torch.inf
             for seq in self.stops:

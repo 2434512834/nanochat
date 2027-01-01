@@ -127,6 +127,28 @@ def test_cancel_during_prefill_releases_slot_for_pending_request():
     assert not queue.active and not queue.pending
 
 
+def test_active_timeout_releases_prefill_cache_for_pending_request(monkeypatch):
+    now = 10.
+    monkeypatch.setattr("nanochat.continuous_batch.time", SimpleNamespace(monotonic=lambda: now))
+    queue = ContinuousBatch(_engine({}), 1, prefill_chunk_size=1, pool_bytes=1 << 20)
+    prompt = [10, 11, 12]
+    expired = queue.submit(prompt, 2, timeout=1)
+    replacement = queue.submit(prompt, 2)
+    assert queue.tick() == []
+    assert queue.active[expired].cache.get_pos() == 1
+    now += 2
+
+    assert queue.tick() == []
+    assert queue.take_errors() == {expired: "Request timeout"}
+    assert queue.active[replacement].cache.get_pos() == 1
+    assert queue.stats["hits"] == 1
+    events = []
+    while queue.active:
+        events.extend(queue.tick())
+    assert events and all(event.request_id == replacement for event in events)
+    assert events[-1].finish_reason
+
+
 def test_idle_worker_blocks_on_queue_without_ticking_scheduler(monkeypatch):
     scheduler = SimpleNamespace(max_pending=2, tick=Mock())
     worker = _Worker(scheduler, batch_wait=0)

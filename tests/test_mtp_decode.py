@@ -88,14 +88,16 @@ def test_mtp_at_last_rotary_position(limit, cached):
     assert len(expected) == limit
     assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_cache=cached, **args)) == expected
     for count in (2, 3):
-        assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_tokens=count, **args)) == expected
+        assert list(engine.generate_steps(prompt, speculative=True, mtp_draft_tokens=count,
+                                          mtp_draft_cache=cached, **args)) == expected
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"))])
 @pytest.mark.parametrize("count", [2, 3])
 @pytest.mark.parametrize("profile", ["native", "qwen4"])
-def test_recursive_drafts_verify_and_resume(device, count, profile, monkeypatch):
+@pytest.mark.parametrize("cached", [False, True])
+def test_recursive_drafts_verify_and_resume(device, count, profile, cached, monkeypatch):
     torch.manual_seed(59)
     tokenizer = make_tokenizer()
     hybrid = dict(qsa_budget=8, attention_layout="grouped-qsa", ngram_buckets=37) if profile == "qwen4" else {}
@@ -111,19 +113,51 @@ def test_recursive_drafts_verify_and_resume(device, count, profile, monkeypatch)
     prompt = [10, 21, 32, 43]
     args = dict(max_tokens=13, temperature=0, enable_tools=False, stop_on_terminal=False)
     expected = list(engine.generate_steps(prompt, **args))
-    spec = dict(speculative=True, mtp_draft_tokens=count)
+    spec = dict(speculative=True, mtp_draft_tokens=count, mtp_draft_cache=cached)
     assert list(engine.generate_steps(prompt, **spec, **args)) == expected
     for mismatch in (None, *range(count)):
         seen = []
 
-        def controlled(model, states, teachers, width):
-            start = states.size(1) - len(prompt) + 1
+        def controlled(model, states, teachers, *draft_args):
+            if cached:
+                caches, width, tail = draft_args
+                offset = caches[0].length
+                for cache in caches[:width]:
+                    cache.length += states.size(1) - tail
+            else:
+                width, = draft_args
+                offset = 0
+            start = offset + states.size(1) - len(prompt) + 1
             candidates = [step.token_ids[0] for step in expected[start:start + width]]
             if not seen and mismatch is not None:
                 candidates[mismatch] = (candidates[mismatch] + 1) % config.vocab_size
             seen.append(start)
             return teachers.new_tensor([candidates])
 
-        monkeypatch.setattr(mtp_decode, "recursive_drafts", controlled)
+        name = "cached_recursive_drafts" if cached else "recursive_drafts"
+        monkeypatch.setattr(mtp_decode, name, controlled)
         assert list(engine.generate_steps(prompt, **spec, **args)) == expected
         assert seen[1] == (count + 2 if mismatch is None else mismatch + 3)
+
+
+@torch.inference_mode()
+def test_recursive_cache_matches_full_drafts_after_teacher_changes():
+    torch.manual_seed(41)
+    config = GPTConfig(n_layer=1, n_head=2, n_kv_head=2, n_embd=32, sequence_len=16,
+                       vocab_size=64, compute_dtype="float32", mtp_attention=True)
+    model = GPT(config).eval()
+    model.init_weights()
+    torch.nn.init.normal_(model.lm_head.weight, std=0.1)
+    hidden = torch.randn(1, 12, 32)
+    tokens = torch.randint(0, 64, (1, 13))
+    caches = [mtp_decode.DraftCache(12) for _ in range(3)]
+    start = 0
+    for end in (1, 3, 4, 8, 12):
+        teachers = tokens[:, 1:end + 1]
+        expected = mtp_decode.recursive_drafts(model, hidden[:, :end], teachers, 3)
+        tail = min(2, end)
+        actual = mtp_decode.cached_recursive_drafts(
+            model, hidden[:, start:end], teachers[:, start:end], caches, 3, tail,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        start = end - tail

@@ -148,8 +148,10 @@ def latency_summary(requests):
     return {
         "decode_step_p50_sec": percentile(steps, 0.50),
         "decode_step_p95_sec": percentile(steps, 0.95),
+        "decode_step_p99_sec": percentile(steps, 0.99),
         "request_tpot_p50_sec": percentile(tpots, 0.50),
         "request_tpot_p95_sec": percentile(tpots, 0.95),
+        "request_tpot_p99_sec": percentile(tpots, 0.99),
         "decode_step_count": len(steps),
         "request_count": len(rows),
         "request_tpot_count": len(tpots),
@@ -157,6 +159,7 @@ def latency_summary(requests):
         "frame_itl_p95_sec": percentile(intervals, 0.95),
         "completion_p50_sec": percentile([r["completion_sec"] for r in rows], 0.50),
         "completion_p95_sec": percentile([r["completion_sec"] for r in rows], 0.95),
+        "completion_p99_sec": percentile([r["completion_sec"] for r in rows], 0.99),
     }
 
 
@@ -342,6 +345,7 @@ def bench_prefix_cache(engine, prompt, decode_tokens, capacity, trials, warmup):
             "net_request_saved_sec": distribution([p["off"]["request_time"] - p["on"]["request_time"]
                                                    for p in pairs]),
             "phase_diagnostic": diagnostic,
+            "uncached_phase_diagnostic": measure(engine, tokens, diagnostic=True),
             "pairs": pairs,
         }
     stats = cache.stats()
@@ -572,6 +576,7 @@ def main():
         "gpu_forward_p95_sec": percentile(prefill_samples, .95),
         "gpu_forward_samples_sec": prefill_samples,
         "distribution": distribution(prefill_samples),
+        "tokens_per_second_distribution": distribution([prompt_len / seconds for seconds in prefill_samples]),
         "estimated_flops": prefill_flops,
     }
 
@@ -667,6 +672,10 @@ def main():
             payload["sweep"][-1]["distributions"] = {
                 name: distribution(samples) for name, samples in workload_samples(payload["sweep"][-1]).items()
             }
+            payload["sweep"][-1]["per_request_output_distribution"] = distribution([
+                row["valid_output_tokens"] / row["completion_sec"]
+                for request in requests for row in request["rows"]
+            ])
 
     if args.diagnostic_trace:
         payload["diagnostic_traces"] = [
@@ -690,7 +699,10 @@ def main():
     print("-" * len(header))
     if baseline is not None:
         comparison = compare_reports(baseline, payload, **thresholds)
-        payload["comparison"] = {"baseline": str(args.compare_with), **comparison}
+        payload["comparison"] = {
+            "baseline": str(args.compare_with), **comparison,
+            "workloads": compare_sweeps(baseline, payload) if not comparison["mismatches"] else [],
+        }
         markdown = markdown_report(comparison)
         print(markdown)
         if args.comparison_markdown:

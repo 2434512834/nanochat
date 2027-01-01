@@ -857,8 +857,7 @@ class GPT(ModelStats, nn.Module):
         if targets is not None and targets.shape != idx.shape:
             raise ValueError("targets must match the input shape")
         if logits_mode == 'none':
-            # Import locally: engine imports checkpoint_manager, which imports GPT.
-            from nanochat.engine import KVCache
+            from nanochat.generation.cache import KVCache
             if not isinstance(kv_cache, KVCache):
                 raise TypeError("logits_mode='none' requires a KVCache")
         if any(type(weight) not in (float, int) or not 0 <= weight < float("inf")
@@ -1180,9 +1179,9 @@ class GPT(ModelStats, nn.Module):
             validate_request_level(control_level, self.control_embedding is not None)
         if type(max_tokens) is not int or max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
-        # Keep the reference generator's candidate set and numerical policy in
-        # sync with Engine without importing Engine during module initialization.
-        from nanochat.engine import _sample_next_token, validate_sampling_config
+        # Use the same sampling policy as Engine for full-prefix generation.
+        from nanochat.generation.sampling import _sample_next_token
+        from nanochat.generation_config import validate_sampling_config
         temperature, top_k = validate_sampling_config(temperature, top_k)
         # This direct generator has no checkpoint metadata. An unvalidated model
         # follows the same conservative default as Engine.

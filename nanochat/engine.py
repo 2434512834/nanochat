@@ -5,7 +5,6 @@ KVCache 保存注意力层的历史状态，以便推理时复用已有计算。
 """
 
 import torch
-import torch.nn.functional as F
 from collections import Counter, OrderedDict, deque
 from threading import RLock
 from dataclasses import asdict, dataclass
@@ -14,271 +13,18 @@ from nanochat.calculator import MAX_EXPRESSION_CHARS, use_calculator
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.context_policy import resolve_context_policy
 from nanochat.control import validate_request_level
-from nanochat.generation_config import validate_prompt_tokens
-from nanochat.generation_config import validate_sampling_config
-
-# -----------------------------------------------------------------------------
-class KVCache:
-    """
-    KV cache shared by the attention backends.
-
-    Each layer exposes (B, T, H, D) cache tensors to flash_attn_with_kvcache.
-    The backend writes keys and values in-place. GPT advances cache_seqlens
-    after the final layer.
-    """
-
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype, *,
-                 latent=False, kv_layers=None, single_kv_head=False, qsa_paged_cache=False):
-        self.batch_size = batch_size
-        self.max_seq_len = seq_len
-        self.n_layers = num_layers
-        self.n_heads = num_heads
-        self.head_dim = head_dim
-        # Pre-allocate cache tensors: (n_layers, B, T, H, D)
-        self.latent = latent
-        # CSA2 and SparseMQA share one physical head across all query heads.
-        # Keep n_heads as the logical model dimension for compatibility checks.
-        if type(single_kv_head) is not bool or (latent and single_kv_head):
-            raise ValueError("Single-head KV storage requires a non-latent cache")
-        self.single_kv_head = single_kv_head
-        self.kv_layers = tuple(range(num_layers) if kv_layers is None else kv_layers)
-        if tuple(sorted(set(self.kv_layers))) != self.kv_layers or any(
-                i < 0 or i >= num_layers for i in self.kv_layers):
-            raise ValueError("Invalid KV layer selection")
-        self.layer_slots = {layer: slot for slot, layer in enumerate(self.kv_layers)}
-        if type(qsa_paged_cache) is not bool or (qsa_paged_cache and (latent or single_kv_head)):
-            raise ValueError("QSA pages require non-latent KV storage")
-        self.qsa_paged_cache = qsa_paged_cache
-        if qsa_paged_cache:
-            from nanochat.attention.qsa_cache import QSAPages
-            self.qsa_pages = QSAPages(device, seq_len)
-            key_shape, value_shape = self._shapes(self.qsa_pages.capacity)
-        else:
-            key_shape, value_shape = self._shapes()
-        self.k_cache = torch.zeros(key_shape, device=device, dtype=dtype)
-        self.v_cache = torch.zeros(value_shape, device=device, dtype=dtype)
-        # FlashAttention uses int32 sequence lengths.
-        self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
-        # Previous token's normalized embedding for smear (set by model forward pass)
-        self.prev_embedding = None
-        self.prev_token = None
-        self.state_owner = None
-        self.control_level = None
-        self.hybrid = {}
-        self.pending_hybrid = {}
-
-    def reset(self):
-        """Reset cache to empty state."""
-        if self.qsa_paged_cache:
-            self.qsa_pages.reset()
-        self.cache_seqlens.zero_()
-        self.prev_embedding = None
-        self.prev_token = None
-        self.state_owner = None
-        self.control_level = None
-        self.hybrid.clear()
-        self.pending_hybrid.clear()
-
-    def get_pos(self):
-        """Get current position (assumes all batch elements at same position)."""
-        return self.validate_layout()
-
-    def _shapes(self, capacity=None):
-        base = (len(self.kv_layers), self.batch_size, self.max_seq_len if capacity is None else capacity)
-        if self.latent:
-            return (*base, 1, self.n_heads * self.head_dim // 4), (*base, 1, 2 * max(1, self.head_dim // 4))
-        return (base + (1 if self.single_kv_head else self.n_heads, self.head_dim),) * 2
-
-    def reserve_qsa(self, pos, end):
-        """Reserve up to end using the caller's validated prefix length pos."""
-        if self.qsa_pages.capacity and end > self.qsa_pages.capacity and pos != self.validate_layout():
-            raise ValueError("QSA page migration requires the committed prefix length")
-        self.qsa_pages.reserve(self, pos, end)
-
-    def append_qsa_index(self, layer_idx, keys, new):
-        return self.qsa_pages.append_index(layer_idx, keys, new)
-
-    def qsa_memory_bytes(self):
-        from nanochat.attention.qsa_cache import qsa_memory_bytes
-        return qsa_memory_bytes(self)
-
-    def _read_position(self):
-        if self.batch_size == 1:
-            return self.cache_seqlens.item()
-        positions = self.cache_seqlens.tolist()
-        if positions.count(positions[0]) != self.batch_size:
-            raise ValueError("KV cache positions must be equal and within capacity")
-        return positions[0]
-
-    def validate_layout(self):
-        """Validate the cache tensors and return their shared valid length."""
-        if self.batch_size < 1 or self.n_layers < 1 or self.max_seq_len < 0:
-            raise ValueError("Invalid KV cache dimensions")
-        if self.qsa_paged_cache:
-            self.qsa_pages.check_stream()
-            expected = self._shapes(self.qsa_pages.capacity)
-        else:
-            expected = self._shapes()
-        if (self.k_cache.shape, self.v_cache.shape) != expected:
-            raise ValueError("KV cache tensor shapes do not match their recorded dimensions")
-        if self.k_cache.device != self.v_cache.device or self.k_cache.dtype != self.v_cache.dtype:
-            raise ValueError("K and V cache device/dtype must match")
-        if (self.cache_seqlens.shape != (self.batch_size,)
-                or self.cache_seqlens.dtype != torch.int32
-                or self.cache_seqlens.device != self.k_cache.device):
-            raise ValueError("cache_seqlens must be int32 (batch_size,) on the cache device")
-        # Read the positions once. Comparing on CUDA after reading row 0
-        # would require a second host wait for every batched forward.
-        pos = self._read_position()
-        if not 0 <= pos <= self.max_seq_len or (self.qsa_paged_cache and pos > self.qsa_pages.capacity):
-            raise ValueError("KV cache positions must be equal and within capacity")
-        return pos
-
-    def check_capacity(self, num_tokens):
-        if isinstance(num_tokens, bool) or not isinstance(num_tokens, int) or num_tokens < 0:
-            raise ValueError("num_tokens must be a non-negative integer")
-        pos = self.validate_layout()
-        if pos + num_tokens > self.max_seq_len:
-            raise ValueError(f"KV cache capacity exceeded: pos={pos}, new={num_tokens}, capacity={self.max_seq_len}")
-        return pos
-
-    def get_layer_cache(self, layer_idx):
-        """Return (k_cache, v_cache) views for a specific layer."""
-        slot = self.layer_slots[layer_idx]
-        return self.k_cache[slot], self.v_cache[slot]
-
-    def advance(self, num_tokens, *, _validated_pos=None):
-        """Advance the cache position by num_tokens."""
-        if _validated_pos is None:
-            _validated_pos = self.check_capacity(num_tokens)
-        else:
-            # GPT validated the device positions once before any layer wrote.
-            # All layers share this position until the final layer advances it.
-            if (isinstance(num_tokens, bool) or not isinstance(num_tokens, int)
-                    or num_tokens < 0):
-                raise ValueError("num_tokens must be a non-negative integer")
-            if (isinstance(_validated_pos, bool) or not isinstance(_validated_pos, int)
-                    or not 0 <= _validated_pos <= self.max_seq_len
-                    or _validated_pos + num_tokens > self.max_seq_len):
-                raise ValueError("Validated KV cache position exceeds capacity")
-        if self.qsa_paged_cache and _validated_pos + num_tokens > self.qsa_pages.capacity:
-            raise ValueError("Cannot advance beyond allocated QSA pages")
-        self.cache_seqlens += num_tokens
-
-    def prefill(self, other):
-        """
-        Copy cached KV from another cache into this one.
-        Used when we do batch=1 prefill and then want to generate multiple samples in parallel.
-        """
-        if not isinstance(other, KVCache):
-            raise TypeError("prefill source must be a KVCache")
-        if self.validate_layout() != 0 or self.prev_embedding is not None:
-            raise ValueError("Cannot prefill a non-empty KV cache")
-        other_pos = other.validate_layout()
-        if (self.kv_layers != other.kv_layers or self.latent != other.latent or self.single_kv_head != other.single_kv_head
-                or self.n_layers != other.n_layers or self.n_heads != other.n_heads
-                or self.head_dim != other.head_dim or self.max_seq_len < other_pos):
-            raise ValueError("Incompatible KV cache dimensions for prefill")
-        if other.batch_size not in (1, self.batch_size):
-            raise ValueError("Source batch must be one row or match destination batch")
-        if (self.k_cache.device != other.k_cache.device or self.k_cache.dtype != other.k_cache.dtype):
-            raise ValueError("Source and destination cache device/dtype must match")
-        state = self._copy_prefix_state(other)
-        if self.qsa_paged_cache:
-            self.reserve_qsa(0, other_pos)
-        self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
-        self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
-        self.cache_seqlens.fill_(other_pos)
-        self.state_owner = other.state_owner
-        self.control_level = other.control_level
-        self.hybrid, self.prev_token, self.prev_embedding = state
-
-    def _copy_prefix_state(self, other):
-        """Stage auxiliary tensors before touching the destination so OOM is retryable."""
-        if other.prev_embedding is not None:
-            prev = other.prev_embedding
-            dtype = getattr(self, "compute_dtype", self.k_cache.dtype)
-            if (prev.ndim != 3 or prev.shape[:2] != (other.batch_size, 1)
-                    or prev.device != self.k_cache.device or prev.dtype != dtype):
-                raise ValueError("Invalid source prev_embedding for prefill")
-        if other.prev_token is not None and (other.prev_token.shape != (other.batch_size, 1)
-                                             or other.prev_token.dtype not in (torch.int32, torch.int64)):
-            raise ValueError("Invalid source prev_token for prefill")
-
-        def copy_rows(item):
-            # Only a single-row source can be broadcast to multiple requests.
-            if not item.ndim or item.size(0) != other.batch_size or item.device != self.k_cache.device:
-                raise ValueError("Invalid source state batch or device for prefill")
-            return item.expand(self.batch_size, *item.shape[1:]).clone()
-
-        hybrid = {layer: tuple(copy_rows(item) for item in state) for layer, state in other.hybrid.items()}
-        prev_token = None if other.prev_token is None else copy_rows(other.prev_token)
-        prev_embedding = None if other.prev_embedding is None else copy_rows(other.prev_embedding)
-        return hybrid, prev_token, prev_embedding
-
-# -----------------------------------------------------------------------------
-def validate_repetition_penalty(repetition_penalty):
-    if (type(repetition_penalty) not in (float, int) or not 0 < repetition_penalty <= torch.finfo(torch.float32).max
-            or repetition_penalty < torch.finfo(torch.float32).tiny):
-        raise ValueError("repetition_penalty must be a positive, finite normal FP32 value")
-    return float(repetition_penalty)
-
-
-def validate_top_p(top_p):
-    if type(top_p) not in (float, int) or not 0 < top_p <= 1:
-        raise ValueError("top_p must be in (0, 1]")
-    return float(top_p)
-
-
-@torch.inference_mode()
-def sample_next_token(logits, rng, temperature=1.0, top_k=None, *, top_p=1.0):
-    """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
-    temperature, top_k = validate_sampling_config(temperature, top_k)
-    return _sample_next_token(logits, rng, temperature, top_k, top_p=validate_top_p(top_p))
-
-
-def _sample_next_token(logits, rng, temperature, top_k, *, top_p=1.0, observer=None, rows=None, min_p=0., distribution=None):
-    """Sample with settings already checked at the generation boundary."""
-    if logits.ndim != 2 or not logits.is_floating_point() or not logits.shape[0] or not logits.shape[1]:
-        raise ValueError("logits must be a non-empty floating BxV tensor")
-    work = logits.float()
-    # A row maximum propagates NaN and +inf, and is -inf only for a fully masked row.
-    peak, greedy = work.max(dim=-1, keepdim=True)
-    invalid = ~torch.isfinite(peak.squeeze(1))
-    if invalid.any():
-        rows = invalid.nonzero().flatten().tolist()
-        raise ValueError(f"NaN, positive infinity or fully masked logits in rows {rows}")
-    if temperature == 0:
-        if distribution is not None:
-            distribution(torch.zeros_like(work).scatter_(1, greedy, 1.))
-        return greedy
-    if top_k and top_k < work.size(1):
-        # Keep cutoff ties in vocabulary order so sampled indices are token IDs.
-        cutoff = work.topk(top_k, dim=-1).values[:, -1:]
-        work = work.masked_fill(work < cutoff, -torch.inf)
-    # At extreme temperatures even differences beyond FP32 range can
-    # carry probability. Halve both operands before subtracting.
-    if temperature > 1e35:
-        work, peak, temperature = work * 0.5, peak * 0.5, temperature * 0.5
-    probs = F.softmax((work - peak) / temperature, dim=-1)
-    if min_p:
-        probs.masked_fill_(probs < min_p * probs.amax(-1, keepdim=True), 0.)
-        probs.div_(probs.sum(-1, keepdim=True))
-    if top_p < 1:
-        # Smallest prefix reaching the threshold. Stable order breaks exact
-        # probability ties by token ID. Restore vocabulary order before sampling.
-        ordered, indices = probs.sort(dim=-1, descending=True, stable=True)
-        cumulative = ordered.cumsum(dim=-1, dtype=torch.float64)
-        discard = cumulative[:, :-1] >= top_p * cumulative[:, -1:]
-        ordered[:, 1:].masked_fill_(discard, 0.)
-        probs = torch.zeros_like(probs).scatter_(1, indices, ordered)
-        probs.div_(probs.sum(dim=-1, keepdim=True))
-    if distribution is not None:
-        distribution(probs)
-    samples = torch.multinomial(probs, num_samples=1, generator=rng)
-    if observer is not None:
-        observer(tuple(rows), probs.gather(1, samples).squeeze(1).log())
-    return samples
+from nanochat.generation.cache import KVCache, model_cache_options
+from nanochat.generation.sampling import (
+    _sample_next_token,
+    repetition_adjusted_scores,
+    sample_next_token as sample_next_token,
+)
+from nanochat.generation_config import (
+    validate_prompt_tokens,
+    validate_repetition_penalty as validate_repetition_penalty,
+    validate_sampling_config,
+    validate_top_p as validate_top_p,
+)
 
 # -----------------------------------------------------------------------------
 
@@ -566,8 +312,8 @@ class Engine:
             raise ValueError("mtp_draft_cache requires speculative decoding")
         if type(mtp_draft_tokens) is not int or not 1 <= mtp_draft_tokens <= 3:
             raise ValueError("mtp_draft_tokens must be between 1 and 3")
-        if mtp_draft_tokens > 1 and (not speculative or mtp_draft_cache):
-            raise ValueError("Multi-token MTP requires speculative decoding without draft cache")
+        if mtp_draft_tokens > 1 and not speculative:
+            raise ValueError("Multi-token MTP requires speculative decoding")
         if pure_llm_mode:
             enable_tools = False
         if not stop_on_terminal and enable_tools:
@@ -599,19 +345,7 @@ class Engine:
 
         # Prefill a single prompt. A single candidate reuses this cache for
         # decode; multiple candidates only copy the prompt if they continue.
-        m = self.model.config
-        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": getattr(m, "attention_head_dim", m.n_embd // m.n_head), "num_layers": m.n_layer}
-        if hasattr(self.model, "kv_cache_options"):
-            kv_model_kwargs.update(self.model.kv_cache_options())
-        else:
-            if hasattr(self.model, "kv_cache_layers"):
-                kv_model_kwargs["kv_layers"] = self.model.kv_cache_layers()
-            if getattr(m, "use_mla", False) or getattr(m, "dsa_mla", False):
-                kv_model_kwargs["latent"] = True
-        if self.qsa_paged_cache:
-            if self.model.training:
-                raise ValueError("QSA Paged Cache requires an eval model")
-            kv_model_kwargs["qsa_paged_cache"] = True
+        kv_model_kwargs = model_cache_options(self.model, qsa_paged_cache=self.qsa_paged_cache)
         if speculative:
             if (num_samples != 1 or temperature != 0 or enable_tools or getattr(self.model, "mtp_layer", None) is None
                     or any(arg is not None for arg in (prefill_chunk_size, prefill_observer, phase_observer,
@@ -657,7 +391,7 @@ class Engine:
             size = prefill_chunk_size or len(tokens)
             start = 0
             scope = cache_scope if control_level is None else (cache_scope, control_level)
-            if prefix and getattr(m, "qsa_dynamic_rope", False):
+            if prefix and getattr(self.model.config, "qsa_dynamic_rope", False):
                 # The snapshot revision includes the identity of rotary tables.
                 # Finish this request's growth before recording that revision.
                 self.model.check_qsa_rotary_stream()
@@ -708,7 +442,7 @@ class Engine:
                 if seen is not None:
                     used = seen if len(sample_rows) == num_samples else seen[sample_rows]
                     scores = sample_logits.float()
-                    adjusted = torch.where(scores < 0, scores * repetition_penalty, scores / repetition_penalty)
+                    adjusted = repetition_adjusted_scores(scores, repetition_penalty)
                     sample_logits = torch.where(used, adjusted, scores)
                 def sample():
                     if top_p < 1.0:

@@ -6,6 +6,9 @@ from numbers import Integral, Real
 from pathlib import Path
 
 
+_FP32_MIN_NORMAL = 2**-126
+_FP32_MAX = (2 - 2**-23) * 2**127
+
 GENERATION_CONFIG_VERSION = 1
 _MAX_GENERATION_CONFIG_BYTES = 16 * 1024
 _GENERATION_KEYS = frozenset(("temperature", "top_k", "max_new_tokens", "seed", "enable_tools", "num_samples", "pure_llm_mode"))
@@ -27,7 +30,7 @@ def validate_sampling_config(temperature, top_k):
     except OverflowError as error:
         raise ValueError("temperature must be finite and non-negative") from error
     # Zero selects greedy decoding. Other values must survive FP32 division.
-    if temperature != 0 and not 2**-126 <= temperature <= (2 - 2**-23) * 2**127:
+    if temperature != 0 and not _FP32_MIN_NORMAL <= temperature <= _FP32_MAX:
         raise ValueError("temperature must be zero or a positive normal FP32 value")
     if top_k is not None:
         if isinstance(top_k, bool) or not isinstance(top_k, Integral):
@@ -36,6 +39,19 @@ def validate_sampling_config(temperature, top_k):
         if top_k < 0:
             raise ValueError("top_k must be non-negative")
     return temperature, top_k
+
+
+def validate_repetition_penalty(repetition_penalty):
+    if (type(repetition_penalty) not in (float, int) or not 0 < repetition_penalty <= _FP32_MAX
+            or repetition_penalty < _FP32_MIN_NORMAL):
+        raise ValueError("repetition_penalty must be a positive, finite normal FP32 value")
+    return float(repetition_penalty)
+
+
+def validate_top_p(top_p):
+    if type(top_p) not in (float, int) or not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    return float(top_p)
 
 
 @dataclass(frozen=True)

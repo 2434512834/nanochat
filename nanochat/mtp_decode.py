@@ -2,7 +2,7 @@
 import torch
 from torch.nn import functional as F
 
-from nanochat.engine import _sample_next_token
+from nanochat.generation.sampling import _sample_next_token
 
 
 def greedy(model, hidden):
@@ -38,9 +38,10 @@ class DraftCache:
         self.value = None
 
 
-def cached_draft_token(model, states, teacher_ids, cache):
+def cached_draft_features(model, states, teacher_ids, cache, *, last_only):
     layer = model.mtp_layer
-    end = cache.length + states.size(1)
+    start = cache.length
+    end = start + states.size(1)
     x, q, k, v = layer.project(states, model.transformer.wte(teacher_ids).to(states.dtype),
                                model.cos[:, cache.length:end], model.sin[:, cache.length:end])
     if cache.key is None:
@@ -49,16 +50,43 @@ def cached_draft_token(model, states, teacher_ids, cache):
     cache.key[:, :, cache.length:end] = k
     cache.value[:, :, cache.length:end] = v
     cache.length = end
-    # Only the newest draft query is needed, and it sees the whole cached prefix.
-    attention = F.scaled_dot_product_attention(q[:, :, -1:, :], cache.key[:, :, :end], cache.value[:, :, :end])
-    features = layer.finish(x[:, -1:], attention)
-    return greedy(model, features)
+    key, value = cache.key[:, :, :end], cache.value[:, :, :end]
+    if last_only:
+        attention = F.scaled_dot_product_attention(q[:, :, -1:], key, value)
+        return layer.finish(x[:, -1:], attention)
+    if start == 0:
+        attention = F.scaled_dot_product_attention(q, key, value, is_causal=True)
+    else:
+        positions = torch.arange(end, device=q.device)
+        causal = positions <= positions[start:, None]
+        attention = F.scaled_dot_product_attention(q, key, value, attn_mask=causal)
+    return layer.finish(x, attention)
+
+
+def cached_draft_token(model, states, teacher_ids, cache):
+    return greedy(model, cached_draft_features(model, states, teacher_ids, cache, last_only=True))
+
+
+def cached_recursive_drafts(model, states, teachers, caches, count, tail):
+    drafts = []
+    for index, cache in enumerate(caches[:count]):
+        states = cached_draft_features(model, states, teachers, cache, last_only=index == count - 1)
+        # Draft logits never select an emitted token. Leave validation to the
+        # target so recursive drafting does not synchronize once per horizon.
+        token = model._project_logits(states[:, -1]).argmax(dim=-1, keepdim=True)
+        drafts.append(token)
+        teachers = torch.cat((teachers[:, 1:], token), dim=1)
+        # A later horizon's last rows depend on proposed teachers. Rebuild
+        # those rows from verified tokens when preparing the next draft.
+        cache.length -= tail
+    return torch.cat(drafts, dim=1)
 
 
 def verified_tokens(model, prompt, cache, limit, *, cache_draft=False, draft_tokens=1):
     ids = torch.tensor([prompt], device=model.get_device())
     states = model(ids, kv_cache=cache, logits_mode="hidden")
-    draft_cache = DraftCache(len(prompt) + limit - 1) if cache_draft else None
+    capacity = len(prompt) + limit - 1
+    draft_caches = [DraftCache(capacity) for _ in range(draft_tokens)] if cache_draft else []
     emitted = 0
     while emitted < limit:
         first = greedy(model, states)
@@ -74,8 +102,12 @@ def verified_tokens(model, prompt, cache, limit, *, cache_draft=False, draft_tok
             return
         teachers = torch.cat((ids[:, 1:], first), 1)
         count = min(draft_tokens, limit - emitted - 1)
+        tail = min(draft_tokens - 1, states.size(1))
         if cache_draft:
-            draft = cached_draft_token(model, states, teachers, draft_cache)
+            if draft_tokens == 1:
+                draft = cached_draft_token(model, states, teachers, draft_caches[0])
+            else:
+                draft = cached_recursive_drafts(model, states, teachers, draft_caches, count, tail)
         elif count == 1:
             draft = draft_token(model, states, teachers)
         else:
@@ -102,7 +134,11 @@ def verified_tokens(model, prompt, cache, limit, *, cache_draft=False, draft_tok
             cache.hybrid, cache.pending_hybrid = recurrent, {}
             chunk = torch.cat((first, correct[:, :committed]), 1)
             update = model(chunk, kv_cache=cache, logits_mode="hidden")
-        if cache_draft:
+        if cache_draft and tail:
+            prefix = states.size(1) - tail
+            ids = torch.cat((ids[:, prefix:], chunk), 1)
+            states = torch.cat((states[:, prefix:], update), 1)
+        elif cache_draft:
             ids, states = chunk, update
         else:
             ids = torch.cat((ids, chunk), 1)
