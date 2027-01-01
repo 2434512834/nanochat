@@ -196,7 +196,7 @@ class ModelStats:
             layers.append(row)
         if self.residual_path is not None or self.stream_readout is not None:
             unestimated.append("residual_stream_mixing")
-        if self.config.text_profile not in ("plain", "qwen4", "minimind3"):
+        if self.config.smear:
             breakdown["other_projections"] = 6 * batch_size * (length - 1) * self._linear_matmul_params(self.smear_gate)
 
         head_width = self.lm_head.out_features

@@ -25,6 +25,7 @@ def test_parallel_cpt(tmp_path, cross_rank):
         config.expert_top_k = 2
     if cross_rank == "sharded":
         config.n_layer = 2
+        config.smear = config.backout = config.residual_lambda = True
         config.first_dense_layers = 1
         config.expert_hidden_dim = 24
         config.expert_latent_dim = 16

@@ -1,6 +1,5 @@
 """Muon stage specialization must stay independent across model shapes."""
 
-import pytest
 import torch
 
 from nanochat.optim import _muon_graph

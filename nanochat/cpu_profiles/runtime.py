@@ -3,7 +3,6 @@
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
-import platform
 
 from .hardware import Host, detect, peak_rss_bytes
 

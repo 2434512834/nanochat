@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from nanochat.checkpoint_manager import build_model, save_checkpoint
@@ -181,19 +182,6 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
         args_cache = tmp_path / "cpt_tokens"
         argv.extend(["--tokenized-cache-dir", str(args_cache)])
 
-    class PendingStop:
-        polls = iter([False, True])
-
-        @property
-        def requested(self):
-            return next(self.polls)
-
-        def install(self):
-            pass
-
-        def restore(self):
-            pass
-
     monkeypatch.setattr(sys, "argv", argv + ["--output-dir", str(resumed)])
     with monkeypatch.context() as stop_patch:
         if storage == "disk":
@@ -213,6 +201,8 @@ def test_interrupted_cpt_resumes_with_identical_weights(tmp_path, monkeypatch, s
                 "--gpu-budget-hours", "1", "--save-every-seconds", "5",
             ])
         else:
+            PendingStop = stop_sequence(False, True)
+
             class StopBeforeUpdate(PendingStop):
                 requested = True
 

@@ -51,7 +51,7 @@ class Routed(SparseExperts):
 class AdvancedGPT(GPT):
     def __init__(self, recipe):
         self.recipe = validate(recipe)
-        m, t = self.recipe.model, self.recipe.training
+        m = self.recipe.model
         cfg = self.recipe.base()
         super().__init__(cfg)
         self.rotary_seq_len = m.context

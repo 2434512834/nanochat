@@ -223,14 +223,11 @@ def prepare_teacher_targets(root, stages, native, cases, audit_options):
 
 
 def sft_evaluation_complete(output, step):
-    from scripts.chat_sft_core import validate_sft_final_eval_report
+    from nanochat.training.sft_validation import read_final_report
     meta = _verify_candidate_checkpoint(output, step, purpose="model")
     path = output / f"sft_eval_{step:06d}.json"
-    if not path.is_file():
-        return False
-    report = parse_training_row(path.read_bytes())
-    validate_sft_final_eval_report(report, step, meta["checkpoint_id"], metadata=meta)
-    if report["status"] == "evaluation_failed":
+    report = read_final_report(path, step, meta)
+    if report is None or report["status"] == "evaluation_failed":
         return False
     if report["status"] == "evaluation_unqualified":
         raise ValueError("SFT final validation did not qualify")

@@ -130,18 +130,18 @@ _LAYERS = {
 
 
 def _dense_projection(model, angles):
-    """Compare real projected Q/K to negative-angle RoPE with an unrotated suffix."""
+    """Compare real projected Q/K to positive-angle RoPE with an unrotated suffix."""
     cfg = model.config
     attn = model.transformer.h[0].attn
     width, pairs = cfg.attention_head_dim, angles.size(1)
     x = torch.randn(1, angles.size(0), cfg.n_embd, device=angles.device)
     q, k, _ = attn.project(x, (model.cos[:, :x.size(1)], model.sin[:, :x.size(1)]))
-    phase = torch.polar(torch.ones_like(angles), -angles)[None, :, None, :]
+    phase = torch.polar(torch.ones_like(angles), angles)[None, :, None, :]
     for projected, linear, heads in ((q, attn.c_q, cfg.n_head), (k, attn.c_k, cfg.n_kv_head)):
         raw = (x.double() @ linear.weight.double().T).reshape(1, x.size(1), heads, width)
         vector = torch.complex(raw[..., :pairs], raw[..., pairs:2 * pairs]) * phase
         rotated = torch.cat((vector.real, vector.imag, raw[..., 2 * pairs:]), dim=-1)
-        expected = 1.2 * rotated / (rotated.square().mean(-1, keepdim=True) + torch.finfo(x.dtype).eps).sqrt()
+        expected = 1.2 * rotated / (rotated.square().mean(-1, keepdim=True) + 1e-6).sqrt()
         compare(projected, expected, 2e-6, "Q/K rotary projection", rtol=1e-6)
 
 
@@ -378,7 +378,7 @@ def numerics(ctx):
     derivative = compare(z.grad, truth.grad, tol, "CE derivative")
     require(not z.grad[2].count_nonzero(), "ignored label has gradient")
     x = torch.randn(4, 64, device=ctx.device, dtype=dtype)[:, ::2]
-    normalized = x.double() / (x.double().square().mean(1, keepdim=True) + torch.finfo(dtype).eps).sqrt()
+    normalized = x.double() / (x.double().square().mean(1, keepdim=True) + 1e-6).sqrt()
     rms = compare(norm(x), normalized, tol, "RMSNorm")
     gate = compare(swiglu(x, x), x.double().square() * x.double().sigmoid(), tol, "SwiGLU")
     # Explicitly distinguish a saturated but nonzero FP64 derivative from a lost derivative.

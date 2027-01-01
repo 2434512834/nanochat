@@ -1,9 +1,8 @@
 """Build auditable tables and a self-contained, offline comparison page."""
+import ast
 import statistics as stats
 from audit import *
-from xml.etree import ElementTree as ET
 from itertools import chain
-import os
 
 seeds=(73,127,211)
 arms=[f"A{i}" for i in range(8)]
@@ -13,7 +12,7 @@ def pct(pair):return 100*pair[0]/pair[1]
 def sd(v):return stats.stdev(v) if len(v)>1 else None
 def fm(v):return "—" if v is None else f"{v:.2f}"
 def collect(root,strict):
-    summary=defaultdict(dict);jobs={};stages={};errors=[];lengths=[];samples=[];losses=[]
+    summary=defaultdict(dict);jobs={};stages={};errors=[];lengths=[];samples=[]
     titles=next(ast.literal_eval(n.value) for n in ast.parse((root/"frozen/skill_generalization/modules.py").read_text()).body
                 if isinstance(n,ast.Assign) and getattr(n.targets[0],"id",None)=="TITLES")
     Q={};R={};cases={};forget=[];privacy=[];loss=[];runrows=[]

@@ -137,6 +137,7 @@ def test_extreme_equal_sft_weights_keep_positive_loss_and_gradients(weight, devi
 def test_regional_ce_matches_dense_sparse_forward_and_gradients(mode):
     torch.manual_seed(41)
     model = GPT(GPTConfig(sequence_len=8, vocab_size=32, n_layer=2, n_head=1, n_kv_head=1, n_embd=32,
+                          smear=True, backout=True, residual_lambda=True,
                           window_pattern="L", compute_dtype="float32"))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")

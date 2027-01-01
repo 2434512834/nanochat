@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from nanochat.checkpoint_manager import build_model, load_optimizer_checkpoint, save_checkpoint
@@ -212,18 +213,7 @@ def test_stage_entry_and_resume(tmp_path, monkeypatch, entry, flat_ce, cache_siz
         flags.append(f"--reference-cache-size={cache_size}")
     execute(full, *flags)
     with monkeypatch.context() as stop:
-        polls = iter([False, True])
-
-        class Stop:
-            requested = property(lambda self: next(polls))
-
-            def install(self):
-                pass
-
-            def restore(self):
-                pass
-
-        stop.setattr(stage_train, "StopSignals", Stop)
+        stop.setattr(stage_train, "StopSignals", stop_sequence(False, True))
         with pytest.raises(SystemExit) as error:
             execute(out, *flags)
         assert error.value.code == 130

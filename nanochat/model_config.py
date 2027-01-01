@@ -17,7 +17,9 @@ from nanochat.ffn import (
     DEFAULT_FFN_ACTIVATION, FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width,
 )
 from nanochat.training_config import DEFAULT_VOCAB_SIZE
-from nanochat.training_routes.architecture import DEFAULTS, validate_extensions
+from nanochat.training_routes.architecture import (
+    DEFAULTS, NATIVE_MIXING_OPTIONS, NATIVE_MIXING_PROFILES, validate_extensions,
+)
 from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 
 
@@ -105,6 +107,9 @@ class GPTConfig:
     qsa_dynamic_rope: bool = False
     learned_rms_norm: bool = DEFAULTS["learned_rms_norm"]
     rms_norm_eps: float = DEFAULTS["rms_norm_eps"]
+    smear: bool = DEFAULTS["smear"]
+    backout: bool = DEFAULTS["backout"]
+    residual_lambda: bool = DEFAULTS["residual_lambda"]
 
     @property
     def latent_dsa(self):
@@ -129,6 +134,14 @@ class GPTConfig:
     @property
     def uses_learned_rms_norm(self):
         return self.learned_rms_norm or self.text_profile == "minimind3"
+
+    @property
+    def backout_layer(self):
+        if not self.backout:
+            return None
+        if self.backout_mode == "legacy":
+            return self.n_layer // 2
+        return (self.n_layer - 1) // 2 if self.n_layer > 1 else None
 
     @property
     def resolved_attention_layout(self):
@@ -240,6 +253,9 @@ def model_config_document(config):
     if not config.conditional_embedding:
         del values["conditional_embedding"]
     for key, default in DEFAULTS.items():
+        if key in NATIVE_MIXING_OPTIONS:
+            # Omit historical values so existing checkpoint bindings stay valid.
+            default = config.text_profile in NATIVE_MIXING_PROFILES
         if (values[key] == default and key not in
                 ("attention_layout", "attention_last_readout", "attention_readout_stride", "shared_expert")
                 and not (key == "qsa_attention_backend" and config.qsa_budget is not None)):
@@ -300,6 +316,9 @@ def parse_model_config(document, *, require_digest=False):
     if values.get("text_profile") == "qwen4" and "qwen_gated_streams" not in values:
         raise ValueError("Qwen4 requires explicit qwen_gated_streams")
     values.setdefault("expert_hidden_dim", DEFAULTS["expert_hidden_dim"])
+    legacy_mixing = values.get("text_profile", DEFAULTS["text_profile"]) in NATIVE_MIXING_PROFILES
+    for key in NATIVE_MIXING_OPTIONS:
+        values.setdefault(key, legacy_mixing)
     if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
         raise ValueError("Stored FFN widths must be concrete or null")
     config = GPTConfig(**values)

@@ -9,6 +9,16 @@ torchrun --standalone --nproc_per_node=2 -m scripts.base_train --training-mode m
 
 `nanochat/training/dispatcher.py` 只解析启动契约并选择引擎。`nanochat/engines/single_gpu/` 初始化单设备，不导入 DDP 或 NCCL。`nanochat/engines/multi_gpu/` 绑定 `LOCAL_RANK`，初始化 NCCL；原有显式 CPU expert parallel 使用 Gloo。GPU Profile 仍负责硬件能力与优化策略，不能选择训练进程模式。模型、数据、优化器、精度与 checkpoint 格式继续由现有共享模块维护。
 
-这是渐进迁移的运行时边界。BASE、SFT 和 RL 的训练循环仍在兼容入口脚本中，尚未迁入各引擎目录；分布式训练步骤里的通信和单卡优化也尚未彻底解耦。因此目前不能宣称完成了完整的训练引擎拆分。旧 `compute_init` 保留供其他脚本调用。
+## 训练与恢复的职责划分
 
-当前环境缺少可运行的 Python、PyTorch 和 GPU，单卡训练、双卡及以上 DDP、checkpoint 和数值回归均为 **NOT RUN**。需在对应设备上运行这些测试后，继续迁移训练循环和专属执行策略。
+| 模块 | 职责 |
+| --- | --- |
+| [训练命令行](../scripts/training_cli.py) | BASE、SFT 参数定义和三个阶段的设备、注意力后端、训练引擎选择 |
+| [RL 参数](../scripts/chat_rl_config.py) | GSM8K 的采样、优化器和训练参数 |
+| [训练运行时](../nanochat/training/) | 精度策略、随机状态快照、GPU 时间预算、SFT 和 RL 的恢复证据校验 |
+| [检查点管理](../nanochat/checkpoint_manager.py) | 保存与读取分片、发布元数据、校验模型与优化器 |
+| [阶段采样](../nanochat/training_routes/sampling.py) | 读取阶段样例、校验采样计划和抽样 |
+
+BASE、SFT、RL 的训练循环分别保留在各自的 `main()` 中。BASE 和 SFT 的 Muon 动量调度有不同的收尾规则。其他脚本仍可调用 `compute_init`，旧的训练辅助模块继续导出随机状态、预算和恢复接口。
+
+单卡验证与多卡验证的范围见[发布验收](release-audit.md)。

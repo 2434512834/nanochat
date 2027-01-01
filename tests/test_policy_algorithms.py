@@ -4,6 +4,7 @@ import json
 import sys
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from nanochat.training_routes.actor_critic import value_loss
@@ -82,20 +83,10 @@ def test_rlvr_native_update_and_resume(tmp_path, monkeypatch, algorithm, group_s
         text = next(replies) if temperature else "2"
         return iter(tok.encode(text) + [tok.encode_special("<|assistant_end|>")])
 
-    class StopAfterUpdate:
-        polls = iter([False, True])
-        requested = property(lambda self: next(self.polls))
-
-        def install(self):
-            pass
-
-        def restore(self):
-            pass
-
     monkeypatch.setattr(GPT, "generate", generate)
     monkeypatch.setattr(sys, "argv", argv)
     with monkeypatch.context() as stop:
-        stop.setattr("scripts.stage_train.StopSignals", StopAfterUpdate)
+        stop.setattr("scripts.stage_train.StopSignals", stop_sequence(False, True))
         with pytest.raises(SystemExit) as interrupted:
             main("rlvr")
         assert interrupted.value.code == 130

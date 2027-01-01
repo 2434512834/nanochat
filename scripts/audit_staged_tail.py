@@ -10,14 +10,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-import triton
-import flash_attn
-import fla
 from scripts.bench_kda_mha import build, optimizer_for
 from scripts.audit_mha_step_tail import summarize
 
 
 def run(out):
+    import triton
+    import flash_attn
+    import fla
+
     cfg = SimpleNamespace(
         seed=217,
         arch="mha",

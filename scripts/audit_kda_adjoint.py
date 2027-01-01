@@ -4,11 +4,12 @@ import argparse
 import json
 from pathlib import Path
 import torch
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dhu_dv
 from scripts.audit_attention_consistency import errors
 
 
 def run(path, chunk):
+    from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dhu_dv
+
     s = torch.load(path, map_location="cuda", weights_only=True)
     torch.manual_seed(319)
     do = torch.randn_like(s["output"])

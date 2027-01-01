@@ -6,7 +6,7 @@ import random
 import torch
 
 from nanochat.checkpoint_execution import STAGE_RESUME_VERSION
-from scripts.chat_sft_core import validate_training_rng_snapshot
+from nanochat.training.rng import validate_training_rng_snapshot
 
 
 def _count(value, name, minimum=0):
@@ -108,7 +108,7 @@ def _base(meta, step, world):
 
 
 def _sft(state, world):
-    from scripts.sft_admission import ADMITTED_DATA_POLICY, validate_data_budget_policy
+    from nanochat.training.sft_validation import ADMITTED_DATA_POLICY, validate_data_budget_policy
     from nanochat.training_routes.lr_schedule import SFT_LR_POLICY, get_lr_multiplier
 
     config = state["config"]
@@ -155,7 +155,7 @@ def _sft(state, world):
 
 
 def _rl(meta, state, step, world):
-    from scripts.chat_rl_state import validate_resume_state
+    from nanochat.training.rl_validation import validate_resume_state
     config = state["config"]
     examples = _count(config["examples_per_step"], "examples per step", 1)
     if (examples % world or config != meta["user_config"] or state["base_seed"] != config["sampling_base_seed"]

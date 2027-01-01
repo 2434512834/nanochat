@@ -19,7 +19,7 @@ from nanochat.disk_preflight import (
     check_free_space, checkpoint_policy, filesystem_report, require_persistent_storage,
 )
 from nanochat.training_routes.admission import parse_training_json
-from scripts.optimization_profile import BudgetGuard
+from nanochat.training.budget import BudgetGuard
 
 
 _COUNTERS = ("steps", "input_tokens", "supervised_tokens", "samples", "flops")

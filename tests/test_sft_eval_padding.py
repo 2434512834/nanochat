@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 
-import pytest
 import torch
 
 from eval.loss_eval import evaluate_sft_metrics

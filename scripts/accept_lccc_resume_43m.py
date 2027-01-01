@@ -16,6 +16,7 @@ import tempfile
 
 import torch
 
+from nanochat.task_cache_integrity import file_sha256 as _file_hash
 from nanochat.checkpoint_manager import find_last_step, load_checkpoint_with_tokenizer
 from nanochat.dataset_isolation import checked_sha256, split_inventory
 from nanochat.run_identity import source_fingerprint
@@ -67,14 +68,6 @@ def _runtime(compat, device):
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def _file_hash(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _checkpoint_identity(directory, step, metadata):

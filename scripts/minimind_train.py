@@ -1,10 +1,8 @@
-"""Run MiniMind training against prepared data or execute the verified workflow."""
+"""Build MiniMind training commands and run the verified workflow."""
 
-import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 
 from scripts import minimind_workflow as workflow
 from scripts.run_training import ROOT, command
@@ -250,40 +248,3 @@ def run_locked(args, work, env):
                  cwd=cwd, child_env=child_env, log=f"{label}.log")
         call("scripts.minimind_workflow", "verify-evaluation", target, profile, parent,
              checkpoint.step, "--tokenizer-dir", tokenizer, *(["--dialogue", dialogue] if dialogue else []))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    entries = parser.add_subparsers(dest="phase", required=True)
-    run = entries.add_parser("all")
-    run.add_argument("raw", type=Path)
-    run.add_argument("work", type=Path)
-    run.add_argument("profile", choices=("zero", "full", "mini"))
-    run.add_argument("--resume", action="store_true")
-    actions = run.add_mutually_exclusive_group()
-    actions.add_argument("--prepare-only", action="store_true")
-    actions.add_argument("--evaluate", action="store_true")
-    run.add_argument("--prepare-rlaif", action="store_true")
-    run.add_argument("--rlaif-protected-questions", type=Path)
-    for phase in ("base", "sft", "sft-second"):
-        entries.add_parser(phase).add_argument("work", type=Path)
-    args, flags = parser.parse_known_args()
-    env = os.environ.copy()
-    try:
-        if args.phase == "all":
-            if flags or (args.rlaif_protected_questions and not args.prepare_rlaif):
-                parser.error("Invalid workflow options")
-            run_all(args, env)
-        else:
-            argv = stage_command(args.phase, args.work.resolve(), env, flags)
-            os.chdir(ROOT)
-            os.execve(sys.executable, argv, env)
-    except (ValueError, OSError) as error:
-        parser.error(str(error))
-    except subprocess.CalledProcessError as error:
-        print(error, file=sys.stderr)
-        return error.returncode
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

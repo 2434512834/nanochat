@@ -69,6 +69,7 @@ def initialize_checkpoint(directory, *, top_k, latent, shared, dense, bias):
     tokenizer = make_tokenizer(merges=False)
     config = GPTConfig(n_layer=2, n_embd=32, n_head=2, n_kv_head=2, sequence_len=8,
                        vocab_size=tokenizer.get_vocab_size(), experts=4, expert_top_k=top_k,
+                       smear=True, backout=True, residual_lambda=True,
                        shared_expert=shared, expert_latent_dim=latent, first_dense_layers=dense,
                        expert_hidden_dim=24, shared_expert_hidden_dim=48 if shared else None,
                        ffn_hidden_dim=48, compute_dtype="float32", router_bias_rate=bias)

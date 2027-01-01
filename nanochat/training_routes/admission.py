@@ -6,7 +6,7 @@ import math
 import re
 import unicodedata
 
-from data.document_identity import DOCUMENT_FIELDS, document_ids, identity_value, lineage_keys
+from data.document_identity import DOCUMENT_FIELDS as DOCUMENT_FIELDS, document_ids, identity_value, lineage_keys
 from data.session_identity import compact_hash, session_keys
 
 

@@ -49,7 +49,7 @@ class QwenSparseAttention(CausalSelfAttention):
         if not self.reference_selection:
             return apply_rotary_emb(x, cos, sin)
         dim = min(self.rotary_dim, x.size(-1))
-        head = apply_rotary_emb(x[..., :dim], cos[..., :dim // 2], -sin[..., :dim // 2])
+        head = apply_rotary_emb(x[..., :dim], cos[..., :dim // 2], sin[..., :dim // 2])
         return torch.cat((head, x[..., dim:]), -1)
 
     def project(self, x, cos_sin):
@@ -66,7 +66,7 @@ class QwenSparseAttention(CausalSelfAttention):
         if self.reference_selection:
             weight = self.query_scale if query else self.key_scale
             return (F.rms_norm(x.float(), (self.index_dim,), eps=1e-6) * weight).to(x.dtype)
-        return F.rms_norm(x, (self.index_dim,))
+        return F.rms_norm(x, (self.index_dim,), eps=1e-6)
 
     def _mask(self, iq, ik, cos, sin, document_mask, *, compact=False):
         b, s, d = ik.shape

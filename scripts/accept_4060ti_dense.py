@@ -12,15 +12,8 @@ import sys
 from filelock import FileLock
 import yaml
 
+from nanochat.task_cache_integrity import file_sha256 as digest
 from scripts.training_cycle import publish
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        value = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(block)
-        return value.hexdigest()
 
 
 INTERRUPT_AFTER_UPDATE = """

@@ -20,8 +20,8 @@ def make_model(**overrides):
 @pytest.mark.parametrize(("architecture", "window", "pairs"), [
     ({}, -1, 36),
     ({"n_kv_head": 2}, -1, 36),
-    ({"use_mla": True, "n_kv_head": 2, "text_profile": "native"}, -1, 36),
-    ({"attention_output_gate": True, "text_profile": "native"}, -1, 36),
+    ({"use_mla": True, "n_kv_head": 2, "text_profile": "native", "smear": True}, -1, 36),
+    ({"attention_output_gate": True, "text_profile": "native", "smear": True}, -1, 36),
     ({"window_pattern": "S", "short_window": 2, "long_window": 8}, 2, 21),
 ])
 def test_logical_attention_matches_causal_window(architecture, window, pairs):
@@ -45,7 +45,7 @@ def test_logical_attention_matches_causal_window(architecture, window, pairs):
 
 @pytest.mark.parametrize(("window", "pairs"), [(-1, 51), (2, 36)])
 def test_packed_documents_and_fixed_sparse_head(window, pairs):
-    model = make_model(text_profile="native")
+    model = make_model(text_profile="native", smear=True)
     model.window_sizes = [(window, 0)]
     report = model.compute_estimate_report(
         formula=LOGICAL_FLOPS_ESTIMATE, batch_size=2, document_lengths=((2, 3, 3), (8,)),

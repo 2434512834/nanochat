@@ -1,4 +1,5 @@
 """Same content budget as fixedpair. Swap instruction wrappers, then use a fresh challenge."""
+import random
 from score import *
 from supplement import write_once
 from corpus import row,trace

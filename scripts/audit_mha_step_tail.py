@@ -1,6 +1,5 @@
 """Single-backend 4K diagnostic. Event spans and profiler kernel activity differ."""
 import argparse
-from collections import Counter
 import json
 import os
 from pathlib import Path

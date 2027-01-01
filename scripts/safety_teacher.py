@@ -1,12 +1,12 @@
 """Produce only independently verifiable local sequence-KD targets."""
 
 import argparse
-from hashlib import sha256
 from pathlib import Path
 import torch
 
 from nanochat.agent.inference import offline
 from nanochat.checkpoint_manager import build_model
+from nanochat.task_cache_integrity import file_sha256
 from scripts.kd_generate import InvalidAnswer, generate
 from scripts.safety_data import bundle, digest, dump
 
@@ -24,11 +24,7 @@ def main():
         a.source_dir, a.source_step, torch.device("cpu"), "eval"
     )
     path = a.source_dir / f"model_{a.source_step:06d}.pt"
-    h = sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1 << 20), b""):
-            h.update(block)
-    source_id = h.hexdigest()
+    source_id = file_sha256(path)
     if not any(
         x["path"] == path.name and x["sha256"] == source_id
         for x in meta["checkpoint_manifest"]["files"]

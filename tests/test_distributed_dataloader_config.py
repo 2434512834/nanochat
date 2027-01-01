@@ -14,14 +14,7 @@ import pytest
 import torch.distributed as dist
 
 from nanochat import dataloader
-
-
-class SyntheticTokenizer:
-    def get_bos_token_id(self):
-        return 0
-
-    def encode(self, documents, *, prepend, num_threads):
-        return [[prepend] + [token] * (1 + token % 8) for token in map(int, documents)]
+from tokenizer_test_helpers import SyntheticTokenizer
 
 
 def _gloo_config_worker(rank, init_file, data_dir, result_dir, case):

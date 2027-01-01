@@ -115,7 +115,7 @@ def test_compact_qsa_matches_masked(multiscale):
     result = layer(x, cs, (-1, 0), None)
     q, k, v = layer.project(x, cs)
     iq = layer.index_q(x).view(2, 129, 4, 8)
-    iq = apply_rotary_emb(F.rms_norm(iq, (8,)), *cs)
+    iq = apply_rotary_emb(F.rms_norm(iq, (8,), eps=1e-6), *cs)
     mask = layer._mask(iq, layer.index_k(x), *(a.expand(2,-1,-1,-1) for a in cs), None)
     full = F.scaled_dot_product_attention(q.transpose(1,2), k.transpose(1,2),
                                           v.transpose(1,2), attn_mask=mask[:, None])

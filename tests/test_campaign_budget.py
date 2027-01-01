@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import nanochat.campaign as campaign_module
+from nanochat.checkpoint_execution import EXECUTION_VERSION_FIELD, TRAINING_EXECUTION_VERSION
 from nanochat.checkpoint_manager import CHECKPOINT_FORMAT_VERSION
 from nanochat.model_config import GPTConfig, bind_model_config
 from nanochat.chat_protocol import SFT_RESUME_VERSION
@@ -29,6 +30,7 @@ def _boundary(step):
     return {
         **bind_model_config(GPTConfig()),
         "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
+        EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION,
         "step": step, "optimizer_ranks": [0],
         "checkpoint_manifest": {"version": 2, "files": [
             {"path": name, "size": 1, "sha256": HASH}

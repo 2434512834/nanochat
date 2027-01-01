@@ -128,8 +128,8 @@ def communication_plan(p, m, t, groups, stages, steps):
             routed = stage["routed_layers"] * steps
             if axis == "pp":
                 # Native x0 and the cached backout hidden state also cross stage boundaries.
-                backout = m.n_layer // 2 if m.backout_mode == "legacy" else (m.n_layer - 1) // 2
-                streams = 1 if m.text_profile == "plain" else 2 + int(hi > backout)
+                backout = m.backout_layer
+                streams = 1 + int(m.residual_lambda) + int(backout is not None and hi > backout)
                 emit(group, "SendRecv", phase, streams * hidden // p.sequence_parallel, steps, dtype)
             elif axis == "tp":
                 if p.sequence_parallel > 1:

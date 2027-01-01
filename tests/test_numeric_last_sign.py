@@ -3,6 +3,7 @@ import json
 import sys
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from eval.fixed_scoring import score_case
@@ -55,20 +56,10 @@ def test_mixed_rlvr_binds_numeric_rule_on_resume(tmp_path, monkeypatch):
         text = next(replies) if temperature else "答案是-2"
         return iter(tok.encode(text) + [tok.encode_special("<|assistant_end|>")])
 
-    class StopAfterOne:
-        polls = iter([False, True])
-        requested = property(lambda self: next(self.polls))
-
-        def install(self):
-            pass
-
-        def restore(self):
-            pass
-
     monkeypatch.setattr(GPT, "generate", generate)
     monkeypatch.setattr(sys, "argv", args)
     with monkeypatch.context() as stop:
-        stop.setattr(stage_train, "StopSignals", StopAfterOne)
+        stop.setattr(stage_train, "StopSignals", stop_sequence(False, True))
         with pytest.raises(SystemExit) as interrupted:
             stage_train.main("rlvr")
         assert interrupted.value.code == 130

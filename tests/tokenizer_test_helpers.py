@@ -19,3 +19,11 @@ def make_tokenizer(change=None, *, merges=True):
         _FIXED_ENCODING_NAME, pat_str=pattern, mergeable_ranks=ranks,
         special_tokens=SPECIAL_TOKEN_IDS_V1,
     ), "<|bos|>")
+
+
+class SyntheticTokenizer:
+    def get_bos_token_id(self):
+        return 0
+
+    def encode(self, documents, *, prepend, num_threads):
+        return [[prepend] + [token] * (1 + token % 8) for token in map(int, documents)]

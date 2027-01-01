@@ -11,7 +11,7 @@ def dense_model(kv=2, device="cpu", dtype="float32"):
     torch.manual_seed(219)
     model = GPT(GPTConfig(n_layer=3, n_head=4, n_kv_head=kv, n_embd=64, sequence_len=64,
                           vocab_size=128, window_pattern="SSL", short_window=4,
-                          compute_dtype=dtype, embedding_precision="C")).to(device)
+                          compute_dtype=dtype, embedding_precision="C", smear=True)).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
     for block in model.transformer.h:

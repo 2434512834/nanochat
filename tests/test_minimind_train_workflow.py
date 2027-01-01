@@ -1,8 +1,9 @@
-"""Verify the MiniMind Python launcher across preparation and committed stages."""
+"""Verify MiniMind preparation and committed training stages."""
 
 import json
 from pathlib import Path
-import sys
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -116,11 +117,14 @@ def test_all_prepares_before_training_and_resumes_bound_dataset(tmp_path, monkey
         "user_config": {"sft_dataset_path": str(saved_data[directory, step])},
     })
 
-    def launch(*flags):
-        monkeypatch.setattr(sys, "argv", ["minimind_train", "all", str(raw), str(work), "zero", *flags])
-        return minimind_train.main()
+    def launch(**options):
+        args = SimpleNamespace(raw=raw, work=work, profile="zero", resume=False,
+                               prepare_only=False, prepare_rlaif=False,
+                               rlaif_protected_questions=None, evaluate=False)
+        vars(args).update(options)
+        return minimind_train.run_all(args, os.environ.copy())
 
-    launch("--prepare-only", "--prepare-rlaif", "--rlaif-protected-questions", str(questions))
+    launch(prepare_only=True, prepare_rlaif=True, rlaif_protected_questions=questions)
     assert "Verified MiniMind zero training inputs" in capsys.readouterr().out
     assert events.index("verify-sft") < events.index("isolate") < events.index("scripts.prepare_downloads")
     assert events.index("scripts.prepare_downloads") < events.index("verify-rlaif")
@@ -131,15 +135,13 @@ def test_all_prepares_before_training_and_resumes_bound_dataset(tmp_path, monkey
         save_checkpoint("sft", sft_tag, sft_data, step=1, final=False)
     else:
         isolated_coverage["tools"]["complete_tool_episodes"] = 0
-        with pytest.raises(SystemExit) as failure:
-            launch("--resume")
-        assert failure.value.code == 2
-        assert "complete executable tool coverage" in capsys.readouterr().err
+        with pytest.raises(ValueError, match="complete executable tool coverage"):
+            launch(resume=True)
         assert not training
         isolated_coverage["tools"]["complete_tool_episodes"] = 1
 
     events.clear()
-    launch("--resume")
+    launch(resume=True)
     assert f"Final MiniMind zero checkpoint at step 2 ({sft_tag}-id)" in capsys.readouterr().out
     sft_flags = training[-1][1]
     if legacy:
@@ -153,7 +155,7 @@ def test_all_prepares_before_training_and_resumes_bound_dataset(tmp_path, monkey
 
     training.clear()
     events.clear()
-    launch("--resume")
+    launch(resume=True)
     assert capsys.readouterr().out.count("already has a verified final checkpoint") == 2
     assert "scripts.tok_train" in events
     assert not training
@@ -163,5 +165,7 @@ def test_all_prepares_before_training_and_resumes_bound_dataset(tmp_path, monkey
         weights.touch()
         monkeypatch.setenv("MINIMIND_ZERO_WEIGHTS", str(weights))
         (work / "dialogue.json").write_text('{"nanochat_checkpoint":"another-checkpoint"}', encoding="utf-8")
-        assert launch("--resume", "--evaluate") == 2
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            launch(resume=True, evaluate=True)
+        assert failure.value.returncode == 2
         assert "scripts.minimind_workflow" in events and not training

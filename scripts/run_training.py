@@ -11,16 +11,11 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
+from nanochat.validation import positive_int as positive
+
 ROOT = Path(__file__).resolve().parents[1]
 TRAINERS = {"base": "scripts.base_train", "sft": "scripts.chat_sft", "rl": "scripts.chat_rl"}
 GIB = 1024**3
-
-
-def positive(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
 
 
 def command(module, ranks=1):

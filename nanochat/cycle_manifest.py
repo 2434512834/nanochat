@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from eval.fixed_scoring import sha256_file

@@ -4,7 +4,6 @@ import argparse
 from bisect import bisect_right
 from contextlib import ExitStack, nullcontext
 from functools import partial
-import hashlib
 import json
 import math
 import os
@@ -13,7 +12,7 @@ import random
 import time
 
 import torch
-from data.parquet.quality import sha256_file
+from nanochat.task_cache_integrity import file_sha256 as sha256_file
 from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.parallel import StageGroup
@@ -25,8 +24,7 @@ from nanochat.training_routes.context_extension import extension_config, apply_e
 from nanochat.training_routes.fim import FillMiddle, MARKERS, transform_for_source
 from nanochat.training_routes.overlap import ValidationOverlap
 from nanochat.training_routes.exposure import Exposure
-from nanochat.training_routes.admission import SplitGuard, parse_training_json, parse_training_row, rlvr_messages, questions
-from nanochat.training_routes.disk_examples import DiskExamples
+from nanochat.training_routes.admission import SplitGuard, parse_training_row, rlvr_messages, questions
 from nanochat.training_routes.teachers import load_mixture
 
 from nanochat.chat_protocol import chat_protocol_record, chat_resume_binding
@@ -39,57 +37,11 @@ from nanochat.gpu_profiles.execution_mode import add_execution_mode, model_execu
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes.stage_options import parse_routes, preference_beta, stage_settings
 from nanochat.training_routes.objectives import make_objective
-from nanochat.training_routes.sampling import prepare_datasets, draw, hard_window, supervised_tokens_per_example
+from nanochat.training_routes.sampling import (
+    draw, hard_window, load_examples, prepare_datasets, sampling_schedule, supervised_tokens_per_example,
+)
 from nanochat.training_routes.decay import check_stage_lr, decay_fraction
 from nanochat.training_routes.fairness import FairSampler, checked_weight_total
-
-
-def load_examples(path, encode, *, storage=None, expected_sha256=None):
-    digest = hashlib.sha256()
-    teachers = {}
-    examples = [] if storage is None else DiskExamples(storage)
-    with path.open("rb") as stream:
-        for line_number, line in enumerate(stream, 1):
-            digest.update(line)
-            if line.strip():
-                try:
-                    row = parse_training_row(line)
-                    examples.extend(encode(row))
-                    teacher = row.get("teacher")
-                    if isinstance(teacher, str) and teacher.strip():
-                        teachers[teacher] = teachers.get(teacher, 0) + 1
-                except (KeyError, ValueError, TypeError) as error:
-                    raise ValueError(f"{path}:{line_number}: {error}") from error
-    if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
-        raise ValueError(f"Stage input changed during loading after the split audit: {path}")
-    if not examples:
-        raise ValueError(f"{path}: no usable training examples")
-    identity = {"path": str(path.resolve()), "sha256": digest.hexdigest()}
-    if teachers:
-        identity["teacher_counts"] = teachers
-    return examples, identity
-
-
-def sampling_schedule(path, names, steps):
-    raw = path.read_bytes()
-    phases = parse_training_json(raw)
-    if not isinstance(phases, list) or not phases:
-        raise ValueError("Sampling schedule must contain at least one phase")
-    result = {}
-    previous = 0
-    for phase in phases:
-        if not isinstance(phase, dict) or "start_step" not in phase or "weights" not in phase:
-            raise ValueError("Each sampling phase requires start_step and weights")
-        start, weights = phase["start_step"], phase["weights"]
-        if type(start) is not int or not previous < start <= steps or (not result and start != 1):
-            raise ValueError("Sampling phases must start at step 1 and increase within the training run")
-        if not isinstance(weights, dict) or not weights or weights.keys() - names:
-            raise ValueError("Each sampling phase needs weights for known task names")
-        values = tuple(weights.values())
-        checked_weight_total(values)
-        result[start] = (tuple(weights), values)
-        previous = start
-    return result, {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def enable_exact_short_backward(model, *, connect_zero_gradients=False):
@@ -104,7 +56,7 @@ def enable_exact_short_backward(model, *, connect_zero_gradients=False):
         layer.exact_short_optimizer = connect_zero_gradients
 
 
-def main(mode):
+def stage_parser(mode: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=f"Run nanochat {mode} from a verified checkpoint", allow_abbrev=False)
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     add_execution_mode(parser)
@@ -167,7 +119,7 @@ def main(mode):
         parser.add_argument("--min-active-trajectories", type=int, default=argparse.SUPPRESS,
                             help="Required trajectories in active groups across ranks (all PPO trajectories)")
         parser.add_argument("--reply-budget", type=int, default=128)
-        from nanochat.training_routes.policy import add_options, check_options
+        from nanochat.training_routes.policy import add_options
         add_options(parser)
         parser.add_argument("--rollout-workers", type=int, default=1)
         parser.add_argument("--prefetch-groups", type=int, default=0)
@@ -182,6 +134,13 @@ def main(mode):
     if mode == "distill":
         parser.add_argument("--dsa-exact-short-backward", action="store_true", default=argparse.SUPPRESS,
                             help="Omit the DSA index surrogate when all keys fit top-k (single-device response CE)")
+    return parser
+
+
+def main(mode: str) -> None:
+    from nanochat.training_routes import agent_audit
+
+    parser = stage_parser(mode)
     args = parse_routes(parser, mode)
     try:
         resolve_execution_args(args)
@@ -200,6 +159,7 @@ def main(mode):
     if mode == "rlvr" and args.adaptive_tasks and not args.sampling_schedule:
         parser.error("Adaptive tasks require a sampling schedule")
     if mode == "rlvr":
+        from nanochat.training_routes.policy import check_options
         check_options(parser, args)
         if getattr(args, "min_active_trajectories", 1) < 1:
             parser.error("min-active-trajectories must be positive")
@@ -725,11 +685,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         step = meta["step"]
         identity = {key: meta.get(key) for key in ("checkpoint_dir", "step", "checkpoint_id")}
         if not identity["checkpoint_id"]:
-            with (directory / f"model_{step:06d}.pt").open("rb") as stream:
-                digest = hashlib.sha256()
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            identity["model_sha256"] = digest.hexdigest()
+            identity["model_sha256"] = sha256_file(directory / f"model_{step:06d}.pt")
         return identity
 
     saved_execution = resume_meta["stage_training"]["settings"] if resume_meta is not None else None
@@ -893,6 +849,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             if mode == "rlvr":
                 from nanochat.training_routes.stage_options import rollout_resume_settings
                 previous_settings = rollout_resume_settings(settings, resume_meta["stage_training"]["settings"])
+                expected = dict(contract, training=dict(binding, settings=previous_settings))
+            elif extend and saved_execution.get("extension_rope") == "native":
+                # Older CPT writers explicitly recorded the only supported extension mode.
+                previous_settings = dict(settings, extension_rope="native")
                 expected = dict(contract, training=dict(binding, settings=previous_settings))
             saved_contract = resume.get("contract")
             validate_stage_optimizer_layout(saved_contract, group.size)

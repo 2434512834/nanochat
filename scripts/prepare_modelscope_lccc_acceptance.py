@@ -1,22 +1,14 @@
 """Make a bounded LCCC engineering sample from accepted ModelScope Parquet."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.task_cache_integrity import file_sha256 as sha256_file
 from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def select_split(source, destination, split, limit, tokenizer, seen):

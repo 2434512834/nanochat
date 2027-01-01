@@ -6,7 +6,6 @@ from io import BytesIO
 import json
 import os
 import pickle
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq

@@ -3,7 +3,7 @@
 import argparse
 
 
-def positive_int(value):
+def positive_int(value: str | int) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")

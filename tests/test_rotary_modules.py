@@ -15,16 +15,7 @@ from nanochat.training_routes.context_extension import apply_extension, extensio
 from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
 from test_checkpoint_manager import make_tokenizer
-
-
-@pytest.fixture(autouse=True)
-def _strict_fp32():
-    previous = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision("highest")
-    try:
-        yield
-    finally:
-        torch.set_float32_matmul_precision(previous)
+from training_fixtures import strict_fp32 as strict_fp32
 
 
 def _config(**options):
@@ -83,10 +74,10 @@ def test_partial_rotation_matches_fp64_complex_reference():
     frequencies = 1_000_000 ** (-2 * pairs / width)
     gain = 1.2
     angles = torch.outer(torch.arange(12, dtype=torch.float64), frequencies)
-    phase = torch.polar(torch.ones_like(angles), -angles)[None, :, None, :]
+    phase = torch.polar(torch.ones_like(angles), angles)[None, :, None, :]
     assert model.cos.shape == model.sin.shape == phase.shape
     torch.testing.assert_close(model.cos, phase.real.float())
-    torch.testing.assert_close(model.sin, -phase.imag.float())
+    torch.testing.assert_close(model.sin, phase.imag.float())
 
     x = torch.randn(2, 12, 128, requires_grad=True)
     q, k, v = attention.project(x, (model.cos, model.sin))
@@ -95,7 +86,7 @@ def test_partial_rotation_matches_fp64_complex_reference():
         first, second = raw[..., :width].chunk(2, dim=-1)
         prefix = torch.complex(first, second) * phase
         rotated = torch.cat([prefix.real, prefix.imag, raw[..., width:]], dim=-1)
-        rms = (rotated.square().mean(-1, keepdim=True) + torch.finfo(torch.float32).eps).sqrt()
+        rms = (rotated.square().mean(-1, keepdim=True) + 1e-6).sqrt()
         expected = gain * rotated / rms
         torch.testing.assert_close(actual, expected.float(), atol=3e-6, rtol=5e-6)
     torch.testing.assert_close(v, attention.c_v(x).view_as(v), atol=0, rtol=0)

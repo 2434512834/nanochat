@@ -40,6 +40,7 @@ def test_muon_adamw_update_and_reload(device, dtype):
     torch.manual_seed(42)
     model = GPT(GPTConfig(n_layer=3, n_embd=64, n_head=4, n_kv_head=4, sequence_len=32,
                           dsa_top_k=8, ffn_activation="swiglu", vocab_size=128,
+                          smear=True, backout=True, residual_lambda=True,
                           compute_dtype=dtype)).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")

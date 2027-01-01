@@ -27,7 +27,8 @@ from nanochat.checkpoint_manager import (
 from nanochat.checkpoint_selection import require_completed_checkpoint
 from nanochat.common import resolve_precision_policy
 from nanochat.training_routes.admission import parse_training_row
-from scripts.chat_sft_core import validate_sft_final_eval_report, validate_training_rng_snapshot
+from nanochat.training.sft_validation import validate_sft_final_eval_report
+from nanochat.training.rng import validate_training_rng_snapshot
 
 
 STAGES = ("base", "base_eval", "sft", "sft_eval")

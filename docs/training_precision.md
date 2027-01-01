@@ -9,7 +9,11 @@
 
 BASE 使用 `python -m scripts.base_train`，SFT 使用 `python -m scripts.chat_sft`。SFT 当前只提供 FP32、BF16 和 FP32-TF32；FP8 训练路径只在 BASE 中实现。`auto` 在支持 BF16 的 CUDA 上选 BF16，其他设备选 FP32。显式 BF16 在不支持的设备上报错。`--strict-fp32` 是旧命令的严格模式别名，不能与 `--fp32-matmul-mode=tf32` 并用。`NANOCHAT_TRAIN_DTYPE` 和 `NANOCHAT_DTYPE` 只接受正式 dtype；FP16 会报错。
 
-## 可学习 RMSNorm
+## RMSNorm
+
+常规 RMSNorm 显式使用 `eps=1e-6`，在 FP32 和 BF16 下使用相同的 epsilon。
+
+### 可学习 RMSNorm
 
 BASE 默认关闭 `--learned-rms-norm`。新训练可同时指定 `--learned-rms-norm --rms-norm-eps=1e-6`，也可在训练 JSON 中设置 `learned_rms_norm` 和 `rms_norm_eps`。开启后，注意力前、FFN 前和最终 RMSNorm 使用初始值为 1 的逐通道缩放。复用 Dense Q/K 投影的层另有两组逐 head 维度的权重，在 RoPE 前使用。RMS 统计用 FP32，输出转回激活 dtype。新缩放权重使用独立的无权重衰减 AdamW 参数组。四流门控沿用自身的可学习缩放，其他注意力变体沿用各自的内部归一化。[Qwen3 参考实现](https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/qwen3/modeling_qwen3.py)
 

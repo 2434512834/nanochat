@@ -4,6 +4,9 @@ import math
 from nanochat.attention.config import QSA_TRAIN_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
 from .rotary import parse_position, validate_rotary
 
+NATIVE_MIXING_OPTIONS = ("smear", "backout", "residual_lambda")
+NATIVE_MIXING_PROFILES = ("native", "kimi-pro")
+
 # Default fields are omitted from canonical JSON to preserve existing SHA-256 bindings.
 DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tpa_rank=2,
                 attention_output_gate=False,
@@ -11,6 +14,7 @@ DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tp
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
                 attention_dropout=0.0, position=None, tie_word_embeddings=False,
                 learned_rms_norm=False, rms_norm_eps=1e-6,
+                smear=False, backout=False, residual_lambda=False,
                 first_dense_layers=0, expert_hidden_dim=None, shared_expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
                 dsa_score_gap=None, index_refresh_threshold=None, qsa_multiscale=False, qsa_adaptive=False, csa_learned_pool=False,
@@ -36,6 +40,13 @@ def architecture_options(parser):
                         help="Initialization only, never overwrite a loaded residual coefficient.")
     parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro", "minimind3"),
                         default="native", help="Select the text model's normalization, RoPE, and residual rules")
+    for name, help_text in (
+        ("smear", "Mix in the previous token embedding"),
+        ("backout", "Subtract a learned fraction of the mid-layer residual"),
+        ("residual_lambda", "Learn per-layer residual scaling and input embedding mixing"),
+    ):
+        parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction,
+                            default=DEFAULTS[name], help=f"{help_text} (default: off)")
     parser.add_argument("--tie-word-embeddings", action=argparse.BooleanOptionalAction, default=False,
                         help="Share the token embedding with the output projection")
     parser.add_argument("--learned-rms-norm", action=argparse.BooleanOptionalAction,
@@ -154,6 +165,12 @@ def resolve_model_type(parser, args, *, experts_supplied, checkpoint=None):
 
 
 def validate_extensions(c):
+    for name in NATIVE_MIXING_OPTIONS:
+        enabled = getattr(c, name)
+        if type(enabled) is not bool:
+            raise ValueError(f"{name} must be boolean")
+        if enabled and c.text_profile not in NATIVE_MIXING_PROFILES:
+            raise ValueError(f"{name} requires the native or kimi-pro text profile")
     if type(c.learned_rms_norm) is not bool:
         raise ValueError("learned_rms_norm must be boolean")
     if (type(c.rms_norm_eps) not in (int, float)

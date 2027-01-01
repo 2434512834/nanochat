@@ -11,19 +11,8 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
 from scripts import launch_text
 from test_checkpoint_manager import make_tokenizer
+from training_fixtures import strict_fp32 as strict_fp32
 from test_quality_routes import DEVICES
-
-
-@pytest.fixture(autouse=True)
-def _strict_fp32():
-    # CUDA checkpoint loads can enable TF32. Keep the FP32 cache oracle
-    # independent of test order and restore the caller's policy afterwards.
-    previous = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision("highest")
-    try:
-        yield
-    finally:
-        torch.set_float32_matmul_precision(previous)
 
 
 def config():

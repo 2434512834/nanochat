@@ -1,5 +1,5 @@
 """Independent data and score checks. Execute with system python3 on WSL."""
-import csv,hashlib,json,re,sys,unicodedata,ast
+import csv,hashlib,json,re,sys,unicodedata
 from pathlib import Path
 from collections import Counter,defaultdict
 def read(p):return json.loads(p.read_text(encoding="utf8"))

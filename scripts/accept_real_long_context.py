@@ -14,6 +14,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
+from nanochat.task_cache_integrity import file_sha256 as _sha256
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataset import get_parquet_paths
 from nanochat.run_identity import source_fingerprint
@@ -25,14 +26,6 @@ LENGTHS = (8192, 32768, 131072, 524288, 1048576)
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "long-context"
 INTERRUPTED = 75
-
-
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while data := stream.read(1024 * 1024):
-            digest.update(data)
-    return digest.hexdigest()
 
 
 def _write_json(path, obj):

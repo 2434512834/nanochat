@@ -1,4 +1,5 @@
 """Build the actual training architecture on meta tensors before allocating weights."""
+import math
 import warnings
 
 import torch
@@ -83,6 +84,61 @@ def build_model_meta(args, depth, attention, vocab_size, dtype, *, aspect_ratio=
     with torch.device("meta"):
         model_meta = GPT(config)
     return model_meta
+
+
+def get_scaling_params(m):
+    # The preflight uses only parameter shapes, so a meta model gives the same count.
+    counts = m.num_scaling_params()
+    return counts["transformer_matrices"] + counts["lm_head"]
+
+
+def resolve_training_batch(m, *, args, parser, build_reference, world_size, gpu_profile, auto_microbatch):
+    """Resolve scaling targets and update args.device_batch_size before allocating weights."""
+    from nanochat.common import print0
+    from nanochat.gpu_profiles import memory
+    from nanochat.training_config import (
+        BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, accumulation_plan, align_base_batch_size,
+    )
+
+    scaling_params = get_scaling_params(m)
+    ratio = args.target_param_data_ratio
+    target_tokens = int(ratio * scaling_params) if ratio > 0 else None
+    # The scaling reference must satisfy Smear's minimum width even when the
+    # requested model reaches it by using more layers with a smaller aspect ratio.
+    reference_width = math.ceil(12 * args.aspect_ratio / args.head_dim) * args.head_dim
+    reference_aspect = args.aspect_ratio if reference_width >= 24 else 2
+    d12_ref = build_reference(12, "mha", aspect_ratio=reference_aspect)
+    reference_params = get_scaling_params(d12_ref)
+    d_ref = (ratio if ratio > 0 else BASE_DEFAULT_DATA_RATIO) * reference_params
+    b_ref = BASE_REFERENCE_BATCH_SIZE
+    batch_size = args.total_batch_size
+    if target_tokens == 0 and args.num_iterations == -1 and args.target_flops == -1:
+        parser.error("--target-param-data-ratio gives zero target tokens; increase the ratio")
+    if batch_size is None:
+        # Resolve the device limit first, so reducing it cannot introduce accumulation.
+        if auto_microbatch and gpu_profile:
+            args.device_batch_size = min(gpu_profile.microbatch, args.device_batch_size)
+        batch_size = args.device_batch_size * args.max_seq_len * world_size
+    elif batch_size == -1:
+        # Power Lines scaling, rounded to the nearest power of two.
+        batch_size_ratio = target_tokens / d_ref if target_tokens else scaling_params / reference_params
+        predicted_batch_size = b_ref * batch_size_ratio ** 0.383
+        microbatch_tokens = args.max_seq_len * world_size * (1 if auto_microbatch else args.device_batch_size)
+        batch_size = 2 ** round(math.log2(predicted_batch_size))
+        batch_size = align_base_batch_size(batch_size, microbatch_tokens)
+        print0(f"Auto-computed optimal batch size: {batch_size:,} tokens")
+    if auto_microbatch and args.total_batch_size is not None:
+        args.device_batch_size = memory.select_microbatch(
+            gpu_profile, batch_size, args.max_seq_len, world_size, args.device_batch_size)
+    try:
+        local_tokens, world_tokens, grad_steps = accumulation_plan(
+            batch_size, args.device_batch_size, args.max_seq_len, world_size,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if args.eval_every > 0 and args.eval_tokens < world_tokens:
+        parser.error(f"--eval-tokens must be at least {world_tokens} for the current batch and world size.")
+    return scaling_params, target_tokens, d_ref, b_ref, batch_size, local_tokens, world_tokens, grad_steps
 
 
 def preview_model(args, vocab_size, dtype):

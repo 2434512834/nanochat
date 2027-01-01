@@ -90,7 +90,7 @@ def _require_base_final(directory, step, metadata):
 
 
 def _require_sft_final(directory, step, metadata):
-    from scripts.chat_sft_core import validate_sft_final_eval_report
+    from nanochat.training.sft_validation import validate_sft_final_eval_report
 
     manifest = _run_manifest(directory, "sft", metadata)
     saved = metadata["sft_resume"]

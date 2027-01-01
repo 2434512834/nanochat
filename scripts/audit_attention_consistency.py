@@ -87,7 +87,7 @@ def kda_frontend():
     x, _ = next(batches(128, 319))
     attention = model.transformer.h[0].attn
     with torch.no_grad():
-        normed = F.rms_norm(model.transformer.wte(x).bfloat16(), (512,))
+        normed = F.rms_norm(model.transformer.wte(x).bfloat16(), (512,), eps=1e-6)
         raw, taps, _, _ = attention.project_inputs(normed)
         taps = taps.bfloat16()
         frames = F.pad(raw, (0, 0, 3, 0)).unfold(1, 4, 1)

@@ -4,7 +4,57 @@ import hashlib
 import json
 from array import array
 import torch
+from .admission import parse_training_json, parse_training_row
 from .disk_examples import DiskExamples
+from .fairness import checked_weight_total
+
+
+def load_examples(path, encode, *, storage=None, expected_sha256=None):
+    digest = hashlib.sha256()
+    teachers = {}
+    examples = [] if storage is None else DiskExamples(storage)
+    with path.open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            digest.update(line)
+            if line.strip():
+                try:
+                    row = parse_training_row(line)
+                    examples.extend(encode(row))
+                    teacher = row.get("teacher")
+                    if isinstance(teacher, str) and teacher.strip():
+                        teachers[teacher] = teachers.get(teacher, 0) + 1
+                except (KeyError, ValueError, TypeError) as error:
+                    raise ValueError(f"{path}:{line_number}: {error}") from error
+    if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+        raise ValueError(f"Stage input changed during loading after the split audit: {path}")
+    if not examples:
+        raise ValueError(f"{path}: no usable training examples")
+    identity = {"path": str(path.resolve()), "sha256": digest.hexdigest()}
+    if teachers:
+        identity["teacher_counts"] = teachers
+    return examples, identity
+
+
+def sampling_schedule(path, names, steps):
+    raw = path.read_bytes()
+    phases = parse_training_json(raw)
+    if not isinstance(phases, list) or not phases:
+        raise ValueError("Sampling schedule must contain at least one phase")
+    result = {}
+    previous = 0
+    for phase in phases:
+        if not isinstance(phase, dict) or "start_step" not in phase or "weights" not in phase:
+            raise ValueError("Each sampling phase requires start_step and weights")
+        start, weights = phase["start_step"], phase["weights"]
+        if type(start) is not int or not previous < start <= steps or (not result and start != 1):
+            raise ValueError("Sampling phases must start at step 1 and increase within the training run")
+        if not isinstance(weights, dict) or not weights or weights.keys() - names:
+            raise ValueError("Each sampling phase needs weights for known task names")
+        values = tuple(weights.values())
+        checked_weight_total(values)
+        result[start] = (tuple(weights), values)
+        previous = start
+    return result, {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 # Bound device scalar retention even when --hard-candidates spans a large dataset.

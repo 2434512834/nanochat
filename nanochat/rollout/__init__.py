@@ -8,7 +8,7 @@ import torch
 
 from eval.numeric_answers import numeric_reference
 from nanochat.rewards import score, suspicious, validate
-from nanochat.agent.session import Session, transition, validate_interactive
+from nanochat.agent.session import Session, transition as transition, validate_interactive
 
 
 class InvalidReward(ValueError):

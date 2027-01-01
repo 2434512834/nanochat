@@ -9,11 +9,12 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 import torch.distributed as dist
 
 from nanochat.checkpoint_manager import (
-    CheckpointError, find_last_step, load_checkpoint, load_optimizer_checkpoint, save_checkpoint,
+    CheckpointError, find_last_step, load_checkpoint, save_checkpoint,
 )
 from nanochat.checkpoint_execution import STAGE_RESUME_VERSION
 from nanochat.common import portable_precision, resolve_precision_policy
@@ -273,18 +274,7 @@ def test_cpt_hard_window_and_probe_do_not_change_resumed_trajectory(tmp_path, mo
     full, resumed = tmp_path / "full", tmp_path / "resumed"
     run(full)
     with monkeypatch.context() as stop:
-        polls = iter([False, True])
-
-        class Stop:
-            requested = property(lambda self: next(polls))
-
-            def install(self):
-                pass
-
-            def restore(self):
-                pass
-
-        stop.setattr(stage_train, "StopSignals", Stop)
+        stop.setattr(stage_train, "StopSignals", stop_sequence(False, True))
         with pytest.raises(SystemExit) as error:
             run(resumed, "--checkpoint-preflight")
         assert error.value.code == 130

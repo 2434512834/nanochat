@@ -14,8 +14,16 @@ from itertools import islice
 import math
 import random
 
-import numpy as np
-import torch
+from nanochat.training.rng import (
+    decode_training_rng,
+    capture_training_rng as capture_training_rng,
+    restore_training_rng as restore_training_rng,
+    validate_training_rng_snapshot as validate_training_rng_snapshot,
+)
+from nanochat.training.sft_validation import (
+    validation_rejection,
+    validate_sft_final_eval_report as validate_sft_final_eval_report,
+)
 
 from nanochat.chat_protocol import (
     SFT_RESUME_VERSION, UnsupportedChatFieldError, render_complete_supervised_prefix, validate_chat_fields,
@@ -45,92 +53,6 @@ def set_bf16_sft_adamw_epsilon(optimizer):
             # Keep tiny quantization perturbations from immediately becoming a
             # nearly full sign update after the first moment bias correction.
             group["eps"] = 1e-8
-
-
-def capture_training_rng(device):
-    """Capture the process RNGs at a committed SFT update boundary as JSON data."""
-    device_type = torch.device(device).type
-    numpy_kind, numpy_keys, numpy_pos, numpy_has_gauss, numpy_cached_gaussian = np.random.get_state()
-    return {
-        "torch_cpu": torch.get_rng_state().tolist(),
-        "torch_cuda": torch.cuda.get_rng_state(device).tolist() if device_type == "cuda" else None,
-        "python": random.getstate(),
-        "numpy": {
-            "kind": numpy_kind,
-            "keys": numpy_keys.tolist(),
-            "pos": numpy_pos,
-            "has_gauss": numpy_has_gauss,
-            "cached_gaussian": numpy_cached_gaussian,
-        },
-    }
-
-
-def _rng_byte_tensor(value, name):
-    if (not isinstance(value, list) or not value or
-            any(type(byte) is not int or not 0 <= byte <= 255 for byte in value)):
-        raise ValueError(f"SFT RNG {name} must be a nonempty byte list")
-    return torch.tensor(value, dtype=torch.uint8)
-
-
-def _decode_training_rng(state, device):
-    """Validate a JSON-decoded snapshot without changing process RNGs."""
-    if not isinstance(state, dict):
-        raise ValueError("SFT RNG snapshot must be an object")
-    device_type = torch.device(device).type
-    cpu = _rng_byte_tensor(state.get("torch_cpu"), "torch_cpu")
-    cuda_value = state.get("torch_cuda")
-    if device_type == "cuda":
-        cuda = _rng_byte_tensor(cuda_value, "torch_cuda")
-    elif cuda_value is not None:
-        raise ValueError("SFT RNG CUDA state disagrees with the current device")
-    else:
-        cuda = None
-
-    python_value = state.get("python")
-    if (not isinstance(python_value, (list, tuple)) or len(python_value) != 3 or
-            not isinstance(python_value[1], (list, tuple))):
-        raise ValueError("SFT RNG Python state is malformed")
-    python_state = (python_value[0], tuple(python_value[1]), python_value[2])
-    numpy_value = state.get("numpy")
-    if not isinstance(numpy_value, dict):
-        raise ValueError("SFT RNG NumPy state is malformed")
-    keys = numpy_value.get("keys")
-    if (not isinstance(keys, list) or len(keys) != 624 or
-            any(type(key) is not int or not 0 <= key < 2**32 for key in keys)):
-        raise ValueError("SFT RNG NumPy keys must contain 624 uint32 values")
-    numpy_state = (
-        numpy_value.get("kind"), np.asarray(keys, dtype=np.uint32),
-        numpy_value.get("pos"), numpy_value.get("has_gauss"),
-        numpy_value.get("cached_gaussian"),
-    )
-    try:
-        torch.Generator(device="cpu").set_state(cpu)
-        if cuda is not None:
-            torch.Generator(device=device).set_state(cuda)
-        random.Random().setstate(python_state)
-        np.random.RandomState().set_state(numpy_state)
-    except (RuntimeError, TypeError, ValueError) as error:
-        raise ValueError(f"SFT RNG snapshot is invalid: {error}") from error
-    return cpu, cuda, python_state, numpy_state
-
-
-def validate_training_rng_snapshot(state, *, requires_cuda=False):
-    """Check a saved SFT RNG snapshot on CPU, including CUDA bytes if present."""
-    _decode_training_rng({**state, "torch_cuda": None}, "cpu")
-    if requires_cuda:
-        _rng_byte_tensor(state.get("torch_cuda"), "torch_cuda")
-    elif state.get("torch_cuda") is not None:
-        raise ValueError("SFT RNG CUDA state disagrees with the saved device")
-
-
-def restore_training_rng(state, device):
-    """Restore the saved state immediately before the next real SFT window."""
-    cpu, cuda, python_state, numpy_state = _decode_training_rng(state, device)
-    torch.set_rng_state(cpu)
-    if cuda is not None:
-        torch.cuda.set_rng_state(cuda, device)
-    random.setstate(python_state)
-    np.random.set_state(numpy_state)
 
 
 def record_sft_event(recorder, event, *, step, master_process, ddp, **fields):
@@ -200,99 +122,6 @@ def validation_capacity(batch_rows, context, dataset_examples):
     examples = min(dataset_examples, batch_rows * ((context + 1) // 7))
     targets = batch_rows * max(0, context - 4)
     return examples, targets
-
-
-def _validation_rejection(metrics, min_examples, min_targets, min_task_examples, expected_tasks):
-    if metrics.get("coverage_verified") is not True:
-        return "coverage_unverified"
-    if type(metrics.get("evaluated_examples")) is not int or metrics["evaluated_examples"] < min_examples:
-        return "too_few_examples"
-    if type(metrics.get("valid_targets")) is not int or metrics["valid_targets"] < min_targets:
-        return "too_few_targets"
-    task_counts = metrics.get("task_counts") or {}
-    if (not isinstance(task_counts, dict) or any(
-        type(task_counts.get(task)) is not int or task_counts[task] < min_task_examples
-        for task in expected_tasks
-    )):
-        return "missing_task_coverage"
-    return None
-
-
-def validate_sft_final_eval_report(report, step, checkpoint_id, *, metadata, require_qualified=False):
-    if (not isinstance(report, dict) or type(report.get("step")) is not int or report["step"] != step
-            or not isinstance(checkpoint_id, str) or not checkpoint_id
-            or report.get("checkpoint_id") != checkpoint_id):
-        raise ValueError("SFT final evaluation report belongs to a different checkpoint")
-    protocol = metadata.get("sft_eval_protocol")
-    if not isinstance(protocol, dict) or protocol.get("version") != 3:
-        raise ValueError("Unsupported SFT final evaluation protocol; expected version 3")
-    resume = metadata.get("sft_resume") or {}
-    expected = resume.get("data_fingerprint")
-    if (not isinstance(expected, str) or not expected
-            or report.get("evaluation_data_fingerprint") != expected):
-        raise ValueError("SFT final evaluation belongs to different validation data")
-    status = report.get("status")
-    if status not in (
-        "complete", "early_stopped", "evaluation_unqualified", "evaluation_failed",
-    ):
-        raise ValueError("SFT final evaluation has no valid completion status")
-    if status == "evaluation_failed":
-        if require_qualified:
-            raise ValueError("SFT final evaluation failed")
-        if not isinstance(report.get("error"), str) or not report["error"]:
-            raise ValueError("SFT final evaluation failure has no error details")
-        return
-    if (not isinstance(report.get("chatcore"), dict)
-            or any(name not in report or (report[name] is not None and not isinstance(report[name], dict))
-                   for name in ("validation", "test"))):
-        raise ValueError("SFT final evaluation report is incomplete")
-    def valid_metrics(metrics):
-        return (isinstance(metrics, dict) and type(metrics.get("bpb")) in (int, float)
-                and 0 <= metrics["bpb"] < math.inf
-                and all(type(metrics.get(key)) is int and metrics[key] > 0
-                        for key in ("valid_targets", "valid_bytes")))
-
-    val = report["validation"]
-    qualification = val.get("qualification") if isinstance(val, dict) else None
-    if not valid_metrics(val) or not isinstance(qualification, dict) or type(qualification.get("accepted")) is not bool:
-        raise ValueError("SFT final validation needs finite BPB, positive counts and qualification evidence")
-    qualified = qualification["accepted"]
-    if qualified != (status in ("complete", "early_stopped")):
-        raise ValueError("SFT final evaluation status differs from its qualification")
-    config = resume.get("config", {})
-    thresholds = [config.get(name) for name in ("min_val_examples", "min_val_targets", "min_val_task_examples")]
-    expected_tasks = protocol.get("validation_tasks")
-    if (any(type(value) is not int or value < 1 for value in thresholds)
-            or not isinstance(expected_tasks, list) or not expected_tasks
-            or any(not isinstance(task, str) or not task for task in expected_tasks)
-            or sorted(set(expected_tasks)) != expected_tasks):
-        raise ValueError("SFT final evaluation has no valid checkpoint qualification policy")
-    rejection = _validation_rejection(val, *thresholds, expected_tasks)
-    if qualified != (rejection is None):
-        raise ValueError("SFT final validation qualification conflicts with scored coverage")
-    if qualified and (set(val["task_counts"]) - set(expected_tasks)
-                      or sum(val["task_counts"].values()) != val["evaluated_examples"]):
-        raise ValueError("SFT final validation task counts disagree with distinct examples")
-    if require_qualified and not qualified:
-        raise ValueError("SFT final validation did not qualify")
-    if status == "evaluation_unqualified":
-        return
-    if status == "early_stopped":
-        early_stop = resume.get("early_stop_state") or {}
-        if early_stop.get("stopped") is not True or early_stop.get("last_evaluation_step") != step:
-            raise ValueError("SFT final evaluation lacks evidence of qualified early stopping")
-    elif type(resume.get("lr_total_steps")) is not int or resume["lr_total_steps"] != step:
-        raise ValueError("SFT final evaluation does not match the planned update budget")
-    if protocol.get("test_steps", 0) and not valid_metrics(report["test"]):
-        raise ValueError("SFT final evaluation is missing required test metrics")
-    if protocol.get("chatcore_required"):
-        chatcore = report["chatcore"]
-        tasks = chatcore.get("tasks")
-        if (not isinstance(tasks, dict) or not tasks
-                or any(type(chatcore.get(key)) not in (int, float) or not math.isfinite(chatcore[key])
-                       for key in ("overall", "categorical"))
-                or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in tasks.values())):
-            raise ValueError("SFT final evaluation is missing required ChatCORE metrics")
 
 
 def peak_learning_rates(param_groups):
@@ -365,7 +194,7 @@ def advance_early_stopping(state, step, metrics, *, patience, min_delta,
     bpb = metrics.get("bpb")
     if not isinstance(bpb, (int, float)) or not math.isfinite(bpb):
         raise ValueError("SFT validation BPB must be finite")
-    reason = _validation_rejection(metrics, min_examples, min_targets, min_task_examples, expected_tasks)
+    reason = validation_rejection(metrics, min_examples, min_targets, min_task_examples, expected_tasks)
     if reason is not None:
         updated["ineligible_streak"] += 1
         return updated, {"accepted": False, "improved": False, "reason": reason}
@@ -532,7 +361,7 @@ def validate_resume_metadata(state, step, data_fingerprint, config, world_size,
         if item.get("rank") != rank:
             raise ValueError(f"SFT v3 checkpoint has an invalid rank state at rank {rank}")
         try:
-            _decode_training_rng(item.get("rng"), device)
+            decode_training_rng(item.get("rng"), device)
         except ValueError as error:
             raise ValueError(f"SFT v3 checkpoint has invalid rank {rank} RNG state: {error}") from error
     return rank_states

@@ -1,5 +1,5 @@
 """Split by semantic key first. No task ID is presented to the decoder."""
-import hashlib,json,random,re,string
+import json,random,re,string
 from pathlib import Path
 from modules import item
 from variants import EXTRA

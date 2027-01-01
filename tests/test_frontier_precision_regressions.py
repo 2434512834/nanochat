@@ -92,7 +92,8 @@ def _norms():
     torch.random.default_generator.manual_seed(42)
     model = GPT(GPTConfig(n_layer=2, n_head=4, n_kv_head=4, n_embd=128,
                           sequence_len=128, vocab_size=512, dsa_top_k=16,
-                          dsa_backward="visible", compute_dtype="float32", window_pattern="L"))
+                          dsa_backward="visible", compute_dtype="float32", window_pattern="L",
+                          smear=True, backout=True, residual_lambda=True))
     model.init_weights()
     for layer in model.transformer.h:
         torch.nn.init.normal_(layer.attn.c_proj.weight, std=.04)

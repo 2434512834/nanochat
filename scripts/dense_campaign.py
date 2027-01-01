@@ -10,15 +10,8 @@ import shutil
 import subprocess
 from uuid import uuid4
 
+from nanochat.task_cache_integrity import file_sha256 as file_digest
 from scripts.run_training import ROOT, command, positive
-
-
-def file_digest(path):
-    with path.open("rb") as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def sealed_inputs(suite, policy, audit):

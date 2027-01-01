@@ -26,7 +26,6 @@ def run(device, mode, steps, seed):
     model = GPT(cfg).to(device)
     model.init_weights()
     model.configure_attention_backend(device, "sdpa")
-    params = list(model.parameters())
     optimizer = model.setup_optimizer(unembedding_lr=.001, embedding_lr=.001,
                                       matrix_lr=.001, scalar_lr=.001)
     assert {id(p) for g in optimizer.param_groups for p in g["params"]} == {id(p) for p in model.parameters()}

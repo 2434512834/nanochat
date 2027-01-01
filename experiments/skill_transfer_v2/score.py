@@ -106,7 +106,6 @@ def evaluate(folder,codec,test,which="model",prefix="eval"):
 def bench(root,codec,folder):
     test=rows(root/'data/held.jsonl')
     train=rows(root/'data/train.jsonl')
-    from corpus import OPS
     for r in test.copy():
         if r['g']=='switch':
             verb,s=r['q'].split('：')

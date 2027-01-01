@@ -77,7 +77,8 @@ def test_benchmark_single_cache_and_decode_interval(monkeypatch, name, options, 
 
     monkeypatch.setattr(bench, "KVCache", allocate)
     monkeypatch.setattr(model, "forward", record)
-    monkeypatch.setattr(bench, "build_case", lambda *_: (model, tokens, train, {}))
+    logical = model.compute_estimate_report(length, formula=bench.LOGICAL_FLOPS_ESTIMATE, batch_size=tokens.size(0))
+    monkeypatch.setattr(bench, "build_case", lambda *_: (model, tokens, train, {"logical_compute_estimate": logical}))
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: clock.seconds))
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)

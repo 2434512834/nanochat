@@ -1,6 +1,5 @@
 """One shared nanochat decoder with a full 13K head. No target task IDs in prompts."""
-import hashlib,json,random,re,time,os
-from pathlib import Path
+import hashlib,json,re,time,os
 from functools import lru_cache
 from collections import Counter
 import torch

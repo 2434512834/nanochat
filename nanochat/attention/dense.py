@@ -91,13 +91,12 @@ class Linear(nn.Linear):
 
 
 def apply_rotary_emb(x, cos, sin):
-    # note: this rotates by -theta, the transpose of the textbook convention. Functionally
-    # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
+    # Qwen4's x * cos + rotate_half(x) * sin with half-width cosine and sine tables.
     assert x.ndim == 4  # multihead attention
     d = x.shape[3] // 2
-    x1, x2 = x[..., :d], x[..., d:] # split up last dim into two halves
-    y1 = x1 * cos + x2 * sin # rotate pairs of dims
-    y2 = x1 * (-sin) + x2 * cos
+    x1, x2 = x[..., :d], x[..., d:]
+    y1 = x1 * cos - x2 * sin
+    y2 = x2 * cos + x1 * sin
     return torch.cat([y1, y2], 3)
 
 
@@ -244,8 +243,8 @@ class CausalSelfAttention(AttentionBase):
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
         if self.minimind3:
-            q = apply_rotary_emb(self.q_norm(q).float(), cos, -sin).to(q.dtype)
-            k = apply_rotary_emb(self.k_norm(k).float(), cos, -sin).to(k.dtype)
+            q = apply_rotary_emb(self.q_norm(q).float(), cos, sin).to(q.dtype)
+            k = apply_rotary_emb(self.k_norm(k).float(), cos, sin).to(k.dtype)
             return q, k, v
         if self.q_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
@@ -257,7 +256,8 @@ class CausalSelfAttention(AttentionBase):
             q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
             k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
         if self.q_norm is None:
-            q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,))
+            q = F.rms_norm(q, (self.head_dim,), eps=1e-6)
+            k = F.rms_norm(k, (self.head_dim,), eps=1e-6)
         gain = 1.2
         if _softmax_scale is not None:
             # (gain Q) (gain K)^T / sqrt(D) with just one BF16 rounding.

@@ -83,7 +83,7 @@ def test_two_layer_backout_uses_the_configured_block_output(mode, layer):
     torch.manual_seed(811)
     model = GPT(GPTConfig(sequence_len=8, vocab_size=64, n_layer=2, n_head=1,
                           n_kv_head=1, n_embd=32, window_pattern="L",
-                          compute_dtype="float32", backout_mode=mode))
+                          compute_dtype="float32", backout=True, backout_mode=mode))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")
     outputs = []
@@ -104,7 +104,7 @@ def test_two_layer_backout_uses_the_configured_block_output(mode, layer):
 
 def test_single_layer_disables_backout_and_zero_adamw_decay_is_explicit():
     model = GPT(GPTConfig(sequence_len=8, vocab_size=64, n_layer=1, n_head=1,
-                          n_kv_head=1, n_embd=32, window_pattern="L"))
+                          n_kv_head=1, n_embd=32, window_pattern="L", backout=True))
     assert model.backout_layer is None
     assert not model.backout_lambda.requires_grad
     defaults = model.setup_optimizer()

@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import torch
+from nanochat.task_cache_integrity import file_sha256 as sha
 from nanochat.gpt import GPT
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat.chat_protocol import checkpoint_chat_protocol
@@ -20,14 +21,6 @@ def dump(obj):
     return json.dumps(
         obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
     ).encode()
-
-
-def sha(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
 
 
 def layout(c, n, k):

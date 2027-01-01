@@ -16,6 +16,7 @@ from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.budgets import integer
 from nanochat.training_routes.encoding import encode_row
 from nanochat.training_routes.pipeline_audit import stage_sources
+from nanochat.training_ops.formal_registry import NATIVE
 from scripts import mid_train, sft_cycle
 from scripts.training_cli import base_parser
 
@@ -30,7 +31,6 @@ def offline(config):
 
 def missing_assets(spec):
     """Collect missing local files before launching expensive view preparation."""
-    from scripts.training_cycle import NATIVE
     missing = []
 
     def require(stage, path, expected=None, *, parquet=False):
@@ -202,7 +202,6 @@ def _jsonl(path, tok, mode, limit):
 
 
 def _inventory(spec, tok, base, mid):
-    from scripts.training_cycle import NATIVE
     from nanochat.dataset import get_parquet_paths
     import pyarrow.parquet as pq
     result, cache = [], {}

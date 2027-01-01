@@ -8,6 +8,7 @@ from pathlib import Path
 import statistics
 import tempfile
 
+from nanochat.task_cache_integrity import file_sha256 as sha256
 from nanochat.training_routes.admission import parse_training_row
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,14 +27,6 @@ def encode(value):
 
 def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def atomic(path, content):

@@ -536,6 +536,30 @@ def test_learned_rms_norm_persists_through_base_resume(tmp_path):
     assert {"final_norm.weight", "transformer.h.0.attn.q_norm.weight"} <= weights.keys()
 
 
+def test_native_mixing_switches_persist_through_base_resume(tmp_path):
+    from nanochat.model_config import parse_model_config
+
+    root = tmp_path / "base"
+    _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=True, steps=2, save_every=1)
+    fresh = _run_training([*args, "--smear", "--residual-lambda"],
+                          base_dir=root, send_signal=True, profile=False)
+    assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+    checkpoint = root / "base_checkpoints/periodic"
+    first = json.loads((checkpoint / "meta_000001.json").read_bytes())
+    config = parse_model_config(first, require_digest=True)
+    assert config.smear and config.residual_lambda and not config.backout
+
+    conflict = _run_training([*args, "--resume", "--no-smear"],
+                             base_dir=root, send_signal=False, profile=False)
+    assert conflict.returncode == 2
+    assert "smear conflicts with the checkpoint architecture" in conflict.stderr
+    resumed = _run_training([*args, "--resume"], base_dir=root, send_signal=False, profile=False)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    final = json.loads((checkpoint / "meta_000002.json").read_bytes())
+    assert final["model_config_sha256"] == first["model_config_sha256"]
+
+
 @pytest.mark.parametrize("failure", ["validation", "core", "missing", "preview", "exit", "checkpoint", "finalize", "labels"])
 def test_base_final_quality_failure_keeps_recoverable_weights(tmp_path, monkeypatch, failure):
     root = tmp_path / "base"

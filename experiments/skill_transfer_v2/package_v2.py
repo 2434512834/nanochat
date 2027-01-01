@@ -1,7 +1,6 @@
 """Local archives. The weights overlay and research archive share the same relative paths."""
 from audit import *
 from zipfile import ZipFile,ZIP_STORED,ZIP_DEFLATED
-import shutil
 root=Path(sys.argv[1])
 source=Path(__file__).parent
 summary=read(root/"summary.json")

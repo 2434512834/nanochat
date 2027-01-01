@@ -37,7 +37,7 @@ class SharedKVAttention(nn.Module):
 
     def _rotate(self, x, cos_sin):
         heads = x.unflatten(-1, (self.n_head, self.head_dim))
-        return F.rms_norm(apply_rotary_emb(heads, *cos_sin), (self.head_dim,)) * 1.2
+        return F.rms_norm(apply_rotary_emb(heads, *cos_sin), (self.head_dim,), eps=1e-6) * 1.2
 
     def forward(self, x, cos_sin, window_size, kv_cache, attention_backend=None,
                 document_mask=None, *, _validated_pos=None, shared):

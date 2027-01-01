@@ -37,7 +37,7 @@ def test_hprope_matches_native_frequency_formula_and_leaves_tail(base, factor, w
     raw_q, raw_k, _ = attention.project(x, (model.cos[:, :1], model.sin[:, :1]))
     angles = torch.outer(torch.arange(8, dtype=torch.float64),
                          base ** (-torch.arange(0, width, 2, dtype=torch.float64) / width))
-    phase = torch.polar(torch.ones_like(angles), -angles)[None, :, None, :]
+    phase = torch.polar(torch.ones_like(angles), angles)[None, :, None, :]
     for raw, rotated in ((raw_q, q), (raw_k, k)):
         first, second = raw[..., :width].double().chunk(2, dim=-1)
         expected = torch.complex(first, second) * phase

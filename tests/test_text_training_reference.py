@@ -11,7 +11,7 @@ from nanochat.gpt import GPT, GPTConfig
 
 
 def _rms(x):
-    return x * (x.square().mean(-1, keepdim=True) + torch.finfo(torch.float32).eps).rsqrt()
+    return x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
 
 
 def _native_logits(model, tokens, documents, *, dtype=torch.float64, quantize=False):
@@ -39,7 +39,7 @@ def _native_logits(model, tokens, documents, *, dtype=torch.float64, quantize=Fa
     def rotate(x):
         a, b = operand(x).chunk(2, dim=-1)
         c, s = operand(phase.cos())[None, :, None, :], operand(phase.sin())[None, :, None, :]
-        return torch.cat((a * c + b * s, b * c - a * s), dim=-1)
+        return torch.cat((a * c - b * s, b * c + a * s), dim=-1)
 
     w = dict(model.named_parameters())
     native = config.text_profile == "native"
@@ -83,7 +83,8 @@ def test_native_gqa_logits_loss_gradients_and_update_against_fp64(record_propert
         torch.manual_seed(342)
         config = GPTConfig(n_layer=2, n_head=2, n_kv_head=1, n_embd=64, vocab_size=35,
                            sequence_len=8, window_pattern="L", ffn_hidden_dim=96, ffn_activation="swiglu",
-                           embedding_precision="C", compute_dtype="float32")
+                           embedding_precision="C", compute_dtype="float32",
+                           smear=True, backout=True, residual_lambda=True)
         model = GPT(config)
         model.init_weights()
         model.configure_attention_backend("cpu", "sdpa")

@@ -1,5 +1,7 @@
 # Bash reads these files directly from Windows checkouts mounted in WSL.
 *.sh text eol=lf
+.github/workflows/*.yml text eol=lf
+*.png binary
 
 # Teacher manifests validate the exact bytes of prompt and response files.
 data/teachers/**/*.jsonl text eol=lf

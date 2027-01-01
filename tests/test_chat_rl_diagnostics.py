@@ -8,7 +8,6 @@ import torch.distributed as dist
 
 from nanochat.engine import Engine
 from nanochat.gpt import GPT, GPTConfig
-from scripts.chat_rl_config import validate_runtime_config
 from scripts.chat_rl_diagnostics import (
     ActionTrace, PolicyAudit, WindowStats, reduce_action_stats, score_group, validate_rank_settings,
 )

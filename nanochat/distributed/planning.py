@@ -152,12 +152,13 @@ def _stage(p, m, t, index):
         if m.conditional_embedding:
             add("control", (d, 4))
     if m.text_profile == "native":
-        add("resid_and_x0", (count,), 2)
+        add("resid_and_x0", (count,), 2, kind=None if m.residual_lambda else "frozen")
         if lo == 0:
-            add("smear_gate", (1, 24))
-            add("smear_lambda", (1,))
+            smear_kind = None if m.smear else "frozen"
+            add("smear_gate", (1, 24), kind=smear_kind)
+            add("smear_lambda", (1,), kind=smear_kind)
         if hi == m.n_layer:
-            add("backout_lambda", (1,), kind="frozen" if m.n_layer == 1 and m.backout_mode != "legacy" else None)
+            add("backout_lambda", (1,), kind=None if m.backout_layer is not None else "frozen")
     if m.learned_rms_norm:
         add("block_norm", (d,), 2 * count)
         add("query_key_norm", (m.attention_head_dim,), 2 * count)

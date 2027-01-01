@@ -45,7 +45,8 @@ def test_whole_sequence_packed_sdpa_matches_separate_documents(monkeypatch, kv_h
     torch.manual_seed(105)
     length = 15
     config = GPTConfig(sequence_len=length, vocab_size=64, n_embd=32, n_layer=2, n_head=2,
-                       n_kv_head=kv_heads, window_pattern="SL", short_window=5, compute_dtype="float32")
+                       n_kv_head=kv_heads, window_pattern="SL", short_window=5, compute_dtype="float32",
+                       smear=True, backout=True, residual_lambda=True)
     model = GPT(config)
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")

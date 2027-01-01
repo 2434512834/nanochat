@@ -38,14 +38,15 @@ jobs:
           .venv/bin/ruff check nanochat scripts data eval advanced_llm tests experiments tasks rsi
           .venv/bin/ruff format --check nanochat/__main__.py nanochat/data_profile.py scripts/run_training.py
           test "$(git ls-files '*.sh' | sort)" = "$(printf '%s\n' runs/a100.sh runs/a800.sh runs/consumer.sh)"
-          bash -n runs/a100.sh
-          bash -n runs/a800.sh
-          bash -n runs/consumer.sh
+          for launcher in runs/*.sh; do bash -n "$launcher"; done
+          .venv/bin/python -m nanochat --help
       - name: Run CPU regressions
         run: |
           .venv/bin/python -m pytest -q \
             tests/test_data_profile.py tests/test_training_config.py tests/test_model_config.py \
             tests/test_gpu_profiles.py tests/test_training_launchers.py tests/test_launch_text.py \
+            tests/test_training_entrypoints.py tests/test_checkpoint_execution.py \
+            tests/test_attention_sink_probe.py tests/test_bench_attention_cache.py tests/test_cpt_routes.py \
             tests/test_checkpoint_manager.py tests/test_checkpoint_selection.py tests/test_dataloader_resume.py \
             tests/test_kv_cache_gpt.py tests/test_gqa_fp64_reference.py tests/test_lora.py \
             tests/test_quantization_native.py tests/test_continual.py tests/test_review_candidates.py \

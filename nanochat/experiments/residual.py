@@ -87,7 +87,7 @@ class DepthMixer(nn.Module):
 
     def forward(self, x, output):
         """Learned residual update, exposing the applied gain to probe hooks."""
-        gain = 2 * F.linear(F.rms_norm(x, (x.size(-1),)), self.gate.to(x.dtype)).float().sigmoid()
+        gain = 2 * F.linear(F.rms_norm(x, (x.size(-1),), eps=1e-6), self.gate.to(x.dtype)).float().sigmoid()
         gain = gain.to(x.dtype)
         return x + gain * (output - x), gain
 

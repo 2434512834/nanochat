@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from nanochat.common import print0, COMPUTE_DTYPE, compute_dtype_from_name, compute_dtype_name
 from nanochat.flash_attention import (
     flash_attn as flash_attn, resolve_attention_backend, preflight_attention_backend,
-    SDPA, SDPA_AUTO, NATIVE_SDPA, check_cached_attention_backend, packed_document_attention_masks,
+    SDPA as SDPA, SDPA_AUTO as SDPA_AUTO, NATIVE_SDPA, check_cached_attention_backend, packed_document_attention_masks,
 )
 from nanochat.attention.dense import CausalSelfAttention, LearnedRMSNorm, Linear, apply_rotary_emb as apply_rotary_emb
 from nanochat.attention.mla import MultiHeadLatentAttention
@@ -28,7 +28,7 @@ from nanochat.model_stats import ModelStats
 from nanochat.residual import StreamGate
 from nanochat.ngram_embedding import BigramEmbedding, LayerNgramEmbedding
 from nanochat.attention import RECURRENT, SHARED, attention_class
-from nanochat.attention.config import LATENT, LINEAR, SHARED_KV, attention_window_sizes
+from nanochat.attention.config import LATENT, LINEAR, SHARED_KV as SHARED_KV, attention_window_sizes
 from nanochat.attention.csa2 import CompressedSparseAttention
 from nanochat.attention.hybrids import GatedDSA, GatedDeltaProduct, GatedMLA, KimiDeltaAttention, SparseMQA
 from nanochat.attention.fa2_train import packed_offsets
@@ -77,7 +77,7 @@ class _GatherSupervised(torch.autograd.Function):
 
 
 def norm(x):
-    return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
+    return F.rms_norm(x, (x.size(-1),), eps=1e-6)
 
 
 def _supervised_cross_entropy(logits, targets, reduction, *, softcapped=False):
@@ -333,25 +333,16 @@ class GPT(ModelStats, nn.Module):
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
         # Separate parameters so they can have different optimizer treatment
-        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
-        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
+        # Keep the checkpoint tensors for disabled terms, frozen and outside the forward graph.
+        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer), requires_grad=config.residual_lambda)
+        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer), requires_grad=config.residual_lambda)
         # Smear: mix previous token's embedding into current token (cheap bigram-like info)
         self.ngram = BigramEmbedding(config.ngram_buckets, config.n_embd) if config.ngram_buckets and config.text_profile != "qwen4" else None
-        self.smear_gate = Linear(24, 1, bias=False)
-        self.smear_lambda = nn.Parameter(torch.zeros(1))
+        self.smear_gate = Linear(24, 1, bias=False).requires_grad_(config.smear)
+        self.smear_lambda = nn.Parameter(torch.zeros(1), requires_grad=config.smear)
         # Backout: subtract cached mid-layer residual before final norm to remove low-level features
-        if config.backout_mode == "legacy":
-            self.backout_layer = config.n_layer // 2
-        else:
-            self.backout_layer = (config.n_layer - 1) // 2 if config.n_layer > 1 else None
+        self.backout_layer = config.backout_layer
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1), requires_grad=self.backout_layer is not None)
-        if config.text_profile == "qwen4":
-            # Qwen4 excludes the native residual and smear parameters from the graph.
-            self.resid_lambdas.requires_grad_(False)
-            self.x0_lambdas.requires_grad_(False)
-            self.smear_gate.requires_grad_(False)
-            self.smear_lambda.requires_grad_(False)
-            self.backout_lambda.requires_grad_(False)
 
     @property
     def attention_backend(self):
@@ -978,9 +969,9 @@ class GPT(ModelStats, nn.Module):
                     or kv_cache.k_cache.device != idx.device or getattr(kv_cache, 'compute_dtype', kv_cache.k_cache.dtype) != self.compute_dtype):
                 raise ValueError("KV cache is incompatible with this model and input")
             prev = kv_cache.prev_embedding
-            if self.config.text_profile in ("plain", "minimind3"):
+            if not self.config.smear and self.config.text_profile != "qwen4":
                 if prev is not None:
-                    raise ValueError("plain KV cache must not contain prev_embedding")
+                    raise ValueError("KV cache with Smear disabled must not contain prev_embedding")
             elif T0 == 0:
                 if prev is not None:
                     raise ValueError("Empty KV cache must not have prev_embedding")
@@ -1045,20 +1036,19 @@ class GPT(ModelStats, nn.Module):
             x = normalize(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
-        if self.config.text_profile in ("plain", "minimind3"):
-            next_embedding = None
-        elif self.config.text_profile == "qwen4":
+        next_embedding = None
+        if self.config.text_profile == "qwen4":
             if kv_cache is not None:
                 # Keep the cache layout compatible with existing native paths.
                 next_embedding = x[:, -1:, :].clone()
-        elif kv_cache is None:
+        elif self.config.smear and kv_cache is None:
             # A single-token prompt has no previous embedding to mix in.
             if T > 1:
                 gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
                 if document_ids is not None:
                     gate = gate * (~starts[:, 1:]).unsqueeze(-1)
                 x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-        else:
+        elif self.config.smear:
             # KV cache inference: read prev embedding from cache, store current for next step
             x_pre_smear = kv_cache.prev_embedding
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
@@ -1074,7 +1064,7 @@ class GPT(ModelStats, nn.Module):
         # Forward the trunk of the Transformer
         if self.stream_readout is not None:
             x = x.unsqueeze(-2).expand(-1, -1, 4, -1)
-        x0 = None if self.config.text_profile in ("plain", "qwen4", "minimind3") else x
+        x0 = x if self.config.residual_lambda else None
         x_backout = None
         penalties = 0
         measured_balance = measured_z_loss = 0
@@ -1123,7 +1113,7 @@ class GPT(ModelStats, nn.Module):
             if i == self.backout_layer:
                 x_backout = x
         if logits_mode != 'none':
-            if x_backout is not None and self.config.text_profile != "qwen4":
+            if x_backout is not None:
                 x = x - self.backout_lambda.to(x.dtype) * x_backout
             if self.stream_readout is not None:
                 x = self.stream_readout(x)

@@ -229,7 +229,6 @@ def test_partition_windows_cover_each_byte():
 
 
 def test_archive_bytes_checked_before_any_loader(boundary):
-    import torch
 
     from nanochat.distributed.archive import FORMAT, _read_archive, _try_io
 

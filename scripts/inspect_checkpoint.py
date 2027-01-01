@@ -16,7 +16,7 @@ from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.gpt import GPT
 from nanochat.training_config import accumulation_plan
 from nanochat.training_routes.admission import parse_training_row
-from scripts.chat_sft_core import validate_sft_final_eval_report
+from nanochat.training.sft_validation import validate_sft_final_eval_report
 
 
 def summarize_checkpoint(run_dir, stage, model_tag, step, *, checkpoint_id=None):

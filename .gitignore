@@ -1,6 +1,9 @@
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.mypy_cache/
+.hypothesis/
+.ipynb_checkpoints/
 .pytest_cache/
 .ruff_cache/
 dev-ignore/
@@ -13,6 +16,10 @@ eval_bundle/
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+.netrc
+.pypirc
 
 # Local setup
 CLAUDE.md
@@ -54,6 +61,11 @@ wandb/
 /docs/training_algorithm_audit/
 /实验报告/
 /checkpoints/
+/base_checkpoints/
+/chatsft_checkpoints/
+/chatrl_checkpoints/
+/.cache/
+/runs-local/
 *.safetensors
 *.ckpt
 *.pt
@@ -63,6 +75,7 @@ wandb/
 *.log
 *.prof
 .coverage
+.coverage.*
 htmlcov/
 /dist/
 /build/

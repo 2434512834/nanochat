@@ -1,5 +1,4 @@
 from results import *
-import math
 
 def make(root):
     d=read(root/"summary.json")

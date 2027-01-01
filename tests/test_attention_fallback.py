@@ -684,7 +684,7 @@ def test_auto_import_failure_is_archived_without_retry(tmp_path, mock_flash_load
     monkeypatch.setattr(fa_module, "_load_flash_attention_3", missing)
     model = SimpleNamespace(
         config=GPTConfig(n_embd=128, n_head=2, n_kv_head=1, sequence_len=16),
-        cos=torch.zeros(1, dtype=torch.bfloat16), window_sizes=[(8, 0)],
+        compute_dtype=torch.bfloat16, window_sizes=[(8, 0)],
     )
     model.configure_attention_backend = GPT.configure_attention_backend.__get__(model)
     with pytest.raises(RuntimeError, match="加载内核失败.*missing extension"):

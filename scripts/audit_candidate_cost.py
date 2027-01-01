@@ -6,7 +6,6 @@ from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 import torch
-from fla.ops.kda import chunk_kda
 from scripts.audit_wy_candidate import corrected
 from scripts.audit_delta_frontend import fla_norm_saved_fp32
 from scripts.audit_mha_step_tail import summarize
@@ -48,6 +47,8 @@ def timed(step):
 
 
 def measure(mode):
+    from fla.ops.kda import chunk_kda
+
     torch.manual_seed(217)
     q,k,v=[torch.randn(1,512,2,64,device="cuda").bfloat16().requires_grad_() for _ in range(3)]
     g=(-torch.rand_like(q,dtype=torch.float32)).requires_grad_()

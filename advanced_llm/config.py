@@ -139,6 +139,10 @@ class Recipe:
             gated_residual=m.gated,
             dsa_top_k=m.sparse_k if "dsa" in m.layers else None,
             attention_dropout=m.dropout,
+            # Keep historical A-series recipes independent of new BASE defaults.
+            smear=True,
+            backout=True,
+            residual_lambda=True,
         )
 
 

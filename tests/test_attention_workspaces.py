@@ -30,7 +30,7 @@ def test_indexcache_refresh_preserves_full_query_axis(monkeypatch, threshold):
     loss = model(ids, ids, document_ids=torch.arange(129)[None] // 43)
     assert calls == [[129], [129]]
     loss.backward()
-    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters() if p.requires_grad)
     model.configure_attention_backend("cpu", "sdpa")
     args = SimpleNamespace(cuda_graph="auto", fp8=False, continual_config=None, independent_documents=False)
     assert "dynamic IndexCache refresh" in graph_blocker(model, args, torch.device("cuda"), False)
@@ -120,7 +120,7 @@ def test_csa2_tiled_attention_keeps_full_budget(monkeypatch, length, packed, exp
         model.zero_grad(set_to_none=True)
         out = model(ids, document_ids=docs).float()
         out.square().mean().backward()
-        grads = [p.grad.detach().float().clone() for p in model.parameters()]
+        grads = [p.grad.detach().float().clone() for p in model.parameters() if p.requires_grad]
         return [out.detach(), *grads]
 
     optimized = run()

@@ -16,6 +16,16 @@ def _options(record):
     return record if isinstance(record, dict) else {}
 
 
+def continual_resume_config(config: dict) -> dict:
+    """Read a historical disabled replay setting without mutating checkpoint metadata."""
+    if "replay_chunk_size" not in config:
+        return config
+    size = config["replay_chunk_size"]
+    if type(size) is not int or size != 0:
+        raise ValueError("Continual checkpoint contains retired execution option replay_chunk_size")
+    return {key: value for key, value in config.items() if key != "replay_chunk_size"}
+
+
 def validate_training_execution(metadata, *, publishing=False):
     """Require the current execution contract for checkpoints with optimizer state."""
     marker = metadata.get(EXECUTION_VERSION_FIELD)
@@ -36,6 +46,8 @@ def validate_training_execution(metadata, *, publishing=False):
             raise ValueError("Stage resume contract has no attention policy")
     stage_settings = _options(_options(stage.get("training")).get("settings"))
     continual = _options(_options(_options(metadata.get("continual")).get("contract")).get("config"))
+    if not publishing:
+        continual = continual_resume_config(continual)
     containers = (metadata, user, parallel, policy, sft, rl, rl_config, stage_settings, continual)
     retired = {name for options in containers for name in options.keys() & _RETIRED_OPTIONS}
     if retired:

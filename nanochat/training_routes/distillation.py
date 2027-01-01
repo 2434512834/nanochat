@@ -1,5 +1,3 @@
-import torch
-
 from nanochat.stage_objectives import active_distillation_loss, teacher_topk_log_probs
 
 

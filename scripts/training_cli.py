@@ -114,7 +114,7 @@ def base_parser():
     parser.add_argument("--budget-expected-step-seconds", type=float, default=0.0, help="conservative wall-time bound for a full optimizer step before calibration")
     parser.add_argument("--model-seed", type=int, default=None, help="seed used for new model weight initialization (default: 42; restored from checkpoint on resume)")
     parser.add_argument("--native-ablation", choices=("smear", "backout", "resid", "x0"),
-                        help="BASE experiment only: freeze one native coefficient at its neutral value")
+                        help="BASE experiment only: freeze one enabled native coefficient at its neutral value")
     parser.add_argument("--data-shuffle-seed", type=int, default=None, help="Base train data shuffle seed (default: 42 for new runs; checkpoint value on resume)")
     parser.add_argument("--shuffle-buffer-size", type=int, help="Maximum documents per shuffle window (4096, 0 disables)")
     parser.add_argument("--shuffle-active-groups", type=int, help="Maximum row groups per window (4)")
@@ -360,3 +360,41 @@ def sft_parser():
     parser.add_argument("--verify-rl-holdout", action="store_true",
                         help="Check local SFT prompts against the GSM8K RL development partition")
     return parser
+
+
+def training_device(args, parser) -> str:
+    from nanochat.common import autodetect_device_type
+
+    device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+    if device_type not in ("cuda", "cpu", "mps"):
+        parser.error("--device-type must be cuda, cpu, or mps")
+    return device_type
+
+
+def training_attention(args, parser, device_type: str) -> str | None:
+    """Validate the explicit preference before applying hardware defaults."""
+    from nanochat.flash_attention import ATTENTION_BACKENDS
+
+    requested = args.attention_backend or os.getenv("NANOCHAT_TRAIN_ATTENTION_BACKEND")
+    if requested is not None and requested not in ATTENTION_BACKENDS:
+        parser.error(f"attention backend must be one of {', '.join(ATTENTION_BACKENDS)}")
+    if requested not in (None, "auto", "sdpa") and device_type != "cuda":
+        parser.error(f"attention backend {requested} requires CUDA")
+    return requested
+
+
+def training_engine_for(args, parser, device_type: str, *, distributed_initialized: bool, cpu_distributed=False):
+    import torch
+    from nanochat.training.dispatcher import create_engine
+
+    try:
+        return create_engine(
+            args.training_mode,
+            environ=os.environ,
+            device_type=device_type,
+            cuda_device_count=torch.cuda.device_count() if device_type == "cuda" else None,
+            distributed_initialized=distributed_initialized,
+            cpu_distributed=cpu_distributed,
+        )
+    except ValueError as error:
+        parser.error(str(error))

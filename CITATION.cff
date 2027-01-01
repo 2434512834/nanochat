@@ -1,7 +1,8 @@
 cff-version: 1.2.0
-message: Cite the repository revision used in your work.
+message: "引用本项目时请注明使用的 Git 提交及上游 Nanochat 项目。"
 title: Nanochat
 type: software
+abstract: "基于 PyTorch 的纯文本语言模型训练、评估与推理工具。"
 authors:
   - name: Nanochat contributors
 repository-code: https://github.com/2434512834/nanochat

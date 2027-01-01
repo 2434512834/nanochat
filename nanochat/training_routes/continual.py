@@ -13,6 +13,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 
+from nanochat.checkpoint_execution import continual_resume_config
 from .admission import SplitGuard, parse_training_row
 from .decay import scaled_lr
 from .encoding import encode_row
@@ -113,6 +114,9 @@ class Continual:
         saved = (resume or {}).get("continual")
         if resume is not None and not saved:
             raise ValueError("Cannot introduce continual training on exact resume")
+        if saved:
+            contract = saved["contract"]
+            saved = dict(saved, contract=dict(contract, config=continual_resume_config(contract["config"])))
         previous = saved or parent.get("continual",{})
         self.history = deepcopy(previous.get("history",[]))
         self.best = deepcopy(previous.get("best",{}))

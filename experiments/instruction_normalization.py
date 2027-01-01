@@ -1,7 +1,6 @@
 """Train a small native GPT on local triples and publish a model-only evaluation checkpoint."""
 
 import argparse
-import json
 from pathlib import Path
 import random
 from tempfile import TemporaryDirectory

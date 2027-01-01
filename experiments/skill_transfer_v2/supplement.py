@@ -1,4 +1,5 @@
 """Additional matched controls and recovery tests, independent of main training."""
+import random
 from score import *
 from corpus import row,dump
 from addition import trace

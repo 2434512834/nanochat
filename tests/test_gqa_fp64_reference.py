@@ -25,7 +25,7 @@ def reference(p, tokens, targets, docs, kv, activation):
 
     def rotate(v):
         a, z = v.chunk(2, dim=-1)
-        return torch.cat((a * angle.cos() + z * angle.sin(), z * angle.cos() - a * angle.sin()), -1)
+        return torch.cat((a * angle.cos() - z * angle.sin(), z * angle.cos() + a * angle.sin()), -1)
 
     x = rms(p["transformer.wte.weight"][tokens])
     gate = (x[:, 1:, :24] @ p["smear_gate.weight"].T).sigmoid() * p["smear_lambda"]
@@ -80,7 +80,8 @@ def compare(kv, activation, packed, nonzero):
     torch.manual_seed(42)
     cfg = GPTConfig(n_embd=32, n_layer=2, n_head=4, n_kv_head=kv, sequence_len=16,
                     vocab_size=67, window_pattern="SL", short_window=3, ffn_hidden_dim=72,
-                    ffn_activation=activation, compute_dtype="float32", embedding_precision="C")
+                    ffn_activation=activation, compute_dtype="float32", embedding_precision="C",
+                    smear=True, backout=True, residual_lambda=True)
     with torch.device("meta"):
         model = GPT(cfg)
     model.to_empty(device="cpu")

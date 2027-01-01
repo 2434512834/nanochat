@@ -3,6 +3,7 @@ import json
 import sys
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from eval.fixed_scoring import score_case, score_completion
@@ -151,21 +152,8 @@ def test_dapo_update(tmp_path, monkeypatch, adaptive, dsa):
     stop = tok.encode_special("<|assistant_end|>")
     monkeypatch.setattr(GPT, "generate", lambda *a, **kw: iter(tok.encode(next(replies)) + [stop]))
 
-    class StopAfterUpdate:
-        polls = iter([False, True])  # first poll precedes the update
-
-        @property
-        def requested(self):
-            return next(self.polls)
-
-        def install(self):
-            pass
-
-        def restore(self):
-            pass
-
     with monkeypatch.context() as interrupt:
-        interrupt.setattr("scripts.stage_train.StopSignals", StopAfterUpdate)
+        interrupt.setattr("scripts.stage_train.StopSignals", stop_sequence(False, True))
         with pytest.raises(SystemExit) as stopped:
             main("rlvr")
         assert stopped.value.code == 130

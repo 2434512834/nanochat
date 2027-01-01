@@ -2,7 +2,7 @@
 
 对照固定在 MiniMind 默认分支 `6c774d8`、nanochat 默认分支 `489e145` 和本次修复。Dense 模型从随机权重训练，使用 8 层、768 维、头维度 96、8 个查询头、4 个 KV 头、SwiGLU 2432 维、6400 词表和共享嵌入，共 63,897,600 个参数。Base 使用 340 个训练位置并预留 768 个 RoPE 位置供 SFT 使用。[MiniMind 模型配置](https://huggingface.co/jingyaogong/minimind-3/blob/f92512d4cd6142fa9acc0d6022375049a8974bf6/config.json)
 
-设定 `MINIMIND_ARCHITECTURE=minimind3` 可启动独立的 63,912,192 参数 Dense 对照，默认采用以 `-minimind3` 结尾的模型标签。它使用带权重的 RMSNorm（epsilon `1e-6`）、RoPE 前的 Q/K 归一化、标准方向的 RoPE（base `1e6`、容量 32,768），并直接投影原始 logits。训练和推理仍各自执行运行时长度策略。此前的 `plain` 配方沿用原有 checkpoint 和模型标签。对照锁定模型前向方程和主结构，数据、优化器和训练调度使用下文的 Nanochat 配方。[固定版本的 MiniMind 源码](https://github.com/jingyaogong/minimind/blob/6c774d8/model/model_minimind.py)
+MiniMind-3 架构配置使用独立的 63,912,192 参数 Dense 对照，默认采用以 `-minimind3` 结尾的模型标签。它使用带权重的 RMSNorm（epsilon `1e-6`）、RoPE 前的 Q/K 归一化、标准方向的 RoPE（base `1e6`、容量 32,768），并直接投影原始 logits。训练和推理仍各自执行运行时长度策略。此前的 `plain` 配方沿用原有 checkpoint 和模型标签。对照锁定模型前向方程和主结构，数据、优化器和训练调度使用下文的 Nanochat 配方。[固定版本的 MiniMind 源码](https://github.com/jingyaogong/minimind/blob/6c774d8/model/model_minimind.py)
 
 | 审计项 | MiniMind 默认分支 | nanochat 对照流程 |
 |---|---|---|
@@ -15,17 +15,9 @@
 
 ## 1. 准入与分词器
 
-在 WSL 或 Linux 仓库根目录运行。Zero 使用独立工作目录，小包可以是已校验的本地平铺文件，也可以采用下载器的 `base/minimind`、`sft/minimind` 目录布局。两处同时存在时逐一核对官方大小和 SHA-256。复用 Parquet 时核对原件、转换器、分区和 Parquet 哈希。
+在 WSL 或 Linux 仓库根目录运行。
 
-```bash
-source .venv/bin/activate
-python -m scripts.minimind_train all outputs/minimind-dataset outputs/minimind-zero zero
-python -m scripts.minimind_train all outputs/minimind-dataset outputs/minimind-zero zero --resume
-```
-
-工作目录中的 `workflow.json` 绑定 profile、模型标签和检查点根目录。恢复会检查已经发布的 `final` 权重，跳过已完成的阶段，并从未完成阶段的提交点继续。可用 `MINIMIND_DEVICE_TYPE=cpu` 进行入口验证。需要 Zero 官方比较时在恢复命令上加 `--evaluate`，并设置 `MINIMIND_OFFICIAL_DIR` 和 `MINIMIND_ZERO_WEIGHTS` 指向已下载的官方配置、词表和 Zero 权重。
-
-以下分段示例使用 Full 语料。
+以下数据准备示例使用 Full 语料。
 
 ```bash
 source .venv/bin/activate
@@ -46,27 +38,6 @@ python -m scripts.minimind_tokenizer_audit --tokenizer-dir "$work/tokenizer" \
 需要重新下载时用 `python -m scripts.fetch_training_corpora RAW_ROOT --profile minimind-mini` 或 `minimind-full`。该命令把 Base 和 SFT 原文件放在 `base/minimind` 和 `sft/minimind`。分词器对照依赖 `tokenizers`，分别报告中文、英文、数字、代码、工具 JSON、Unicode 和 Base 留出文本。若某类文本的词元开销偏高，核对采样流字符占比。更换分词器后用新目录重建 SFT 数据和检查点。
 
 ## 2. Base 和 SFT
-
-```bash
-export MINIMIND_PROFILE=full
-export MINIMIND_TAG=minimind-full-64m
-python -m scripts.minimind_train base "$work" --device-type=cuda --attention-backend=sdpa
-python -m scripts.prepare_minimind "$raw/sft_t2t.jsonl" --output "$work/sft" \
-  --tokenizer-dir "$work/tokenizer" --context 768
-python -m scripts.minimind_train sft "$work" --device-type=cuda --attention-backend=sdpa
-python -m scripts.minimind_train sft-second "$work" --device-type=cuda --attention-backend=sdpa
-```
-
-Base 根据有限打包流规划更新数，在训练终点执行留出验证并发布符合条件的最终检查点。默认批量下，Base AdamW 的有效峰值约为 0.0005。SFT 每阶段完整遍历一次，保持原生 Muon，共享嵌入峰值为 0.00001。
-
-单独恢复阶段时，继续使用原 profile 和模型标签。
-
-```bash
-python -m scripts.minimind_train base "$work" --resume --device-type=cuda --attention-backend=sdpa
-python -m scripts.minimind_train sft "$work" --resume --device-type=cuda --attention-backend=sdpa
-```
-
-需要逐位检查 CUDA 断点回放时，首次训练和恢复均设置 `NANOCHAT_STRICT_REPLAY=1`。SFT 使用 eager 模型和 eager 优化器更新，并从 checkpoint 继承验证预算和间隔。
 
 ### 注意力后端实测
 

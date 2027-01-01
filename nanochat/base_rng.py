@@ -9,7 +9,7 @@ def _digest(payload):
 
 
 def capture_base_rng(device, rank):
-    from scripts.chat_sft_core import capture_training_rng
+    from nanochat.training.rng import capture_training_rng
     snapshot = capture_training_rng(device)
     state = dict(rank=rank, cpu=snapshot["torch_cpu"], cuda=snapshot["torch_cuda"],
                  python=snapshot["python"], numpy=snapshot["numpy"])
@@ -35,13 +35,13 @@ def validate_base_rng(loop, ranks, *, requires_cuda):
         raise ValueError("Unsupported BASE RNG version")
     if not isinstance(states, list) or len(states) != len(ranks):
         raise ValueError("BASE RNG states must cover every optimizer rank")
-    from scripts.chat_sft_core import validate_training_rng_snapshot
+    from nanochat.training.rng import validate_training_rng_snapshot
     for rank, state in enumerate(states):
         validate_training_rng_snapshot(_unpack(state, rank), requires_cuda=requires_cuda)
 
 
 def restore_base_rng(state, device, rank):
     """The caller has checked all ranks before this device-local restore."""
-    from scripts.chat_sft_core import restore_training_rng
+    from nanochat.training.rng import restore_training_rng
     restore_training_rng(_unpack(state, rank), device)
     return True

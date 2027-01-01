@@ -3,13 +3,14 @@
 import runpy
 
 import torch
-from cut_cross_entropy import linear_cross_entropy
 
 from nanochat.attention_common import Linear
 from nanochat.gpt import GPT
 
 
 def apple_training_loss(self, states, labels, reduction):
+    from cut_cross_entropy import linear_cross_entropy
+
     if (not states.is_cuda or labels.dtype != torch.long
             or labels.device != states.device or self.config.text_profile == "qwen4"
             or type(self.lm_head) is not Linear or self.lm_head.bias is not None):

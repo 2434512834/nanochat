@@ -42,3 +42,18 @@ def test_retired_stage_resume_contracts_are_rejected(contract, message):
     options = {"stage_resume": {"contract": contract}, EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION}
     with pytest.raises(ValueError, match=message):
         validate_training_execution(options)
+
+
+def test_disabled_replay_setting_is_read_only_and_scoped_to_continual():
+    config = {"replay_chunk_size": 0}
+    metadata = {EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION, "continual": {"contract": {"config": config}}}
+    validate_training_execution(metadata)
+    assert config == {"replay_chunk_size": 0}
+    with pytest.raises(ValueError, match="replay_chunk_size"):
+        validate_training_execution(metadata, publishing=True)
+    with pytest.raises(ValueError, match="replay_chunk_size"):
+        validate_training_execution(dict(metadata, user_config=config))
+    for value in (False, 0.0, None, "0", 1, -1):
+        config["replay_chunk_size"] = value
+        with pytest.raises(ValueError, match="replay_chunk_size"):
+            validate_training_execution(metadata)

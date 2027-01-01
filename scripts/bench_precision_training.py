@@ -1,7 +1,6 @@
 """Single-GPU full-update precision benchmark; no data loading or compilation in timing."""
 import argparse
 import gc
-import json
 import math
 import statistics
 import time

@@ -1,7 +1,6 @@
 """Compare native Softcap CE and optional Apple CCE on the P0 head geometry."""
 
 import torch
-from cut_cross_entropy import linear_cross_entropy
 
 from nanochat.training_routes.softcap_ce import softcap_ce
 
@@ -23,6 +22,8 @@ def measure(loss, states, weight):
 
 
 def main():
+    from cut_cross_entropy import linear_cross_entropy
+
     torch.manual_seed(42)
     for dtype in (torch.bfloat16,):
         states = torch.randn(512, 256, device="cuda", dtype=dtype, requires_grad=True)

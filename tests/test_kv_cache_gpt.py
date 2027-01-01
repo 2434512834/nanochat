@@ -86,7 +86,7 @@ def model(monkeypatch):
     torch.manual_seed(1907)
     config = GPTConfig(
         sequence_len=8, vocab_size=32, n_layer=3, n_head=4,
-        n_kv_head=2, n_embd=32, window_pattern="L",
+        n_kv_head=2, n_embd=32, window_pattern="L", smear=True,
     )
     result = GPT(config)
     result.init_weights()
@@ -365,7 +365,7 @@ def test_cuda_cached_paths_match_full_prefix_with_gqa_and_smear(backend, residua
     config = GPTConfig(
         sequence_len=64, vocab_size=128, n_layer=3, n_head=4, n_kv_head=2,
         n_embd=256, window_pattern="L", residual_mode=residual_mode,
-        compute_dtype="bfloat16",
+        compute_dtype="bfloat16", smear=True,
     )
     model = GPT(config).cuda().eval()
     model.init_weights()

@@ -14,6 +14,7 @@ def model(monkeypatch):
     model = GPT(GPTConfig(
         sequence_len=8, vocab_size=32, n_layer=2, n_head=1,
         n_kv_head=1, n_embd=32, window_pattern="L",
+        smear=True, backout=True, residual_lambda=True,
     ))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")

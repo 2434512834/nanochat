@@ -19,6 +19,12 @@ from data.session_identity import SESSION_FIELDS
 from filelock import FileLock
 from nanochat.reasoning.protocol import REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import supervised_example_error
+from nanochat.task_cache_integrity import file_sha256 as _sha256_file
+from nanochat.training.sft_validation import (
+    ADMITTED_DATA_POLICY as ADMITTED_DATA_POLICY,
+    STEP_DATA_POLICY as STEP_DATA_POLICY,
+    validate_data_budget_policy as validate_data_budget_policy,
+)
 
 
 def _normalized_messages(messages, *, collapse_whitespace=True):
@@ -387,28 +393,10 @@ def audit_shared_base_source(base_identity, dataset_root, heldout, *, stage_shar
 
 
 ADMISSION_VERSION = 2
-ADMITTED_DATA_POLICY = "admitted-examples-v2"
-STEP_DATA_POLICY = "optimizer-steps-v2"
-
-
-def validate_data_budget_policy(policy, iterations):
-    if policy not in (STEP_DATA_POLICY, ADMITTED_DATA_POLICY):
-        raise ValueError("Unsupported SFT data budget policy")
-    if (type(iterations) is not int or iterations == 0 or iterations < -1
-            or (policy == STEP_DATA_POLICY) != (iterations > 0)):
-        raise ValueError("SFT data budget policy differs from its training horizon")
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _file_identity(path):

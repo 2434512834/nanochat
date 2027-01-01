@@ -18,14 +18,7 @@ from nanochat import dataloader
 from nanochat.tokenized_cache import TokenizedCache
 from nanochat.tokenizer import tokenizer_sha256
 from nanochat.training_routes.mtp import future_labels
-
-
-class SyntheticTokenizer:
-    def get_bos_token_id(self):
-        return 0
-
-    def encode(self, documents, *, prepend, num_threads):
-        return [[prepend] + [token] * (1 + token % 8) for token in map(int, documents)]
+from tokenizer_test_helpers import SyntheticTokenizer
 
 
 @pytest.fixture

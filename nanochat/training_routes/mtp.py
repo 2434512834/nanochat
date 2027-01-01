@@ -19,7 +19,9 @@ class PredictionLayer(torch.nn.Module):
     def project(self, states, teacher, cos, sin):
         from nanochat.attention_common import apply_rotary_emb
         shape = (states.size(-1),)
-        x = self.input(torch.cat((F.rms_norm(states, shape), F.rms_norm(teacher, shape)), -1))
+        states = F.rms_norm(states, shape, eps=1e-6)
+        teacher = F.rms_norm(teacher, shape, eps=1e-6)
+        x = self.input(torch.cat((states, teacher), -1))
         q, k, v = (part.unflatten(-1, (self.heads, -1)) for part in self.qkv(x).chunk(3, -1))
         rotary = q.size(-1) // 2
         q = apply_rotary_emb(q, cos[..., :rotary], sin[..., :rotary])
@@ -29,7 +31,8 @@ class PredictionLayer(torch.nn.Module):
     def finish(self, x, attention):
         x = x + self.output(attention.transpose(1, 2).reshape_as(x))
         shape = (x.size(-1),)
-        return F.rms_norm(x + self.ffn(F.rms_norm(x, shape)), shape)
+        read = F.rms_norm(x, shape, eps=1e-6)
+        return F.rms_norm(x + self.ffn(read), shape, eps=1e-6)
 
     def forward(self, states, teacher, segments, cos, sin):
         x, q, k, v = self.project(states, teacher, cos, sin)

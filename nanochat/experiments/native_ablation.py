@@ -7,6 +7,9 @@ import torch
 def freeze_component(model, component, *, resuming):
     if model.config.text_profile != "native" or model.config.depth_init != "legacy":
         raise ValueError("Native ablation requires the native profile and legacy initialization")
+    option = {"resid": "residual_lambda", "x0": "residual_lambda"}.get(component, component)
+    if not getattr(model.config, option):
+        raise ValueError(f"Native ablation requires --{option.replace('_', '-')}")
     if component == "backout" and model.backout_layer is None:
         raise ValueError("Cannot ablate Backout when the model has no Backout layer")
     name, value = {

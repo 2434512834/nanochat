@@ -13,7 +13,7 @@ def test_packed_prefix_copy_is_atomic_and_does_not_broadcast_damaged_rows(monkey
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(191)
         model = GPT(GPTConfig(sequence_len=16, vocab_size=64, n_layer=1, n_head=2, n_kv_head=1,
-                              n_embd=32, ngram_buckets=37, compute_dtype="float32")).eval()
+                              n_embd=32, ngram_buckets=37, compute_dtype="float32", smear=True)).eval()
         model.init_weights()
         model.configure_attention_backend("cpu", "sdpa")
         model.smear_lambda.fill_(0.5)

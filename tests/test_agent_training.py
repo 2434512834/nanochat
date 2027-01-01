@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from training_fixtures import stop_sequence
 import torch
 
 from nanochat.agent.protocol import serialize
@@ -195,18 +196,7 @@ def compare_resume(root, mode, name, initial):
 
     full, resumed = root/"full", root/"resumed"
     run_stage(root, mode, full, 4)
-    polls = iter([False, False, False, True])
-
-    class Interrupt:
-        requested = property(lambda self: next(polls))
-
-        def install(self):
-            pass
-
-        def restore(self):
-            pass
-
-    with patch.object(stage_train, "StopSignals", Interrupt), pytest.raises(SystemExit) as exc:
+    with patch.object(stage_train, "StopSignals", stop_sequence(False, False, False, True)), pytest.raises(SystemExit) as exc:
         run_stage(root, mode, resumed, 4)
     assert exc.value.code == 130
     assert (resumed/"meta_000002.json").exists()
@@ -229,8 +219,7 @@ def compare_resume(root, mode, name, initial):
     # Interrupt twice, independently of the periodic step-2 checkpoint.
     twice = root/"twice"
     for start in (None, 1):
-        polls = iter([False, True])
-        with patch.object(stage_train, "StopSignals", Interrupt), pytest.raises(SystemExit) as exc:
+        with patch.object(stage_train, "StopSignals", stop_sequence(False, True)), pytest.raises(SystemExit) as exc:
             run_stage(root, mode, twice, 4, resume=start)
         assert exc.value.code == 130
     run_stage(root, mode, twice, 4, resume=2)

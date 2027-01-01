@@ -8,8 +8,8 @@ from pathlib import Path
 from nanochat.checkpoint_manager import _verify_candidate_checkpoint
 from eval.fixed_scoring import compare_reports
 from nanochat.training_routes.admission import parse_training_json
-from scripts.chat_rl_state import validate_resume_state
-from scripts.chat_sft_core import validate_training_rng_snapshot
+from nanochat.training.rl_validation import validate_resume_state
+from nanochat.training.rng import validate_training_rng_snapshot
 from eval.gsm8k import GSM8K
 
 

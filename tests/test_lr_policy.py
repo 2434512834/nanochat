@@ -22,10 +22,10 @@ from scripts.sft_admission import combine_admission_plans, prepare_examples
 from nanochat.reasoning.protocol import REGION_IDS
 
 
-def _model(tokenizer=None):
+def _model(tokenizer=None, *, smear=False):
     config = GPTConfig(sequence_len=32, vocab_size=tokenizer.get_vocab_size() if tokenizer else 32,
                        n_layer=1, n_head=1, n_kv_head=1, n_embd=32,
-                       ffn_hidden_dim=64, embedding_precision="C", compute_dtype="float32")
+                       ffn_hidden_dim=64, embedding_precision="C", compute_dtype="float32", smear=smear)
     model = GPT(config)
     model.init_weights()
     return model
@@ -33,7 +33,7 @@ def _model(tokenizer=None):
 
 @pytest.mark.parametrize("batch_size", [524288, 512, 8])
 def test_smear_peak_respects_scalar_lr_and_batch_scaling(batch_size):
-    model = _model()
+    model = _model(smear=True)
     optimizer = model.setup_optimizer(scalar_lr=0.5 * base_batch_lr_scale(batch_size))
     group = next(group for group in optimizer.param_groups
                  if any(param is model.smear_lambda for param in group["params"]))
