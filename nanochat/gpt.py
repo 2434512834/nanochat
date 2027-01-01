@@ -152,13 +152,14 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = attention_class(config, layer_idx)(config, layer_idx)
-        self.attn_norm = LearnedRMSNorm(config.n_embd) if config.text_profile == "minimind3" else None
-        self.ffn_norm = LearnedRMSNorm(config.n_embd) if self.attn_norm is not None else None
+        learn_block_norms = config.uses_learned_rms_norm and not config.qwen_gated_streams
+        self.attn_norm = LearnedRMSNorm(config.n_embd, config.rms_norm_eps) if learn_block_norms else None
+        self.ffn_norm = LearnedRMSNorm(config.n_embd, config.rms_norm_eps) if learn_block_norms else None
         self.ple = (LayerNgramEmbedding(config.ngram_buckets, config.n_embd, config.vocab_size, config.ngram_eos_id,
                                         num_streams=4 if config.qwen_gated_streams else 1)
                     if config.text_profile == "qwen4" and layer_idx == 1 and config.ngram_buckets else None)
-        self.attn_stream = StreamGate(config.n_embd) if config.qwen_gated_streams else None
-        self.mlp_stream = StreamGate(config.n_embd) if self.attn_stream is not None else None
+        self.attn_stream = StreamGate(config.n_embd, eps=config.rms_norm_eps) if config.qwen_gated_streams else None
+        self.mlp_stream = StreamGate(config.n_embd, eps=config.rms_norm_eps) if self.attn_stream is not None else None
         self.mlp = build_ffn(config, MLP, layer_idx)
         self.mixer = None
         if config.residual_mode != "standard":
@@ -279,12 +280,14 @@ class GPT(ModelStats, nn.Module):
         self.control_embedding = None
         if config.conditional_embedding:
             self.enable_conditional_embedding()
-        self.stream_readout = StreamGate(config.n_embd, read_only=True) if config.qwen_gated_streams else None
+        self.stream_readout = (StreamGate(config.n_embd, read_only=True, eps=config.rms_norm_eps)
+                               if config.qwen_gated_streams else None)
         self.mtp_layer = PredictionLayer(config, MLP) if config.mtp_attention else None
         self.lm_head = (TiedOutput(self.transformer.wte) if config.tie_word_embeddings
                         else Linear(config.n_embd, padded_vocab_size, bias=False))
         self.lm_head.fp32_backward = True
-        self.final_norm = LearnedRMSNorm(config.n_embd) if config.text_profile == "minimind3" else None
+        self.final_norm = (LearnedRMSNorm(config.n_embd, config.rms_norm_eps)
+                           if config.uses_learned_rms_norm else None)
         if config.text_profile in ("plain", "minimind3"):
             self.ngram = self.backout_layer = None
         else:
@@ -412,7 +415,7 @@ class GPT(ModelStats, nn.Module):
         """
 
         self._revision.invalidate()
-        if self.final_norm is not None:
+        if self.config.text_profile == "minimind3":
             for module in self.modules():
                 if isinstance(module, LearnedRMSNorm):
                     module.reset_parameters()
@@ -481,6 +484,8 @@ class GPT(ModelStats, nn.Module):
                 torch.nn.init.ones_(block.attn.query_scale)
                 torch.nn.init.ones_(block.attn.key_scale)
             for projection in block.attn.children():
+                if isinstance(projection, LearnedRMSNorm):
+                    continue
                 if getattr(projection, "zero_init", False):
                     nn.init.zeros_(projection.weight)
                 elif projection is not block.attn.c_proj:
@@ -512,6 +517,10 @@ class GPT(ModelStats, nn.Module):
 
         if self.config.text_profile != "plain":
             self._init_native_mixing()
+        if self.config.learned_rms_norm:
+            for module in self.modules():
+                if isinstance(module, LearnedRMSNorm):
+                    module.reset_parameters()
         self.init_rotary_embeddings()
 
         if self.config.embedding_precision != "C":
@@ -649,7 +658,7 @@ class GPT(ModelStats, nn.Module):
 
     @property
     def rotary_dtype(self):
-        return torch.float32 if self.final_norm is not None else self.compute_dtype
+        return torch.float32 if self.config.text_profile == "minimind3" else self.compute_dtype
 
     def _compute_window_sizes(self, config):
         return attention_window_sizes(config)
@@ -1118,8 +1127,10 @@ class GPT(ModelStats, nn.Module):
                 x = x - self.backout_lambda.to(x.dtype) * x_backout
             if self.stream_readout is not None:
                 x = self.stream_readout(x)
-            if self.stream_readout is None:
-                x = self.final_norm(x) if self.final_norm is not None else normalize(x)
+            if self.final_norm is not None:
+                x = self.final_norm(x)
+            elif self.stream_readout is None:
+                x = normalize(x)
             if logits_mode == 'last':
                 x = x[:, -1:, :]
 

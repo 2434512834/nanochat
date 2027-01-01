@@ -101,14 +101,19 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([y1, y2], 3)
 
 
+def _affine_rms_norm(x, weight, eps):
+    return F.rms_norm(x.float(), (weight.numel(),), weight.float(), eps).to(x.dtype)
+
+
 class LearnedRMSNorm(nn.RMSNorm):
     """Affine RMSNorm using FP32 statistics and activation-dtype output."""
 
-    def __init__(self, width):
-        super().__init__(width, eps=1e-6)
+    def __init__(self, width, eps=1e-6):
+        super().__init__(width, eps=eps)
 
     def forward(self, x):
-        return F.rms_norm(x.float(), self.normalized_shape, self.weight.float(), self.eps).to(x.dtype)
+        normalize = getattr(self, "compiled_norm", _affine_rms_norm) if self.training else _affine_rms_norm
+        return normalize(x, self.weight, self.eps)
 
 
 class AttentionBase(nn.Module):
@@ -191,8 +196,11 @@ class CausalSelfAttention(AttentionBase):
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
-        self.q_norm = LearnedRMSNorm(self.head_dim) if config.text_profile == "minimind3" else None
-        self.k_norm = LearnedRMSNorm(self.head_dim) if self.q_norm is not None else None
+        self.minimind3 = config.text_profile == "minimind3"
+        # A specialized project() may implement its own Q/K normalization.
+        learned_qk = config.uses_learned_rms_norm and type(self).project is CausalSelfAttention.project
+        self.q_norm = LearnedRMSNorm(self.head_dim, config.rms_norm_eps) if learned_qk else None
+        self.k_norm = LearnedRMSNorm(self.head_dim, config.rms_norm_eps) if learned_qk else None
 
     @torch.no_grad()
     def prepack_inference_qkv(self, dtype):
@@ -235,10 +243,12 @@ class CausalSelfAttention(AttentionBase):
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
-        if self.q_norm is not None:
+        if self.minimind3:
             q = apply_rotary_emb(self.q_norm(q).float(), cos, -sin).to(q.dtype)
             k = apply_rotary_emb(self.k_norm(k).float(), cos, -sin).to(k.dtype)
             return q, k, v
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
         rotary = getattr(self, "rotary_dim", self.head_dim)
         if rotary == self.head_dim:
             q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
@@ -246,7 +256,8 @@ class CausalSelfAttention(AttentionBase):
             cos, sin = cos[..., :rotary // 2], sin[..., :rotary // 2]
             q = torch.cat((apply_rotary_emb(q[..., :rotary], cos, sin), q[..., rotary:]), -1)
             k = torch.cat((apply_rotary_emb(k[..., :rotary], cos, sin), k[..., rotary:]), -1)
-        q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,)) # QK norm
+        if self.q_norm is None:
+            q, k = F.rms_norm(q, (self.head_dim,)), F.rms_norm(k, (self.head_dim,))
         gain = 1.2
         if _softmax_scale is not None:
             # (gain Q) (gain K)^T / sqrt(D) with just one BF16 rounding.

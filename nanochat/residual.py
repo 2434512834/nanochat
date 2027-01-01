@@ -7,7 +7,7 @@ from torch import nn
 class StreamGate(nn.Module):
     """Read four normalized streams and compute a token-dependent write gain."""
 
-    def __init__(self, width, *, read_only=False):
+    def __init__(self, width, *, read_only=False, eps=1e-6):
         super().__init__()
         from nanochat.attention_common import Linear
         streams = 4
@@ -16,9 +16,10 @@ class StreamGate(nn.Module):
         self.down = Linear(streams * width, rank, bias=False)
         self.up = Linear(rank, streams * width, bias=False)
         self.inject = None if read_only else Linear(streams * width, streams, bias=False)
+        self.eps = eps
 
     def forward(self, streams):
-        normalized = F.rms_norm(streams.float(), (streams.size(-1),), eps=1e-6)
+        normalized = F.rms_norm(streams.float(), (streams.size(-1),), eps=self.eps)
         normalized = (normalized * self.scale).to(streams.dtype)
         flat = normalized.flatten(-2)
         gates = self.up(F.silu(self.down(flat) / 4)).reshape_as(streams).sigmoid()

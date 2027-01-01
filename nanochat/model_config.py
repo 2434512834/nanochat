@@ -44,6 +44,8 @@ class GPTConfig:
     short_window: int | None = None
     embedding_precision: str = "A"
     tie_word_embeddings: bool = False
+    learned_rms_norm: bool = DEFAULTS["learned_rms_norm"]
+    rms_norm_eps: float = DEFAULTS["rms_norm_eps"]
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
     first_dense_layers: int = 0
@@ -124,6 +126,10 @@ class GPTConfig:
     def attention_head_dim(self):
         width = self.n_embd // self.n_head
         return 2 * width if self.resolved_attention_layout == "grouped-qsa" else width
+
+    @property
+    def uses_learned_rms_norm(self):
+        return self.learned_rms_norm or self.text_profile == "minimind3"
 
     @property
     def resolved_attention_layout(self):
