@@ -10,7 +10,7 @@ from nanochat.reasoning.protocol import (
     normalize_part_text, structured_answer_mode,
 )
 
-CHAT_PROTOCOL_VERSION = 3
+CHAT_PROTOCOL_VERSION = 4
 SFT_RESUME_VERSION = 3
 RL_RESUME_VERSION = 3
 CHAT_ADMISSION_VERSION = 3
@@ -28,6 +28,13 @@ _DESCRIPTOR = {
     "region_schema_version": REGION_SCHEMA_VERSION,
     "supervise": ["assistant_text", "python_expression_and_markers", "assistant_end"],
     "ignore": ["bos", "user_turn", "assistant_start", "python_output_and_markers"],
+    "extended_chat": {
+        "registry_versions": [5, 6, 7, 8],
+        "system": "Dedicated start and end markers, all ignored",
+        "tool_call": "Agent action envelope JSON as ordinary text between supervised call markers",
+        "tool_result": "One result immediately after each call, text and markers ignored",
+        "thinking": "Explicit assistant part with text and markers in the reasoning region",
+    },
     "sft_truncation": "Latest supervised assistant_end at or before the limit, or no example",
     "completion": "Remove the final assistant message; retain complete history; append assistant_start; reject excess",
     "next_turn": "Append the new turn to original token history without retokenizing it",
@@ -37,7 +44,8 @@ _PROTOCOL_SHA256 = hashlib.sha256(json.dumps(
 ).encode("utf-8")).hexdigest()
 _MESSAGE_FIELDS = frozenset(("role", "content", "metadata"))
 _PART_FIELDS = frozenset(("type", "text", "metadata"))
-_PART_TYPES = frozenset(("text", "python", "python_output", *HEADINGS))
+_EXTENDED_PARTS = frozenset(("tool_call", "tool_result", "thinking"))
+_PART_TYPES = frozenset(("text", "python", "python_output", *HEADINGS)) | _EXTENDED_PARTS
 UNSUPPORTED_CONVERSATION_FIELDS = ("reasoning_content", "reasoning", "thinking", "tool_calls",
                                    "tool_call_id", "tools", "function_call", "tool_results")
 UNSUPPORTED_CHAT_ROLES = frozenset(("tool", "developer", "function"))
@@ -70,17 +78,16 @@ def checkpoint_chat_protocol(metadata):
         tokenizer = metadata.get("tokenizer")
         if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("sha256"), str):
             raise ValueError(f"Checkpoint {name} has no bound tokenizer for its chat protocol")
-        verify_training_chat_binding(state["chat_binding"], tokenizer["sha256"], allow_legacy=True)
+        verify_training_chat_binding(state["chat_binding"], tokenizer["sha256"])
     return record
 
 
-def verify_training_chat_binding(binding, tokenizer_sha256, *, allow_legacy=False):
+def verify_training_chat_binding(binding, tokenizer_sha256):
     nested = binding.get("protocol") if isinstance(binding, dict) else None
     expected = chat_resume_binding(tokenizer_sha256)
-    accepted = (expected, {**expected, "admission_version": 2}) if allow_legacy else (expected,)
     if (not isinstance(nested, dict) or type(nested.get("version")) is not int
             or type(binding.get("admission_version")) is not int
-            or binding not in accepted):
+            or binding != expected):
         raise ValueError("Checkpoint chat encoder, message admission policy or tokenizer differs from this run")
 
 
@@ -145,6 +152,48 @@ def validate_chat_fields(conversation):
     return messages
 
 
+def _parse_tool_call(text):
+    from nanochat.agent.protocol import TOOL_ACTION_FORMAT, action_payload, parse_json
+
+    action = action_payload(parse_json(text), TOOL_ACTION_FORMAT)
+    tool = action.get("tool")
+    if not isinstance(tool, str) or not has_visible_text(tool):
+        raise ValueError("A tool call requires an action.tool name")
+    return action
+
+
+def supports_extended_chat(tokenizer):
+    return getattr(tokenizer, "registry_version", None) in _DESCRIPTOR["extended_chat"]["registry_versions"]
+
+
+def read_tool_call(tokenizer, tokens):
+    """Read the trailing call from a paused assistant turn."""
+    if not supports_extended_chat(tokenizer):
+        raise ValueError("Tool calls require an extended chat tokenizer")
+    start = tokenizer.encode_special("<|tool_call_start|>")
+    end = tokenizer.encode_special("<|tool_call_end|>")
+    if not tokens or tokens[-1] != end or start not in tokens:
+        raise ValueError("Tool continuation requires a complete tool call")
+    start_index = len(tokens) - 1 - tokens[::-1].index(start)
+    payload = tokens[start_index + 1:-1]
+    special_ids = {tokenizer.encode_special(marker) for marker in tokenizer.get_special_tokens()}
+    if any(token in special_ids for token in payload):
+        raise ValueError("Tool calls cannot contain nested control tokens")
+    text = b"".join(tokenizer.decode_single_token_bytes(token) for token in payload).decode("utf-8")
+    return _parse_tool_call(text)
+
+
+def append_tool_result(tokenizer, tokens, result):
+    """Continue a paused assistant turn using its exact sampled token IDs."""
+    read_tool_call(tokenizer, tokens)
+    if not isinstance(result, str):
+        raise ValueError("Tool results must be strings")
+    return [
+        *tokens, tokenizer.encode_special("<|tool_result_start|>"),
+        *tokenizer.encode(result), tokenizer.encode_special("<|tool_result_end|>"),
+    ]
+
+
 def validate_chat_structure(conversation, *, allow_empty_assistant=False):
     """Validate the renderer's admission contract without a tokenizer."""
     messages = validate_chat_fields(conversation)
@@ -182,12 +231,22 @@ def validate_chat_structure(conversation, *, allow_empty_assistant=False):
                     raise ValueError("A tool result must immediately follow its tool call")
                 if kind == "python" and not has_visible_text(text):
                     raise ValueError("A tool call must contain a nonempty expression")
+                if kind == "tool_result" and previous != "tool_call":
+                    raise ValueError("A tool result must immediately follow its tool call")
+                if previous == "tool_call" and kind != "tool_result":
+                    raise ValueError("A tool call must be followed by its result")
+                if kind == "tool_call":
+                    _parse_tool_call(text)
+                if kind == "thinking" and not has_visible_text(text):
+                    raise ValueError("A thinking part must contain nonempty text")
                 if kind in HEADINGS:
                     if not has_visible_text(text):
                         raise ValueError("A structured assistant section cannot be empty")
                     normalize_part_text(text)
-                visible |= kind != "python_output" and has_visible_text(text)
+                visible |= kind not in ("python_output", "tool_result", "thinking") and has_visible_text(text)
                 previous = kind
+            if previous == "tool_call":
+                raise ValueError("A tool call must be followed by its result")
         else:
             raise ValueError(f"Unknown content type: {type(content)}")
         if not visible:
@@ -305,10 +364,13 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
     if version != CHAT_PROTOCOL_VERSION:
         raise ValueError("Unsupported chat protocol version")
     # Ordinary BPE text cannot emit control IDs, even for literal marker strings.
+    extended_chat = supports_extended_chat(tokenizer)
+    system_start = tokenizer.encode_special("<|system_start|>") if extended_chat else [user_start, user_start]
+    system_end = tokenizer.encode_special("<|system_end|>") if extended_chat else [user_end, user_end]
     for message in messages[:first_user]:
-        add_tokens([user_start, user_start])
+        add_tokens(system_start)
         add_tokens(tokenizer.encode(message["content"]))
-        add_tokens([user_end, user_end])
+        add_tokens(system_end)
     for i, message in enumerate(messages[first_user:]):
         # content can be either a simple string or a list of parts (e.g. containing tool calls)
         content = message.get("content")
@@ -349,6 +411,13 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
                         add_tokens(output_start)
                         add_tokens(tokenizer.encode(text))
                         add_tokens(output_end)
+                    elif kind in _EXTENDED_PARTS:
+                        if not extended_chat:
+                            raise ValueError(f"{kind} requires an extended chat tokenizer")
+                        region = {"thinking": "reasoning", "tool_result": "ignore", "tool_call": "tool_call"}[kind]
+                        add_tokens(tokenizer.encode_special(f"<|{kind}_start|>"), region)
+                        add_tokens(tokenizer.encode(text), region)
+                        add_tokens(tokenizer.encode_special(f"<|{kind}_end|>"), region)
                     elif kind in HEADINGS:
                         body = normalize_part_text(text)
                         if mode == "steps":

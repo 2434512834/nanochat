@@ -219,6 +219,18 @@ def test_streaming_http_entry_point(chunk_size):
                 assert reply.status == 400
                 assert json.loads(reply.read())["error"]["message"]
 
+            for endpoint, fields in (
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": [float("inf")]}]}),
+                ("/v1/completions", {"prompt": "hello", "temperature": float("-inf")}),
+            ):
+                invalid = json.dumps({"model": "test-model", **fields})
+                for body in (invalid, invalid.replace("Infinity", "1e999")):
+                    connection.request("POST", endpoint, body, headers)
+                    reply = connection.getresponse()
+                    assert reply.status == 400
+                    assert json.loads(reply.read())["error"]["message"] == "JSON numbers must be finite"
+
+            endpoint = "/v1/chat/completions"
             connection.request("POST", endpoint, json.dumps(chat), headers)
             reply = connection.getresponse()
             assert reply.status == 200

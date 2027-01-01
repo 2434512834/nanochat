@@ -253,7 +253,7 @@ class Engine:
                        phase_observer=None, stop_on_terminal=True, enable_tools=True, pure_llm_mode=False,
                        action_logp_observer=None, cache_scope=None, prefix_length=None, speculative=False,
                        mtp_draft_cache=False, control_level=None, repetition_penalty=1.0,
-                       full_prefix=False, mtp_draft_tokens=1):
+                       full_prefix=False, mtp_draft_tokens=1, pause_on_tool_call=False):
         """Generate structured steps from one prompt and ``num_samples`` candidates.
 
         ``stop_on_terminal=False, enable_tools=False`` is a synthetic fixed-step
@@ -342,6 +342,12 @@ class Engine:
         control_ids = (python_start, python_end, output_start, output_end)
         assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
+        tool_call_end = None
+        if pause_on_tool_call:
+            from nanochat.chat_protocol import supports_extended_chat
+            if not stop_on_terminal or not supports_extended_chat(self.tokenizer):
+                raise ValueError("Tool pauses require terminal stopping and an extended chat tokenizer")
+            tool_call_end = get_special("<|tool_call_end|>")
 
         # Prefill a single prompt. A single candidate reuses this cache for
         # decode; multiple candidates only copy the prompt if they continue.
@@ -360,6 +366,8 @@ class Engine:
                 reason = None
                 if stop_on_terminal and token in (assistant_end, bos):
                     reason = "eos" if token == assistant_end else "bos"
+                elif token == tool_call_end:
+                    reason = "tool_call"
                 elif count == max_tokens:
                     reason = "length"
                 yield GenerationStep([token], [1], [True], [reason is None], [reason], [count])
@@ -474,6 +482,8 @@ class Engine:
                     finish_reason[i] = "eos"
                 elif stop_on_terminal and next_token == bos:
                     finish_reason[i] = "bos"
+                elif next_token == tool_call_end:
+                    finish_reason[i] = "tool_call"
                 elif state.generated_count >= max_tokens:
                     finish_reason[i] = "length"
 

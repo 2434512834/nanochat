@@ -947,12 +947,16 @@ class MuonAdamW(torch.optim.Optimizer):
     def _adamw_collective_view(tensor: Tensor, shard_shape: tuple, world_size: int) -> Tensor:
         return tensor.view(shard_shape[0] * world_size, *shard_shape[1:])
 
+    def _uses_gloo_mean(self):
+        return not self.sum_gradients and dist.get_backend() == "gloo"
+
     def _reduction_op(self):
         return dist.ReduceOp.SUM if self.sum_gradients or dist.get_backend() == "gloo" else dist.ReduceOp.AVG
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
         param_infos = {}
+        wide_mean = world_size > 1 and self._uses_gloo_mean()
         for p in group['params']:
             grad = p.grad
             if world_size == 1:
@@ -960,7 +964,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
                 continue
             # Collectives operate in storage order, which may differ across ranks.
-            grad = grad.contiguous()
+            grad = grad.to(torch.float64, memory_format=torch.contiguous_format) if wide_mean else grad.contiguous()
             shard_shape = self._adamw_shard_shape(p, group, world_size)
             if shard_shape is None:
                 # Replicated parameters need only one gradient collective.
@@ -989,7 +993,9 @@ class MuonAdamW(torch.optim.Optimizer):
         # Step preflight checked every grad's shape, dtype and device. Stack
         # directly into the collective input, keeping p.grad independent.
         grads = [p.grad for p in params]
-        if len(params) == padded_num_params:
+        if self._uses_gloo_mean():
+            dtype = torch.float64
+        if len(params) == padded_num_params and dtype == p.dtype:
             stacked_grads = torch.stack(grads)
         else:
             stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
@@ -1186,15 +1192,19 @@ class MuonAdamW(torch.optim.Optimizer):
         # Phase 2: finish every reduction and check the actual update inputs.
         # No model parameter or optimizer state has changed at this point.
         self._wait_for_reductions(self.param_groups, reduce_infos)
-        if world_size > 1 and not self.sum_gradients and dist.get_backend() == "gloo":
+        if world_size > 1 and self._uses_gloo_mean():
+            # Gloo only offers SUM. Average the wide sum before narrowing, so
+            # a representable mean survives out-of-range intermediate sums.
             for group, info in zip(self.param_groups, reduce_infos):
                 if group.get("expert_local"):
                     continue
                 if group["kind"] == "muon":
-                    info["grad_chunk"].div_(world_size)
+                    dtype = group["params"][0].dtype
+                    info["grad_chunk"] = info["grad_chunk"].div_(world_size).to(dtype)
+                    info["stacked_grads"] = torch.empty_like(info["stacked_grads"], dtype=dtype)
                 else:
-                    for item in info["param_infos"].values():
-                        item["grad_slice"].div_(world_size)
+                    for param, item in info["param_infos"].items():
+                        item["grad_slice"] = item["grad_slice"].div_(world_size).to(param.dtype)
         stats = self._check_and_clip_reduced_gradients(reduce_infos, rank, world_size)
         if pre_update is not None:
             pre_update(stats["global_grad_norm"])

@@ -1,7 +1,5 @@
 """Position geometry, independent frequency references and context migration."""
 from dataclasses import asdict, replace
-import hashlib
-import json
 
 import pytest
 import torch
@@ -45,16 +43,10 @@ def _model(config, device="cpu"):
     return model.eval()
 
 
-def test_pre_position_binding_and_legacy_table_capacity():
-    old = dict(sequence_len=12, vocab_size=64, n_layer=2, n_head=4, n_kv_head=2,
-               n_embd=64, window_pattern="L", ffn_hidden_dim=None, ffn_activation="relu2",
-               long_window=None, short_window=None, embedding_precision="A",
-               compute_dtype="float32", backout_mode="midpoint")
-    document = dict(model_config_schema_version=1, architecture="nanochat_dense_gpt", model_config=old)
-    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
-    document["model_config_sha256"] = hashlib.sha256(payload).hexdigest()
+def test_default_position_binding_and_table_capacity():
+    document = bind_model_config(_config())
     config = parse_model_config(document, require_digest=True)
-    assert config.position is None and bind_model_config(config, schema_version=1) == document
+    assert config.position is None and bind_model_config(config) == document
     model = _model(config)
     assert model.cos.shape == model.sin.shape == (1, 120, 1, 8)
     assert not {"cos", "sin"}.intersection(model.state_dict())

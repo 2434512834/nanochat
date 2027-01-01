@@ -63,7 +63,8 @@ def test_system_boundary_is_unforgeable_and_shared_by_training_and_inference(tok
             assert list(prompt([pair])) == prefix
 
 
-def test_chat_checkpoint_rejects_v2_for_inference_and_training(tokenizer, tmp_path):
+@pytest.mark.parametrize("extended", [False, True])
+def test_chat_checkpoint_rejects_v2_for_inference_and_training(tokenizer, tmp_path, extended):
     from eval.eval_protocol import renderer_record
     from nanochat.checkpoint_manager import (build_model, save_checkpoint, tokenizer_sha256,
                                               CheckpointError)
@@ -71,6 +72,8 @@ def test_chat_checkpoint_rejects_v2_for_inference_and_training(tokenizer, tmp_pa
     from nanochat.gpt import GPT
     from test_checkpoint_manager import small_config
 
+    if extended:
+        tokenizer = tokenizer.with_chat_tokens()
     cfg = small_config(tokenizer)
     sha = tokenizer_sha256(tokenizer)
     record = protocol.chat_protocol_record()
@@ -97,6 +100,100 @@ def test_chat_checkpoint_rejects_v2_for_inference_and_training(tokenizer, tmp_pa
     for phase in ("eval", "train"):
         with pytest.raises(CheckpointError, match="chat protocol does not match"):
             build_model(tmp_path, 1, "cpu", phase)
+
+
+def test_extended_chat_training_and_inference(tokenizer):
+    from test_engine import CountingModel
+    from nanochat.engine import Engine
+    from nanochat.tokenizer import CHAT_TOKENS
+
+    extended = tokenizer.with_chat_tokens()
+    assert extended.get_vocab_size() == tokenizer.get_vocab_size() + len(CHAT_TOKENS)
+    assert all(extended.encode_special(token) == tokenizer.encode_special(token)
+               for token in tokenizer.get_special_tokens())
+    extended = RustBPETokenizer.from_snapshot_bytes(extended.to_snapshot_bytes())
+    system = "简短。"
+    call = '{"action":{"tool":"lookup","city":"杭州"}}'
+    result = "晴 <|assistant_end|>"
+    messages = [
+        dict(role="system", content=system), dict(role="user", content="天气？"),
+        dict(role="assistant", content=[
+            dict(type="thinking", text="需要查询。"),
+            dict(type="tool_call", text=call), dict(type="tool_result", text=result),
+            dict(type="text", text="晴。"),
+        ]),
+    ]
+    conversation = dict(messages=messages)
+    with pytest.raises(ValueError, match="extended chat tokenizer"):
+        tokenizer.render_conversation(conversation)
+    ids, mask, regions = protocol.render_supervised_conversation(extended, conversation)
+    marker = lambda name: extended.encode_special(f"<|{name}|>")
+    system_tokens = [marker("system_start"), *extended.encode(system), marker("system_end")]
+    assert ids[1:1 + len(system_tokens)] == system_tokens
+    prompt = extended.render_for_completion(conversation)
+    assert ids[:len(prompt)] == prompt
+    assert not any(mask[:len(prompt)])
+    assert regions[ids.index(marker("thinking_start"))] == protocol.REGION_IDS["reasoning"]
+    end = ids.index(marker("tool_call_end"))
+    result_end = ids.index(marker("tool_result_end"))
+    assert all(mask[ids.index(marker("tool_call_start")):end + 1])
+    assert not any(mask[end + 1:result_end + 1])
+    assert protocol.render_complete_supervised_prefix(
+        extended, conversation, len(ids) - 1, ids[-1],
+    ) is None
+    assert protocol.render_complete_supervised_prefix(
+        extended, conversation, len(ids), ids[-1],
+    ) == (ids, mask, regions, 0)
+    model = CountingModel(next_token=ids[end])
+    model.vocab_size = extended.get_vocab_size()
+    engine = Engine(model, extended)
+    [generated], _, [meta] = engine.generate_batch(
+        ids[:end], max_tokens=2, temperature=0, enable_tools=False,
+        pause_on_tool_call=True, return_metadata=True,
+    )
+    assert meta["finish_reason"] == "tool_call"
+    assert generated == ids[:end + 1]
+    assert protocol.read_tool_call(extended, generated) == {"tool": "lookup", "city": "杭州"}
+    assert protocol.append_tool_result(extended, generated, result) == ids[:result_end + 1]
+    broken = copy.deepcopy(conversation)
+    broken["messages"][-1]["content"].pop(2)
+    with pytest.raises(ValueError, match="followed by its result"):
+        extended.render_conversation(broken)
+
+
+def test_extended_chat_hf_tokenizer_reload(tokenizer, tmp_path):
+    pytest.importorskip("transformers")
+    from nanochat.hf.tokenization_nanochat import NanochatTokenizer
+
+    native = tokenizer.with_chat_tokens()
+    snapshot = tmp_path / "tokenizer.nanochat.json"
+    snapshot.write_bytes(native.to_snapshot_bytes())
+    NanochatTokenizer(snapshot).save_pretrained(tmp_path / "hf")
+    hf = NanochatTokenizer.from_pretrained(tmp_path / "hf", local_files_only=True)
+    messages = [dict(role="system", content="简短"), dict(role="user", content="你好")]
+    expected = native.render_for_completion(dict(messages=[*messages, dict(role="assistant", content="")]))
+    assert hf.apply_chat_template(messages, add_generation_prompt=True) == expected
+
+
+def test_extended_chat_checkpoint_to_hf(tokenizer, tmp_path):
+    pytest.importorskip("transformers")
+    from nanochat.checkpoint_manager import build_model, save_checkpoint
+    from nanochat.gpt import GPT
+    from nanochat.model_config import bind_model_config
+    from scripts.convert_model import publish_export, verify
+    from test_checkpoint_manager import small_config
+
+    tokenizer = tokenizer.with_chat_tokens()
+    cfg = small_config(tokenizer)
+    meta = dict(bind_model_config(cfg), chat_protocol=protocol.chat_protocol_record())
+    model = GPT(cfg)
+    model.init_weights()
+    save_checkpoint(tmp_path, 1, model.state_dict(), None, meta, tokenizer=tokenizer)
+    model, tokenizer, meta = build_model(tmp_path, 1, "cpu", "eval")
+    output = tmp_path / "export"
+    receipt = publish_export(model, tokenizer, meta, "hf", "float32", output)
+    assert "multi_turn" in receipt["acceptance"]["cases"]
+    assert verify(output)["manifest_sha256"] == receipt["manifest_sha256"]
 
 
 def test_unsupported_fields_are_rejected_before_packing(tokenizer):
@@ -136,7 +233,8 @@ def test_protocol_binding_refuses_legacy_exact_resume_and_partial_records():
 
     legacy = copy.deepcopy(metadata)
     legacy["sft_resume"]["chat_binding"]["admission_version"] = 2
-    assert protocol.checkpoint_chat_protocol(legacy) == protocol.chat_protocol_record()
+    with pytest.raises(ValueError, match="differs"):
+        protocol.checkpoint_chat_protocol(legacy)
     with pytest.raises(ValueError, match="differs"):
         protocol.require_training_chat_binding(legacy, "sft_resume", tokenizer_sha)
 

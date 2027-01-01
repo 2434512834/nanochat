@@ -15,6 +15,8 @@ import torch.distributed as dist
 from nanochat.checkpoint_manager import (
     CheckpointError, find_last_step, load_checkpoint, load_optimizer_checkpoint, save_checkpoint,
 )
+from nanochat.checkpoint_execution import STAGE_RESUME_VERSION
+from nanochat.common import portable_precision, resolve_precision_policy
 from nanochat.gpt import GPT
 from nanochat.model_config import bind_model_config
 from nanochat.training_routes import checkpoint_probe, sampling
@@ -60,19 +62,17 @@ def test_nonwinner_and_only_candidate_must_be_finite(invalid):
 def _payload(group):
     tok = make_tokenizer()
     config = small_config(tok)
-    precision = dict(device="cpu", compute_dtype="float32")
+    precision = resolve_precision_policy("cpu", "float32").as_dict()
     binding = dict(objective="cpt", settings={"sampler": "hard"})
-    contract = dict(version=1, precision=precision, training=binding, world_size=group.size)
+    contract = dict(version=STAGE_RESUME_VERSION, precision=portable_precision(precision),
+                    attention={"policy": "sdpa"}, training=binding, world_size=group.size)
     resume = dict(contract=contract, completed=0, rank_states=[{"rank": i} for i in range(group.size)])
     meta = dict(**bind_model_config(config), precision_policy=precision, step=0,
                 stage_training=dict(**binding, before={}), stage_resume=resume)
     weights = checkpoint_weights_fixture(tok)
     if group.size > 1:
-        from nanochat.common import portable_precision, resolve_precision_policy
         from nanochat.training_routes.stage_optimizer import STAGE_OPTIMIZER_LAYOUT, optimizer_shard_metadata
-        meta["precision_policy"] = resolve_precision_policy("cpu", "float32").as_dict()
-        contract.update(version=2, optimizer_state_layout=STAGE_OPTIMIZER_LAYOUT,
-                        precision=portable_precision(meta["precision_policy"]))
+        contract["optimizer_state_layout"] = STAGE_OPTIMIZER_LAYOUT
         model = GPT(config)
         model.load_state_dict(weights)
         optimizer = make_optimizer(model, SimpleNamespace(lr=.01))

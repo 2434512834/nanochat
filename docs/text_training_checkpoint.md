@@ -12,7 +12,7 @@
 
 Base 在终点验证、CORE 与生成前写入权重、rank 优化器文件及恢复状态。各 rank 在 staging 目录完成持久化，权重与优化器文件到位后才用元数据发布 checkpoint。文件清单绑定文件名、长度和 SHA256。终点评测逐项原子记录结果。恢复时读取已经提交的任务结果，并执行剩余评测。`finalize_base_checkpoint` 原子提交终点元数据，再更新 `labels.json`。评测和标签写入使用原来的训练 checkpoint ID。
 
-容器格式为 schema 2。Base 通过 `optimization_run.updates_complete` 表示已完成计划更新，`terminal_evaluation` 保存逐项结果，`terminal_work_complete` 表示配置的终点任务已原子提交。元数据另外固定训练预算、调度、打包游标、各 rank RNG、模型配置、精度、Tokenizer SHA256 与数据指纹。SFT 使用报告协议 3，并将资格门槛、评测数据指纹和父 checkpoint 身份绑定到运行记录。
+读取器支持 checkpoint 容器 v2 和模型配置 v3。带优化器分片的 checkpoint 还须绑定训练执行版本 v1。旧容器、旧模型配置、FP16 模型配置以及缺少训练执行绑定的优化器 checkpoint 会在读取权重前被拒绝。Base 通过 `optimization_run.updates_complete` 表示已完成计划更新，`terminal_evaluation` 保存逐项结果，`terminal_work_complete` 表示配置的终点任务已原子提交。元数据另外固定训练预算、调度、打包游标、各 rank RNG、模型配置、精度、Tokenizer SHA256 与数据指纹。SFT 使用报告协议 3，并将资格门槛、评测数据指纹和父 checkpoint 身份绑定到运行记录。
 
 | 阶段状态 | 行为 |
 | --- | --- |

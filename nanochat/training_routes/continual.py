@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from nanochat.checkpoint_execution import normalize_execution_options
 
 from .admission import SplitGuard, parse_training_row
 from .decay import scaled_lr
@@ -181,10 +180,7 @@ class Continual:
             self.teacher = teacher.requires_grad_(False)
             self.contract["teacher"] = dict(dir=str(Path(source["dir"]).resolve()),step=source["step"],
                                             checkpoint_id=meta["checkpoint_id"])
-        saved_contract = saved["contract"] if saved else None
-        if saved_contract and isinstance(saved_contract.get("config"), dict):
-            saved_contract = dict(saved_contract, config=normalize_execution_options(saved_contract["config"]))
-        if saved and saved_contract != self.contract:
+        if saved and saved["contract"] != self.contract:
             raise ValueError("Continual config, data or teacher changed on resume")
         if dist.is_initialized():
             contracts = [None]*dist.get_world_size()

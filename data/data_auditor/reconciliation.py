@@ -150,10 +150,12 @@ class _Reconciliation:
         self.db.execute("UPDATE expected SET artifact=?,split=? WHERE dataset=? AND path=? AND pos=?",
                         (disposition, split, *position))
 
-    def result(self):
+    def verify_inputs(self):
         for path, digest in self.db.execute("SELECT path,sha256 FROM files"):
             if sha256_file(path) != digest:
                 raise ValueError("Corpus or conversion artifact changed during reconciliation")
+
+    def result(self):
         queries = {
             "conversion_only_files": "SELECT dataset,path FROM coverage WHERE side='conversion' EXCEPT SELECT dataset,path FROM coverage WHERE side='audit'",
             "audit_only_files": "SELECT dataset,path FROM coverage WHERE side='audit' EXCEPT SELECT dataset,path FROM coverage WHERE side='conversion'",

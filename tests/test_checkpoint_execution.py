@@ -1,19 +1,8 @@
-import copy
-
 import pytest
 
 from nanochat.checkpoint_execution import (
-    EXECUTION_VERSION_FIELD, TRAINING_EXECUTION_VERSION, normalize_stage_contract, validate_training_execution,
+    EXECUTION_VERSION_FIELD, STAGE_RESUME_VERSION, TRAINING_EXECUTION_VERSION, validate_training_execution,
 )
-
-
-def test_legacy_stage_migration_preserves_other_settings_and_input():
-    old = {"version": 2, "training": {"settings": {"recompute": "off", "loss_chunk_size": 0,
-                                                    "kd_chunk_size": 0, "micro_batch": 2}}}
-    original = copy.deepcopy(old)
-    validate_training_execution({"stage_resume": {"contract": old}})
-    assert normalize_stage_contract(old) == {"version": 2, "training": {"settings": {"micro_batch": 2}}}
-    assert old == original
 
 
 @pytest.mark.parametrize("options, option", [
@@ -21,33 +10,35 @@ def test_legacy_stage_migration_preserves_other_settings_and_input():
     ({"mtp_block_attention": True}, "mtp_block_attention"),
     ({"kd_chunk_size": 64}, "kd_chunk_size"),
     ({"loss_chunk_size": False}, "loss_chunk_size"),
-    ({"fa2_mode": "chunked", "fa2_chunk_size": 256}, "fa2_mode"),
+    ({"fa2_mode": "full", "fa2_chunk_size": 96}, "fa2_mode"),
     ({"replay_chunk_size": 8}, "replay_chunk_size"),
 ])
-def test_retired_execution_refuses_active_ambiguous_options(options, option):
+def test_retired_execution_rejects_options_even_when_disabled(options, option):
     with pytest.raises(ValueError, match=option):
-        validate_training_execution({"user_config": options})
+        validate_training_execution({EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION, "user_config": options})
+    with pytest.raises(ValueError, match=option):
+        validate_training_execution({"user_config": options}, publishing=True)
 
 
-def test_legacy_fa2_full_archive_does_not_activate_chunking():
-    validate_training_execution({"user_config": {"fa2_mode": "full", "fa2_chunk_size": 96}})
+@pytest.mark.parametrize("marker", [{}, {EXECUTION_VERSION_FIELD: True}, {EXECUTION_VERSION_FIELD: 0}])
+def test_checkpoint_with_optimizer_requires_current_execution_marker(marker):
+    with pytest.raises(ValueError, match="Unsupported training execution version"):
+        validate_training_execution(marker)
 
 
-@pytest.mark.parametrize("model, metadata, message", [
-    ({"qsa_budget": 8}, {}, "historical sparse attention query layout"),
-    ({"sequence_len": 9216}, {"training_policy": {"independent_documents": True, "attention_backend": "sdpa"}},
-     "historical packed SDPA"),
+def test_current_execution_contract_can_be_published_and_read():
+    contract = {"version": STAGE_RESUME_VERSION, "attention": {"policy": "sdpa"},
+                "training": {"settings": {"micro_batch": 2}}}
+    options = {"stage_resume": {"contract": contract}}
+    validate_training_execution(options, publishing=True)
+    validate_training_execution({**options, EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION})
+
+
+@pytest.mark.parametrize(("contract", "message"), [
+    ({"version": 1, "attention": {"policy": "sdpa"}}, "Unsupported stage resume version"),
+    ({"version": STAGE_RESUME_VERSION}, "has no attention policy"),
 ])
-def test_legacy_automatic_layout_requires_known_execution_version(model, metadata, message):
-    old = dict(metadata, model_config=model)
+def test_retired_stage_resume_contracts_are_rejected(contract, message):
+    options = {"stage_resume": {"contract": contract}, EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION}
     with pytest.raises(ValueError, match=message):
-        validate_training_execution(old)
-    validate_training_execution({**old, EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION})
-
-
-def test_unknown_or_inconsistent_training_execution_version():
-    with pytest.raises(ValueError, match="Unknown training execution version"):
-        validate_training_execution({EXECUTION_VERSION_FIELD: True})
-    with pytest.raises(ValueError, match="contains retired options"):
-        validate_training_execution({EXECUTION_VERSION_FIELD: TRAINING_EXECUTION_VERSION,
-                                     "parallel": {"recompute": "off"}})
+        validate_training_execution(options)

@@ -34,7 +34,7 @@ from nanochat.disk_preflight import (
 )
 from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
-from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, legacy_qsa_runtime, parse_model_config
+from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
     MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot,
     tokenizer_artifact_info, tokenizer_sha256,
@@ -72,7 +72,7 @@ def log0(message):
 
 def model_config_from_checkpoint(meta_data):
     """Require the exact architecture and digest emitted by the writer."""
-    return parse_model_config(meta_data, require_digest=True, allow_legacy_float16=True)
+    return parse_model_config(meta_data, require_digest=True)
 
 
 def _validate_model_state_layout(directory, step, config, weights):
@@ -352,12 +352,13 @@ def _training_data_identity_sha256(metadata):
 
 def _stage_data_exposure_sha256(metadata):
     version = metadata.get("data_exposure_binding_version")
-    if version is None:
-        return None
     exposure = metadata.get("local_data_exposure")
+    if version is None and (not isinstance(exposure, dict) or exposure.get("strict") is not True):
+        return None
     stage = metadata.get("stage_training") or {}
     parent = stage.get("source") or metadata.get("sft_parent") or metadata.get("data_exposure_parent")
-    if version != 1 or not isinstance(exposure, dict) or exposure.get("strict") is not True or not parent:
+    if type(version) is not int or version != 1 or not isinstance(exposure, dict) or not (
+            exposure.get("strict") is True and parent):
         raise ValueError("Invalid strict stage data exposure binding")
     return _state_sha256({"exposure": exposure, "parent": parent, "reference": stage.get("reference")})
 
@@ -630,6 +631,8 @@ def _read_metadata(directory, step):
     _manifest_schema(directory, step, metadata)
     try:
         model_config_from_checkpoint(metadata)
+        if ranks:
+            validate_training_execution(metadata)
     except ValueError as error:
         raise CheckpointCompatibilityError(f"Checkpoint {directory} step {step}: {error}") from error
     return metadata
@@ -644,8 +647,7 @@ def _read_torch(path, device, directory, step, *, mmap=False):
 
 
 def _check_loaded_state(directory, step, metadata, *, model=None, optimizer=None, rank=0):
-    # A valid manifest proves byte integrity, including for older writers
-    # that did not check finiteness before publishing.
+    # The manifest proves byte integrity. Loaders also verify numerical validity.
     if metadata.get("checkpoint_kind") == "diagnostic":
         return
     from nanochat.training_ops.health import require_finite_state
@@ -683,9 +685,11 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
         raise _checkpoint_error(directory, step, "training data identity SHA-256 mismatch between weights and metadata")
     if model_data.get("stage_data_exposure_sha256") != exposure_sha256:
         raise _checkpoint_error(directory, step, "stage data exposure SHA-256 mismatch between weights and metadata")
-    if verify_replay and metadata["optimizer_ranks"]:
-        if model_data.get(EXECUTION_VERSION_FIELD) != metadata.get(EXECUTION_VERSION_FIELD):
+    if metadata["optimizer_ranks"]:
+        version = model_data.get(EXECUTION_VERSION_FIELD)
+        if type(version) is not int or version != metadata[EXECUTION_VERSION_FIELD]:
             raise _checkpoint_error(directory, step, "training execution version binding differs")
+    if verify_replay and metadata["optimizer_ranks"]:
         replay = metadata.get("dataloader")
         expected = _state_sha256(replay) if replay is not None else None
         if model_data.get("dataloader_sha256") != expected:
@@ -694,8 +698,6 @@ def _read_model_state(directory, step, metadata, device="cpu", *, mmap=True, ver
             raise _checkpoint_error(directory, step, "SFT packer replay SHA-256 missing or mismatched")
     _check_loaded_state(directory, step, metadata, model=model_data["model_state_dict"])
     config = model_config_from_checkpoint(metadata)
-    if config.compute_dtype == "float16":
-        config = replace(config, compute_dtype="float32")
     _validate_model_state_layout(directory, step, config, model_data["model_state_dict"])
     return model_data["model_state_dict"]
 
@@ -782,8 +784,8 @@ def load_optimizer_checkpoint(checkpoint_dir, step, device, rank=0, *, required=
         raise _checkpoint_error(directory, step, "checkpoint was replaced after loading model weights")
     ranks = meta_data["optimizer_ranks"]
     _check_state_rank_alignment(directory, step, meta_data, ranks)
-    if exact_resume:
-        _verify_training_execution(directory, step, meta_data)
+    if exact_resume and not ranks:
+        raise _checkpoint_error(directory, step, "checkpoint has no optimizer shards for exact resume")
     verify_ranks = ranks if required else ([rank] if rank in ranks else [])
     _verify_manifest_files(directory, step, meta_data, optimizer_ranks=verify_ranks)
     _read_model_state(directory, step, meta_data, verify_replay=True)
@@ -878,11 +880,8 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         mmap=expert_group is not None,
     )
     model_config = model_config_from_checkpoint(meta_data)
-    legacy_paged, legacy_flashinfer = legacy_qsa_runtime(meta_data)
-    if phase == "train" and legacy_flashinfer:
-        raise CheckpointCompatibilityError("This checkpoint selected inference-only FlashInfer QSA")
-    paged_cache = legacy_paged if phase == "eval" else False
-    flashinfer = legacy_flashinfer
+    paged_cache = False
+    flashinfer = False
     changed_qsa = False
     if qsa_overrides is not None:
         # Apply only execution settings after verifying the saved configuration.
@@ -893,22 +892,18 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         if not isinstance(qsa_overrides, dict) or qsa_overrides.keys() - (QSA_DEFAULTS.keys() | {"qsa_paged_cache"}):
             raise CheckpointCompatibilityError("Only QSA execution settings can be overridden")
         options = dict(qsa_overrides)
-        paged_cache = options.pop("qsa_paged_cache", paged_cache)
+        paged_cache = options.pop("qsa_paged_cache", False)
         if type(paged_cache) is not bool:
             raise CheckpointCompatibilityError("QSA Paged Cache must be a boolean")
-        requested = options.get("qsa_attention_backend")
-        flashinfer = legacy_flashinfer if "qsa_attention_backend" not in options else requested == "flashinfer"
+        flashinfer = options.get("qsa_attention_backend") == "flashinfer"
         if flashinfer:
             # FlashInfer shares the compact selection semantics. Keep its kernel
             # outside the architecture while preserving the original bindings.
             options["qsa_attention_backend"] = "compact"
-        changed_qsa = (paged_cache != legacy_paged or flashinfer != legacy_flashinfer
-                       or any(getattr(model_config, k) != v for k, v in options.items()))
+        changed_qsa = paged_cache or flashinfer or any(getattr(model_config, k) != v for k, v in options.items())
         model_config = replace(model_config, **options)
         validate_qsa_options(model_config)
     saved_dtype = model_config.compute_dtype
-    if phase == "train" and saved_dtype == "float16":
-        raise CheckpointCompatibilityError("Legacy FP16 checkpoints are read-only; start a new FP32 or BF16 training run")
     saved_policy = meta_data.get("precision_policy")
     if precision_policy is None:
         if phase == "train" and isinstance(saved_policy, dict):
@@ -938,11 +933,6 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
                  != precision_policy.fp32_matmul_mode)):
         raise _checkpoint_error(checkpoint_dir, step, "FP32/TF32 policy conflicts with training resume")
     model_config.compute_dtype = precision_policy.dtype_name
-    if saved_dtype == "float16":
-        model_data = {
-            k: v.to(precision_policy.dtype) if v.dtype == torch.float16 else v
-            for k, v in model_data.items()
-        }
     if precision_policy.dtype == torch.float32:
         # CPU and strict-FP32 execution require full precision for stored BF16 weights.
         model_data = {
@@ -958,9 +948,6 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
         for block in model.transformer.h:
             if isinstance(block.attn, QwenSparseAttention):
                 block.attn.inference_qsa_backend = "flashinfer"
-    if legacy_paged or legacy_flashinfer:
-        log0(f"Migrated QSA runtime from verified model config v{meta_data['model_config_schema_version']} "
-             f"(paged={legacy_paged}, flashinfer={legacy_flashinfer}, phase={phase})")
     if phase == "eval" and model_config.qsa_budget is not None:
         from nanochat.attention.config import QSA_DEFAULTS
         model.inference_qsa_paged_cache = paged_cache
@@ -1012,19 +999,11 @@ def build_model(checkpoint_dir, step, device, phase, *, attention_backend=None,
     return model, tokenizer, meta_data
 
 
-def _verify_training_execution(directory, step, metadata):
-    try:
-        validate_training_execution(metadata)
-    except ValueError as error:
-        raise _checkpoint_error(directory, step, str(error)) from error
-
-
 def _verify_resume_metadata(directory, step, metadata):
     ranks = metadata["optimizer_ranks"]
     if not ranks:
         raise _checkpoint_error(directory, step, "checkpoint has no optimizer shards for exact resume")
     _check_state_rank_alignment(directory, step, metadata, ranks)
-    _verify_training_execution(directory, step, metadata)
     from nanochat.checkpoint_resume import validate_resume_state
     try:
         validate_resume_state(metadata, step, len(ranks))
@@ -1219,7 +1198,7 @@ def quarantine_rejected_checkpoint(checkpoint_dir, step, *,
 def export_checkpoint_model_config(checkpoint_dir, step):
     """Build a standalone JSON document from one verified checkpoint selection."""
     metadata = _verify_candidate_checkpoint(Path(checkpoint_dir).resolve(), step, purpose="model")
-    return bind_model_config(model_config_from_checkpoint(metadata), allow_legacy_float16=True) | {
+    return bind_model_config(model_config_from_checkpoint(metadata)) | {
         "source_step": step,
         "source_checkpoint_id": metadata.get("checkpoint_id"),
         "source_model_config_verified": "model_config_sha256" in metadata,

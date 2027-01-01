@@ -102,7 +102,8 @@ def test_no_cuda_and_explicit_options():
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
                     reason="needs BF16 CUDA")
-def test_profile_graph_and_gradients():
+@pytest.mark.parametrize("learned_rms_norm", [False, True])
+def test_profile_graph_and_gradients(learned_rms_norm):
     from nanochat.attention.fa2_train import GraphedTrainStep
     from nanochat.training_routes.experts import finish_routing
     parser = base_parser()
@@ -116,7 +117,7 @@ def test_profile_graph_and_gradients():
         pytest.skip("unlisted GPU")
     cfg = GPTConfig(sequence_len=128, vocab_size=512, n_layer=1, n_embd=128, n_head=2,
                     n_kv_head=1, compute_dtype="bfloat16", experts=4, expert_top_k=2,
-                    expert_hidden_dim=128)
+                    expert_hidden_dim=128, learned_rms_norm=learned_rms_norm)
     torch.manual_seed(734)
     ref, opt = GPT(cfg).cuda(), GPT(cfg).cuda()
     for model in (ref, opt):

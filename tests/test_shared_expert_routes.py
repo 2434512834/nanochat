@@ -40,5 +40,3 @@ def test_schema_records_shared_expert(shared):
     bound = bind_model_config(config)
     assert bound["model_config"]["shared_expert"] is shared
     assert parse_model_config(bound, require_digest=True).shared_expert is shared
-    legacy = bind_model_config(config, schema_version=1)
-    assert parse_model_config(legacy, require_digest=True).shared_expert is shared

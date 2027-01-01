@@ -278,6 +278,17 @@ def test_A05_pinned_reader_can_read_after_publish_and_verify_empty_findings(tmp_
     assert {json.loads(line)["audit_run_id"] for line in (pinned / "findings.jsonl").read_bytes().splitlines()} == {old}
 
 
+@pytest.mark.parametrize("missing", (*OUTPUT_NAMES, "manifest.json"))
+def test_current_report_rejects_incomplete_generation(tmp_path, missing):
+    p = jsonl(tmp_path / "a.jsonl", {"text": "原记录"})
+    run(tmp_path, spec(p), reports=True)
+    out = tmp_path / "reports"
+    pinned = current_report_directory(out)
+    (pinned / missing).unlink()
+    with pytest.raises(OSError, match="Invalid audit report generation"):
+        current_report_directory(out)
+
+
 @pytest.mark.parametrize("alias", OUTPUT_NAMES[1:])
 def test_A05_legacy_migration_interruption_keeps_all_old_files(tmp_path, monkeypatch, alias):
     p = jsonl(tmp_path / "a.jsonl", {"text": "原记录"})
@@ -402,6 +413,31 @@ def test_R01_R02_reconciliation_detects_file_and_field_drift(tmp_path, case, rea
     assert matched["reconciliation"]["status"] == "match"
     assert matched["reconciliation"]["artifacts"]["recorded_accepted"] == 3
     assert matched["reconciliation"]["artifacts"].get("recorded_rejection", 0) == int(case != "root")
+
+
+def test_reconciliation_detects_input_changed_while_sealing_reports(tmp_path, monkeypatch):
+    from data.data_auditor import publication
+
+    source = jsonl(tmp_path / "raw/a.jsonl", {"text": "第一版正文"})
+    config = tmp_path / "sources.yaml"
+    config.write_text(json.dumps({"sources": [spec(source, name="probe")]}), encoding="utf-8")
+    conversion = tmp_path / "conversion.yaml"
+    conversion.write_text(json.dumps({"datasets": [dict(name="probe", path="raw", format="jsonl")]}),
+                          encoding="utf-8")
+    out = tmp_path / "reports"
+    options = dict(project_root=tmp_path, conversion_config=conversion, conversion_root=tmp_path)
+    audit.run_audit(config, out, **options)
+    previous = current_report_directory(out)
+    seal = publication._seal
+
+    def change_input(directory):
+        seal(directory)
+        jsonl(source, {"text": "已经替换正文"})
+
+    monkeypatch.setattr(publication, "_seal", change_input)
+    with pytest.raises(audit.AuditConfigError, match="输入发生变化"):
+        audit.run_audit(config, out, **options)
+    assert current_report_directory(out) == previous
 
 
 def test_R03_preference_rule_checks_negative_and_equal_pairs(tmp_path):

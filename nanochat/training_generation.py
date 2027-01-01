@@ -33,13 +33,10 @@ def add_training_cache_argument(parser, prefix):
 
 def resolve_training_cache(args, prefix, model, metadata=None, *, resuming=False):
     """Record the effective stage setting without changing the model or its forward."""
-    from nanochat.model_config import legacy_qsa_runtime
-
     name = f"{prefix}_qsa_paged_cache"
     requested = getattr(args, name, None)
     metadata = metadata or {}
-    legacy, _ = legacy_qsa_runtime(metadata)
-    saved = (metadata.get("user_config") or {}).get(name, legacy) if resuming else legacy
+    saved = (metadata.get("user_config") or {}).get(name, False) if resuming else False
     if resuming and requested is not None and requested != saved:
         raise ValueError(f"--{name.replace('_', '-')} conflicts with the checkpoint generation stage")
     enabled = resolve_qsa_paged_cache(model, saved if requested is None else requested)

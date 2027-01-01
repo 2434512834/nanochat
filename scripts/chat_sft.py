@@ -449,12 +449,7 @@ saved_sft_state = meta.get("sft_resume") if resuming else None
 if resuming and (not isinstance(saved_sft_state, dict) or
                  not isinstance(saved_sft_state.get("config"), dict)):
     raise ValueError("SFT checkpoint is missing effective resume configuration")
-from nanochat.checkpoint_execution import normalize_execution_options, validate_training_execution
-if resuming:
-    validate_training_execution(meta)
-    saved_sft_config = normalize_execution_options(saved_sft_state["config"])
-else:
-    saved_sft_config = {}
+saved_sft_config = saved_sft_state["config"] if resuming else {}
 if resuming and saved_sft_config.get("lr_policy") != SFT_LR_POLICY:
     parser.error("SFT checkpoint uses a removed learning-rate schedule")
 if resuming and saved_sft_config.get("strict_replay", False) is not strict_replay:

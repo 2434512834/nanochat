@@ -269,6 +269,7 @@ def test_concurrent_publication(tmp_path):
     "name,extra",
     [
         ("dp", {"n_layer": 1, "conditional_embedding": True}),
+        ("dp", {"learned_rms_norm": True}),
         ("ddp", {"text_profile": "plain", "ffn_activation": "relu2"}),
         ("fsdp2", {"embedding_precision": "C"}),
         ("ep", {"shared_expert": True, "expert_hidden_dim": 96, "router_bias_rate": 0.1}),

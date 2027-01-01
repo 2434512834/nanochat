@@ -38,8 +38,8 @@ from nanochat.gpt_compile import compile_gpt, compiler_activity
 from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, resolve_execution_args
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
-from nanochat.model_config import bind_model_config, legacy_qsa_runtime
-from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
+from nanochat.model_config import bind_model_config
+from nanochat.model_stats import TRAINING_FLOPS_ESTIMATES
 from nanochat import prefetch
 from nanochat.dataloader import (
     DEFAULT_DATA_SHUFFLE_SEED,
@@ -404,13 +404,11 @@ if resuming:
         except Exception as error:
             checkpoint_load_error = f"{type(error).__name__}: {error}"
         raise_if_distributed_loader_error(checkpoint_load_error, "BASE checkpoint load failed")
-    from nanochat.checkpoint_execution import normalize_execution_options, validate_training_execution
     try:
-        validate_training_execution(meta_data)
         cpu_runtime.validate_resume(meta_data, cpu_execution)
-        saved_parallel = normalize_execution_options(meta_data.get("parallel"))
     except ValueError as error:
         parser.error(str(error))
+    saved_parallel = meta_data.get("parallel")
     if saved_parallel != (parallel_config.contract() if parallel_config is not None else None):
         parser.error("checkpoint requires its original parallel contract and world size")
     if parallel_config is not None:
@@ -501,7 +499,7 @@ if resuming:
         if cli_supplied(option) and getattr(args, option) != saved_value:
             parser.error(f"--{option.replace('_', '-')} conflicts with the checkpoint's frozen schedule")
         setattr(args, option, saved_value)
-    saved_flops_estimate = saved_schedule.get("flops_estimate", LEGACY_FLOPS_ESTIMATE)
+    saved_flops_estimate = saved_schedule.get("flops_estimate")
     if saved_flops_estimate not in TRAINING_FLOPS_ESTIMATES:
         parser.error("Unsupported checkpoint FLOPs estimate")
     if cli_supplied("flops_estimate") and args.flops_estimate != saved_flops_estimate:
@@ -929,8 +927,8 @@ if expert_group is not None and (args.sample_every > 0 or args.core_metric_every
     parser.error("Expert parallel training requires disabling periodic generation and CORE/chatcore")
 if resuming:
     model_config = model_config_from_checkpoint(meta_data)
-    if legacy_qsa_runtime(meta_data)[1]:
-        parser.error("This checkpoint selected inference-only FlashInfer QSA")
+    if expert_group is not None and meta_data.get("training_policy", {}).get("expert_initialization") != "global-id-v1":
+        parser.error("Checkpoint uses an unsupported expert initialization policy")
     resolve_model_type(parser, args, experts_supplied=cli_supplied("experts"), checkpoint=model_config)
     for key in DEFAULTS:
         saved = getattr(model_config, key)
@@ -2105,8 +2103,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 "reset_document_positions": False,
                 "target_weighting": "global_valid_token",
                 "exposure_audit": bool(exposure_audit),
-                **({"expert_initialization": meta_data["training_policy"].get("expert_initialization", "legacy-full")
-                    if resuming else "global-id-v1"} if expert_group is not None else {}),
+                **({"expert_initialization": "global-id-v1"} if expert_group is not None else {}),
             },
             "dataloader": {
                 "states": dataloader_states,

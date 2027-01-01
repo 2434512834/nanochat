@@ -54,17 +54,13 @@ python -m scripts.chat_serve --source base --model-tag my-qsa --no-qsa-paged-cac
 python -m scripts.chat_cli -i base -g my-qsa --qsa-attention-backend=flashinfer -p '你好'
 ```
 
-### Checkpoint 迁移
+### Checkpoint 与运行时选项
 
-新 checkpoint 写入模型配置 v3。模型配置继续绑定训练 QSA 后端，分页默认值与推理
-FlashInfer 选择独立于模型架构。读取 v1/v2 时，按旧格式复算 SHA-256，并维持模型文件
-及已发布 checkpoint 的完整性检查。旧分页默认值在验证后迁移到推理缓存或对应的
-无梯度生成阶段，日志记录迁移版本。行为只存在于当前进程，旧文件保持原样。旧绑定
-选择 FlashInfer 的 checkpoint 可按原意用于推理，梯度训练入口会明确拒绝该后端。
+Checkpoint 使用模型配置 v3，并绑定训练 QSA 后端。分页与推理 FlashInfer 由运行时显式选择。
+模型配置 v1、v2 在加载时会被拒绝。
 
-历史 checkpoint 恢复训练时，生成阶段继承已保存的开关；旧 checkpoint 没有阶段字段时，
-继承原分页设置。新训练的梯度 forward 始终没有分页缓存，后续保存继续保留原有优化器、
-随机状态和训练执行绑定。推理临时覆盖后，旧后端对应的扩展上下文证据不会被复用。
+恢复训练时，生成阶段沿用已保存的分页开关。训练的梯度 forward 无分页缓存。推理临时覆盖
+QSA 运行设置后，运行上下文限制回到训练长度。
 
 ### RTX 3090 前后对照
 

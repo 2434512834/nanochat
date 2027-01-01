@@ -22,7 +22,7 @@ def configure(model, args, device, distributed, *, reason=None, required=None):
     for block in model.transformer.h:
         if hasattr(block.attn, "compiled_projection"):
             del block.attn.compiled_projection
-    for module in (model, *model.transformer.h):
+    for module in model.modules():
         if hasattr(module, "compiled_norm"):
             del module.compiled_norm
     if report["compile_projection"]:

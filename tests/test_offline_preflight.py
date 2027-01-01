@@ -168,6 +168,42 @@ def test_online_task_download_commits_manifest_after_shards(monkeypatch, tmp_pat
         tmp_path, "org/toy", "default", "train")[0]
 
 
+@pytest.mark.parametrize("change", [None, "shard", "listing"])
+def test_task_download_resumes_only_verified_shards(monkeypatch, tmp_path, change):
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("NANOCHAT_OFFLINE", raising=False)
+    directory = tmp_path / "task_data/org--toy/default/train"
+    urls = ["https://example.test/first", "https://example.test/second"]
+    payload = io.BytesIO()
+    pq.write_table(pa.table({"answer": ["yes"]}), payload)
+    data = payload.getvalue()
+    requests = []
+
+    def response(url):
+        if url.startswith("https://huggingface.co/api/"):
+            return io.BytesIO(json.dumps(urls).encode())
+        requests.append(url)
+        truncated = len(requests) == 2
+        stream = io.BytesIO(data[:8] if truncated else data)
+        stream.headers = {"Content-Length": str(len(data))}
+        return stream
+
+    monkeypatch.setattr("tasks.common.urllib.request.urlopen", response)
+    with pytest.raises(OSError, match="Incomplete task shard"):
+        load_hub_dataset("org/toy")
+    assert (directory / "00000.parquet").read_bytes() == data
+    assert not (directory / "manifest.json").exists()
+    assert not (directory / "00001.parquet").exists()
+
+    if change == "shard":
+        (directory / "00000.parquet").write_bytes(b"x" * len(data))
+    elif change == "listing":
+        urls[0] += "-updated"
+    assert len(load_hub_dataset("org/toy")) == 2
+    assert requests[2:] == (urls if change else urls[1:])
+    assert not (directory / ".download.json").exists()
+
+
 def test_cached_eval_archive_extracts_without_network(monkeypatch, tmp_path):
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("NANOCHAT_OFFLINE", "1")

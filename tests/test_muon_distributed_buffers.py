@@ -61,15 +61,16 @@ def test_muon_collective_buffers(monkeypatch, count, rank, dtype):
         assert async_op and op == dist.ReduceOp.SUM
         assert source.is_contiguous() and source.shape == expected.shape
         assert source.data_ptr() == pointers["grads"] != output.data_ptr()
+        assert source.dtype == output.dtype == torch.float64
         assert torch.equal(source[:count], gradients)
         assert torch.count_nonzero(source[count:]) == 0
-        pointers["chunk"] = output.data_ptr()
         # Simulate two ranks with identical gradients. Gloo averages after wait.
         return _Work(lambda: output.copy_(source[start:start + slots]).mul_(2))
 
     def gather(output, source, *, async_op):
-        assert async_op and output.data_ptr() == pointers["grads"]
-        assert source.data_ptr() == pointers["weights" if owned == slots else "chunk"]
+        assert async_op and output.dtype == source.dtype == dtype
+        if owned == slots:
+            assert source.data_ptr() == pointers["weights"]
         assert source.is_contiguous() and source.data_ptr() != output.data_ptr()
         pending = weakref.ref(source)
 

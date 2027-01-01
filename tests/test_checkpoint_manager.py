@@ -940,34 +940,30 @@ def test_resume_selector_rejects_incomplete_state_without_discarding_model(tmp_p
     assert checkpoint_manager.find_last_step(tmp_path, purpose="model") == 2
 
 
-@pytest.mark.parametrize("recompute, compatible", [("off", True), ("block", False)])
-def test_historical_execution_preserves_weight_loading_and_checks_exact_resume(tmp_path, recompute, compatible):
+@pytest.mark.parametrize("damage, message", [
+    ("marker", "Unsupported training execution version"),
+    ("recompute", "contains retired options: recompute"),
+])
+def test_checkpoint_with_retired_execution_is_rejected_before_loading_weights(tmp_path, monkeypatch, damage, message):
     from nanochat.checkpoint_execution import EXECUTION_VERSION_FIELD, TRAINING_EXECUTION_VERSION
 
     tokenizer = make_tokenizer()
     metadata = {"model_config": asdict(small_config(tokenizer)), **base_resume_metadata()}
     checkpoint_manager.save_checkpoint(tmp_path, 1, checkpoint_weights_fixture(tokenizer), optimizer_fixture(),
                                        metadata, tokenizer=tokenizer)
-    model_file = tmp_path / "model_000001.pt"
-    payload = torch.load(model_file, map_location="cpu", weights_only=True)
-    assert payload.pop(EXECUTION_VERSION_FIELD) == TRAINING_EXECUTION_VERSION
-    torch.save(payload, model_file)
     meta_file = tmp_path / "meta_000001.json"
     archived = json.loads(meta_file.read_bytes())
-    assert archived.pop(EXECUTION_VERSION_FIELD) == TRAINING_EXECUTION_VERSION
-    archived["user_config"]["recompute"] = recompute
-    entry = next(row for row in archived["checkpoint_manifest"]["files"] if row["path"] == model_file.name)
-    entry.update(checkpoint_manager._file_record(model_file))
+    assert archived[EXECUTION_VERSION_FIELD] == TRAINING_EXECUTION_VERSION
+    if damage == "marker":
+        del archived[EXECUTION_VERSION_FIELD]
+    else:
+        archived["user_config"]["recompute"] = "off"
     meta_file.write_text(json.dumps(archived))
 
-    weights, _, read = checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
-    assert weights
-    assert read["user_config"]["recompute"] == recompute
-    if compatible:
-        assert checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu", exact_resume=True)
-        assert checkpoint_manager.find_last_step(tmp_path, purpose="resume") == 1
-    else:
-        with pytest.raises(checkpoint_manager.CheckpointError, match="retired execution option recompute"):
-            checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu", exact_resume=True)
-        with pytest.raises(checkpoint_manager.CheckpointError, match="retired execution option recompute"):
-            checkpoint_manager.find_last_step(tmp_path, purpose="resume")
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *a, **kw: pytest.fail("loading weights"))
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=message):
+        checkpoint_manager.load_checkpoint(tmp_path, 1, "cpu")
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=message):
+        checkpoint_manager.load_optimizer_checkpoint(tmp_path, 1, "cpu", exact_resume=True)
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=message):
+        checkpoint_manager.find_last_step(tmp_path, purpose="resume")

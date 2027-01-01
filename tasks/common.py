@@ -6,7 +6,6 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 """
 
 import os
-import json
 import random
 import urllib.request
 import tempfile
@@ -22,6 +21,7 @@ from filelock import FileLock
 from nanochat.common import get_base_dir
 from nanochat.offline import offline_enabled
 from nanochat.disk_preflight import check_free_space
+from nanochat.run_identity import _write_json_atomic
 from nanochat.task_cache_integrity import file_sha256, shard_issue
 from nanochat.training_routes.admission import parse_training_json
 
@@ -51,6 +51,65 @@ class HubDataset:
         return row
 
 
+def _download_shard(url, destination, repo_id):
+    staged_path = None
+    try:
+        with urllib.request.urlopen(url) as response:
+            raw_size = getattr(response, "headers", {}).get("Content-Length")
+            size = int(raw_size) if raw_size and raw_size.isdecimal() else None
+            check_free_space(destination, size or 0, label=f"task shard {repo_id}/{destination.name}")
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}.",
+                                             suffix=".tmp", delete=False) as stream:
+                staged_path = Path(stream.name)
+                shutil.copyfileobj(response, stream, length=8 * 1024 * 1024)
+                actual = stream.tell()
+                if size is not None and actual != size:
+                    raise OSError(f"Incomplete task shard {destination}: expected {size} bytes, read {actual}")
+                stream.flush()
+                os.fsync(stream.fileno())
+        pq.read_metadata(staged_path)
+        record = {"size": actual, "sha256": file_sha256(staged_path)}
+        os.replace(staged_path, destination)
+        return record
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise OSError(errno.ENOSPC, f"Disk filled while downloading task shard {destination}", destination) from error
+        raise
+    finally:
+        if staged_path is not None:
+            staged_path.unlink(missing_ok=True)
+
+
+def _cache_hub_shards(manifest_path, repo_id, subset, split):
+    listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
+    with urllib.request.urlopen(listing_url) as response:
+        urls = parse_training_json(response.read())
+    if not isinstance(urls, list) or not urls or any(not isinstance(url, str) or not url for url in urls):
+        raise ValueError(f"Invalid Hub Parquet listing for {repo_id}/{subset}/{split}")
+
+    directory = manifest_path.parent
+    progress = directory / ".download.json"
+    try:
+        previous = parse_training_json(progress.read_bytes())
+    except (FileNotFoundError, ValueError):
+        previous = {}
+    integrity = {}
+    if isinstance(previous, dict) and previous.get("urls") == urls and isinstance(previous.get("integrity"), dict):
+        integrity = previous["integrity"]
+
+    names = [f"{index:05d}.parquet" for index in range(len(urls))]
+    for name, url in zip(names, urls):
+        if shard_issue(directory, name, integrity) is not None:
+            print(f"Downloading {url} ...")
+            integrity[name] = _download_shard(url, directory / name, repo_id)
+            _write_json_atomic(progress, {"urls": urls, "integrity": integrity})
+    _write_json_atomic(manifest_path, {
+        "cache_version": 1, "repo_id": repo_id, "subset": subset, "split": split,
+        "files": names, "integrity": {name: integrity[name] for name in names},
+    })
+    progress.unlink(missing_ok=True)
+
+
 def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
@@ -74,52 +133,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
             # only a single rank acquires the lock and downloads, the others block
             # here and then skip the download because they recheck the manifest
             if not os.path.exists(manifest_path):
-                listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
-                with urllib.request.urlopen(listing_url) as response:
-                    shard_urls = json.loads(response.read())
-                filenames = []
-                integrity = {}
-                for shard_index, shard_url in enumerate(shard_urls):
-                    filename = f"{shard_index:05d}.parquet"
-                    print(f"Downloading {shard_url} ...")
-                    destination = os.path.join(shards_dir, filename)
-                    staged_path = None
-                    try:
-                        with urllib.request.urlopen(shard_url) as response:
-                            headers = getattr(response, "headers", {})
-                            raw_size = headers.get("Content-Length")
-                            estimated = int(raw_size) if raw_size and raw_size.isdecimal() else 0
-                            check_free_space(destination, estimated, label=f"task shard {repo_id}/{filename}")
-                            with tempfile.NamedTemporaryFile(dir=shards_dir, prefix=f".{filename}.",
-                                                             suffix=".tmp", delete=False) as stream:
-                                staged_path = stream.name
-                                shutil.copyfileobj(response, stream, length=8 * 1024 * 1024)
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                        os.replace(staged_path, destination)
-                    except OSError as error:
-                        if error.errno == errno.ENOSPC:
-                            raise OSError(errno.ENOSPC, f"Disk filled while downloading task shard {destination}", destination) from error
-                        raise
-                    finally:
-                        if staged_path is not None and os.path.exists(staged_path):
-                            os.unlink(staged_path)
-                    filenames.append(filename)
-                    integrity[filename] = {"size": os.path.getsize(destination),
-                                           "sha256": file_sha256(destination)}
-                staged_manifest = manifest_path + ".tmp"
-                try:
-                    with open(staged_manifest, "w", encoding="utf-8") as stream:
-                        json.dump({
-                            "cache_version": 1, "repo_id": repo_id, "subset": subset,
-                            "split": split, "files": filenames, "integrity": integrity,
-                        }, stream)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(staged_manifest, manifest_path)
-                finally:
-                    if os.path.exists(staged_manifest):
-                        os.unlink(staged_manifest)
+                _cache_hub_shards(Path(manifest_path), repo_id, subset, split)
     manifest = parse_training_json(Path(manifest_path).read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or manifest.get("cache_version") != 1
             or manifest.get("repo_id") != repo_id or manifest.get("subset") != subset

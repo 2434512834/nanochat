@@ -276,15 +276,22 @@ def run_audit(
         )
         result["findings_mode"] = findings_mode
         result["report_schema_version"] = 2
+
+        def verify_reconciliation_inputs():
+            if reconciliation is not None:
+                try:
+                    reconciliation.verify_inputs()
+                except (OSError, ValueError) as exc:
+                    raise AuditConfigError("转换对账期间输入发生变化或无法读取") from exc
+
         if reconciliation is not None:
-            try:
-                result["reconciliation"] = reconciliation.result()
-            except (OSError, ValueError) as exc:
-                raise AuditConfigError("转换对账期间输入发生变化或无法读取") from exc
+            result["reconciliation"] = reconciliation.result()
         if staging is not None:
             write_statistics(staging / "statistics.json", result)
             write_report(staging / "report.xlsx", result)
-            publish_reports(staging, output_dir)
+            publish_reports(staging, output_dir, verify_inputs=verify_reconciliation_inputs)
+        else:
+            verify_reconciliation_inputs()
     return result
 
 

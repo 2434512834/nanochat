@@ -51,7 +51,10 @@ def current_report_directory(output_dir: Path) -> Path:
         candidate = (root / CURRENT).resolve(strict=True)
     except RuntimeError as exc:
         raise OSError("Invalid audit report generation pointer") from exc
-    if candidate.parent != root / GENERATIONS or not (candidate / "manifest.json").is_file():
+    if candidate.parent != root / GENERATIONS or any(
+        (candidate / name).is_symlink() or not (candidate / name).is_file()
+        for name in (*OUTPUT_NAMES, "manifest.json")
+    ):
         raise OSError("Invalid audit report generation")
     return candidate
 
@@ -75,7 +78,7 @@ def _verify_legacy(root):
         raise OSError("Invalid legacy audit report") from exc
 
 
-def publish_reports(staging, output_dir):
+def publish_reports(staging, output_dir, *, verify_inputs=None):
     root = output_dir.resolve()
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -110,12 +113,14 @@ def publish_reports(staging, output_dir):
             _link(previous.relative_to(root), current)
             os.fsync(directory)
 
+        _seal(staging)
+        if verify_inputs is not None:
+            verify_inputs()
         # During migration each alias still exposes the old run, even if the
         # process dies between alias replacements.
         for path in aliases:
             if not path.is_symlink():
                 _link(f"{CURRENT}/{path.name}", path)
-        _seal(staging)
         generation = versions / uuid4().hex
         staging.rename(generation)
         _sync_directory(versions)

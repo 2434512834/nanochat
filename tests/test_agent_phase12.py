@@ -92,10 +92,6 @@ def test_prefetch_close_commits_only_consumed_candidates():
     assert next(stream) == [expected.randrange(2**31) for _ in range(4)]
     stream.close()
     assert rng.getstate() == expected.getstate()
-    legacy = random.Random(71)
-    result = list(stream_groups([0], lambda _, r: r.randrange(2**31), legacy, 1,
-                                group_size=4, legacy_rng=True))
-    assert result == [random.Random(random.Random(71).getrandbits(64)).randrange(2**31)]
 
 
 def test_chat_sft_and_stage_supervise_identical_decisions():

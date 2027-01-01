@@ -77,20 +77,33 @@ def require_evaluation_binding(saved, current):
 @torch.inference_mode()
 def signature(model, tok, c, prompt, steps):
     device = model.get_device()
-    ids = tok.encode(prompt, prepend=tok.get_bos_token_id())
-    model.context_policy.check_request(len(ids), steps, model=model)
-    cache = make_cache(model, 1, len(ids) + steps - 1, c.kv_cache_dtype)
+    policy = model.context_policy
+    bos = tok.get_bos_token_id()
+    if prompt is None:
+        ids = tok.encode("你好，请介绍一下自己。", prepend=bos)
+        if len(ids) >= policy.runtime_max_len:
+            ids = [bos]
+    else:
+        ids = tok.encode(prompt, prepend=bos)
+    policy.check_sequence_len(len(ids), model=model, purpose="deployment probe")
+    decode_steps = min(steps, policy.runtime_max_len - len(ids))
+    policy.check_request(len(ids), decode_steps, model=model)
+    cache = make_cache(model, 1, len(ids) + max(0, decode_steps - 1), c.kv_cache_dtype)
     x = torch.tensor([ids], device=device)
     out = []
     h = hashlib.sha256()
-    for _ in range(steps):
+    for _ in range(max(1, decode_steps)):
         logits = model(x, kv_cache=cache, logits_mode="last")[:, -1]
         if not logits.isfinite().all():
             raise ValueError("Nonfinite inference")
         h.update(logits.float().cpu().contiguous().numpy().tobytes())
-        x = logits.argmax(-1, keepdim=True)
-        out.append(x.item())
+        if decode_steps:
+            x = logits.argmax(-1, keepdim=True)
+            out.append(x.item())
     return dict(
+        probe_mode="generation" if decode_steps else "prefill",
+        prompt_tokens=len(ids),
+        requested_steps=steps,
         tokens=out,
         text=tok.decode(out),
         logits_sha256=h.hexdigest(),
@@ -165,7 +178,7 @@ def cli():
     p.add_argument("--step", type=int, default=0)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--expected")
-    p.add_argument("--prompt", default="你好，请介绍一下自己。")
+    p.add_argument("--prompt", help="Explicit prompt for the deployment probe")
     p.add_argument("--split", choices=("development", "final"), default="development")
     p.add_argument("--reference-dtype", choices=("float32", "bfloat16"), default="float32")
     p.add_argument("--lengths", type=int, nargs="+", default=[128])

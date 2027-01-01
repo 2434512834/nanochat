@@ -5,6 +5,7 @@ import random
 
 import torch
 
+from nanochat.checkpoint_execution import STAGE_RESUME_VERSION
 from scripts.chat_sft_core import validate_training_rng_snapshot
 
 
@@ -36,16 +37,14 @@ def validate_base_lr_schedule(config, schedule):
 def validate_base_matrix_schedule(config, schedule):
     from nanochat.training_routes.decay import ADAMW_MATRIX_POLICY
 
-    for source in (config, schedule):
-        historical_chunk = source.get("muon_update_chunk", 0)
-        if type(historical_chunk) is not int or historical_chunk != 0:
-            raise ValueError("BASE checkpoint used the removed Muon Update Chunk policy")
+    if "muon_update_chunk" in config or "muon_update_chunk" in schedule:
+        raise ValueError("BASE checkpoint contains the retired Muon Update Chunk option")
     optimizer = schedule.get("matrix_optimizer", "muon")
     if optimizer not in ("muon", "adamw") or optimizer != config.get("matrix_optimizer", "muon"):
         raise ValueError("Inconsistent BASE matrix optimizer policy")
     if optimizer == "adamw":
         if schedule.get("adamw_matrix_policy") != ADAMW_MATRIX_POLICY:
-            raise ValueError("Unsupported historical full-parameter AdamW checkpoint policy")
+            raise ValueError("Unsupported BASE AdamW matrix checkpoint policy")
         decay = _number(config.get("adamw_matrix_weight_decay"), "AdamW matrix weight decay")
         rate = _number(config.get("adamw_matrix_lr"), "AdamW matrix learning rate")
         if (min(rate, decay) < 0 or schedule.get("effective_adamw_decay") != decay
@@ -204,15 +203,11 @@ def validate_resume_state(meta, step, world):
 
         contract = state["contract"]
         validate_stage_optimizer_layout(contract, world)
-        version = contract["version"]
-        # Older writers can omit informational precision fields. Preserve
-        # exact equality for those records, and require canonical parity
-        # whenever the local device representation differs.
-        same_precision = (version == 1 and contract["precision"] == precision
-                          or portable_precision(contract["precision"]) == portable_precision(precision))
-        if (_count(state["completed"], "completed updates") != step or version not in (1, 2)
+        if (_count(state["completed"], "completed updates") != step
+                or type(contract.get("version")) is not int or contract["version"] != STAGE_RESUME_VERSION
+                or not isinstance(contract.get("attention"), dict)
                 or contract.get("world_size", 1) != world
-                or not same_precision
+                or contract["precision"] != portable_precision(precision)
                 or not contract["training"] or "before" not in meta["stage_training"]
                 or any(meta["stage_training"].get(k) != v for k, v in contract["training"].items())):
             raise ValueError("invalid stage resume contract")

@@ -69,7 +69,7 @@ def test_base_adamw_checkpoint_matrix_policy_is_versioned():
     config = dict(matrix_optimizer="adamw", adamw_matrix_lr=.0003, adamw_matrix_weight_decay=.1)
     schedule = dict(matrix_optimizer="adamw", muon_momentum_schedule=None, effective_adamw_decay=.1,
                     weight_decay_scaled=.1)
-    with pytest.raises(ValueError, match="historical full-parameter AdamW"):
+    with pytest.raises(ValueError, match="Unsupported BASE AdamW matrix checkpoint policy"):
         validate_base_matrix_schedule(config, schedule)
     schedule["adamw_matrix_policy"] = "base-adamw-v1"
     assert validate_base_matrix_schedule(config, schedule) == "adamw"
@@ -78,12 +78,11 @@ def test_base_adamw_checkpoint_matrix_policy_is_versioned():
 
 
 @pytest.mark.parametrize("field", ["config", "schedule"])
-def test_base_checkpoint_rejects_historical_enabled_muon_chunk(field):
+@pytest.mark.parametrize("chunk", [0, 4])
+def test_base_checkpoint_rejects_retired_muon_chunk_option(field, chunk):
     options = {"config": {}, "schedule": {}}
-    options[field]["muon_update_chunk"] = 0
-    assert validate_base_matrix_schedule(**options) == "muon"
-    options[field]["muon_update_chunk"] = 4
-    with pytest.raises(ValueError, match="removed Muon Update Chunk"):
+    options[field]["muon_update_chunk"] = chunk
+    with pytest.raises(ValueError, match="retired Muon Update Chunk"):
         validate_base_matrix_schedule(**options)
 
 

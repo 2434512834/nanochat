@@ -244,7 +244,7 @@ def policy_update(model, tokenizer, examples, rng, limit, args, scorer, tasks, g
             retry = []
             with closing(stream_groups(
                     pending, collect, rng, args.prefetch_groups,
-                    group_size=args.group_size, legacy_rng=getattr(args, "legacy_group_rng", False))) as stream:
+                    group_size=args.group_size)) as stream:
                 for item, samples in zip(pending, stream, strict=True):
                     attempts += 1
                     if samples is None:

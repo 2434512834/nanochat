@@ -359,8 +359,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             args.output_dir, args.resume_step, device, "train", **ep_args, **backend_selection,
             attention_backend=requested_backend, precision_policy=precision, preserve_stage_backend=True,
         )
-        saved_attention = resume_meta.get("stage_resume", {}).get("contract", {}).get("attention")
-        if saved_attention is not None and requested_backend is None:
+        saved_attention = resume_meta["stage_resume"]["contract"]["attention"]
+        if requested_backend is None:
             requested_backend = saved_attention["requested"]
             backend_selection = gpu_attention.stage_selector(gpu_profile, requested_backend)
         if selected_run:
@@ -746,15 +746,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     if quant_schedule:
         settings["quantization"] = quant_schedule.config
     if mode == "rlvr":
-        saved = resume_meta["stage_training"]["settings"] if resume_meta is not None else None
-        args.legacy_group_rng = False
         if args.prefetch_groups:
-            args.legacy_group_rng = bool(saved and saved.get("prefetch_groups")
-                                         and "prefetch_rng_version" not in saved)
-            if args.legacy_group_rng:
-                print("Resuming legacy prefetched group RNG v1", flush=True)
-            else:
-                settings["prefetch_rng_version"] = 2
+            settings["prefetch_rng_version"] = 2
         if any(task[0] == "numeric_last" for task in tasks.values()):
             from eval.fixed_scoring import NUMERIC_LAST_RULE
             settings["numeric_last_rule"] = NUMERIC_LAST_RULE
@@ -806,9 +799,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         from scripts.chat_rl_state import stage_provenance
         binding["chat_binding"] = chat_resume_binding(tokenizer_sha256(tokenizer))
         provenance = stage_provenance(source, binding)
+    from nanochat.checkpoint_execution import STAGE_RESUME_VERSION
     from nanochat.common import portable_precision
     contract = {
-        "version": 2,
+        "version": STAGE_RESUME_VERSION,
         "training": binding,
         "precision": portable_precision(precision.as_dict()),
         "attention": {"requested": requested_backend, "policy": model.attention_backend,
@@ -898,31 +892,10 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             expected = contract
             if mode == "rlvr":
                 from nanochat.training_routes.stage_options import rollout_resume_settings
-                previous_settings = rollout_resume_settings(settings, saved)
+                previous_settings = rollout_resume_settings(settings, resume_meta["stage_training"]["settings"])
                 expected = dict(contract, training=dict(binding, settings=previous_settings))
-            from nanochat.checkpoint_execution import normalize_stage_contract, validate_training_execution
-            validate_training_execution(resume_meta)
-            saved_contract = normalize_stage_contract(resume.get("contract"))
+            saved_contract = resume.get("contract")
             validate_stage_optimizer_layout(saved_contract, group.size)
-            if isinstance(saved_contract, dict) and "attention" not in saved_contract:
-                expected = {key: value for key, value in expected.items() if key != "attention"}
-            if isinstance(saved_contract, dict):
-                training = saved_contract.get("training")
-                if isinstance(training, dict) and isinstance(training.get("settings"), dict):
-                    saved_settings = training["settings"]
-                    saved_rope = saved_settings.get("extension_rope")
-                    if mode == "cpt" and (saved_rope == "auto" or (extend and saved_rope == "native")):
-                        # Both old spellings select native RoPE. Compare without altering the checkpoint.
-                        saved_settings = dict(saved_settings)
-                        del saved_settings["extension_rope"]
-                        saved_contract = dict(saved_contract, training=dict(training, settings=saved_settings))
-                    if (expected_inputs is None and args.data_guard == "reject"
-                            and "data_guard" not in saved_settings):
-                        # Legacy standalone checkpoints omitted the old "off" default.
-                        # The new preflight can reject leakage without changing accepted examples.
-                        checked_settings = dict(expected["training"]["settings"])
-                        checked_settings.pop("data_guard", None)
-                        expected = dict(expected, training=dict(expected["training"], settings=checked_settings))
             if saved_contract != expected or resume.get("completed") != completed:
                 raise ValueError("Resume contract differs from the requested checkpoint, data or training settings")
             state = load_optimizer_checkpoint(
@@ -1239,7 +1212,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
                     try:
                         for batch, correct in stream_groups(
                                 examples, collect, rng, args.prefetch_groups,
-                                group_size=args.group_size, legacy_rng=args.legacy_group_rng):
+                                group_size=args.group_size):
                             hits += correct
                             if adaptive:
                                 observed.append(correct / args.group_size)

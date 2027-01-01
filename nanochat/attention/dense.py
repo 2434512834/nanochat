@@ -123,7 +123,7 @@ class AttentionBase(nn.Module):
         dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         scale_kwargs = {}
-        if (type(self) is CausalSelfAttention and self.q_norm is None and self.training and kv_cache is None
+        if (type(self) is CausalSelfAttention and not self.minimind3 and self.training and kv_cache is None
                 and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
                 and document_mask is None and _observe_qk is None
                 and (window_size[0] < 0 or window_size[0] >= T - 1)

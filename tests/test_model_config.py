@@ -37,53 +37,45 @@ def test_legacy_config_rejection_is_nonmutating():
         "sequence_len": 16, "vocab_size": 13000, "n_layer": 2, "n_head": 2, "n_embd": 32,
     }}
     before = json.dumps(metadata)
-    with pytest.raises(ValueError, match="requires explicit attention layout and schedule"):
+    with pytest.raises(ValueError, match="incomplete model config binding"):
         checkpoint_manager.model_config_from_checkpoint(metadata)
     assert json.dumps(metadata) == before
 
 
-def test_legacy_float16_checkpoint_config_is_read_only():
+def test_float16_checkpoint_config_is_unsupported():
     config = _config(make_tokenizer(), compute_dtype="float16")
     with pytest.raises(ValueError, match="Unknown compute dtype"):
         bind_model_config(config)
-    binding = bind_model_config(config, allow_legacy_float16=True)
-    with pytest.raises(ValueError, match="Unknown compute dtype"):
-        parse_model_config(binding, require_digest=True)
-    loaded = checkpoint_manager.model_config_from_checkpoint(binding)
-    assert loaded.compute_dtype == "float16"
-    assert bind_model_config(loaded, allow_legacy_float16=True) == binding
 
 
-def test_text_config_accepts_legacy_inactive_visual_defaults():
+def test_text_config_rejects_retired_visual_fields():
     config = _config(make_tokenizer())
     binding = bind_model_config(config)
     legacy = binding | {
         "model_config": binding["model_config"] | {"vision_image_size": 0, "vision_patch_size": 16},
     }
-    assert parse_model_config(legacy, require_digest=True) == config
-    legacy["model_config"]["vision_image_size"] = 32
-    with pytest.raises(ValueError, match="removed visual model"):
+    with pytest.raises(ValueError, match="unknown GPTConfig fields.*vision_"):
         parse_model_config(legacy, require_digest=True)
 
 
-def test_legacy_float16_weights_load_for_evaluation(monkeypatch, tmp_path):
-
-    tokenizer = make_tokenizer()
-    source = GPT(_config(tokenizer))
-    source.init_weights()
-    weights = {key: value.half() if value.is_floating_point() else value.clone()
-               for key, value in source.state_dict().items()}
-    metadata = bind_model_config(_config(tokenizer, compute_dtype="float16"), allow_legacy_float16=True)
-    metadata["precision_policy"] = {"compute_dtype": "float16", "strict_fp32": False,
-                                    "tf32_enabled": False, "device": "cpu"}
-    monkeypatch.setattr(checkpoint_manager, "load_checkpoint_with_tokenizer",
-                        lambda *args, **kwargs: (weights, None, metadata.copy(), tokenizer))
-    loaded, _, record = checkpoint_manager.build_model(tmp_path, 1, "cpu", "eval", attention_backend="sdpa")
-    assert loaded.compute_dtype == torch.float32
-    assert record["precision_conversion"] == {
-        "checkpoint_compute_dtype": "float16", "effective_compute_dtype": "float32"}
-    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match="read-only"):
-        checkpoint_manager.build_model(tmp_path, 1, "cpu", "train", attention_backend="sdpa")
+@pytest.mark.parametrize("phase", ["train", "eval"])
+@pytest.mark.parametrize(("version", "dtype", "message"), [
+    (1, "float32", "unsupported model config schema version 1"),
+    (2, "float32", "unsupported model config schema version 2"),
+    (3, "float16", "Unknown compute dtype"),
+])
+def test_retired_checkpoint_config_rejected_before_loading_weights(monkeypatch, tmp_path, phase, version, dtype, message):
+    _save(tmp_path)
+    path = tmp_path / "meta_000001.json"
+    metadata = json.loads(path.read_bytes())
+    metadata["model_config_schema_version"] = version
+    metadata["model_config"]["compute_dtype"] = dtype
+    before = json.dumps(metadata).encode()
+    path.write_bytes(before)
+    monkeypatch.setattr(checkpoint_manager, "_read_torch", lambda *a, **kw: pytest.fail("loading weights"))
+    with pytest.raises(checkpoint_manager.CheckpointCompatibilityError, match=message):
+        checkpoint_manager.build_model(tmp_path, 1, "cpu", phase, attention_backend="sdpa")
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [

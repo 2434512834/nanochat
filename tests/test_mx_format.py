@@ -1,8 +1,5 @@
 """Inference-only MXFP4 format regression; no quantization-aware training."""
 
-import hashlib
-import json
-
 import torch
 import pytest
 
@@ -21,18 +18,13 @@ def test_fp4_scale_rounding_and_odd_width():
     torch.testing.assert_close(unpack_fp4(packed, scales, len(row), torch.float32), expected)
 
 
-def test_training_entry_and_old_checkpoint_metadata():
+@pytest.mark.parametrize("old_flag", [False, True])
+def test_removed_mx_qat_flag_is_rejected(old_flag):
     with pytest.raises(SystemExit):
         base_parser().parse_args(["--mx-qat"])
     document = bind_model_config(GPTConfig())
-    document["model_config"]["mx_qat"] = False
-    original = {key: value for key, value in document.items() if key != "model_config_sha256"}
-    document["model_config_sha256"] = hashlib.sha256(json.dumps(
-        original, sort_keys=True, ensure_ascii=False, allow_nan=False,
-        separators=(",", ":")).encode("utf-8")).hexdigest()
-    assert parse_model_config(document, require_digest=True).vocab_size == GPTConfig().vocab_size
-    document["model_config"]["mx_qat"] = True
-    with pytest.raises(ValueError, match="no longer supported"):
+    document["model_config"]["mx_qat"] = old_flag
+    with pytest.raises(ValueError, match="unknown GPTConfig fields.*mx_qat"):
         parse_model_config(document, require_digest=True)
 
 

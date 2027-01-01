@@ -226,6 +226,47 @@ def test_two_rank_global_norm_clip_and_preupdate_rejection(tmp_path):
     mp.spawn(_distributed_worker, args=(str(tmp_path / "optimizer-store"),), nprocs=2, join=True)
 
 
+def _wide_average_worker(rank, store_path):
+    from nanochat.distributed.reducer import wrap_ddp
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        for dtype in (torch.float32, torch.bfloat16):
+            optimizer, params = _make_optimizer(rank)
+            for param in params:
+                param.data = param.data.to(dtype)
+                param.grad = torch.full_like(param, 2e38)
+            check_norm = optimizer._check_and_clip_reduced_gradients
+
+            def check_inputs(infos, rank, world):
+                grads = [info["grad_slice"] for group in infos[:2] for info in group["param_infos"].values()]
+                grads.append(infos[2]["grad_chunk"][0])
+                for grad in grads:
+                    assert grad.dtype == dtype
+                    assert grad.eq(torch.tensor(2e38, dtype=dtype)).all()
+                return check_norm(infos, rank, world)
+
+            optimizer._check_and_clip_reduced_gradients = check_inputs
+            with pytest.raises(NonFiniteGradientError, match="gradient norm"):
+                optimizer.step()
+            assert not optimizer.state
+
+            model = torch.nn.Linear(1, 1, bias=False, dtype=dtype)
+            model.weight.data.fill_(1)
+            optimizer = MuonAdamW([dict(kind="adamw", params=[model.weight], lr=.01,
+                                        betas=(.9, .95), eps=1e-8, weight_decay=0.)])
+            wrapped, _ = wrap_ddp(model, optimizer, torch.device("cpu"), 1)
+            wrapped(torch.full((1, 1), 2e38, dtype=dtype)).sum().backward()
+            assert torch.equal(model.weight.grad, torch.full_like(model.weight, 2e38))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gloo_native_and_ddp_average_without_gradient_sum_overflow(tmp_path):
+    mp.spawn(_wide_average_worker, args=(str(tmp_path / "wide-mean-store"),), nprocs=2, join=True)
+
+
 def _zero2_optimizer_replay(rank, root, backend):
     from nanochat import optim
 

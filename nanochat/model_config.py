@@ -1,6 +1,6 @@
 """定义 GPT 模型配置并校验架构参数。
 
-这些字段也写入 checkpoint，读取旧模型时需要保持名称和含义兼容。
+这些字段也写入 checkpoint，并绑定到模型权重。
 """
 
 import hashlib
@@ -22,7 +22,6 @@ from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 
 
 MODEL_CONFIG_SCHEMA_VERSION = 3
-_LEGACY_CONFIG_VERSIONS = (1, 2)
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
 _DSA_VARIANTS = ("gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa", "kda+mla+dsa")
@@ -44,8 +43,6 @@ class GPTConfig:
     short_window: int | None = None
     embedding_precision: str = "A"
     tie_word_embeddings: bool = False
-    learned_rms_norm: bool = DEFAULTS["learned_rms_norm"]
-    rms_norm_eps: float = DEFAULTS["rms_norm_eps"]
     compute_dtype: str | None = None
     backout_mode: str = "midpoint"
     first_dense_layers: int = 0
@@ -106,6 +103,8 @@ class GPTConfig:
     qsa_compact_indices: bool = False
     qsa_index_reuse: bool = False
     qsa_dynamic_rope: bool = False
+    learned_rms_norm: bool = DEFAULTS["learned_rms_norm"]
+    rms_norm_eps: float = DEFAULTS["rms_norm_eps"]
 
     @property
     def latent_dsa(self):
@@ -148,7 +147,7 @@ def ffn_width(config):
     return 4 * config.n_embd if config.ffn_hidden_dim is None else config.ffn_hidden_dim
 
 
-def validate_model_config(config, *, allow_legacy_float16=False):
+def validate_model_config(config):
     """Validate dimensions and policies before allocating any model tensors."""
     for key in _DIMENSIONS:
         value = getattr(config, key)
@@ -216,16 +215,15 @@ def validate_model_config(config, *, allow_legacy_float16=False):
     get_ffn_activation(config.ffn_activation)
     if config.embedding_precision not in ("A", "C"):
         raise ValueError("embedding_precision must be A or C")
-    if config.compute_dtype not in (None, "float32", "bfloat16") and not (
-            allow_legacy_float16 and config.compute_dtype == "float16"):
+    if config.compute_dtype not in (None, "float32", "bfloat16"):
         raise ValueError(f"Unknown compute dtype {config.compute_dtype!r}")
     if config.backout_mode not in ("legacy", "midpoint"):
         raise ValueError("backout_mode must be 'legacy' or 'midpoint'")
     validate_extensions(config)
 
 
-def model_config_document(config, *, allow_legacy_float16=False, schema_version=MODEL_CONFIG_SCHEMA_VERSION):
-    validate_model_config(config, allow_legacy_float16=allow_legacy_float16)
+def model_config_document(config):
+    validate_model_config(config)
     values = asdict(config)
     if config.attention_variant is None:
         del values["attention_variant"]
@@ -243,26 +241,21 @@ def model_config_document(config, *, allow_legacy_float16=False, schema_version=
         del values["conditional_embedding"]
     for key, default in DEFAULTS.items():
         if (values[key] == default and key not in
-                ("attention_layout", "attention_last_readout", "attention_readout_stride")
-                and not (key == "qsa_attention_backend" and config.qsa_budget is not None)
-                and not (key == "shared_expert" and schema_version >= 2)):
-            del values[key]
-    if (schema_version == 1 and config.attention_layout == config.attention_last_readout == "auto"
-            and config.attention_readout_stride == 4):
-        for key in ("attention_layout", "attention_last_readout", "attention_readout_stride"):
+                ("attention_layout", "attention_last_readout", "attention_readout_stride", "shared_expert")
+                and not (key == "qsa_attention_backend" and config.qsa_budget is not None)):
             del values[key]
     if config.text_profile == "qwen4":
         values["qwen_gated_streams"] = config.qwen_gated_streams
     return {
-        "model_config_schema_version": schema_version,
+        "model_config_schema_version": MODEL_CONFIG_SCHEMA_VERSION,
         "architecture": "nanochat_moe_gpt" if config.experts else MODEL_ARCHITECTURE,
         "model_config": values | {"window_pattern": config.window_pattern.upper()},
     }
 
 
-def bind_model_config(config, *, allow_legacy_float16=False, schema_version=MODEL_CONFIG_SCHEMA_VERSION):
+def bind_model_config(config):
     """Return the canonical payload and its digest, excluding the digest itself."""
-    document = model_config_document(config, allow_legacy_float16=allow_legacy_float16, schema_version=schema_version)
+    document = model_config_document(config)
     return document | {"model_config_sha256": _model_config_digest(document)}
 
 
@@ -272,59 +265,28 @@ def _model_config_digest(document):
     return hashlib.sha256(content).hexdigest()
 
 
-def legacy_qsa_runtime(document):
-    """Read runtime options from an already validated v1/v2 model binding."""
-    if document.get("model_config_schema_version") not in _LEGACY_CONFIG_VERSIONS:
-        return False, False
-    values = document["model_config"]
-    return values.get("qsa_paged_cache", False), values.get("qsa_attention_backend") == "flashinfer"
-
-
-def parse_model_config(document, *, require_digest=False, allow_legacy_float16=False):
+def parse_model_config(document, *, require_digest=False):
     """Read a current model configuration. Checkpoint readers always require its digest."""
     if not isinstance(document, dict) or not isinstance(document.get("model_config"), dict):
         raise ValueError("model_config must be a JSON object")
     values = dict(document["model_config"])
-    schema_version = document.get("model_config_schema_version", MODEL_CONFIG_SCHEMA_VERSION)
-    legacy_paged, legacy_flashinfer = legacy_qsa_runtime(document)
-    if schema_version in _LEGACY_CONFIG_VERSIONS:
-        values.pop("qsa_paged_cache", None)
-        if type(legacy_paged) is not bool or ((legacy_paged or legacy_flashinfer) and values.get("qsa_budget") is None):
-            raise ValueError("Invalid legacy QSA runtime options")
-        if legacy_flashinfer:
-            values["qsa_attention_backend"] = "compact"
-    legacy_mx_disabled = values.get("mx_qat") is False
-    # Old ordinary checkpoints may have serialized this disabled default.
-    # The former training mode is removed; never reinterpret an active QAT model.
-    if values.pop("mx_qat", False) is not False:
-        raise ValueError("MX-QAT checkpoints are no longer supported")
-    # Historical text metadata sometimes serialized every dataclass default.
-    for field, default in (("vision_image_size", 0), ("vision_patch_size", 16)):
-        value = values.pop(field, default)
-        if type(value) is not int or value != default:
-            raise ValueError("This checkpoint requires the removed visual model")
-    if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= values.keys():
-        if document.get("model_config_schema_version") == 1:
-            values.setdefault("attention_layout", "auto")
-            values.setdefault("attention_last_readout", "auto")
-            values.setdefault("attention_readout_stride", 4)
-        else:
-            raise ValueError("model_config requires explicit attention layout and schedule")
-    unknown = values.keys() - _CONFIG_FIELDS
-    if unknown:
-        raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")
     binding = MODEL_CONFIG_BINDING_FIELDS.intersection(document)
     if binding or require_digest:
         required = MODEL_CONFIG_BINDING_FIELDS if require_digest else MODEL_CONFIG_BINDING_FIELDS - {"model_config_sha256"}
         if not required <= binding:
             raise ValueError("incomplete model config binding")
         version = document["model_config_schema_version"]
-        if type(version) is not int or version not in (*_LEGACY_CONFIG_VERSIONS, MODEL_CONFIG_SCHEMA_VERSION):
+        if type(version) is not int or version != MODEL_CONFIG_SCHEMA_VERSION:
             raise ValueError(f"unsupported model config schema version {version!r}")
-        if version >= 2 and type(values.get("shared_expert")) is not bool:
+        if type(values.get("shared_expert")) is not bool:
             raise ValueError(f"schema {version} requires explicit shared_expert")
         if document["architecture"] != ("nanochat_moe_gpt" if values.get("experts") else MODEL_ARCHITECTURE):
             raise ValueError(f"unsupported model architecture {document['architecture']!r}")
+    if not {"attention_layout", "attention_last_readout", "attention_readout_stride"} <= values.keys():
+        raise ValueError("model_config requires explicit attention layout and schedule")
+    unknown = values.keys() - _CONFIG_FIELDS
+    if unknown:
+        raise ValueError(f"unknown GPTConfig fields: {sorted(unknown)}")
     missing = _CONFIG_FIELDS - values.keys() - DEFAULTS.keys() - {
         "use_mla", "dsa_top_k", "dsa_backward", "qsa_budget", "attention_variant", "sparse_budget",
         "conditional_embedding"}
@@ -341,24 +303,12 @@ def parse_model_config(document, *, require_digest=False, allow_legacy_float16=F
     if any(values.get(k) == "auto" for k in ("ffn_hidden_dim", "expert_hidden_dim")):
         raise ValueError("Stored FFN widths must be concrete or null")
     config = GPTConfig(**values)
-    validate_model_config(config, allow_legacy_float16=allow_legacy_float16)
+    validate_model_config(config)
     config.window_pattern = config.window_pattern.upper()
     if "model_config_sha256" in document:
         expected = document["model_config_sha256"]
-        canonical_document = model_config_document(config, allow_legacy_float16=allow_legacy_float16,
-                                                   schema_version=schema_version)
-        # Reproduce the original wire format before exposing migrated settings.
-        if legacy_paged:
-            canonical_document["model_config"]["qsa_paged_cache"] = True
-        if legacy_flashinfer:
-            canonical_document["model_config"]["qsa_attention_backend"] = "flashinfer"
-        canonical = _model_config_digest(canonical_document)
-        legacy = None
-        if legacy_mx_disabled:
-            original = {key: value for key, value in document.items() if key != "model_config_sha256"}
-            legacy = _model_config_digest(original)
         if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
-            or expected not in (canonical, legacy)):
+                or expected != _model_config_digest(model_config_document(config))):
             raise ValueError("model config SHA-256 mismatch")
     return config
 

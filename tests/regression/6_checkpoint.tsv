@@ -5,7 +5,7 @@ id	risk	related_tests
 4.6.4	DCP Checkpoint 中断后无法重试。	-
 4.6.5	Tokenizer 发布中断导致加载失败。	-
 4.6.6	Checkpoint 单 Rank 预检失败导致其他 Rank 超时。	checkpoint_faults.test_rank_preflight_and_abrupt_exit_do_not_publish
-4.6.7	旧版 SFT Checkpoint 加载兼容性失败。	checkpoint_manager.test_v1_with_matching_weight_and_optimizer_versions_is_rejected
+4.6.7	加载接受已停用的 Checkpoint 格式。	checkpoint_manager.test_v1_with_matching_weight_and_optimizer_versions_is_rejected model_config.test_retired_checkpoint_config_rejected_before_loading_weights
 4.6.8	源文件变更后仍发布旧指纹报告。	-
 4.6.9	不完整报告冒充完整报告。	-
 4.6.10	非法 JSON 被计为完整输入。	-

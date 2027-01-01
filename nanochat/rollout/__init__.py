@@ -78,7 +78,7 @@ class _ReservedSeeds:
         return self.remaining.popleft()
 
 
-def stream_groups(examples, sample, rng, prefetch, *, group_size=None, legacy_rng=False):
+def stream_groups(examples, sample, rng, prefetch, *, group_size=None):
     """Bound in-flight groups and consume in submission order before optimizer.step."""
     if group_size is not None and (type(group_size) is not int or group_size < 1):
         raise ValueError("Expected positive rollout group size")
@@ -86,7 +86,7 @@ def stream_groups(examples, sample, rng, prefetch, *, group_size=None, legacy_rn
         for example in examples:
             yield sample(example, rng)
         return
-    if not legacy_rng and group_size is None:
+    if group_size is None:
         raise ValueError("Prefetch requires the exact rollout group_size")
     # Never publish RNG advances for unconsumed work on close or failure.
     cursor = random.Random(0)
@@ -96,20 +96,15 @@ def stream_groups(examples, sample, rng, prefetch, *, group_size=None, legacy_rn
     def consume():
         future, state, worker = pending.popleft()
         value = future.result()
-        if not legacy_rng and worker.remaining:
+        if worker.remaining:
             raise ValueError("Rollout sampler left unused seeds")
         rng.setstate(state)
         return value
 
     with ThreadPoolExecutor(max_workers=min(prefetch, len(examples))) as pool:
         for example in examples:
-            if legacy_rng:
-                # Compatibility with checkpoints written before stream v2.
-                worker = random.Random(cursor.getrandbits(64))
-            else:
-                # sample_group consumes exactly one randrange per candidate.
-                # Reserve that same contiguous slice on the producer thread.
-                worker = _ReservedSeeds(cursor, group_size)
+            # Reserve one seed per candidate in the original serial order.
+            worker = _ReservedSeeds(cursor, group_size)
             pending.append((pool.submit(sample, example, worker), cursor.getstate(), worker))
             if len(pending) == prefetch:
                 yield consume()

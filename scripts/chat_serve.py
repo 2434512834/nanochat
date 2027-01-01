@@ -14,8 +14,8 @@ from uuid import uuid4
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.continuous_batch import ContinuousBatch
 from nanochat.engine import Engine
-from nanochat.generation_config import unique_generation_fields
 from nanochat.inference import add_inference_weight_arguments, load_inference_model, qsa_inference_overrides
+from nanochat.training_routes.admission import parse_training_json
 
 
 @dataclass
@@ -168,8 +168,7 @@ def _handler(worker, tokenizer, max_new_tokens, model_id, *, inference_weights=N
             if not 0 < size <= 64 * 1024:
                 raise ValueError("Expected a JSON body of at most 64 KiB")
             self.connection.settimeout(30)
-            request = json.loads(self.rfile.read(size).decode("utf-8"),
-                                 object_pairs_hook=unique_generation_fields)
+            request = parse_training_json(self.rfile.read(size).decode("utf-8"))
             input_field = "messages" if chat else "prompt"
             limit_field = "max_completion_tokens" if chat else "max_tokens"
             sampling = {"temperature", "top_p", "seed", "frequency_penalty", "presence_penalty"}

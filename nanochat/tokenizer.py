@@ -38,6 +38,10 @@ SPECIAL_TOKEN_IDS_V1 = {
 }
 SPECIAL_TOKENS = list(SPECIAL_TOKEN_IDS_V1)
 ISN_TOKENS = ("<|understand|>", "<|execute|>")
+CHAT_TOKENS = (
+    "<|system_start|>", "<|system_end|>", "<|tool_call_start|>", "<|tool_call_end|>",
+    "<|tool_result_start|>", "<|tool_result_end|>", "<|thinking_start|>", "<|thinking_end|>",
+)
 MULTIMODAL_TOKENS = (
     "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
     "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
@@ -48,6 +52,9 @@ _APPENDED_SPECIAL_TOKENS = {
     3: MULTIMODAL_TOKENS,
     4: (*ISN_TOKENS, *MULTIMODAL_TOKENS),
 }
+_APPENDED_SPECIAL_TOKENS.update({
+    version + 4: (*tokens, *CHAT_TOKENS) for version, tokens in _APPENDED_SPECIAL_TOKENS.items()
+})
 
 
 def tokenizer_sha256(tokenizer):
@@ -292,6 +299,12 @@ class RustBPETokenizer:
         if self.registry_version not in (1, 2):
             raise ValueError("Multimodal expansion requires a registry-v1 or registry-v2 tokenizer")
         return self._with_special_registry(3 if self.registry_version == 1 else 4)
+
+    def with_chat_tokens(self):
+        """Append chat markers without changing any existing token ID."""
+        if self.registry_version not in (1, 2, 3, 4):
+            raise ValueError("Chat expansion requires a native registry-v1 through registry-v4 tokenizer")
+        return self._with_special_registry(self.registry_version + 4)
 
     def _with_special_registry(self, registry_version):
         ranks = self.enc._mergeable_ranks

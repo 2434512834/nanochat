@@ -508,6 +508,34 @@ def test_logical_flops_budget_prices_length_tail_and_resumes(tmp_path):
     assert final["loop_state"]["modeled_training_flops"] == target
 
 
+def test_learned_rms_norm_persists_through_base_resume(tmp_path):
+    root = tmp_path / "base"
+    _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(tmp_path / "data", validate=True, steps=2, save_every=1)
+    fresh = _run_training(
+        [*args, "--learned-rms-norm", "--rms-norm-eps=2e-5"],
+        base_dir=root, send_signal=True, profile=False,
+    )
+    assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+    checkpoint = root / "base_checkpoints/periodic"
+    first = json.loads((checkpoint / "meta_000001.json").read_bytes())
+    assert first["model_config"]["learned_rms_norm"] is True
+    assert first["model_config"]["rms_norm_eps"] == 2e-5
+
+    conflict = _run_training(
+        [*args, "--resume", "--rms-norm-eps=1e-4"],
+        base_dir=root, send_signal=False, profile=False,
+    )
+    assert conflict.returncode == 2
+    assert "rms_norm_eps conflicts with the checkpoint architecture" in conflict.stderr
+    resumed = _run_training([*args, "--resume"], base_dir=root, send_signal=False, profile=False)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    final = json.loads((checkpoint / "meta_000002.json").read_bytes())
+    assert final["model_config_sha256"] == first["model_config_sha256"]
+    weights, _, _, _ = load_checkpoint_with_tokenizer(checkpoint, 2, "cpu")
+    assert {"final_norm.weight", "transformer.h.0.attn.q_norm.weight"} <= weights.keys()
+
+
 @pytest.mark.parametrize("failure", ["validation", "core", "missing", "preview", "exit", "checkpoint", "finalize", "labels"])
 def test_base_final_quality_failure_keeps_recoverable_weights(tmp_path, monkeypatch, failure):
     root = tmp_path / "base"

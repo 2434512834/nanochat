@@ -427,6 +427,9 @@ class DummyWandb:
 # and PR: https://github.com/karpathy/nanochat/pull/147
 def _matches_gpu(name, patterns):
     # Avoid matching L4 inside L40 or A40 inside A4000.
+    if len(patterns) == 1 and patterns[0].isdecimal():
+        # A bare consumer model number in the tables denotes the desktop GPU.
+        return re.search(r"\b" + patterns[0] + r"(?: gpu)?$", name.strip()) is not None
     return all(re.search(r"\b" + re.escape(p) + r"\b", name) for p in patterns)
 
 

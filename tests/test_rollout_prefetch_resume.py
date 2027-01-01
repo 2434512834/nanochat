@@ -19,9 +19,8 @@ def test_depth_changes_keep_all_non_scheduler_settings():
                 current.update(prefetch_groups=target, prefetch_rng_version=2)
             assert rollout_resume_settings(current, old) == dict(old, group_size=8)
     legacy = dict(prefetch_groups=2)
-    assert rollout_resume_settings(legacy, legacy) == legacy
-    with pytest.raises(ValueError, match="original prefetch depth"):
-        rollout_resume_settings({}, legacy)
+    with pytest.raises(ValueError, match="Unsupported"):
+        rollout_resume_settings(legacy, legacy)
     with pytest.raises(ValueError, match="Unsupported"):
         rollout_resume_settings({}, dict(legacy, prefetch_rng_version=3))
     with pytest.raises(ValueError, match="Unsupported"):

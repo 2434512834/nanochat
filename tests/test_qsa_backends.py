@@ -3,8 +3,6 @@ from dataclasses import replace
 
 import pytest
 import argparse
-import hashlib
-import json
 import torch
 
 from nanochat.attention.config import QSA_DEFAULTS
@@ -81,35 +79,19 @@ def test_eval_override_preserves_checkpoint_and_cannot_inherit_extended_limit(mo
             manager.build_model(checkpoint_dir, 1, torch.device("cpu"), phase, qsa_overrides=overrides)
 
 
-def _v2_binding(config, **runtime):
-    doc = bind_model_config(config, schema_version=2)
-    doc["model_config"].update(runtime)
-    payload = {key: value for key, value in doc.items() if key != "model_config_sha256"}
-    doc["model_config_sha256"] = hashlib.sha256(json.dumps(
-        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
-    ).encode()).hexdigest()
-    return doc
-
-
-def test_verified_v2_qsa_pages_are_migrated_without_rewriting_checkpoint(monkeypatch, tmp_path):
+def test_qsa_inference_cache_is_selected_at_runtime(tmp_path):
     from nanochat import checkpoint_manager as manager
     from test_checkpoint_manager import make_tokenizer
 
     tok = make_tokenizer()
     original = _model(vocab_size=tok.get_vocab_size())
-    old = _v2_binding(original.config, qsa_paged_cache=True)
-    assert parse_model_config(old, require_digest=True) == original.config
-    altered = {**old, "model_config": {**old["model_config"], "qsa_paged_cache": False}}
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        parse_model_config(altered, require_digest=True)
-    with monkeypatch.context() as patch:
-        patch.setattr(manager, "bind_model_config", lambda config: old)
-        manager.save_checkpoint(tmp_path, 1, original.state_dict(), None, old, tokenizer=tok)
+    binding = bind_model_config(original.config)
+    manager.save_checkpoint(tmp_path, 1, original.state_dict(), None, binding, tokenizer=tok)
     before = (tmp_path / "meta_000001.json").read_bytes()
     model, tok, meta = manager.build_model(tmp_path, 1, torch.device("cpu"), "eval")
-    assert meta["model_config_sha256"] == old["model_config_sha256"]
-    assert Engine(model, tok).qsa_paged_cache
-    assert not Engine(model, tok, qsa_paged_cache=False).qsa_paged_cache
+    assert meta["model_config_sha256"] == binding["model_config_sha256"]
+    assert not Engine(model, tok).qsa_paged_cache
+    assert Engine(model, tok, qsa_paged_cache=True).qsa_paged_cache
     train, _, _ = manager.build_model(tmp_path, 1, torch.device("cpu"), "train")
     assert not Engine(train, tok).qsa_paged_cache
     assert "qsa_paged_cache" not in bind_model_config(train.config)["model_config"]

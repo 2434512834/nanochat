@@ -23,7 +23,7 @@ import torch
 
 from nanochat.dataset import DATASET_SPLITS, _dataset_directories, _parquet_files, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER,
+    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, CHAT_TOKENS,
     ISN_TOKENS, MULTIMODAL_TOKENS, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKENS,
     TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
     get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
@@ -392,6 +392,7 @@ def main(argv=None):
     parser.add_argument("--max-chars", type=int, help="Maximum training characters (default: 2B)")
     parser.add_argument("--doc-cap", type=int, help="Maximum characters per document (default: 10,000)")
     parser.add_argument("--vocab-size", type=int, help=f"Vocabulary size (default: {DEFAULT_VOCAB_SIZE})")
+    parser.add_argument("--chat-tokens", action="store_true", help="Reserve markers for the extended chat protocol")
     parser.add_argument("--instruction-tokens", action="store_true",
                         help="Reserve two logical IDs for ISN in a new tokenizer")
     parser.add_argument("--multimodal-tokens", action="store_true",
@@ -419,6 +420,7 @@ def main(argv=None):
         config = TokenizerTrainingConfig(mode=next(iter(modes), configured.mode), **values)
         reserved_count = (len(ISN_TOKENS) if args.instruction_tokens else 0)
         reserved_count += len(MULTIMODAL_TOKENS) if args.multimodal_tokens else 0
+        reserved_count += len(CHAT_TOKENS) if args.chat_tokens else 0
         min_vocab_size = 256 + len(SPECIAL_TOKENS) + reserved_count
         if config.vocab_size < min_vocab_size:
             raise ValueError(f"Tokenizer vocabulary size must be at least {min_vocab_size} with the selected markers")
@@ -467,7 +469,9 @@ def _train_or_reuse(args, directory, *, reserved_count):
         "quota_field": args.quota_field, "quota_budgets": budgets,
         "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.mode == "character" else SPLIT_PATTERN,
         "tokenizer_behavior": tokenizer_behavior(args.mode),
-        "special_token_registry_version": 1 + int(args.instruction_tokens) + 2 * int(args.multimodal_tokens),
+        "special_token_registry_version": (
+            1 + int(args.instruction_tokens) + 2 * int(args.multimodal_tokens) + 4 * int(args.chat_tokens)
+        ),
         "python_implementation": platform.python_implementation(),
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,
@@ -512,6 +516,8 @@ def _train_or_reuse(args, directory, *, reserved_count):
         tokenizer = tokenizer.with_instruction_tokens()
     if args.multimodal_tokens:
         tokenizer = tokenizer.with_multimodal_tokens()
+    if args.chat_tokens:
+        tokenizer = tokenizer.with_chat_tokens()
     train_time = time.perf_counter() - started
     print(f"Training time: {train_time:.2f}s")
     _check_sampling_inventory(args.dataset_path, paths, stamps)

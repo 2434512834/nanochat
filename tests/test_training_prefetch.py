@@ -12,7 +12,7 @@ from nanochat.training_routes.policy import _stage_trajectories
 
 
 def test_twelve_groups_against_serial_oracle():
-    def trial(depth, legacy=False):
+    def trial(depth):
         rng = random.Random(71)
         result = []
         for update in range(3):
@@ -28,7 +28,7 @@ def test_twelve_groups_against_serial_oracle():
 
             result.extend(
                 stream_groups(
-                    prompts, collect, rng, depth, group_size=4, legacy_rng=legacy
+                    prompts, collect, rng, depth, group_size=4
                 )
             )
             result.append(rng.random())
@@ -37,10 +37,6 @@ def test_twelve_groups_against_serial_oracle():
     serial = trial(0)
     for depth in (1, 2, 4):
         assert trial(depth) == serial
-    legacy = trial(2, True)
-    assert all(
-        a[1] != b[1] for a, b in zip(serial[0], legacy[0]) if isinstance(a, tuple)
-    )
 
 
 @pytest.mark.parametrize("draws", [1, 3])

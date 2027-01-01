@@ -281,6 +281,12 @@ def verify(path, expected=None, *, source=None):
             probe = "Nanochat 中文 <|assistant_end|>"
             if hf_tokenizer(probe).input_ids != tokenizer.encode(probe):
                 raise ValueError("Transformers tokenizer encoding differs from the native tokenizer")
+            messages = [dict(role="system", content="Answer briefly."), dict(role="user", content="你好")]
+            expected = tokenizer.render_for_completion({
+                "messages": [*messages, dict(role="assistant", content="")],
+            })
+            if hf_tokenizer.apply_chat_template(messages, add_generation_prompt=True) != expected:
+                raise ValueError("Transformers chat prompt differs from the native tokenizer")
     _check_sharing(model if manifest["format"] == "native" else model.model)
     logits = model(torch.tensor([[tokenizer.get_bos_token_id()]]))
     if manifest["format"] == "hf":

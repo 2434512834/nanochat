@@ -153,12 +153,9 @@ def rollout_resume_settings(current, saved):
     depth = saved.get("prefetch_groups", 0)
     if type(depth) is not int or depth < 0:
         raise ValueError("Invalid saved rollout prefetch depth")
-    if depth and "prefetch_rng_version" not in saved:
-        if current.get("prefetch_groups") != depth:
-            raise ValueError("Legacy rollout RNG requires the original prefetch depth")
-        return current
-    if "prefetch_rng_version" in saved and (
-            not depth or type(saved["prefetch_rng_version"]) is not int or saved["prefetch_rng_version"] != 2):
+    version = saved.get("prefetch_rng_version")
+    if (depth and (type(version) is not int or version != 2)
+            or not depth and "prefetch_rng_version" in saved):
         raise ValueError("Unsupported rollout prefetch RNG version")
     expected = current.copy()
     expected.pop("prefetch_groups", None)

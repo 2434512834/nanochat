@@ -104,6 +104,35 @@ def model(kv=1, sequence_len=128, *, tied=False):
     return m.eval(), tok
 
 
+def test_int8_single_position_deployment_probe(tmp_path, monkeypatch):
+    import sys
+
+    from scripts import quantize
+
+    m, tok = model(sequence_len=1)
+    meta = dict(
+        tokenizer=dict(sha256=hashlib.sha256(tok.to_snapshot_bytes()).hexdigest(),
+                       versions=tok.get_encoding_versions()),
+        checkpoint_id="a" * 64,
+        checkpoint_manifest={"files": [dict(path="model_x", sha256="b" * 64)]},
+    )
+    monkeypatch.setattr(quantize, "source", lambda *_: (m, tok, meta))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(replace(C, weight_dtype="int8").document()), encoding="utf-8")
+    path = tmp_path / "int8"
+    monkeypatch.setattr(sys, "argv", ["quantize", "convert", "--config", str(config), "--output", str(path)])
+    converted = quantize.run(quantize.cli())
+    monkeypatch.setattr(sys, "argv", ["quantize", "verify", "--artifact", str(path)])
+    verified = quantize.run(quantize.cli())
+    assert converted["layers"]
+    for report in (converted, verified):
+        assert report["probe_mode"] == "prefill" and report["prompt_tokens"] == 1
+        assert report["tokens"] == [] and report["text"] == ""
+    assert converted["logits_sha256"] == verified["logits_sha256"]
+    with pytest.raises(ValueError, match="above context limit"):
+        quantize.signature(m, tok, replace(C, weight_dtype="int8"), "explicit prompt", 1)
+
+
 @pytest.mark.parametrize("fmt,dtype,terminal", [
     ("native", "float32", "bos"), ("native", "bfloat16", None), ("hf", "float32", "eos"),
 ])
