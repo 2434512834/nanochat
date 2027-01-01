@@ -1,0 +1,24 @@
+data:
+  source_dir: data-local/raw/LCCC-base-split
+  parquet_output_dir: data-local/4060ti-dense
+tokenizer:
+  mode: jieba
+  vocab_size: 32768
+  max_chars: 12000000
+  doc_cap: 10000
+  seed: 42
+model:
+  model_type: dense
+  depth: 2
+  aspect_ratio: 128
+  head_dim: 64
+  attention: gqa-2
+  attention_backend: fa2
+  ffn_activation: relu2
+  context: 2048
+  window_pattern: L
+runtime:
+  compute_dtype: bfloat16
+  device_batch_size: 1
+  world_size: 1
+  reserve_mib: 2048

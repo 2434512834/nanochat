@@ -318,9 +318,13 @@ def audit_split_isolation(data_dir, *, inventory_builder=split_inventory,
             path = Path(source) / "manifest.json"
             digest, stat = checked_sha256(path) if path.exists() else (None, None)
             report["manifests"].append(dict(path=str(path), sha256=digest, stat=stat))
+        physical_shards = {}
         for split, files in inventory.items():
             for source, path in files:
                 digest, stat = checked_sha256(path)
+                if stat[:2] in physical_shards:
+                    raise ValueError(f"Dataset shard aliases another shard: {path} and {physical_shards[stat[:2]]}")
+                physical_shards[stat[:2]] = path
                 row = dict(split=split, path=path, source=source, sha256=digest, stat=stat)
                 if path in replay_paths:
                     row["continual"] = True

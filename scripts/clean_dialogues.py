@@ -251,7 +251,7 @@ def _training_manifest(root, catalog):
                     normalization_version=NORMALIZATION_VERSION, duplicate_policy="report",
                     audit_integrity=audits, quality_report=report, rows_read=report["rows_read"], rows_skipped=rejected.total())
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
-    verify_manifest(directory, reject_cross_split=True)
+    verify_manifest(directory, reject_cross_split=True, require_split_identities=False)
     catalog["training_manifest_sha256"] = sha256_file(directory / "manifest.json")
 
 

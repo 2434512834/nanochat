@@ -187,7 +187,10 @@ class CausalSelfAttention(AttentionBase):
         """Cache a single projection on a private eval model. Keep all checkpoint keys."""
         if type(self) is not CausalSelfAttention or self.training:
             raise ValueError("QKV prepacking requires native dense eval attention")
-        weights = (self.c_q.weight, self.c_k.weight, self.c_v.weight)
+        projections = (self.c_q, self.c_k, self.c_v)
+        if any(type(projection) is not Linear for projection in projections):
+            raise ValueError("QKV prepacking requires unwrapped projections; merge adapters first")
+        weights = tuple(projection.weight for projection in projections)
         if any(w.is_inference() for w in weights):
             raise ValueError("Load QKV weights outside inference_mode so mutations can be detected")
         packed = torch.cat([w.to(dtype=dtype) for w in weights])

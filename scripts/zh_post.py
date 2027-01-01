@@ -59,7 +59,7 @@ def main(argv=None):
     p.add_argument("--source-step", type=int, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--config", type=Path, default=Path("runs/zh_post.json"))
+    p.add_argument("--config", type=Path, default=Path("configs/training/zh_post.json"))
     p.add_argument("--stages", nargs="+", choices=tuple(MODES), required=True)
     a = p.parse_args(argv)
     cfg = parse_training_row(a.config.read_bytes())

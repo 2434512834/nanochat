@@ -22,7 +22,7 @@ from zh_test_helpers import read_training_rows
 
 
 def settings():
-    return parse_training_row(Path("runs/zh_smoke.json").read_bytes())
+    return parse_training_row(Path("configs/training/zh_smoke.json").read_bytes())
 
 
 def test_sealed_and_reproducible(tmp_path):
@@ -176,7 +176,7 @@ def test_formal_post_views_pinned_before_training(tmp_path):
 
     root = (tmp_path / "data").resolve()
     publish(settings()["data"], root)
-    cfg = parse_training_row(Path("runs/zh_post.json").read_bytes())
+    cfg = parse_training_row(Path("configs/training/zh_post.json").read_bytes())
     stages = ["reasoning", "preference", "rlvr", "agent"]
     source_model = dict(dir=str(tmp_path / "source"), step=1)
     manifest = compile_post(cfg, root, source_model, tmp_path / "output", stages)

@@ -83,7 +83,7 @@ def test_render_excludes_target_and_never_truncates():
         gen.render([*messages, {"role": "assistant", "content": "答案"}])
 
 
-@pytest.mark.parametrize("name", ["runs/d32_formal.json", "runs/rewards.example.jsonl",
+@pytest.mark.parametrize("name", ["configs/training/d32_formal.json", "data/examples/rewards.example.jsonl",
                                   "configs/experiments/recipe.yaml", "experiments/dsa/candidate.patch",
                                   "tests/regression.sh", "data/knowledge_zh.json"])
 def test_source_id_binds_validation_dependencies(tmp_path, monkeypatch, name):

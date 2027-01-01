@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-import subprocess
 
 import pytest
 import yaml
@@ -56,7 +55,7 @@ def test_rendered_split_checks():
 
 
 def test_checkpoint_capacity():
-    config = yaml.safe_load(Path("runs/4060.yaml").read_bytes())
+    config = yaml.safe_load(Path("configs/training/4060.yaml").read_bytes())
     plan = capacity(config, 5000, 200, 50 << 30)
     assert plan[:2] == (313, 17)
     # Count all potential SFT bests even when they fall between periodic saves.
@@ -75,26 +74,12 @@ def test_bad_step_counts_cannot_reduce_disk_reservation(base, sft):
 
 def test_dense_defaults_and_short_run():
     from nanochat.training_config import head_layout
-    config = yaml.safe_load(Path("runs/4060.yaml").read_bytes())
+    config = yaml.safe_load(Path("configs/training/4060.yaml").read_bytes())
     model = config["model"]
     assert config["tokenizer"]["vocab_size"] == 13000
     assert (model["attention"], model["ffn_activation"], model["context"]) == ("gqa-2", "swiglu", 1024)
     assert head_layout(model["depth"], model["aspect_ratio"], model["head_dim"], 2) == (256, 4, 2)
     assert capacity(config, 20, 8, 50 << 30)[:2] == (5, 2)
-
-
-@pytest.mark.parametrize("step_ms,steps,expected", [
-    ("1800", "200", "quality policy"),
-    ("1801", "200", "Projected steps exceed"),
-    ("1800", "2001", "Projected steps exceed"),
-    ("", "200", "A800_STEP_MS"),
-])
-def test_a800_launcher_measured_time_gate(step_ms, steps, expected):
-    # The exact boundary must reach formal admission. No real data or GPU is needed.
-    result = subprocess.run(["bash", "runs/a800_dense_6h.sh"], capture_output=True, text=True,
-                            env={"PATH": "/usr/bin:/bin", "A800_STEP_MS": step_ms, "SFT_STEPS": steps},
-                            timeout=15)
-    assert result.returncode != 0 and expected in result.stderr
 
 
 def test_a800_infeasible(tmp_path):

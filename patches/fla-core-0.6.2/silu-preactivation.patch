@@ -1,0 +1,28 @@
+--- a/fla/modules/causal_conv1d/ops.py
++++ b/fla/modules/causal_conv1d/ops.py
+@@ -615,6 +615,7 @@
+     chunk_indices: torch.LongTensor | None = None,
+     chunk_size: int = 64,
+     layout_fallback: bool = False,
++    fp32_preactivation: bool = False,
+ ) -> torch.Tensor:
+     BT = chunk_size
+     shape = x.shape
+@@ -631,7 +632,8 @@
+         chunk_indices = prepare_chunk_indices(cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu)
+     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+ 
+-    y = torch.empty_like(x, memory_format=torch.contiguous_format)
++    y = torch.empty_like(x, memory_format=torch.contiguous_format,
++                         dtype=torch.float32 if fp32_preactivation else x.dtype)
+ 
+     def grid(meta) -> tuple[int, ...]:
+ 
+@@ -765,6 +767,7 @@
+             cu_seqlens=cu_seqlens,
+             cu_seqlens_cpu=cu_seqlens_cpu,
+             chunk_indices=chunk_indices,
++            fp32_preactivation=x.is_cuda and x.dtype == torch.bfloat16,
+         )
+     dx = torch.empty_like(x)
+     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None

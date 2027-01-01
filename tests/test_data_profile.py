@@ -9,6 +9,35 @@ from scripts.training_cli import base_parser, sft_parser
 
 
 PROFILES = Path(__file__).resolve().parents[1] / "configs" / "data" / "training_profiles.json"
+RECIPE = PROFILES.parents[1] / "training" / "base.example.json"
+
+
+def test_training_config_precedence():
+    args = parse_data_profile(base_parser(), "base", [
+        "--training-config", str(RECIPE), "--data-profile", str(PROFILES), "4k", "--depth=2",
+    ])
+    assert args.depth == 2
+    assert args.max_seq_len == 512
+    assert args.independent_documents
+    assert args.eval_final_only
+    assert args.training_config_identity["path"] == str(RECIPE)
+
+
+@pytest.mark.parametrize("settings", [
+    '{"version":true,"base":{}}',
+    '{"version":1,"base":{"depth":"6"}}',
+    '{"version":1,"base":{"depth":2,"depth":3}}',
+    '{"version":1,"base":{"depth":true}}',
+    '{"version":1,"base":{"eval-final-only":1}}',
+    '{"version":1,"base":{"depth-typo":6}}',
+    '{"version":1,"base":{"device-type":"invalid"}}',
+    '{"version":1,"sft":{}}',
+])
+def test_training_config_rejects_bad_schema(settings, tmp_path):
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(settings, encoding="utf-8")
+    with pytest.raises(SystemExit, match="2"):
+        parse_data_profile(base_parser(), "base", ["--training-config", str(recipe)])
 
 
 @pytest.mark.parametrize("length", [4096, 8192, 32768, 131072, 262144, 524288, 1048576])

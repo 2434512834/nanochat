@@ -1,6 +1,6 @@
 # 中文 BPE 分词器修复与单卡验收
 
-以本地提交 `a114a2ce655ca2db4122d221258ce119fec0047f` 为修复前基线；云端只接收本地改动进行测试，不取 GitHub 源码。本轮没有大规模语料或模型训练。原始结果见 [验收 JSON](tokenizer_zh_acceptance_actual.json) 和 [五组对照 JSON](tokenizer_zh_modes_actual.json)。
+以本地提交 `a114a2ce655ca2db4122d221258ce119fec0047f` 为修复前基线；云端只接收本地改动进行测试，不取 GitHub 源码。本轮没有大规模语料或模型训练。原始结果见 [验收 JSON](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/tokenizer_zh_acceptance_actual.json) 和 [五组对照 JSON](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/tokenizer_zh_modes_actual.json)。
 
 ## 根因与修复
 

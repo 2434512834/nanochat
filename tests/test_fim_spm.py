@@ -187,7 +187,7 @@ def test_reject_invalid_spm(spm):
 def test_base_and_mid_settings(tmp_path):
     opts = base_parser().parse_args(["--fim-rate=0.25", "--fim-spm-rate=0.5"])
     assert (opts.fim_rate, opts.fim_spm_rate) == (.25, .5)
-    spec = json.loads(Path("runs/mid_training.json").read_bytes())
+    spec = json.loads(Path("configs/training/mid_training.json").read_bytes())
     code = next(stage for stage in spec["stages"] if stage["objective"] == "fim")
     original = compile_plan(spec, tmp_path / "psm")["stages"]
     assert all("--fim-spm-rate" not in stage["args"] for stage in original)

@@ -56,7 +56,7 @@ def check_a800_window(config):
     seconds = 6 * args.depth * width**2 * config["template"]["base_input_tokens"] / 312e12
     if seconds > config["budget"]["base_time_budget"]:
         raise ValueError(f"A800 BASE query projections alone require >= {seconds:.0f}s at 312 TFLOP/s; "
-                         "reduce the token budget or use runs/a800_dense_6h.sh")
+                         "reduce the token budget or use scripts.dense_campaign for a Dense model")
 
 
 if __name__ == "__main__":

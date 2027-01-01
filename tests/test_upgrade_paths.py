@@ -15,7 +15,7 @@ from test_checkpoint_manager import make_tokenizer, small_config
 
 
 def test_nine_plans():
-    jobs = list(plan(json.loads(Path("runs/attention_ablation.json").read_text()), True))
+    jobs = list(plan(json.loads(Path("configs/attention/attention_ablation.json").read_text()), True))
     assert len(jobs) == 9
     for name, flags in jobs:
         assert base_parser().parse_args(flags).ngram_buckets == 0
@@ -40,7 +40,7 @@ def test_diagnostic():
 
 
 def test_moe_recipe():
-    jobs = list(plan(json.loads(Path("runs/moe_residual_ablation.json").read_text()), True))
+    jobs = list(plan(json.loads(Path("configs/training/moe_residual_ablation.json").read_text()), True))
     assert len(jobs) == 6
     for _, flags in jobs:
         args = base_parser().parse_args(flags)

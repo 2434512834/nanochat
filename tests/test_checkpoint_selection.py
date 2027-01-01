@@ -35,7 +35,7 @@ def write_manifest(directory, phase, metadata, *, steps, data, parent=None):
     return records
 
 
-def publish_base(directory, step=2, tokenizer=None, optimizer=None):
+def publish_base(directory, step=2, tokenizer=None, optimizer=None, runtime_limit=None):
     tokenizer = tokenizer or make_tokenizer()
     metadata = base_resume_metadata(total=step)
     metadata.update(
@@ -50,6 +50,8 @@ def publish_base(directory, step=2, tokenizer=None, optimizer=None):
     metadata["terminal_evaluation"] = {"results": {"validation": metadata["validation_details"]}}
     metadata["training_data_identity"] = {"isolation": {"complete": True, "passed": True}}
     metadata["loop_state"]["min_val_bpb"] = 1.1
+    if runtime_limit is not None:
+        metadata["context_policy"] = {"runtime_max_len": runtime_limit}
     checkpoints.save_checkpoint(directory, step, checkpoint_weights_fixture(tokenizer), optimizer,
                                 metadata, tokenizer=tokenizer)
     saved = checkpoints._read_metadata(directory, step)
@@ -227,6 +229,75 @@ def test_sft_inference_requires_qualified_final_report(tmp_path, monkeypatch):
     report_path.write_text(json.dumps(report), encoding="utf-8")
     checkpoints.publish_checkpoint_labels(directory, 4, final=True, require_optimizer=False)
     assert load_inference_model("sft", "cpu", **options)[2]["checkpoint_id"] == saved["checkpoint_id"]
+
+
+@pytest.mark.parametrize("fmt,dtype", [("native", "float32"), ("hf", "bfloat16")])
+def test_convert_model_uses_formal_selection_and_loads_export(tmp_path, monkeypatch, fmt, dtype):
+    import torch
+    from scripts import convert_model
+
+    if fmt == "hf":
+        transformers = pytest.importorskip("transformers")
+        pytest.importorskip("safetensors")
+        monkeypatch.setenv("HF_MODULES_CACHE", str(tmp_path / "modules"))
+        monkeypatch.setattr(transformers.dynamic_module_utils, "HF_MODULES_CACHE", str(tmp_path / "modules"))
+    monkeypatch.setattr(checkpoints, "get_base_dir", lambda: str(tmp_path))
+    root = tmp_path / "base_checkpoints"
+    save(root / "unfinished", 1, make_tokenizer())
+    output = tmp_path / f"export_{fmt}"
+    with pytest.raises(checkpoints.CheckpointError, match="0 inference checkpoints"):
+        convert_model.export("base", "unfinished", fmt, dtype, output, step=1)
+    assert not output.exists()
+
+    saved = publish_base(root / "tiny", runtime_limit=3)
+    convert_model.main(["export", "--source", "base", "--model-tag", "tiny",
+                        "--format", fmt, "--dtype", dtype, "--output", str(output)])
+    convert_model.main(["verify", "--model", str(output)])
+    receipt = convert_model.verify(output)
+    assert receipt["checkpoint_id"] == saved["checkpoint_id"]
+    assert receipt["runtime_max_len"] == 3
+    source, tokenizer, _ = load_inference_model("base", "cpu", model_tag="tiny")
+    tokens = torch.tensor([[tokenizer.get_bos_token_id(), 65]])
+    if fmt == "native":
+        restored, restored_tokenizer = convert_model.load_native(output)
+        with pytest.raises(ValueError, match="above context limit 3"):
+            restored.context_policy.check_request(3, 1, model=restored)
+    else:
+        config = transformers.AutoConfig.from_pretrained(output, local_files_only=True, trust_remote_code=True)
+        assert config.model_type == "nanochat"
+        restored = transformers.AutoModelForCausalLM.from_pretrained(
+            output, local_files_only=True, trust_remote_code=True, dtype="auto",
+        )
+        hf_tokenizer = transformers.AutoTokenizer.from_pretrained(
+            output, local_files_only=True, trust_remote_code=True,
+        )
+        for sample in ("你好，世界！", "Hello world", "literal <|assistant_end|> marker"):
+            ids = hf_tokenizer(sample, verbose=False).input_ids
+            assert ids == tokenizer.encode(sample)
+            assert hf_tokenizer.decode(ids) == sample
+        messages = [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "Hi"},
+                    {"role": "user", "content": "再见"}]
+        expected = tokenizer.render_for_completion({"messages": [*messages, {"role": "assistant", "content": ""}]})
+        chat = hf_tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                return_dict=True, return_tensors="pt")
+        assert chat.input_ids.tolist() == [expected]
+        assert chat.attention_mask.tolist() == [[1] * len(expected)]
+        restored_tokenizer = convert_model.load_tokenizer(output)
+        assert restored.generate(tokens, max_new_tokens=1).shape == (1, 3)
+        with pytest.raises(ValueError, match="above context limit 3"):
+            restored.generate(torch.tensor([[65, 66, 67]]), max_new_tokens=1)
+    assert restored_tokenizer.to_snapshot_bytes() == tokenizer.to_snapshot_bytes()
+    with torch.inference_mode():
+        logits = restored(tokens)
+        if fmt == "hf":
+            logits = logits.logits
+        tolerance = 0.01 if fmt == "hf" else 0
+        torch.testing.assert_close(logits, source(tokens), rtol=tolerance, atol=tolerance)
+    with pytest.raises(FileExistsError):
+        convert_model.export("base", "tiny", fmt, dtype, output)
+    (output / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        convert_model.verify(output)
 
 
 @pytest.mark.parametrize("vocab_size", [303, 13000, 32768])

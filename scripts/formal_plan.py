@@ -15,7 +15,7 @@ def compile_recipe(depth, attention, ep, steps=None, *, reviewed_mid=False, spec
                    residual_span=0, gated_residual=False, compute_dtype=None):
     if depth not in (16,24,32,40) or ep not in (0,2,4,8,16,32,64):
         raise ValueError("Expected supported depth and equal expert partitions")
-    recipe = parse_training_row(Path("runs/formal_cycle.json").read_bytes())
+    recipe = parse_training_row(Path("configs/training/formal_cycle.json").read_bytes())
     # Pass the exact policy we validate to run_cycle, even if the file is replaced.
     if isinstance(recipe.get("strict_policy"), str):
         recipe["strict_policy"] = parse_training_row(Path(recipe["strict_policy"]).read_bytes())

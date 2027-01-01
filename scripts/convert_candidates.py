@@ -312,7 +312,7 @@ def main(argv=None):
     inspect = modes.add_parser("scan")
     inspect.add_argument("source", type=Path)
     inspect.add_argument("index", type=Path)
-    inspect.add_argument("--config", type=Path, default=Path("runs/review_candidates.json"))
+    inspect.add_argument("--config", type=Path, default=Path("configs/data/review_candidates.json"))
     release = modes.add_parser("export")
     release.add_argument("scan_dir", type=Path)
     release.add_argument("approvals", type=Path)

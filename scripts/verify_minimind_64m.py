@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shlex
 import signal
 import subprocess
 import sys
@@ -68,30 +67,29 @@ def instrumented_python(mode, argv):
 def launch(args, run, phase, label, *, hook=None, resume=None, expected_exit=0):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("MINIMIND_", "NANOCHAT_")) and key not in ("RANK", "WORLD_SIZE", "LOCAL_RANK")}
-    env.update(MINIMIND_PROFILE="zero", MINIMIND_PYTHON=sys.executable,
+    from scripts.minimind_train import stage_command
+
+    env.update(MINIMIND_PROFILE="zero",
                NANOCHAT_BASE_DIR=str(args.output / run), NANOCHAT_PREFETCH_BATCHES="2",
                NANOCHAT_STRICT_REPLAY="1", PYTHONHASHSEED="42", PYTHONDONTWRITEBYTECODE="1",
                CUBLAS_WORKSPACE_CONFIG=":4096:8", OMP_NUM_THREADS="2", HF_HUB_OFFLINE="1", WANDB_MODE="disabled")
-    shim = args.output / f"python-{label}"
-    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m scripts.verify_minimind_64m "
-                    f"--hook {shlex.quote(hook or 'observe')} \"$@\"\n", encoding="utf-8")
-    shim.chmod(0o700)
-    env["MINIMIND_PYTHON"] = str(shim)
     env["MINIMIND_SMOKE_TRACE"] = str(args.output / f"{label}-batches.jsonl")
-    command = ["bash", "runs/minimind_64m.sh", phase, str(args.fixture), f"--device-type={args.device}",
+    options = [f"--device-type={args.device}",
                "--attention-backend=sdpa-math", "--execution-mode=eager"]
     if resume is not None:
-        command.append(f"--{'resume-from-step' if phase == 'base' else 'resume-step'}={resume}")
+        options.append(f"--{'resume-from-step' if phase == 'base' else 'resume-step'}={resume}")
         if phase == "base":
-            command.append("--prefetch")
+            options.append("--prefetch")
     else:
         dtype = "bfloat16" if args.device == "cuda" else "float32"
-        command += [f"--compute-dtype={dtype}", "--warmup-steps=2"]
+        options += [f"--compute-dtype={dtype}", "--warmup-steps=2"]
         if phase == "base":
-            command += ["--device-batch-size=2", "--total-batch-size=2720", "--eval-tokens=13600", "--prefetch"]
+            options += ["--device-batch-size=2", "--total-batch-size=2720", "--eval-tokens=13600", "--prefetch"]
         else:
-            command += ["--device-batch-size=2", "--total-batch-size=1536", "--eval-tokens=15360",
+            options += ["--device-batch-size=2", "--total-batch-size=1536", "--eval-tokens=15360",
                         "--min-val-examples=1", "--min-val-targets=1"]
+    native = stage_command(phase, args.fixture.resolve(), env, options)
+    command = [sys.executable, "-m", "scripts.verify_minimind_64m", "--hook", hook or "observe", *native[1:]]
     log = args.output / f"{label}.log"
     started = time.perf_counter()
     with log.open("x", encoding="utf-8") as stream:

@@ -14,46 +14,38 @@ from scripts.mid_train import ORDER, compile_plan
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("entry,family", [
-    ("a100a800", "a100"), ("a100a800", "a800"), ("3090", "3090"),
-    ("4060_full", "rtx"), ("4060", "rtx"),
-])
-def test_shell_ablation_does_not_start_default_training(entry, family, tmp_path):
+@pytest.mark.parametrize("gpu", ["a100", "a800", "consumer"])
+def test_shell_forwards_options_and_exit_status(gpu, tmp_path):
     runner = tmp_path / "show-args"
-    runner.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+    runner.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nexit 23\n')
     runner.chmod(0o755)
-    env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner), "NANOCHAT_4060_PROFILE": "formal"}
-    args = ["ablation", "my grid.json", "--output", "experiment dir", "--estimate"]
-    script = str(ROOT / "runs" / (entry + ".sh"))
-    card = [family] if entry == "a100a800" else []
-    result = subprocess.run(["bash", script, *card, *args], env=env, cwd=tmp_path,
-                            capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines() == ["-m", "scripts.launch_text", family, *args]
-    if entry == "4060":
-        typo = subprocess.run(["bash", script, "abltion"], env=env, cwd=tmp_path,
-                              capture_output=True, text=True)
-        assert typo.returncode == 2 and "Unknown command" in typo.stderr
+    script = ROOT / "runs" / f"{gpu}.sh"
+    env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner), "CUDA_VISIBLE_DEVICES": "3,1",
+                        "NANOCHAT_ENTRY_GPU": "a800" if gpu == "a100" else "a100"}
+    args = ["base", "--gpus", "2", "--", "--dataset-path", "path with spaces"]
+    result = subprocess.run(["bash", str(script), *args], env=env,
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 23
+    assert result.stdout.splitlines() == ["-m", "scripts.run_training", "gpu", gpu, *args]
 
 
-@pytest.mark.parametrize("gpu", ["a100", "a800"])
-def test_shared_ampere_shell_dispatch(gpu, tmp_path):
-    runner = tmp_path / "show-args"
-    runner.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
-    runner.chmod(0o755)
-    script = ROOT / "runs" / "a100a800.sh"
-    env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner)}
-    result = subprocess.run(["bash", str(script), gpu, "--plan"], env=env,
-                            capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines() == ["-m", "scripts.launch_text", gpu, "--plan"]
-    invalid = subprocess.run(["bash", str(script), "h100"], env=env,
-                             capture_output=True, text=True)
-    assert invalid.returncode == 2
+def test_consumer_curriculum_routes_live_3090_and_shows_help_offline(monkeypatch):
+    from scripts import run_training
+
+    forwarded = ["--run"]
+    monkeypatch.setattr(launch_text, "main", lambda argv: argv)
+    monkeypatch.setattr(run_training, "cuda_devices", lambda *_: [
+        {"name": "NVIDIA GeForce RTX 3090-OEM", "capability": (8, 6)},
+    ])
+    assert run_training.run_curriculum("consumer", forwarded) == ["3090", *forwarded]
+    monkeypatch.setattr(run_training, "cuda_devices", lambda *_: pytest.fail("help probed CUDA"))
+    assert run_training.run_curriculum("consumer", [*forwarded, "--help"]) == ["rtx", *forwarded, "--help"]
 
 
 @pytest.mark.parametrize("family,gpu", [("rtx", "4060"), ("3090", "3090"), ("a100", "a100"), ("a800", "a800")])
 def test_ablation_launcher_binds_gpu_before_execution(family, gpu, tmp_path, capsys):
     output = tmp_path / "grid"
-    args = [family, "ablation", "runs/gate_ablation.json", "--output", str(output)]
+    args = [family, "ablation", "configs/training/gate_ablation.json", "--output", str(output)]
     launch_text.main(args)
     jobs = json.loads(capsys.readouterr().out)
     assert len(jobs) == 18 and not output.exists()
@@ -65,7 +57,7 @@ def test_ablation_launcher_binds_gpu_before_execution(family, gpu, tmp_path, cap
 
 
 def test_gpu_profile_names_match_across_grid_and_curriculum(tmp_path, capsys):
-    spec = json.loads((ROOT / "runs/gate_ablation.json").read_bytes())
+    spec = json.loads((ROOT / "configs/training/gate_ablation.json").read_bytes())
     path = tmp_path / "grid.json"
     args = ["rtx", "ablation", str(path), "--output", str(tmp_path / "out")]
     spec["base"]["gpu-model"] = "RTX 4060 Ti"
@@ -118,13 +110,13 @@ def test_stage_promotion_override_is_bound_to_plan(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("entry,gpu", [
-    ("4060_full", "4060"), ("4060_full", "4090"), ("4060_full", "5090"),
-    ("a100a800", "a100"), ("a100a800", "a800"),
+    ("consumer", "4060"), ("consumer", "4090"), ("consumer", "5090"),
+    ("a100", "a100"), ("a800", "a800"),
 ])
 def test_shell_plan(tmp_path, entry, gpu):
     directory = tmp_path / "a run"
     result = subprocess.run(
-        ["bash", str(ROOT / "runs" / (entry + ".sh")), *([gpu] if entry == "a100a800" else []),
+        ["bash", str(ROOT / "runs" / (entry + ".sh")), "curriculum",
          "--plan", "--run-dir", str(directory),
          "--gpu-model", gpu, "--distill", "training file", "val", "8",
          "--dpo", "chosen", "other", "4"],
@@ -155,10 +147,10 @@ def test_shell_plan(tmp_path, entry, gpu):
                     "--cuda-graph=off", "--gpu-model=" + gpu):
             assert s["args"].count(arg) == 1
     base = spec["stages"][1]["args"]
-    assert ("--weight-decay=0" in base) == (entry == "4060_full")
-    if entry == "4060_full":
+    assert ("--weight-decay=0" in base) == (entry == "consumer")
+    if entry == "consumer":
         assert "--eval-tokens=8192" in spec["stages"][modes.index("sft")]["args"]
-    if entry != "4060_full":
+    if entry != "consumer":
         for mode, expected in (("base", 128), ("sft", 64)):
             args = spec["stages"][modes.index(mode)]["args"]
             batch = dict(arg.split("=", 1) for arg in args if "=" in arg)
@@ -194,24 +186,15 @@ def test_gpu_requires_one_card(monkeypatch):
         launch_text.choose_device("a100", "auto", live=True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     assert launch_text.choose_device("a100", "auto", live=True) == "a100"
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError):
+        launch_text.choose_device("a800", "auto", live=True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "NVIDIA A800")
+    assert launch_text.choose_device("a800", "auto", live=True) == "a800"
     with pytest.raises(ValueError):
         launch_text.choose_device("a100", "auto", live=True)
-
-
-@pytest.mark.parametrize("entry", ["a100", "a800"])
-@pytest.mark.parametrize("mask,expected", [(None, "0"), ("3,1", "3"), ("GPU-abc", "GPU-abc"), ("", "")])
-def test_single_gpu_shell_mask(tmp_path, entry, mask, expected):
-    runner = tmp_path / "show-device"
-    runner.write_text('#!/usr/bin/env bash\nprintf "%s" "$CUDA_VISIBLE_DEVICES"\n')
-    runner.chmod(0o755)
-    env = os.environ | {"NANOCHAT_TRAIN_PYTHON": str(runner)}
-    env.pop("CUDA_VISIBLE_DEVICES", None)
-    if mask is not None:
-        env["CUDA_VISIBLE_DEVICES"] = mask
-    result = subprocess.run(["bash", str(ROOT / "runs" / "a100a800.sh"), entry],
-                            env=env, capture_output=True, text=True, check=True)
-    assert result.stdout == expected
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="standalone"):
+        launch_text.choose_device("a800", "auto", live=True)
 
 
 def test_dispatch_and_propagate_rejection(monkeypatch):

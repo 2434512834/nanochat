@@ -16,7 +16,7 @@ It reads row batches until each requested count is reached, retains the
 accepted source fields and split boundaries, counts tokens with the trained
 project tokenizer, and writes source and output SHA256 identities. See
 [single-GPU upgrade report](training_upgrade_single_gpu.md) and
-[selection JSON](training_upgrade_subset_actual.json). This small sample is
+[selection JSON](https://github.com/2434512834/nanochat/blob/9400dae039eddcc4ddcac80f4716dc0f5982553a/docs/training_upgrade_subset_actual.json). This small sample is
 for pipeline verification and cannot support quality promotion.
 
 The source is ModelScope `common-pile/project_gutenberg_filtered`, pinned to

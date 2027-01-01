@@ -77,7 +77,7 @@ def inventory(root, workers):
     manifest = json.loads((dialogues / "catalog.json").read_bytes())
     if sha256_file(view / "manifest.json") != manifest["training_manifest_sha256"]:
         raise ValueError("dialogue manifest mismatch")
-    verify_manifest(view, reject_cross_split=True)
+    verify_manifest(view, reject_cross_split=True, require_split_identities=False)
     if set(manifest["files"]) != {p.relative_to(dialogues).as_posix() for p in dialogues.rglob("*.parquet")}:
         raise ValueError("unexpected dialogue shards")
     for relative, info in manifest["files"].items():

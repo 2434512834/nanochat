@@ -20,7 +20,7 @@ from zh_test_helpers import read_training_rows
 
 
 def settings():
-    return parse_training_row(Path("runs/zh_specialist_course.json").read_bytes())
+    return parse_training_row(Path("configs/training/zh_specialist_course.json").read_bytes())
 
 
 def small():

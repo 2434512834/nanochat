@@ -14,7 +14,7 @@ from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
 
 
-SPEC = json.loads(Path("runs/d32_preflight.json").read_text())
+SPEC = json.loads(Path("configs/training/d32_preflight.json").read_text())
 
 
 def resolve(plan, vocab):

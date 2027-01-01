@@ -85,7 +85,7 @@ def main():
     p.add_argument("--length", type=int, default=256)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--vocab", type=int, default=1024)
-    p.add_argument("--out", default="docs/input_optimizations_4060ti.jsonl")
+    p.add_argument("--out", default="outputs/input_optimizations_4060ti.jsonl")
     args = p.parse_args()
     mapping = mmap.mmap(-1, 64 * 1024 * 1024)
     free, ready = [os.eventfd(n, os.EFD_SEMAPHORE) for n in (8, 0)]
@@ -96,6 +96,7 @@ def main():
     worker.start()
     rng = random.Random(42)
     try:
+        os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         with open(args.out, "x") as output:
             for r in range(args.rounds):
                 modes = list(MODES)

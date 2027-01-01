@@ -94,6 +94,11 @@ def main(work):
     count = sum(p.numel() for p in model.parameters())
     if not 63_000_000 <= count <= 65_000_000:
         raise ValueError(f"The instantiated model has {count:,} parameters")
+    launch_source = "source/scripts/minimind_train.py"
+    legacy_source = "source/experiments/nanochat_64m_zero_v1/start.sh"
+    # Historical receipts can still bind the launcher in the original frozen snapshot.
+    if (work / legacy_source).is_file():
+        launch_source = legacy_source
     return dict(status="pass", heldout_rows=len(samples), roundtrip_rows=len(texts), used_token_ids=len(frequency),
                 tokenizer_sha256=identity, special_ids=specials, parameters=count,
                 base_train_rows=train_rows, base_unique_train_rows=len(train_ids), base_unique_val_rows=len(val),
@@ -104,7 +109,7 @@ def main(work):
                     "source.tar.gz", "verified.patch", "base-data.sha256", "sft-data.sha256",
                     "source/experiments/nanochat_64m_zero_v1/audit.py", "source/experiments/nanochat_64m_zero_v1/run.py",
                     "source/experiments/nanochat_64m_zero_v1/evaluate.py",
-                    "source/experiments/nanochat_64m_zero_v1/start.sh",
+                    launch_source,
                     "tokenizer/training_manifest.json", "tokenizer-comparison.json")})
 
 

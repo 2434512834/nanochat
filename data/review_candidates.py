@@ -93,11 +93,23 @@ def _reasoning(turns, minimum):
     return messages, dict(reasoning_turns=sections, integer_answers_checked=checked, process="unverified")
 
 
+def contains_nul(value):
+    if isinstance(value, str):
+        return "\0" in value
+    if isinstance(value, dict):
+        return any(contains_nul(key) or contains_nul(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_nul(item) for item in value)
+    return False
+
+
 def _nested(value):
     try:
-        return parse_json(value) if isinstance(value, str) else value
+        parsed = parse_json(value) if isinstance(value, str) else value
     except ValueError as exc:
         raise Reject("invalid_nested_json") from exc
+    _check(not contains_nul(parsed), "nul_character")
+    return parsed
 
 
 def _function(item, *, declaration):
@@ -178,6 +190,7 @@ def _calls(turn, validators, seen, *, allow_preamble=False):
             action = from_function_call(fn)
         except ValueError as exc:
             raise Reject("invalid_arguments") from exc
+        _check(not contains_nul(action), "nul_character")
         args = {k: v for k, v in action.items() if k != "tool"}
         _check(validators[name].is_valid(args), "argument_schema_mismatch")
         call_id = item.get("id")
@@ -236,6 +249,7 @@ def _map_observation(raw, action):
         observed = parse_json(raw)
     except ActionError as exc:
         raise Reject("unknown_tool_observation") from exc
+    _check(not contains_nul(observed), "nul_character")
     _check(isinstance(observed, dict), "unknown_tool_observation")
     if "error" in observed:
         kind, detail = observed.get("error_type"), observed["error"]
@@ -298,6 +312,10 @@ def _trajectory(row, turns, minimum, *, allow_preamble=False, tool_format=None):
     if not strict:
         messages.append(_message("system", guide + serialize(definitions)))
     pending = {}
+    observations = {}
+    calls = []
+    actions = []
+    action_keys = []
     outcomes = {}
     expected = "user"
     for i, turn in enumerate(turns[first:], first):
@@ -404,6 +422,7 @@ def convert(row, kind, tokenizer, *, quality, max_seq_len, min_reasoning_chars,
     _check(kind in ("tools", "reasoning") and not row.keys() - allowed, "unsupported_record")
     _check(isinstance(turns, list) and turns and all(isinstance(t, dict) for t in turns), "invalid_turns")
     _check(not invalid_value(row), "invalid_unicode")
+    _check(not contains_nul(row), "nul_character")
     if kind == "reasoning":
         messages, checks = _reasoning(turns, min_reasoning_chars)
     else:

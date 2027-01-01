@@ -63,6 +63,8 @@ def source_id():
     # Do not hash a user's full parquet corpus here. CLI data inputs are
     # bound separately by runner.inputs.
     files.extend((ROOT / "data").glob("*.json"))
+    for folder in ("examples", "continual"):
+        files.extend((ROOT / "data" / folder).glob("*.jsonl"))
     files.append(ROOT / "data/zh_skills/catalog.json")
     return digest({str(p.relative_to(ROOT)): sha256(p) for p in files if p.is_file()})
 

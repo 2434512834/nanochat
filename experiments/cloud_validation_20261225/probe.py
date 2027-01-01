@@ -1,7 +1,6 @@
 """Small paired one-token predictions. This is not a LongBench score or a chat model."""
 import argparse
 from functools import lru_cache
-import hashlib
 import json
 import random
 import time
@@ -12,6 +11,7 @@ from nanochat.training_routes.mixed_optimizer import mixed_optimizer
 from torch.nn.functional import cross_entropy
 
 from nanochat.gpt import GPT, GPTConfig
+from data.parquet.quality import sha256_file
 from nanochat.supervised_loss import coefficients_for_window, resolve_region_weights
 from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES
 from .diagnose import ARCHIVE, SHA, BPE, LCCC, RustBPETokenizer
@@ -32,8 +32,8 @@ def filler():
     train = pq.ParquetFile(LCCC/"train/part-00000.parquet")
     short = [i for s in next(train.iter_batches(batch_size=3000,columns=["text"]))["text"].to_pylist()
              for i in tok.encode(s+"\n")]
-    with ARCHIVE.open("rb") as f:
-        assert hashlib.file_digest(f,"sha256").hexdigest() == SHA
+    if sha256_file(ARCHIVE) != SHA:
+        raise ValueError("DuReader archive checksum differs")
     long = []
     with zipfile.ZipFile(ARCHIVE) as z:
         for line in z.open("data/dureader.jsonl"):
@@ -50,15 +50,18 @@ def batch(seed, n, length, random_labels, mode, *, evaluation=None, position=Non
     # All modes see the same evidence and candidate values. Only queries/targets change.
     rng = random.Random(seed)
     rows, labels, regions = [], [], []
+    pair = None
     for j in range(n):
         if evaluation and j%2:
             # Exact same question and background. Swap two values including the target.
-            vals = vals.copy()
+            q, original_values = pair
+            vals = original_values.copy()
             k = (q+1)%3
             vals[k], vals[q] = vals[q], vals[k]
         else:
             q = (j//2)%3 if evaluation else rng.randrange(3)
             vals = rng.sample("0123456789",3)
+            pair = (q, vals)
             marks = rng.sample("UVZ",3)
             if not random_labels:
                 marks = list("UVZ")

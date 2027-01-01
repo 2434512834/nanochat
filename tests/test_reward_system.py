@@ -12,7 +12,7 @@ from nanochat.training_routes.policy import adapt, clipped
 
 
 def test_all_rewards():
-    cases = [json.loads(line) for line in Path("runs/rewards.example.jsonl").read_text().splitlines()]
+    cases = [json.loads(line) for line in Path("data/examples/rewards.example.jsonl").read_text().splitlines()]
     assert set(NAMES) == {row["verifier"] for row in cases}
     for row in cases:
         answer = row["answer"]

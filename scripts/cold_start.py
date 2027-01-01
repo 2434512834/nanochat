@@ -36,6 +36,6 @@ if __name__ == "__main__":
     parser.add_argument("--source-dir", required=True)
     parser.add_argument("--source-step", required=True, type=int)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--stage", type=Path, default=Path("runs/cold_start.stage.json"))
+    parser.add_argument("--stage", type=Path, default=Path("configs/training/cold_start.stage.json"))
     args = parser.parse_args()
     run(dict(dir=args.source_dir, step=args.source_step), args.run_dir, json.loads(args.stage.read_bytes()))

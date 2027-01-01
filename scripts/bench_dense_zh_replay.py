@@ -45,7 +45,7 @@ def replay(args, train):
     torch.set_rng_state(checkpoint["rng"])
     torch.cuda.set_rng_state(checkpoint["cuda_rng"])
     tail = [update(args, restored, other, train, i)[0].item() for i in (2, 3)]
-    fresh, repeat = build(args, variant, "cuda")
+    fresh, repeat = build(args, "cuda")
     control = [update(args, fresh, repeat, train, i)[0].item() for i in range(4)]
     return dict(boundary_exact=True, losses=original, resumed_tail=tail, repeated_losses=control,
                 resumed=compare(final, snapshot(args, restored, other, 4)),
@@ -73,11 +73,12 @@ def main():
     train = tuple(t.cuda() for t in inputs)
     results = {}
     unsupported = {}
-    for path in sorted(cli.run.glob("audit-*.json")):
+    audits = sorted(cli.run.glob("audit-*-muon.json"))
+    if not audits:
+        p.error("No Muon audit files in the benchmark run")
+    for path in audits:
         case = path.stem.removeprefix("audit-")
-        backend, variant = case.split("-")
-        if variant != "muon":
-            continue
+        backend = case.removesuffix("-muon")
         try:
             with sdpa_kernel(getattr(SDPBackend, BACKENDS[backend])):
                 results[case] = [replay(args, train) for _ in range(3)]

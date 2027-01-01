@@ -50,29 +50,34 @@ class ObjectDecoder:
         raw = b""
         for _ in range(budget):
             logits = model.forward(ids, logits_mode="last")[:, -1, :]
-            if not torch.isfinite(logits.max()):
+            peak, best = logits[0].float().max(dim=0)
+            if not torch.isfinite(peak):
                 raise ValueError("Invalid model logits before JSON constraint")
             if _grammar().fullmatch(raw):
-                allowed = [self.stop]
-            elif not temperature:
-                # Stable sort matches greedy tie-breaking. Usually the top
-                # candidate is already a legal continuation.
-                order = logits[0].float().argsort(descending=True, stable=True).tolist()
-                allowed = []
-                for i in order:
-                    if i in self.pieces and json_prefix(raw + self.pieces[i]):
-                        allowed.append(i)
-                        break
+                if not torch.isfinite(logits[0, self.stop]):
+                    raise ValueError("Invalid model logits after JSON constraint")
+                yield self.stop
+                break
+            if not temperature:
+                candidate = best.item()
+                token = candidate
+                if candidate not in self.pieces or not json_prefix(raw + self.pieces[candidate]):
+                    # Only rank the vocabulary when the greedy candidate is disallowed.
+                    order = logits[0].float().argsort(descending=True, stable=True).tolist()
+                    token = next((i for i in order if i != candidate and i in self.pieces
+                                  and json_prefix(raw + self.pieces[i])), None)
+                    if token is None:
+                        raise ValueError("Tokenizer cannot continue the current JSON prefix")
+                    if not torch.isfinite(logits[0, token]):
+                        raise ValueError("Invalid model logits after JSON constraint")
+                choice = ids.new_tensor([[token]])
             else:
                 allowed = [i for i, piece in self.pieces.items() if json_prefix(raw + piece)]
-            if not allowed:
-                raise ValueError("Tokenizer cannot continue the current JSON prefix")
-            keep = torch.tensor(allowed, device=device, dtype=torch.long)
-            local = sample_next_token(logits.index_select(1, keep), rng, temperature=temperature)
-            choice = keep[local]
-            token = choice.item()
+                if not allowed:
+                    raise ValueError("Tokenizer cannot continue the current JSON prefix")
+                keep = torch.tensor(allowed, device=device, dtype=torch.long)
+                choice = keep[sample_next_token(logits.index_select(1, keep), rng, temperature=temperature)]
+                token = choice.item()
             yield token
-            if token == self.stop:
-                break
             raw += self.pieces[token]
             ids = torch.cat((ids, choice), dim=1)

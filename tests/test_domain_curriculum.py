@@ -56,7 +56,7 @@ def test_agreement():
 
 
 def test_million():
-    stages = validate(json.loads(Path("runs/context_million.json").read_bytes()))
+    stages = validate(json.loads(Path("configs/training/context_million.json").read_bytes()))
     assert "--extend-context-to=1048576" in stages[-1]["args"]
 
 

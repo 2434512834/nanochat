@@ -5,7 +5,8 @@ import sqlite3
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
+from datetime import timedelta
 from itertools import islice
 
 import pyarrow as pa
@@ -14,6 +15,9 @@ import pytest
 import torch
 
 from nanochat import dataloader
+from nanochat.tokenized_cache import TokenizedCache
+from nanochat.tokenizer import tokenizer_sha256
+from nanochat.training_routes.mtp import future_labels
 
 
 class SyntheticTokenizer:
@@ -39,25 +43,152 @@ def read_batches(loader, count):
     return [(x.tolist(), y.tolist(), state) for x, y, state in islice(loader, count)]
 
 
+class BodyBOSTokenizer(SyntheticTokenizer):
+    def __init__(self):
+        self.encoded = []
+
+    def to_snapshot_bytes(self):
+        return b"body-bos-test"
+
+    def encode(self, documents, *, prepend, num_threads):
+        self.encoded.extend(documents)
+        return [[prepend, 60, prepend, 61] if text == "bad"
+                else [prepend, int(text), int(text) + 1, int(text) + 2] for text in documents]
+
+
+def body_bos_batches(root, tokenizer, *, cache=None, policy="skip", resume=None):
+    return dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        tokenizer, 1, 8, "val", device="cpu", data_dir=root,
+        buffer_size=2, tokenizer_batch_size=1, independent_documents=True,
+        tokenized_cache_dir=cache, bad_sample_policy=policy, resume_state_dict=resume,
+    )
+
+
 @pytest.mark.parametrize("cached", [False, True])
-def test_tokenizer_bos_in_document_body_is_rejected(tmp_path, cached):
-    class BodyBOSTokenizer(SyntheticTokenizer):
-        def to_snapshot_bytes(self):
-            return b"body-bos-test"
-
-        def encode(self, documents, *, prepend, num_threads):
-            return [[prepend, 1, prepend, 2] for _ in documents]
-
+@pytest.mark.parametrize("policy", ["error", "skip"])
+def test_tokenizer_bos_in_document_body_is_rejected(tmp_path, cached, policy):
     split = tmp_path / "val"
     split.mkdir()
-    pq.write_table(pa.table({"text": ["document"]}), split / "data.parquet")
-    with closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
-        BodyBOSTokenizer(), 1, 3, "val", device="cpu", data_dir=tmp_path,
-        buffer_size=1, tokenizer_batch_size=1, independent_documents=True,
-        tokenized_cache_dir=tmp_path / "cache" if cached else None,
-    )) as loader:
-        with pytest.raises(ValueError, match="BOS inside the document body"):
-            next(loader)
+    pq.write_table(pa.table({"text": ["2", "bad", "8", "14", "20"]}), split / "data.parquet")
+    cache = tmp_path / "cache" if cached else None
+    tokenizer = BodyBOSTokenizer()
+
+    def run(tokenizer, resume=None):
+        with closing(body_bos_batches(tmp_path, tokenizer, cache=cache, policy=policy, resume=resume)) as loader:
+            return [(x.clone(), y.clone(), state, docs.clone()) for x, y, state, docs in loader]
+
+    if policy == "error":
+        with pytest.raises(ValueError, match="invalid_token_sequence .*BOS inside the document body"):
+            run(tokenizer)
+        assert tokenizer.encoded == ["2", "bad"]
+        return
+
+    batches = run(tokenizer)
+    assert [y.tolist() for _, y, _, _ in batches] == [
+        [[2, 3, 4, -1, 8, 9, 10, -1]],
+        [[14, 15, 16, -1, 20, 21, 22, -1]],
+    ]
+    x, y, _, docs = batches[0]
+    assert x.tolist() == [[0, 2, 3, 4, 0, 8, 9, 10]]
+    assert docs.tolist() == [[0, 0, 0, 0, 1, 1, 1, 1]]
+    horizons = future_labels(y, 3, 0, transitions=docs[:, 1:] != docs[:, :-1])
+    assert [labels.tolist() for labels in horizons] == [
+        [[3, 4, -1, -1, 9, 10, -1]],
+        [[4, -1, -1, -1, 10, -1]],
+        [[-1, -1, -1, -1, -1]],
+    ]
+    assert [state["batch_metrics"]["rejected_rows_during_batch"] for _, _, state, _ in batches] == [1, 0]
+    for _, _, state, _ in batches:
+        stats = state["bad_sample_stats_after"]
+        assert stats["rejected_rows"] == 1
+        assert stats["by_reason"] == {"invalid_token_sequence": 1}
+        assert [record["row"] for record in stats["recent"]] == [1]
+
+    for start, (_, _, state, _) in enumerate(batches):
+        resumed = run(BodyBOSTokenizer(), json.loads(json.dumps(state)))
+        assert len(resumed) == len(batches) - start
+        for actual, expected in zip(resumed, batches[start:], strict=True):
+            for index in (0, 1, 3):
+                torch.testing.assert_close(actual[index], expected[index])
+            assert actual[2] == expected[2]
+
+
+def test_body_bos_legacy_and_damaged_cache(tmp_path):
+    split = tmp_path / "val"
+    split.mkdir()
+    pq.write_table(pa.table({"text": ["bad", "8"]}), split / "data.parquet")
+    cache_dir = tmp_path / "cache"
+
+    def run(tokenizer, cache):
+        with closing(body_bos_batches(tmp_path, tokenizer, cache=cache)) as loader:
+            return [(x.tolist(), y.tolist(), state, docs.tolist()) for x, y, state, docs in loader]
+
+    reference = run(BodyBOSTokenizer(), None)
+    tokenizer = BodyBOSTokenizer()
+    with ExitStack() as resources:
+        legacy = TokenizedCache(
+            resources, cache_dir, dataset=reference[0][2]["config"]["dataset_signature"],
+            tokenizer=tokenizer_sha256(tokenizer),
+            preprocessing={"bos": 0, "max_document_chars": None, "max_document_tokens": None},
+        )
+        legacy.encode(["bad"], [None], lambda texts, refs: [[0, 60, 0, 61]])
+    legacy_file, = cache_dir.glob("*.sqlite3")
+
+    assert run(tokenizer, cache_dir) == reference
+    assert tokenizer.encoded == ["bad", "8"]
+    current_file, = set(cache_dir.glob("*.sqlite3")) - {legacy_file}
+
+    warm = BodyBOSTokenizer()
+    assert run(warm, cache_dir) == reference
+    assert warm.encoded == ["bad"]
+    with closing(sqlite3.connect(current_file)) as connection, connection:
+        connection.execute("UPDATE documents SET payload = ?", (b"[0,60,0,61]",))
+    recovered = BodyBOSTokenizer()
+    assert run(recovered, cache_dir) == reference
+    assert recovered.encoded == ["bad", "8"]
+
+
+def _body_bos_distributed_worker(rank, root, rendezvous):
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
+    dist = torch.distributed
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+
+    def run(resume=None, steps=8):
+        trace = []
+        with closing(dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            BodyBOSTokenizer(), 1, 4, "train", device="cpu", data_dir=root,
+            buffer_size=1, tokenizer_batch_size=1, shuffle_seed=1, bad_sample_policy="skip",
+            resume_state_dict=resume,
+        )) as loader:
+            for _ in range(steps):
+                x, y, state = next(loader)
+                counts = torch.zeros(2, dtype=torch.long)
+                counts[rank] = y.ne(-1).sum()
+                dist.all_reduce(counts)
+                trace.append((x.tolist(), y.tolist(), state, counts.tolist()))
+        return trace
+
+    try:
+        baseline = run()
+        assert any(counts in ([0, 3], [3, 0]) for _, _, _, counts in baseline)
+        assert any(state["bad_sample_stats_after"]["rejected_rows"] for _, _, state, _ in baseline)
+        checkpoint = json.loads(json.dumps(baseline[2][2]))
+        assert run(checkpoint, steps=6) == baseline[2:]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_body_bos_skip_replays_across_two_ranks(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    pq.write_table(pa.table({"text": ["bad", "8"]}), train / "data.parquet", row_group_size=1)
+    torch.multiprocessing.spawn(
+        _body_bos_distributed_worker,
+        args=(str(tmp_path), (tmp_path / "gloo").as_uri()),
+        nprocs=2,
+    )
 
 
 def test_persistent_tokenized_cache_is_equivalent_and_versioned(tmp_path):

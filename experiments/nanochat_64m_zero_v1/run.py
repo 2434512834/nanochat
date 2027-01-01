@@ -24,7 +24,7 @@ env.pop("NANOCHAT_STRICT_REPLAY", None)
 def run(module, args, log, base_dir, seconds, *, epoch_cap=False):
     child_env = dict(env, NANOCHAT_BASE_DIR=str(base_dir))
     if epoch_cap:
-        child_env["NANOCHAT_TRAINING_OPS"] = str(repo / "runs" / "minimind_zero_64m.json")
+        child_env["NANOCHAT_TRAINING_OPS"] = str(repo / "configs/training/minimind_zero_64m.json")
     else:
         child_env.pop("NANOCHAT_TRAINING_OPS", None)
     print(time.strftime("%Y-%m-%d %T"), log, flush=True)
@@ -200,7 +200,7 @@ def main():
     if baseline.is_file() and remaining() >= 90:
         run("scripts.minimind_eval", [sft_ref.directory, "--step", sft_ref.step, "--baseline", "zero",
                                      "--baseline-dir", official, "--baseline-weights", baseline,
-                                     "--dialogue", "configs/eval/minimind_dialogue.jsonl", "--output-tokens", 96,
+                                     "--dialogue", "eval/fixtures/minimind_dialogue.jsonl", "--output-tokens", 96,
                                      "--output", work / "zero-dialogue.json"], "zero-dialogue.log", ckpts, remaining())
     (work / "gpu-total-seconds.txt").write_text(f"{time.monotonic() - started:.3f}\n")
 

@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import json
+import re
 import tempfile
 import torch
 from nanochat.gpt import GPT
@@ -48,10 +49,24 @@ def layout(c, n, k):
     ), (scales, torch.float32)
 
 
-def publish(dest, model, tok, meta, c, report, calibration=None):
+def validate_evaluation_binding(binding):
+    digests = {"development_sha256", "final_sha256"}
+    if (not isinstance(binding, dict) or set(binding) != digests | {"normalization_version"}
+            or not all(isinstance(binding[key], str) and re.fullmatch(r"[0-9a-f]{64}", binding[key])
+                       for key in digests)
+            or not isinstance(binding["normalization_version"], str)
+            or not binding["normalization_version"]):
+        raise ValueError("Invalid artifact evaluation binding")
+
+
+def publish(dest, model, tok, meta, c, report, calibration=None, *, evaluation_binding=None):
     dest = Path(dest)
     if dest.exists() or dest.is_symlink():
         raise FileExistsError(dest)
+    if calibration is not None:
+        validate_evaluation_binding(evaluation_binding)
+    elif evaluation_binding is not None or c.method in ("gptq", "awq", "smoothquant"):
+        raise ValueError("Missing artifact calibration provenance")
     source_policy = resolve_context_policy(model.config, meta)
     active_policy = getattr(model, "context_policy", source_policy)
     # Validation attached to the source weights does not attest the packed model.
@@ -102,6 +117,8 @@ def publish(dest, model, tok, meta, c, report, calibration=None):
             context_policy=context_policy,
             chat_protocol=protocol,
         )
+        if evaluation_binding is not None:
+            data["evaluation_binding"] = evaluation_binding
         (path / "manifest.json").write_bytes(dump(data))
         if dest.exists():
             raise FileExistsError(dest)
@@ -109,15 +126,16 @@ def publish(dest, model, tok, meta, c, report, calibration=None):
     return sha(dest / "manifest.json")
 
 
-def load(directory, device="cpu", expected=None):
+def load(directory, device="cpu", expected=None, *, return_manifest=False):
     path = Path(directory)
 
     def read(name):
         return parse_training_row((path / name).read_bytes())
 
-    if expected and sha(path / "manifest.json") != expected:
+    manifest_bytes = (path / "manifest.json").read_bytes()
+    if expected and hashlib.sha256(manifest_bytes).hexdigest() != expected:
         raise ValueError("Manifest mismatch")
-    manifest = read("manifest.json")
+    manifest = parse_training_row(manifest_bytes)
     names = {
         "model_config.json",
         "quantization_config.json",
@@ -139,6 +157,8 @@ def load(directory, device="cpu", expected=None):
     c = QuantizationConfig(**cfg)
     if cfg != manifest["config"] or c.qat_enabled or not c.enabled:
         raise ValueError("Invalid inference config")
+    if "evaluation_binding" in manifest:
+        validate_evaluation_binding(manifest["evaluation_binding"])
     config = parse_model_config(read("model_config.json"), require_digest=True)
     if version == 2:
         policy = manifest.get("context_policy")
@@ -248,4 +268,5 @@ def load(directory, device="cpu", expected=None):
     model.init_rotary_embeddings()
     model.configure_attention_backend(device, "sdpa")
     model.context_policy = context_policy
-    return model.eval().requires_grad_(False), tok, c
+    loaded = model.eval().requires_grad_(False), tok, c
+    return (*loaded, manifest) if return_manifest else loaded

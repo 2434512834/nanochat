@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "base": {
+    "depth": 6,
+    "max-seq-len": 512,
+    "eval-final-only": true,
+    "core-metric-every": -1
+  }
+}

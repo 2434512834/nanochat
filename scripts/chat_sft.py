@@ -63,7 +63,7 @@ from nanochat.update_diagnostics import capture_update_probe, summarize_update_p
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
-from scripts.training_cli import cli_supplied, sft_parser
+from scripts.training_cli import cli_supplied as _cli_supplied, sft_parser
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
 from nanochat.training.dispatcher import create_engine
@@ -98,14 +98,16 @@ from scripts.sft_admission import (
     ADMITTED_DATA_POLICY, STEP_DATA_POLICY,
     combine_admission_plans, prepare_examples, validate_data_budget_policy,
 )
-from nanochat.training_routes.lr_schedule import SFT_LR_POLICY, effective_update_steps, optimizer_lr_multiplier
+from nanochat.training_routes.lr_schedule import SFT_LR_POLICY, optimizer_lr_multiplier
 from contextlib import nullcontext
 from scripts.optimization_profile import BudgetGuard, TrainingStepProfiler
 
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = sft_parser()
-args = parse_data_profile(parser, "sft")
+provided_options = set()
+args = parse_data_profile(parser, "sft", provided=provided_options)
+cli_supplied = partial(_cli_supplied, flags=provided_options)
 try:
     resolve_execution_args(args)
 except ValueError as error:
@@ -611,8 +613,14 @@ try:
 except ValueError as error:
     parser.error(str(error))
 if args.isolate_conversations:
-    with optimizer_restore_guard("SFT packed SDPA preflight"):
-        model.preflight_packed_sdpa(device, args.device_batch_size, sequence_len=args.max_seq_len)
+    with optimizer_restore_guard("SFT packed attention preflight"):
+        if model.attention_backend == "fa2":
+            from nanochat.attention.fa2_train import preflight_packed_fa2
+
+            checks = preflight_packed_fa2(model, device)
+            print0(f"[SFT] Packed FA2 forward/backward preflight passed ({checks} attention configurations).")
+        else:
+            model.preflight_packed_sdpa(device, args.device_batch_size, sequence_len=args.max_seq_len)
 val_eval_steps = args.eval_tokens // world_tokens_per_fwdbwd
 test_eval_steps = args.sft_test_tokens // world_tokens_per_fwdbwd
 if args.sparse_lm_head_capacity is None:
@@ -1183,16 +1191,6 @@ if master_process:
             admission = bind_report(isolation_report_path, audit_split_isolation(args.sft_dataset_path, check_text=False))
             if resuming and admission != prior_admission:
                 raise ValueError("SFT isolation proof differs from the checkpoint")
-        started = time.monotonic()
-        audit_status[0], reused = audit_sft_splits(
-            build_packer("train"), build_packer("val"),
-            build_packer("test") if "test" in datasets else None, base_dir,
-            {"context": args.max_seq_len, "max_chars": args.max_sft_chars,
-             "recipe": sampling_recipe_sha256, "packing": args.sft_packing_policy},
-            exclude_train=public_mix and not args.sft_sampling_recipe,
-        )
-        print0(f"SFT rendered split audit: {'reused' if reused else 'scanned'} "
-               f"in {time.monotonic() - started:.2f}s")
         if resuming:
             audit_status[2] = meta.get("sft_base_exposure_audit")
         elif args.sft_dataset_path:
@@ -1232,6 +1230,17 @@ if master_process:
                 check_sources(sources, held, train=True)
             audit_status[3] = {"protocol": PROTOCOL, "complete": strict_data or "test" in datasets, "sources": sources,
                                **({"strict": True, "admission": admission} if strict_data else {})}
+        # Detect cross-stage leakage before tokenizing the entire SFT split.
+        started = time.monotonic()
+        audit_status[0], reused = audit_sft_splits(
+            build_packer("train"), build_packer("val"),
+            build_packer("test") if "test" in datasets else None, base_dir,
+            {"context": args.max_seq_len, "max_chars": args.max_sft_chars,
+             "recipe": sampling_recipe_sha256, "packing": args.sft_packing_policy},
+            exclude_train=public_mix and not args.sft_sampling_recipe,
+        )
+        print0(f"SFT rendered split audit: {'reused' if reused else 'scanned'} "
+               f"in {time.monotonic() - started:.2f}s")
     except Exception as error:
         audit_status[1] = f"{type(error).__name__}: {error}"
 if ddp:
@@ -1309,22 +1318,24 @@ if needs_admission_plan or args.tokenized_cache_dir:
 if args.num_iterations > 0:
     lr_total_steps = args.num_iterations
 else:
-    # Preview the exact finite stream with the same packer, before restoring its
-    # checkpoint cursor. Count globally nonempty accumulation windows, not rows.
-    preview = build_packer("train", repeat=False)
-    if admission_store is not None:
-        preview.prepared_examples = admission_store.worker_reader()
+    # Every emitted finite batch has supervised targets. Only the tail can be
+    # absent on a rank, so the longest rank determines the update horizon.
+    local_batches, preview_error = 0, None
     try:
-        local_batches = [sum(batch.item_target_counts) for batch in preview]
-    finally:
-        if preview.prepared_examples is not None:
-            preview.prepared_examples.close()
-    rank_batches = [local_batches] if not ddp else [None] * ddp_world_size
+        local_batches = train_packer.finite_batch_count()
+    except Exception as error:
+        preview_error = f"rank {ddp_rank}: {type(error).__name__}: {error}"
+    rank_previews = [(local_batches, preview_error)] if not ddp else [None] * ddp_world_size
     if ddp:
-        dist.all_gather_object(rank_batches, local_batches)
-    lr_total_steps = effective_update_steps(rank_batches, grad_accum_steps)
+        dist.all_gather_object(rank_previews, (local_batches, preview_error))
+    errors = [error for _, error in rank_previews if error is not None]
+    if errors:
+        raise ValueError("SFT finite epoch planning failed: " + "; ".join(errors))
+    max_batches = max(count for count, _ in rank_previews)
+    lr_total_steps = (max_batches + grad_accum_steps - 1) // grad_accum_steps
     if lr_total_steps < 1:
         raise ValueError("SFT finite epoch has no effective optimizer updates")
+    mark_startup_phase("epoch_plan")
 if resuming and resume_meta.get("lr_total_steps") != lr_total_steps:
     raise ValueError("SFT learning-rate update budget differs from the checkpoint")
 if resuming:

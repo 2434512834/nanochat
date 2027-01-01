@@ -7,7 +7,7 @@ from scripts import frontier_capacity as capacity
 
 
 def test_d32_matches_existing_contract(capsys):
-    spec = json.loads(Path("runs/d32_preflight.json").read_bytes())
+    spec = json.loads(Path("configs/training/d32_preflight.json").read_bytes())
     capacity.main(["--json", "--scale", "D32", "--variant", "dsa"])
     report = json.loads(capsys.readouterr().out)
     row, = report["rows"]

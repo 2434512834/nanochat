@@ -233,7 +233,7 @@ def test_matrix_non_overlapping_jobs_and_seed_scope(tmp_path):
     args = SimpleNamespace(data_dir=tmp_path, output_dir=tmp_path/"reports", checkpoint_dir=tmp_path,
                            step=7, device_type="cpu", attention_backend="sdpa", control_ablation=True,
                            baseline_dir=None, sandbox_code=False)
-    config = json.loads((zh_eval.ROOT/"runs"/"zh_eval.json").read_bytes())
+    config = json.loads((zh_eval.ROOT/"configs/training/zh_eval.json").read_bytes())
     jobs = zh_matrix.plan(args, config)
     assert len({job.output for job in jobs}) == len(jobs)
     assert {j.seed for j in jobs if j.mode == "free"} == {config["seeds"][0]}

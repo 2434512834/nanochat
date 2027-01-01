@@ -301,7 +301,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source", type=Path, default=Path("data"))
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--plan", type=Path, default=Path("runs/formal_cycle.json"),
+    parser.add_argument("--plan", type=Path, default=Path("configs/training/formal_cycle.json"),
                         help="Local plan with development suite paths and pinned SHA-256 digests")
     args = parser.parse_args(argv)
     plan = parse_training_row(args.plan.read_bytes())

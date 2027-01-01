@@ -125,7 +125,7 @@ def test_example_and_lag(monkeypatch):
     from scripts.stage_train import main
     from scripts.stage_pipeline import read_manifest
     from nanochat.training_routes.joint import JointControl
-    source, stages = read_manifest(Path("runs/joint_control.json"))
+    source, stages = read_manifest(Path("configs/training/joint_control.json"))
     args = stages[0]["args"]
     config = json.loads(args[args.index("--task-controls")+1])
     assert set(config) == {"train","agent"}

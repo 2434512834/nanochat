@@ -58,7 +58,7 @@ def _isolated(archive, source, tmp):
         }
     path = staging / "manifest.json"
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    verify_manifest(staging, reject_cross_split=True)
+    verify_manifest(staging, reject_cross_split=True, require_split_identities=False)
     report["manifest_sha256"] = sha256_file(path)
     return staging, report
 

@@ -77,7 +77,7 @@ def test_nonfinite(val):
         activation(torch.tensor([val]))
 
 
-def model(kv=1, sequence_len=128):
+def model(kv=1, sequence_len=128, *, tied=False):
     torch.manual_seed(7)
     tok = make_tokenizer()
     cfg = GPTConfig(
@@ -91,6 +91,7 @@ def model(kv=1, sequence_len=128):
         ffn_activation="swiglu",
         ffn_hidden_dim=35,
         compute_dtype="float32",
+        tie_word_embeddings=tied,
     )
     m = GPT(cfg)
     m.init_weights()
@@ -101,6 +102,40 @@ def model(kv=1, sequence_len=128):
     m.configure_attention_backend(torch.device("cpu"), "sdpa")
     m.context_policy = resolve_context_policy(cfg)
     return m.eval(), tok
+
+
+@pytest.mark.parametrize("fmt,dtype,terminal", [
+    ("native", "float32", "bos"), ("native", "bfloat16", None), ("hf", "float32", "eos"),
+])
+def test_release_conversion_acceptance(tmp_path, monkeypatch, fmt, dtype, terminal):
+    if fmt == "hf":
+        pytest.importorskip("transformers")
+        pytest.importorskip("safetensors")
+    from scripts import convert_model
+
+    source, tok = model(tied=True)
+    if terminal:
+        token = tok.get_bos_token_id() if terminal == "bos" else tok.encode_special("<|assistant_end|>")
+
+        def force_terminal(head, states):
+            logits = torch.zeros((*states.shape[:-1], head.out_features), device=states.device)
+            logits[..., token] = 1
+            return logits
+
+        monkeypatch.setattr(type(source.lm_head), "forward", force_terminal)
+    meta = dict(
+        tokenizer=dict(sha256=hashlib.sha256(tok.to_snapshot_bytes()).hexdigest(),
+                       versions=tok.get_encoding_versions()),
+        checkpoint_id="a" * 32,
+    )
+    monkeypatch.setattr(convert_model, "load_model", lambda *args, **kwargs: (source, tok, meta))
+    path = tmp_path / "export"
+    receipt = convert_model.export("base", "test", fmt, dtype, path)
+    cases = receipt["acceptance"]["cases"]
+    assert set(cases) == {"chinese", "english", "multi_turn", "special_tokens"}
+    if terminal:
+        assert all(row["finish_reason"] == terminal and row["generated_tokens"] == 1 for row in cases.values())
+    assert convert_model.verify(path, receipt["manifest_sha256"])["format"] == fmt
 
 
 @pytest.mark.parametrize("kv", [1, 2])
@@ -194,6 +229,7 @@ def test_artifact_preserves_inference_policy_and_reads_legacy(tmp_path):
         ({"context_policy": {"train_context_len": 8, "runtime_max_len": 9}}, "runtime_max_len"),
         ({"context_policy": {"train_context_len": 8, "runtime_max_len": True}}, "runtime_max_len"),
         ({"chat_protocol": {"version": 999}}, "chat protocol"),
+        ({"chat_protocol": {**meta["chat_protocol"], "protocol_sha256": "0" * 64}}, "chat protocol"),
     ]:
         manifest_path.write_bytes(artifact.dump({**manifest, **update}))
         with pytest.raises(ValueError, match=message):
@@ -238,11 +274,78 @@ def test_quantize_checks_calibration_overlap_before_fitting(tmp_path, monkeypatc
             quantize.prepare(SimpleNamespace(calibration=calibration_path), c, m, tok, {})
         assert observed == []
     else:
-        _, _, calibration = quantize.prepare(SimpleNamespace(calibration=calibration_path), c, m, tok, {})
+        _, _, calibration, binding = quantize.prepare(SimpleNamespace(calibration=calibration_path), c, m, tok, {})
         assert len(observed) == 1
         assert calibration["ids"] == ["sample-c"] and len(calibration["text_hashes"]) == 1
+        assert binding == {
+            "development_sha256": artifact.sha(tmp_path / "development.jsonl"),
+            "final_sha256": artifact.sha(tmp_path / "final.jsonl"),
+            "normalization_version": "nfkc-casefold-no-whitespace-turns-v1",
+        }
         with pytest.raises(ValueError, match="missing corpus identity evidence"):
             ptq.require_disjoint({"ids": ["legacy"]}, calibration, description="legacy")
+
+
+def test_calibrated_artifact_requires_original_evaluation_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scripts import quantize
+
+    c = replace(C, method="awq", weight_dtype="int4", calibration_samples=1)
+    config = tmp_path / "awq.json"
+    config.write_bytes(artifact.dump(c.document()))
+    paths = {}
+    for split in ("calibration", "development", "final"):
+        path = paths[split] = tmp_path / f"{split}.jsonl"
+        path.write_bytes(artifact.dump({"id": split, "split": split, "text": f"Original {split} text."}) + b"\n")
+    monkeypatch.setattr(quantize, "ROOT", tmp_path)
+    reference, tok = model()
+    meta = {
+        "checkpoint_id": "a" * 32,
+        "tokenizer": {"sha256": hashlib.sha256(tok.to_snapshot_bytes()).hexdigest(),
+                      "versions": tok.get_encoding_versions()},
+        "checkpoint_manifest": {"files": [{"path": "model_x", "sha256": "b" * 64}]},
+    }
+    monkeypatch.setattr(quantize, "source", lambda args, cfg: (model()[0], tok, meta))
+    dest = tmp_path / "packed"
+    args = SimpleNamespace(action="convert", device="cpu", artifact=None, config=config,
+                           calibration=paths["calibration"], output=dest, steps=1, prompt="Ready.")
+    converted = quantize.run(args)
+    manifest_path = dest / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["evaluation_binding"] == {
+        "development_sha256": artifact.sha(paths["development"]),
+        "final_sha256": artifact.sha(paths["final"]),
+        "normalization_version": "nfkc-casefold-no-whitespace-turns-v1",
+    }
+    compare = SimpleNamespace(**vars(args))
+    compare.action, compare.artifact, compare.config = "compare", dest, None
+    compare.expected = converted["manifest"]
+    compare.split, compare.reference_dtype = "development", "float32"
+    assert quantize.run(compare)["evaluation_binding"] == manifest["evaluation_binding"]
+
+    def unexpected_measure(*args, **kwargs):
+        pytest.fail("Scored an artifact without its original evaluation binding")
+
+    monkeypatch.setattr(validation, "measure", unexpected_measure)
+    for split in ("development", "final"):
+        original = paths[split].read_bytes()
+        # A byte-level change is rejected even when normalized text is identical.
+        paths[split].write_bytes(original.rstrip(b"\n") + b" \n")
+        with pytest.raises(ValueError, match=f"Evaluation binding mismatch: {split}_sha256"):
+            quantize.run(compare)
+        paths[split].write_bytes(original)
+
+    for key in ("normalization_version", "final_sha256"):
+        changed = dict(manifest["evaluation_binding"], **{key: "0" * 64})
+        manifest_path.write_bytes(artifact.dump(dict(manifest, evaluation_binding=changed)))
+        compare.expected = None
+        with pytest.raises(ValueError, match=f"Evaluation binding mismatch: {key}"):
+            quantize.run(compare)
+    manifest.pop("evaluation_binding")
+    manifest_path.write_bytes(artifact.dump(manifest))
+    artifact.load(dest)
+    with pytest.raises(ValueError, match="Missing historical evaluation binding"):
+        quantize.run(compare)
 
 
 def test_alias():

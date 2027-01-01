@@ -44,8 +44,11 @@ def run():
                           graph_ms=graph_stats["ms"], graph_samples=graph_stats["samples_ms"])
             print(mode, loss, cosine, stats["ms"], stats["peak_MiB"], graph_stats["ms"], flush=True)
             results.append(result)
-            del graph, captured
-    Path("docs/mqa_layout_probe.json").write_text(json.dumps(results, indent=2))
+            del replay
+            graph = captured = None
+    output = Path("outputs/mqa_layout_probe.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

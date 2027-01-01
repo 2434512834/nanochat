@@ -6,7 +6,7 @@ import random
 import torch
 
 from eval.fixed_scoring import load_suite, score_case
-from scripts.bench_dense_zh import digest
+from nanochat.corpus.fixed_batches import digest
 
 DEV = Path(__file__).resolve().parents[1] / "eval/zh_capability_dev_v1.jsonl"
 DEV_HASH = "a315a88fc978e84d0247b3a4b26bce51810af1ffa43e9317289549b4209246cb"

@@ -72,7 +72,7 @@ def test_preference_columns_through_export(tmp_path, fmt):
     manifest, = convert_datasets(cfg, tmp_path, tmp_path / "out")
     root = tmp_path / "out/pref"
     assert (manifest["rows_read"], manifest["rows_skipped"]) == (12, 3)
-    assert verify_manifest(root, reject_cross_split=True)["status"] == "ok"
+    assert verify_manifest(root, reject_cross_split=True, require_split_identities=False)["status"] == "ok"
     for path in root.rglob("*.parquet"):
         for row in pq.read_table(path).to_pylist():
             assert row["text"] == expected.pop((row["source_file"], row["source_position"]))

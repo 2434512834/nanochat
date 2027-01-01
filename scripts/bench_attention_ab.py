@@ -52,6 +52,8 @@ def run(name):
 
 
 if __name__ == "__main__":
+    output = Path("outputs/attention_ab_4060ti.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
     report = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, rows=[])
     with torch.cuda.stream(torch.cuda.Stream()):
         for name in ("gqa-2", "gdn+qsa", "kda+dsa", "gdp", "kda+gated-mla", "gqa-2",
@@ -59,4 +61,4 @@ if __name__ == "__main__":
             gc.collect()
             torch.cuda.empty_cache()
             report["rows"].extend(run(name))
-            Path("docs/attention_ab_4060ti.json").write_text(json.dumps(report, indent=2))
+            output.write_text(json.dumps(report, indent=2))

@@ -52,15 +52,12 @@ Run 5 的云端工作目录为 `/hy-tmp/run5-wiki-3090`。源码来自本地分�
 诊断中，BF16 输入梯度与量化输入 FP32 参考的相对 L2 为 0.00166，权重梯度在此
 诊断中逐位一致。上述误差用于定位原严格测试的失败，正式 BASE 采用 SDPA。
 
-## 复现入口
+## 数据准备与分阶段验收
 
-```bash
-export NANOCHAT_RUN5_PYTHON=/hy-tmp/nanochat-run4-env/bin/python
-bash scripts/reproduce_run5_wiki_acceptance.sh /hy-tmp/run5-wiki-3090 source
-bash scripts/reproduce_run5_wiki_acceptance.sh /hy-tmp/run5-wiki-3090 data
-NANOCHAT_RUN5_WIKI_VARIANT=clean \
-  bash scripts/reproduce_run5_wiki_acceptance.sh /hy-tmp/run5-wiki-3090 data
-```
+使用 `python -m scripts.prepare_run5_wiki --help` 准备冻结输入，使用
+`python -m data.cli convert --config configs/data/wikipedia_zh.yaml --help` 转换数据。
+缓存恢复和推理分别使用 `python -m scripts.accept_lccc_base_cache --help`
+和 `python -m scripts.accept_run5_inference --help`。
 
 仅在完整近重复扫描找到跨 split 候选时使用 `clean`。隔离使用固定优先顺序
 train > val > test，将候选对中靠后的文档放入隔离记录，原始文件与首轮转换结果保留。
@@ -79,5 +76,5 @@ train > val > test，将候选对中靠后的文档放入隔离记录，原始�
 | `nanochat/gpu_profiles/graph.py`、`tests/test_graph_single.py` | 预热就使用与捕获相同的固定容量 offsets，避免捕获期间重新编译；真实外部 FA2 通过回放检查 |
 | `scripts/train_retrieval_curriculum.py`、`scripts/bench_data_context.py`、`scripts/prepare_run5_retrieval.py` | 分离专项训练和冻结评测，隔离训练、开发和同池未见配对，保存背景与配对摘要；验证干扰记录也遵守配对划分 |
 | `scripts/audit_run5_tokenizer.py`、`scripts/accept_run5_inference.py` | 添加真实文本 round-trip、稀有 Unicode、特殊 token、固定 checkpoint 的 KV Cache、Prefix Cache 和连续批处理验收 |
-| `scripts/reproduce_run5_wiki_acceptance.sh` | 缓存恢复测试按加载器返回的未消费位置对齐；禁用、冷、热及恢复四组真实结果核对通过 |
+| `scripts.accept_lccc_base_cache` | 缓存恢复测试按加载器返回的未消费位置对齐；禁用、冷、热及恢复四组真实结果核对通过 |
 | `scripts/accept_run5_inference.py` | 将 checkpoint 加载移出推理模式，给模型张量保留 Prefix Cache 所需的版本计数。首次零命中，修复后实际命中三次，直接推理和批处理输出一致 |

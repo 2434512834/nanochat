@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass
+from itertools import islice
 import math
 import random
 
@@ -630,6 +631,18 @@ def training_batches(packer, device, *, include_document_ids, track_regions, reg
         stream.close()
 
 
+def _best_fit_index(lengths, capacity):
+    """Pick the longest fit, keeping input order for ties."""
+    best_index = None
+    best_length = 0
+    for index, length in enumerate(lengths):
+        if length == capacity:
+            return index
+        if best_length < length < capacity:
+            best_index, best_length = index, length
+    return best_index
+
+
 class ConversationPacker:
     def __init__(self, dataset, render, bos_token, row_capacity, batch_size,
                  rank=0, world_size=1, buffer_size=100, repeat=False, seed=42,
@@ -786,6 +799,25 @@ class ConversationPacker:
         source = self.rejection_records[-1]["source"]
         raise ValueError(f"SFT logical example {index}, {source}: {error}") from error
 
+    def finite_batch_count(self):
+        """Count batches in the verified finite epoch using only conversation lengths."""
+        if self.repeat or self.prepared_examples is None:
+            raise ValueError("Counting the whole SFT epoch requires a finite admission cache")
+        admitted = self.prepared_examples.packing_lengths()
+        pending = []
+        rows = 0
+        while True:
+            remaining = self.row_capacity
+            while remaining:
+                pending.extend(islice(admitted, self.buffer_size - len(pending)))
+                best = _best_fit_index(pending, remaining)
+                if best is None:
+                    break
+                remaining -= pending.pop(best)
+            if remaining == self.row_capacity:
+                return (rows + self.batch_size - 1) // self.batch_size
+            rows += 1
+
     def __next__(self):
         rows, masks, doc_rows, region_rows = [], [], [], []
         item_ids, epoch_ids, item_target_counts = [], [], []
@@ -805,10 +837,7 @@ class ConversationPacker:
                 if self.packing_policy == "epoch_first" and self.repeat and not row and self.buffer:
                     best = 0
                 else:
-                    best = max(
-                        (i for i, entry in enumerate(self.buffer) if len(entry[2]) <= remaining),
-                        key=lambda i: len(self.buffer[i][2]), default=None,
-                    )
+                    best = _best_fit_index((len(entry[2]) for entry in self.buffer), remaining)
                 if best is None:
                     break
                 item_epoch, index, ids, mask, regions = self.buffer.pop(best)

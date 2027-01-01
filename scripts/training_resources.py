@@ -12,8 +12,26 @@ from nanochat.training_ops.resources import oom_advice, read_budget, resource_pr
 from nanochat.training_routes.admission import parse_training_row
 
 
-def preflight(path, checkpoint_dir):
+def _read_profile(path):
     options = parse_training_row(path.read_bytes())
+    base = options.pop("base", None)
+    if base is None:
+        return options
+    if not isinstance(base, str) or Path(base).name != base or not base.endswith(".json"):
+        raise ValueError("base must name a JSON profile beside this file")
+    shared = parse_training_row(path.with_name(base).read_bytes())
+    if "base" in shared:
+        raise ValueError("resource profiles support one level of overrides")
+    for key, value in options.items():
+        if key in shared and isinstance(shared[key], dict) and isinstance(value, dict):
+            shared[key] = shared[key] | value
+        else:
+            shared[key] = value
+    return shared
+
+
+def preflight(path, checkpoint_dir):
+    options = _read_profile(path)
     profile = options.pop("gpu_profile", "auto")
     schedule = options.pop("schedule", None)
     result = resource_preflight(checkpoint_dir=checkpoint_dir, **options)

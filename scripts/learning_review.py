@@ -10,7 +10,7 @@ from nanochat.training_routes.admission import parse_training_row
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("diagnose", "guard", "advance", "replay", "agent", "rollouts"))
-    parser.add_argument("--policy", type=Path, default=Path("runs/learning_policy.json"))
+    parser.add_argument("--policy", type=Path, default=Path("configs/training/learning_policy.json"))
     parser.add_argument("--stage", default="sft")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

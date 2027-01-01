@@ -59,7 +59,7 @@ def root(tmp_path):
     '{"prompt":"p","response":"\\ud800"}',
 ])
 def test_bad_or_mixed_rows_never_promoted(root, tmp_path, bad):
-    (root / "runs/continual/code.train.jsonl").write_text(bad + "\n")
+    (root / "data/continual/code.train.jsonl").write_text(bad + "\n")
     with pytest.raises(ValueError, match="code.train.jsonl:1"):
         publish(root, tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -67,7 +67,7 @@ def test_bad_or_mixed_rows_never_promoted(root, tmp_path, bad):
 
 def test_cross_source_holdout_and_teacher_digest(root, tmp_path):
     row = json.loads((root / "data/repair/test.jsonl").read_text().splitlines()[0])
-    path = root / "runs/continual/code.train.jsonl"
+    path = root / "data/continual/code.train.jsonl"
     original = path.read_bytes()
     path.write_text(json.dumps({"prompt": row["prompt"], "response": "different answer"}))
     with pytest.raises(ValueError, match="overlaps holdout"):

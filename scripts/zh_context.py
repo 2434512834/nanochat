@@ -119,7 +119,7 @@ def main(argv=None):
 
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("action", choices=("plan", "evaluate"))
-    p.add_argument("--config", type=Path, default=Path("runs/zh_context.json"))
+    p.add_argument("--config", type=Path, default=Path("configs/training/zh_context.json"))
     p.add_argument("--profile", choices=("4060ti", "3090", "a800"), required=True)
     p.add_argument("--model-config", type=Path, help="Exported model config or checkpoint metadata")
     p.add_argument("--data", type=Path, default=Path("data"))

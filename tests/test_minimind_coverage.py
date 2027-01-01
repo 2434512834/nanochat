@@ -1,9 +1,37 @@
 import json
 
+import pytest
+
 from data.parquet.quality import raw_hash, sha256_file
+from nanochat.training_ops.quality_rules import configuration
 from nanochat.training_routes.admission import prompt_key
-from scripts.prepare_minimind import prepare
+from scripts.prepare_minimind import _sft_record, prepare
 from tests.test_review_candidates import TOK
+
+
+@pytest.mark.parametrize("field", ["arguments", "observation", "reasoning_content"])
+def test_sft_rejects_nul_before_tool_serialization_can_hide_it(field):
+    name = "read"
+    parameters = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+    menu = {"role": "system", "content": None, "tools": [{"function": {"name": name, "parameters": parameters}}]}
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": name, "arguments": json.dumps({"path": "notes.txt"})}},
+    ]}
+    body = {"ok": True, "result": {"start": 0, "total": 1, "data": ["ordinary content"]}}
+    observation = {"role": "tool", "name": name, "content": json.dumps(body)}
+    reply = {"role": "assistant", "content": "The file contains a note."}
+    row = {"conversations": [menu, {"role": "user", "content": "Read my note."}, call, observation, reply]}
+    quality = configuration({})
+    assert _sft_record(row, TOK, 2048, quality)[1] is not None
+    if field == "arguments":
+        call["tool_calls"][0]["function"]["arguments"] = json.dumps({"path": "note\x00.txt"})
+    elif field == "observation":
+        body["result"]["data"][0] = "ordinary\x00content"
+        observation["content"] = json.dumps(body)
+    else:
+        reply["reasoning_content"] = "Reason\x00ing."
+    _, converted, reason = _sft_record(row, TOK, 2048, quality)
+    assert converted is None and reason == "nul_character"
 
 
 def test_tool_menu_and_finish_do_not_qualify_as_an_executed_episode(tmp_path):

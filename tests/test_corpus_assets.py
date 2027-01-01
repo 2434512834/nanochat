@@ -160,7 +160,7 @@ def test_native_base_conversion_only_uses_selected_training_rows(tmp_path):
     publish("review", cfg, tmp_path / "review")
     out = tmp_path / "destination"
     publish("base", cfg, out, review_dir=tmp_path / "review", train="pre", validation="dev", test="exam")
-    verify_manifest(out / "base", reject_cross_split=True)
+    verify_manifest(out / "base", reject_cross_split=True, require_split_identities=False)
     paths = get_parquet_paths("train", out / "base")
     assert pq.read_table(paths, columns=["text"]).column(0).to_pylist() == ["训练文本"]
     assert [row["text"] for row in _read(out / "documents", "test.jsonl")] == ["独立终测"]

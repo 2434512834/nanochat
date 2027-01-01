@@ -147,6 +147,34 @@ def test_admission_budget_combines_disjoint_rank_partitions(tmp_path):
             store.close()
 
 
+@pytest.mark.parametrize("buffer_size,batch_size", [(1, 2), (3, 2), (7, 4)])
+def test_finite_horizon_matches_materialized_packing_across_ranks(tmp_path, monkeypatch, buffer_size, batch_size):
+    # Mixed fits, tied lengths, a partial final batch, and one fully rejected rank.
+    lengths = [8, None, 4, 4, 3, None, 7, 5, 2, None, 8, 2, 4, None, 2, 4, None, None]
+
+    def render(length):
+        return [0, *range(1, length)], [0, *([1] * (length - 1))]
+
+    for rank in range(4):
+        packer = ConversationPacker(lengths, render, 0, row_capacity=8, batch_size=batch_size,
+                                    buffer_size=buffer_size, rank=rank, world_size=4)
+        store = prepare_examples(packer, tmp_path, {"data": "packing-preview"})
+        try:
+            packer.prepared_examples = store
+            with monkeypatch.context() as context:
+                def unexpected_read(_index):
+                    pytest.fail("Packing horizon should use verified lengths without a second SQLite scan")
+
+                context.setattr(store, "get", unexpected_read)
+                expected_batches = packer.finite_batch_count()
+            assert not packer.read_counts and not packer.emitted_batches
+            batches = list(packer)
+            assert len(batches) == expected_batches
+            assert all(sum(batch.item_target_counts) > 0 for batch in batches)
+        finally:
+            store.close()
+
+
 def test_admission_rejects_mutated_cache_and_cleans_failed_stage(tmp_path):
     packer = _packer(["a"], lambda _: ([0, 1], [0, 1]))
     store = prepare_examples(packer, tmp_path, {"data": "same"})
@@ -163,11 +191,15 @@ def test_admission_rejects_mutated_cache_and_cleans_failed_stage(tmp_path):
     broken = _packer(["a"], fail)
     with pytest.raises(RuntimeError, match="injected"):
         prepare_examples(broken, tmp_path, {"data": "broken"})
-    malformed = _packer(["a"], lambda _: ([0, -1], [0, 1]))
-    with pytest.raises(ValueError, match="tokens or supervision"):
-        prepare_examples(malformed, tmp_path, {"data": "malformed"})
     assert len(list(tmp_path.glob("*/examples.sqlite"))) == 1
     assert not [path for path in tmp_path.iterdir() if path.is_dir() and path.name.startswith(".")]
+    malformed = _packer(["a"], lambda _: ([0, -1], [0, 1]))
+    rejected = prepare_examples(malformed, tmp_path, {"data": "malformed"})
+    try:
+        assert rejected.plan["rejected_reasons"] == {"invalid_tokens": 1}
+        assert rejected.get(0) == (None, "invalid_tokens")
+    finally:
+        rejected.close()
 
 
 def test_admission_recomputes_logical_fingerprint_even_if_file_checksum_is_updated(tmp_path):
@@ -213,6 +245,8 @@ def test_admission_never_reads_wal_rows_outside_verified_main_database(tmp_path)
         )
         with pytest.raises(ValueError, match="sidecar"):
             reopened.get(0)
+        with pytest.raises(ValueError, match="sidecar"):
+            reopened.packing_lengths()
     finally:
         if reopened is not None:
             reopened.close()

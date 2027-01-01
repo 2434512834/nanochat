@@ -21,7 +21,7 @@ from scripts.training_cycle import stage_tag
 
 def example(tmp_path, *, device="cpu", micro=None, backend=None, resume=False, template=None):
     path = tmp_path / "example.json"
-    config = read("runs/a800_6h_formal.json")
+    config = read("configs/training/a800_6h_formal.json")
     config["run_dir"] = str(tmp_path / "formal")
     if template is not None:
         target = tmp_path / "template.json"
@@ -74,7 +74,7 @@ def test_compile_nine_stages_with_distinct_checkpoint_contracts(tmp_path):
 
 
 def test_production_profile_checks_order_parent_and_missing_assets(tmp_path):
-    config = read("runs/nine_stage_formal.example.json")
+    config = read("configs/training/nine_stage_formal.example.json")
     target = tmp_path / "profile.json"
     config["run_dir"] = str(tmp_path / "run")
     target.write_text(json.dumps(config), encoding="utf8")
@@ -199,7 +199,7 @@ def test_ampere_cli_only_changes_base(monkeypatch, tmp_path):
                 window.finish({"fixture": True})
 
     monkeypatch.setattr(formal_stages, "run", check)
-    formal_stages.main(["--config", "runs/a800_6h_formal.json", "--run", "--device", "a100",
+    formal_stages.main(["--config", "configs/training/a800_6h_formal.json", "--run", "--device", "a100",
                         "--start", "base", "--end", "sft", "--skip", "mid",
                         "--base-microbatch=2", "--full-sequence-backend=standard"])
 
@@ -209,7 +209,7 @@ def test_ampere_override_boundaries(tmp_path):
         example(tmp_path, device="3090", backend="torch")
     with pytest.raises(ValueError, match="positive"):
         example(tmp_path, device="a100", micro=0)
-    template = read("runs/d32_formal.json")
+    template = read("configs/training/d32_formal.json")
     template["base_options"]["attention"] = "gqa-4"
     assert "full_sequence_backend" not in example(tmp_path, device="a100", template=template)
     with pytest.raises(ValueError, match="DSA"):
@@ -246,7 +246,7 @@ def test_ampere_resume_preserves_backend_and_window_identity(tmp_path, legacy):
 
 
 def test_budget_does_not_treat_policy_margins_as_measurements():
-    cfg = policy(read("runs/training_budget.json"))
+    cfg = policy(read("configs/training/training_budget.json"))
     assert deadline(cfg, 0, "base", {}, 0) == cfg["base_time_budget"]
     end = cfg["total_time_budget"] - cfg["shutdown_reserve"] - cfg["checkpoint_time_budget"]
     assert deadline(cfg, 0, "sft", {}, end - 1600) == end - cfg["evaluation_time_budget"]
@@ -269,7 +269,7 @@ def test_budget_does_not_treat_policy_margins_as_measurements():
 ])
 def test_invalid_limits_fail_closed(override):
     with pytest.raises(ValueError):
-        policy({**read("runs/training_budget.json"), **override})
+        policy({**read("configs/training/training_budget.json"), **override})
 
 
 def test_failure_retains_prior_slots_and_resume_contract(tmp_path):
@@ -340,7 +340,7 @@ def test_directory_reuse_binds_nested_files(tmp_path, slot, change):
 
 @pytest.mark.parametrize("bad", [0, -1, True, "16"])
 def test_invalid_inference_budget_rejected_before_launch(tmp_path, bad):
-    config = read("runs/a800_6h_formal.json")
+    config = read("configs/training/a800_6h_formal.json")
     config["actions"]["infer"]["max_new_tokens"] = bad
     path = tmp_path / "window.json"
     path.write_text(json.dumps(config))

@@ -173,12 +173,12 @@ if not args.resume and args.resume_from_step < 0 and args.init_source != "sft" a
     parser.error("post-training initialization requires --model-tag and --model-step")
 if args.require_explicit_source and not args.resume:
     if not args.model_tag or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", args.model_tag):
-        parser.error("runs/rl.sh requires an explicit --model-tag for the selected run")
+        parser.error("Explicit-source RL requires an explicit --model-tag for the selected run")
     if cli_supplied("model_step") == cli_supplied("resume_from_step"):
-        parser.error("runs/rl.sh requires exactly one of --model-step or --resume-from-step")
+        parser.error("Explicit-source RL requires exactly one of --model-step or --resume-from-step")
     source_step = args.resume_from_step if cli_supplied("resume_from_step") else args.model_step
     if source_step is None or source_step < 0:
-        parser.error("runs/rl.sh requires a nonnegative checkpoint step")
+        parser.error("Explicit-source RL requires a nonnegative checkpoint step")
 
 if args.resume_from_step < -1 or (not args.resume and args.resume_from_step >= 0 and args.model_tag is None):
     parser.error("--resume-from-step must be -1 or require --model-tag")

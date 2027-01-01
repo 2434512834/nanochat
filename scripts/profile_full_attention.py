@@ -95,4 +95,6 @@ if __name__ == "__main__":
             gc.collect()
             torch.cuda.empty_cache()
             rows.append(profile(name))
-            Path("docs/attention_profile_4060ti.json").write_text(json.dumps(rows, indent=2))
+            output = Path("outputs/attention_profile_4060ti.json")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(rows, indent=2))

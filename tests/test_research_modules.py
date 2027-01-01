@@ -10,7 +10,7 @@ from scripts.research_modules import components, module_results, verify_module_s
 from scripts.scaling_law import plan
 from scripts.training_cli import base_parser
 
-RECIPE = Path("runs/research_modules.json")
+RECIPE = Path("configs/training/research_modules.json")
 
 
 def recipe():

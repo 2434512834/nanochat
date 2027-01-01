@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import partial
 import math
 import time
 
 from nanochat.training_routes.admission import parse_training_json, required_text
 from .inference import GenerationLimit, ModelResponder, fingerprint
-from .protocol import action_format, action_payload, serialize, tool_definitions
+from .protocol import TOOL_ACTION_FORMAT, action_format, action_payload, serialize, tool_definitions
 from .session import Session, validate_interactive
 
 
@@ -42,7 +43,7 @@ def run_episode(prompt, env, respond, *, expected_steps=None):
             answer = event["arguments"].get("answer")
         if not session.done:
             messages.extend([dict(role="assistant", content=text), dict(role="user", content=observation)])
-    if expected_steps is not None and len(trace) != expected_steps:
+    if failure is None and expected_steps is not None and len(trace) != expected_steps:
         failure = "UNCONSUMED_ACTIONS"
     if not failure and (not session.events or session.events[-1]["tool_name"] != "finish"
                         or not session.events[-1]["valid_format"]):
@@ -67,11 +68,10 @@ def _actions(actions):
     return lambda messages, turn: serialize(actions[turn]) if turn < len(actions) else None
 
 
-def _probe(messages, turn):
+def _probe(messages, turn, *, format_name):
     # A framework probe, deliberately independent of the task and reference.
-    if turn == 0:
-        return serialize({"tool": "list"})
-    return serialize({"tool": "finish", "answer": messages[-1]["content"]})
+    action = {"tool": "list"} if turn == 0 else {"tool": "finish", "answer": messages[-1]["content"]}
+    return serialize({"action": action} if format_name == TOOL_ACTION_FORMAT else action)
 
 
 def _case(row, result):
@@ -285,7 +285,7 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
         raise ValueError("Constrained and free generations must be reported separately")
     if script is not None and mode != "scripted":
         raise ValueError("Scripts are only allowed in scripted mode")
-    policy = _actions(script) if script is not None else _probe
+    scripted = _actions(script) if script is not None else None
     seen, cases, groups, slices = set(), [], defaultdict(list), defaultdict(list)
     stock = defaultdict(list)
     split = None
@@ -315,8 +315,11 @@ def evaluate(rows, mode, *, responder=None, script=None, save=None):
         if mode == "replay":
             actions = parse_training_json(row["answer"])
             policy, expected = _actions(actions), len(actions)
-        result = run_episode(required_text(row["prompt"], "prompt"), env,
-                             responder if generated else policy, expected_steps=expected)
+        elif generated:
+            policy = responder
+        else:
+            policy = scripted or partial(_probe, format_name=action_format(env))
+        result = run_episode(required_text(row["prompt"], "prompt"), env, policy, expected_steps=expected)
         case = _case(row, result)
         cases.append(case)
         slices[case["evaluation_slice"]].append(case)

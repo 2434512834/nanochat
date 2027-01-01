@@ -42,11 +42,11 @@ def test_extended_views(family):
 
 def test_dev_only_and_formal_recipes():
     for name in ("formal_cycle", "joint_control", "training_cycle.example"):
-        config = json.loads(Path("runs", name+".json").read_bytes())
+        config = json.loads(Path("configs/training", name+".json").read_bytes())
         for stage in config["stages"]:
             assert all(arg == "--prefetch-groups=0" for arg in stage.get("args", [])
                        if arg.startswith("--prefetch-groups"))
-    curriculum = AgentCurriculum(read_curriculum(Path("runs/agent_curriculum_dev.json"), 100, "rlvr"), {})
+    curriculum = AgentCurriculum(read_curriculum(Path("configs/training/agent_curriculum_dev.json"), 100, "rlvr"), {})
     for update in range(1, 101):
         curriculum.promote(update, lambda: {"validation": {"verified_accuracy": .7}})
     assert curriculum.state["level"] == 9

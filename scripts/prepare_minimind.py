@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from data.parquet.quality import raw_hash, sample_identity, sha256_file
-from data.review_candidates import Reject, convert, prompts
+from data.review_candidates import Reject, contains_nul, convert, prompts
 from data.session_identity import compact_hash
 from nanochat.agent.protocol import TOOL_ACTION_FORMAT
 from nanochat.chat_protocol import chat_protocol_record, render_complete_supervised_prefix
@@ -107,6 +107,8 @@ def _sft_record(row, tokenizer, context, quality, *, traits=None):
     elif record is None:
         return kind, None, "unsupported_schema"
     else:
+        if contains_nul(row):
+            return kind, None, "empty_or_invalid_text"
         try:
             rendered = render_complete_supervised_prefix(
                 tokenizer, record, context + 1, tokenizer.encode_special("<|assistant_end|>"),

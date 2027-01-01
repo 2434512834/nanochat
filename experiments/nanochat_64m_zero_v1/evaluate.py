@@ -39,7 +39,7 @@ def main(work, stage, checkpoint, step):
     else:
         for text in SFT:
             rows.append((text, _completion_prefix(tokenizer, [{"role": "user", "content": text}])))
-        for line in Path("configs/eval/minimind_dialogue.jsonl").read_text(encoding="utf-8").splitlines():
+        for line in Path("eval/fixtures/minimind_dialogue.jsonl").read_text(encoding="utf-8").splitlines():
             sample = json.loads(line)
             rows.append((sample, _completion_prefix(tokenizer, sample["messages"])))
     cases = [(prompt, tokens, 0.0) for prompt, tokens in rows]

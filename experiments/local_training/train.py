@@ -22,7 +22,7 @@ def configuration(a):
     if a.model == "d32":
         from scripts.model_scale import preview_model
         from scripts.training_cli import base_parser
-        spec = json.loads(Path("runs/d32_formal.json").read_text())
+        spec = json.loads(Path("configs/training/d32_formal.json").read_text())
         plan = json.loads(Path(spec["cycle"]).read_text())
         flags = next(s["args"] for s in plan["stages"] if s["mode"] == "base")
         args = base_parser().parse_args(flags)

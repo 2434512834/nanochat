@@ -60,7 +60,7 @@ def test_cold(tmp_path):
 
 
 def test_mid(tmp_path):
-    spec = json.loads(Path("runs/mid_training.json").read_bytes())
+    spec = json.loads(Path("configs/training/mid_training.json").read_bytes())
     path = tmp_path/"manifest.json"
     publish(path, compile_plan(spec,tmp_path))
     _, stages = read_manifest(path)
@@ -108,7 +108,7 @@ def test_mid_real_updates(tmp_path, monkeypatch):
     m.init_weights()
     source = tmp_path/"base"
     save_checkpoint(source,0,m.state_dict(),None,bind_model_config(cfg),tokenizer=tok)
-    spec = json.loads(Path("runs/mid_training.json").read_bytes())
+    spec = json.loads(Path("configs/training/mid_training.json").read_bytes())
     spec.update(source=dict(dir=str(source), step=0), max_replay_increase=1, runtime_args=["--device","cpu"])
     def corpus(name):
         path = tmp_path/(name+".jsonl")

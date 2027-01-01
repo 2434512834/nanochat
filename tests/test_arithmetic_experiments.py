@@ -21,7 +21,7 @@ def test_equal_update_count_does_not_substitute_for_matched_exposure():
 
 
 def test_smoke_rejects_extended_budget_before_creating_directory(tmp_path):
-    config = replace(read_config(Path("runs/reasoning_smoke.yaml")), sft_steps=3)
+    config = replace(read_config(Path("configs/training/reasoning_smoke.yaml")), sft_steps=3)
     output = tmp_path / "long"
     with pytest.raises(ValueError, match="capped"):
         train_smoke(config, tmp_path, tmp_path, output)

@@ -1,11 +1,10 @@
 """Reproducible offline Chinese Dense update benchmark on one CUDA GPU.
 
-Example: python -m scripts.bench_dense_zh --dataset /mnt/d/data/nanochat/lccc_base
+Example: python -m scripts.bench_dense_zh --dataset data-local/lccc_base
          --out research/benchmarks/round01
 Only writes to a new output directory. No training checkpoint is read or replaced.
 """
 import argparse
-from contextlib import contextmanager
 from dataclasses import asdict
 import gc
 from importlib.metadata import version
@@ -17,7 +16,6 @@ import shutil
 import statistics
 import subprocess
 import tempfile
-import threading
 import time
 
 import pyarrow.parquet as pq
@@ -26,6 +24,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from nanochat.corpus.fixed_batches import digest, pack
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.hardware_metrics import gpu_samples
 from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.training_config import base_batch_lr_scale
 from nanochat.training_routes.decay import experimental_lr_multiplier
@@ -199,35 +198,6 @@ def audit_resume(args, train, val, reference):
     return (dict(losses=losses, norms=norms, resumed_tail=resumed_losses, exact=exact, errors=errors,
                  resume_parameter_error=difference(flat(model.parameters()), flat(restored_model.parameters())),
                  val0=initial, val4=validate(model, val)), sample)
-
-
-@contextmanager
-def gpu_samples():
-    """Sample whole-device utilization. Driver windows can overlap; keep sample counts."""
-    rows = []
-    if not shutil.which("nvidia-smi"):
-        yield rows
-        return
-    line_buffer = ["stdbuf", "-oL"] if shutil.which("stdbuf") else []
-    proc = subprocess.Popen([*line_buffer, "nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu,memory.used",
-                             "--format=csv,noheader,nounits", "--loop-ms=100"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-
-    def read():
-        for line in proc.stdout:
-            data = line.strip().split(", ")
-            if len(data) == 2 and all(x.isdigit() for x in data):
-                rows.append((time.perf_counter(), *map(int, data)))
-
-    thread = threading.Thread(target=read, daemon=True)
-    thread.start()
-    try:
-        yield rows
-    finally:
-        proc.terminate()
-        proc.wait()
-        thread.join()
-        proc.stdout.close()
 
 
 def profile_step(args, backend, model, opt, train):

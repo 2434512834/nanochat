@@ -41,9 +41,11 @@ def validate_base_lr(args, steps, rates):
         raise ValueError("BASE learning rate is unsafe on an actual update in an active group") from error
 
 
-def cli_supplied(name):
+def cli_supplied(name, *, flags=None):
     option = "--" + name.replace("_", "-")
-    return any(arg == option or arg.startswith(option + "=") for arg in sys.argv[1:])
+    if flags is None:
+        flags = (arg.partition("=")[0] for arg in sys.argv[1:])
+    return any(flag in (option, "--no-" + option[2:]) for flag in flags)
 
 
 def add_fp32_matmul_options(parser):
@@ -63,7 +65,8 @@ def _add_common_options(parser):
                         help="JSON attention composition for a fresh run")
     add_attention_backend_argument(parser, training=True)
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
-    parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+    parser.add_argument("--device-type", choices=("", "cuda", "cpu", "mps"), default="",
+                        help="cuda|cpu|mps (empty = autodetect)")
     parser.add_argument("--training-mode", choices=("auto", "single", "multi"), default="auto",
                         help="select direct single-device or torchrun multi-device runtime")
     parser.add_argument("--max-grad-norm", type=float, default=None,
@@ -227,6 +230,11 @@ def base_parser():
     add_execution_mode(parser)
     parser.add_argument("--keep-python-gc", action="store_true",
                         help="Leave Python GC under the caller's control when hosting multiple Base runs in one process")
+    parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
+    parser.add_argument("--finalize-at-epoch-cap", action="store_true", default=None,
+                        help="Evaluate and finish normally at the configured packed-data epoch cap")
+    parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
+    parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
     return parser
 
 

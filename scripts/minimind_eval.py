@@ -32,8 +32,12 @@ BASELINE_FILES = {
     "tokenizer_config.json": "04ae7620b9cf93fd2d6fbf94936b0c3c4be65f30cd6ef6fa8741baac986525d1",
     "tokenizer.json": "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668",
 }
-TASKS = ("ceval-valid", "cmmlu", "arc_easy", "piqa", "openbookqa", "hellaswag", "social_iqa")
-EVALUATION_PROTOCOL = "minimind-compare-v2"
+TASK_DIRECTORIES = {
+    "ceval-valid": "ceval", "cmmlu": "cmmlu", "arc_easy": "arc", "piqa": "piqa",
+    "openbookqa": "openbookqa", "hellaswag": "hellaswag", "social_iqa": "siqa",
+}
+TASKS = tuple(TASK_DIRECTORIES)
+EVALUATION_PROTOCOL = "minimind-compare-v3"
 
 
 def load_baseline(profile, directory, weights, device):
@@ -78,13 +82,11 @@ def _completion_prefix(tokenizer, messages):
 
 
 def _encode_boundary(encode, context, continuation):
-    """Keep every continuation token even if a joint merge crosses the prompt boundary."""
+    """Condition on the complete prompt, including its template's trailing whitespace."""
+    prefix = encode(context)
     if not continuation:
-        return encode(context), [], False
-    stripped = context.rstrip()
-    continuation = context[len(stripped):] + continuation
-    prefix = encode(stripped)
-    joint = encode(stripped + continuation)
+        return prefix, [], False
+    joint = encode(context + continuation)
     fallback = joint[:len(prefix)] != prefix
     target = encode(continuation) if fallback else joint[len(prefix):]
     if not target:
@@ -92,7 +94,7 @@ def _encode_boundary(encode, context, continuation):
     return prefix, target, fallback
 
 
-def _native_lm(model, tokenizer, digest, device, capacity, default_output_tokens=256):
+def _native_lm(model, tokenizer, digest, device, capacity, default_output_tokens=256, *, batch_size=1):
     from lm_eval.api.model import LM
 
     marker = "\0nanochat:"
@@ -120,30 +122,70 @@ def _native_lm(model, tokenizer, digest, device, capacity, default_output_tokens
                 return prefix, messages[-1]["content"] + raw[end:]
             return _completion_prefix(tokenizer, messages), raw[end:]
 
-        def _score_tokens(self, prefix, target):
-            if not target:
-                return 0.0, True
-            if len(target) > capacity:
-                raise ValueError("A benchmark continuation exceeds the common context limit")
-            prefix = prefix or [tokenizer.get_bos_token_id()]
-            sequence = prefix + target
-            self.truncated += len(sequence) - 1 > capacity
-            inputs = torch.tensor([sequence[-capacity-1:-1]], device=device)
-            output = model(inputs)[0, -len(target):].float()
-            expected = torch.tensor(target, device=device)
-            total = output.log_softmax(-1).gather(1, expected[:, None]).sum()
-            return float(total), bool(output.argmax(-1).equal(expected))
+        def _score_tokens(self, requests):
+            results = [(0.0, True)] * len(requests)
+            by_input = {}
+            bos = tokenizer.get_bos_token_id()
+            for index, (prefix, target) in enumerate(requests):
+                if not target:
+                    continue
+                if len(target) > capacity:
+                    raise ValueError("A benchmark continuation exceeds the common context limit")
+                sequence = (prefix or [bos]) + target
+                self.truncated += len(sequence) - 1 > capacity
+                # Multiple one-token choices have the same prediction input.
+                inputs = tuple(sequence[-capacity-1:-1])
+                by_input.setdefault(inputs, []).append((index, target))
+
+            groups = sorted(by_input.items(), key=lambda item: len(item[0]), reverse=True)
+            project = getattr(model, "_project_logits", None)
+            for start in range(0, len(groups), batch_size):
+                batch = groups[start:start + batch_size]
+                width = len(batch[0][0])
+                # Right padding cannot affect the causal logits of real tokens.
+                ids = torch.tensor([inputs + (bos,) * (width - len(inputs)) for inputs, _ in batch],
+                                   device=device)
+                spans = [max(len(target) for _, target in choices) for _, choices in batch]
+                states = model(ids, logits_mode="hidden") if callable(project) else model(ids)
+                selected = torch.cat([states[row, len(inputs) - size:len(inputs)]
+                                      for row, ((inputs, _), size) in enumerate(zip(batch, spans, strict=True))])
+                del states
+                output = (project(selected) if callable(project) else selected).float()
+                log_probs = output.log_softmax(-1)
+                greedy = output.argmax(-1)
+
+                positions, expected, choices = [], [], []
+                end = 0
+                for (_, group), span in zip(batch, spans, strict=True):
+                    end += span
+                    for index, target in group:
+                        choices.append((index, len(expected), len(target)))
+                        positions.extend(range(end - len(target), end))
+                        expected.extend(target)
+                positions = torch.tensor(positions, device=device)
+                expected = torch.tensor(expected, device=device)
+                scores = log_probs[positions, expected].tolist()
+                matches = (greedy[positions] == expected).tolist()
+                for index, offset, size in choices:
+                    total = math.fsum(scores[offset:offset + size])
+                    if not math.isfinite(total):
+                        raise ValueError("A benchmark continuation produced a nonfinite log-likelihood")
+                    results[index] = total, all(matches[offset:offset + size])
+            return results
 
         @torch.inference_mode()
         def loglikelihood(self, requests, disable_tqdm=False):
-            results = []
+            scored = []
+            contexts = {}
             for request in requests:
                 context, continuation = request.args
-                prefix, suffix = self._context_parts(context)
+                if context not in contexts:
+                    contexts[context] = self._context_parts(context)
+                prefix, suffix = contexts[context]
                 suffix_tokens, target, fallback = _encode_boundary(tokenizer.encode, suffix, continuation)
                 self.boundary_fallbacks += fallback
-                results.append(self._score_tokens(prefix + suffix_tokens, target))
-            return results
+                scored.append((prefix + suffix_tokens if suffix_tokens else prefix, target))
+            return self._score_tokens(scored)
 
         @torch.inference_mode()
         def loglikelihood_rolling(self, requests, disable_tqdm=False):
@@ -153,8 +195,8 @@ def _native_lm(model, tokenizer, digest, device, capacity, default_output_tokens
             for request in requests:
                 text, = request.args
                 windows = get_rolling_token_windows(tokenizer.encode(text), tokenizer.get_bos_token_id(), capacity, 1)
-                results.append(math.fsum(self._score_tokens(prefix, target)[0]
-                                         for prefix, target in map(make_disjoint_window, windows)))
+                scores = self._score_tokens(list(map(make_disjoint_window, windows)))
+                results.append(math.fsum(score for score, _ in scores))
             return results
 
         @torch.inference_mode()
@@ -245,22 +287,30 @@ def _baseline_lm(model, tokenizer, device, capacity, batch_size, default_output_
 
 def benchmark(args, model, tokenizer, metadata, official, official_tok, device, capacity):
     from lm_eval import simple_evaluate
-    from lm_eval.tasks import TaskManager
+    from lm_eval import tasks as task_configs
 
-    native = _native_lm(model, tokenizer, metadata["tokenizer"]["sha256"], device, capacity, args.output_tokens)
+    native = _native_lm(model, tokenizer, metadata["tokenizer"]["sha256"], device, capacity, args.output_tokens,
+                        batch_size=args.batch_size)
     baseline = _baseline_lm(official, official_tok, device, capacity, args.batch_size, args.output_tokens)
+    task_paths = [Path(task_configs.__file__).parent / TASK_DIRECTORIES[name]
+                  for name in args.tasks if name in TASK_DIRECTORIES]
+    # Avoid indexing unrelated lm-eval configs, which is expensive on mounted filesystems.
+    restricted = len(task_paths) == len(args.tasks) and all(path.is_dir() for path in task_paths)
+    task_manager = task_configs.TaskManager(include_defaults=not restricted,
+                                            include_path=task_paths if restricted else None)
     options = dict(tasks=args.tasks, limit=args.limit, num_fewshot=args.num_fewshot,
-                   apply_chat_template=True, log_samples=True, bootstrap_iters=1000, task_manager=TaskManager())
+                   apply_chat_template=True, log_samples=True, bootstrap_iters=1000, task_manager=task_manager)
     current, reference = [simple_evaluate(model=runner, **options) for runner in (native, baseline)]
     paired = paired_accuracy(current["samples"], reference["samples"])
     sample_fingerprints = {}
     for task, records in current["samples"].items():
-        docs = [(row["doc_id"], row["doc_hash"], row.get("filter")) for row in records]
+        docs = [(row["doc_id"], row["doc_hash"], row.get("filter"), row.get("target_hash"),
+                 _scoring_arguments(row)) for row in records]
         sample_fingerprints[task] = {"rows": len(docs), "sha256": raw_hash(docs)}
     return dict(lm_eval=version("lm_eval"), tasks=args.tasks, limit=args.limit, num_fewshot=args.num_fewshot,
                 context=capacity, native_truncated_requests=native.truncated,
                 minimind_truncated_requests=baseline.truncated,
-                continuation_boundary_policy="joint-when-prefix-stable-v1",
+                continuation_boundary_policy="preserve-full-prompt-v2", batch_size=args.batch_size,
                 native_boundary_fallbacks=native.boundary_fallbacks,
                 minimind_boundary_fallbacks=baseline.boundary_fallbacks,
                 default_generation_output_tokens=args.output_tokens,
@@ -280,31 +330,68 @@ def _portable_metrics(value):
     return value.item() if isinstance(value, np.generic) else value
 
 
+def _scoring_arguments(row):
+    # Request argument zero is the model-specific rendered prompt.
+    return [args[1:] for args in row.get("arguments", ())]
+
+
 def paired_accuracy(current, reference):
     if current.keys() != reference.keys():
         raise ValueError("Benchmark tasks differ between models")
     paired = {}
     for task, records in current.items():
         other = reference[task]
-        if ([(r["doc_id"], r["doc_hash"], r.get("filter")) for r in records] !=
-                [(r["doc_id"], r["doc_hash"], r.get("filter")) for r in other]):
+        if len(records) != len(other):
             raise ValueError(f"Benchmark inputs differ for {task}")
+        seen = set()
+        by_filter = {}
+        for left, right in zip(records, other, strict=True):
+            identity = left["doc_id"], left.get("filter")
+            if identity in seen:
+                raise ValueError(f"Duplicate benchmark sample for {task}: {identity!r}")
+            seen.add(identity)
+            # Prompts are rendered by the models' own templates. Targets and
+            # request arguments following the prompt must still match.
+            if (identity != (right["doc_id"], right.get("filter"))
+                    or left["doc_hash"] != right["doc_hash"]
+                    or left.get("target_hash") != right.get("target_hash")
+                    or _scoring_arguments(left) != _scoring_arguments(right)):
+                raise ValueError(f"Benchmark inputs differ for {task}: {identity!r}")
+            by_filter.setdefault(identity[1], []).append((left, right))
         metrics = {}
-        filters = dict.fromkeys(row.get("filter") for row in records)
-        for filter_name in filters:
-            pairs = [(left, right) for left, right in zip(records, other, strict=True)
-                     if left.get("filter") == filter_name]
+        for filter_name, pairs in by_filter.items():
             for name in ("acc", "acc_norm", "exact_match"):
+                if not any(name in left or name in right for left, right in pairs):
+                    continue
                 scores = [(left.get(name), right.get(name)) for left, right in pairs]
-                if scores and all(left in (0, 1) and right in (0, 1) for left, right in scores):
-                    local_only = sum(1 for left, right in scores if left > right)
-                    reference_only = sum(1 for left, right in scores if right > left)
-                    key = name if len(filters) == 1 else f"{name},{filter_name}"
-                    metrics[key] = dict(n=len(scores), nanochat_only=local_only, minimind_only=reference_only,
-                                        difference=(local_only - reference_only) / len(scores))
+                if any(left not in (0, 1) or right not in (0, 1) for left, right in scores):
+                    raise ValueError(f"Incomplete or nonbinary paired {name} for {task}: {filter_name!r}")
+                local_only = sum(1 for left, right in scores if left > right)
+                reference_only = sum(1 for left, right in scores if right > left)
+                key = name if len(by_filter) == 1 else f"{name},{filter_name}"
+                metrics[key] = dict(n=len(scores), nanochat_only=local_only, minimind_only=reference_only,
+                                    difference=(local_only - reference_only) / len(scores))
         if metrics:
             paired[task] = metrics
     return paired
+
+
+@torch.inference_mode()
+def _official_greedy(model, tokenizer, prompt, max_new_tokens):
+    eos = model.generation_config.eos_token_id
+    if eos is None or isinstance(eos, (list, tuple)) and not eos:
+        eos = tokenizer.eos_token_id
+    stop_tokens = tuple(eos) if isinstance(eos, (list, tuple)) else (eos,)
+    if not stop_tokens or any(type(token) is not int or token < 0 for token in stop_tokens):
+        raise ValueError("MiniMind baseline requires valid EOS token IDs")
+    pad = tokenizer.pad_token_id
+    generated = model.generate(
+        input_ids=prompt, attention_mask=torch.ones_like(prompt), max_new_tokens=max_new_tokens,
+        do_sample=False, eos_token_id=eos, pad_token_id=min(stop_tokens) if pad is None else pad,
+        return_dict_in_generate=False,
+    )
+    tail = generated[0, prompt.shape[-1]:].tolist()
+    return tail, "eos" if tail and tail[-1] in stop_tokens else "length"
 
 
 @torch.inference_mode()
@@ -313,15 +400,6 @@ def dialogue(args, model, tokenizer, official, official_tok, device, capacity):
     from eval.fixed_scoring import collect_generation
 
     engine = Engine(model, tokenizer)
-    eos = official.generation_config.eos_token_id
-    if eos is None:
-        eos = official_tok.eos_token_id
-    if eos is None:
-        raise ValueError("MiniMind baseline is missing an EOS token")
-    stop_tokens = {eos} if isinstance(eos, int) else set(eos)
-    pad = official_tok.pad_token_id
-    if pad is None:
-        pad = min(stop_tokens)
     rows, seen, finishes = [], set(), Counter()
     digest = hashlib.sha256()
     with args.dialogue.open("rb") as stream:
@@ -341,11 +419,7 @@ def dialogue(args, model, tokenizer, official, official_tok, device, capacity):
                 raise ValueError(f"Dialogue {example_id} exceeds the common context and output budget")
             native_result = collect_generation(engine, native_prompt, tokenizer, max_tokens=args.output_tokens,
                                                enable_tools=False)
-            generated = official.generate(input_ids=official_prompt, attention_mask=torch.ones_like(official_prompt),
-                                          max_new_tokens=args.output_tokens, do_sample=False,
-                                          eos_token_id=eos, pad_token_id=pad)
-            tail = generated[0, official_prompt.shape[-1]:].tolist()
-            stop = "eos" if tail and tail[-1] in stop_tokens else "length"
+            tail, stop = _official_greedy(official, official_tok, official_prompt, args.output_tokens)
             for name, reason in (("nanochat", native_result["finish_reason"]), ("minimind", stop)):
                 finishes[f"{name}/{reason}"] += 1
             rows.append(dict(id=example_id, messages=messages,
@@ -375,8 +449,9 @@ def main():
     parser.add_argument("--dialogue", type=Path, help="Compare greedy completions on local JSONL messages")
     parser.add_argument("--output-tokens", type=int, default=128)
     args = parser.parse_args()
-    if args.output.exists() or min(args.context, args.output_tokens) < 1:
-        parser.error("Use a new output path and positive context and output budgets")
+    if args.output.exists() or min(args.context, args.output_tokens, args.batch_size) < 1:
+        parser.error("Use a new output path and positive context, output and batch sizes")
+    evaluation_code_sha256 = sha256_file(Path(__file__))
     device = torch.device(args.device)
     try:
         official, official_tok, baseline = load_baseline(args.baseline, args.baseline_dir,
@@ -394,7 +469,7 @@ def main():
                   nanochat_tokenizer_sha256=metadata["tokenizer"]["sha256"],
                   evaluation_protocol=EVALUATION_PROTOCOL, evaluation_mode="dialogue" if args.dialogue else "benchmark",
                   evaluation_precision="float32", evaluation_device=str(device),
-                  evaluation_code_sha256=sha256_file(Path(__file__)), **baseline, **report))
+                  evaluation_code_sha256=evaluation_code_sha256, **baseline, **report))
 
 
 if __name__ == "__main__":

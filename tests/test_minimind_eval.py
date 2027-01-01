@@ -32,7 +32,42 @@ def test_boundary_merge_preserves_foreground_answer_tokens():
         return [9] if text == "ab" else [ord(letter) for letter in text]
 
     assert _encode_boundary(encode, "a", "b") == ([ord("a")], [ord("b")], True)
-    assert _encode_boundary(encode, "a ", "b") == ([ord("a")], [ord(" "), ord("b")], False)
+    assert _encode_boundary(encode, "a \n\n", "b") == ([ord("a"), 32, 10, 10], [ord("b")], False)
+
+    def merge_newline(text):
+        return [9] if text == "\nb" else [ord(letter) for letter in text]
+
+    assert _encode_boundary(merge_newline, "\n", "b") == ([10], [ord("b")], True)
+
+
+def test_native_likelihood_batches_causal_spans_and_reuses_one_token_choices():
+    class Model:
+        def __init__(self):
+            self.inputs = []
+            self.projected_rows = []
+
+        def __call__(self, tokens, *, logits_mode):
+            assert logits_mode == "hidden"
+            self.inputs.append(tokens.tolist())
+            return tokens[..., None]
+
+        def _project_logits(self, states):
+            self.projected_rows.append(len(states))
+            return torch.nn.functional.one_hot((states[:, 0] + 1) % 8, 8).float() * 2
+
+    requests = [request("loglikelihood", *pair) for pair in (
+        ("a", "b"), ("ab", "cd"), ("a", "c"), ("abcdef", "f"), ("", "a"), ("x", ""),
+    )]
+    model = Model()
+    lm = _native_lm(model, CharacterTokenizer(), "fixture", torch.device("cpu"), capacity=4, batch_size=2)
+    scores, exact = zip(*lm.loglikelihood(requests), strict=True)
+    correct = 2 - math.log(math.exp(2) + 7)
+    wrong = correct - 2
+    assert scores == pytest.approx([correct, 2 * correct, wrong, wrong, correct, 0])
+    assert exact == (True, True, False, False, True, True)
+    assert model.inputs == [[[3, 4, 5, 6], [1, 2, 3, 0]], [[1], [0]]]
+    assert model.projected_rows == [3, 2]
+    assert lm.truncated == 1
 
 
 def test_rolling_scores_every_token_once_and_uses_no_next_document_context():
@@ -88,6 +123,20 @@ def test_paired_exact_match_binds_the_filter():
     right["math"][0]["filter"] = "flexible"
     with pytest.raises(ValueError, match="Benchmark inputs differ"):
         paired_accuracy(left, right)
+
+
+def test_paired_accuracy_requires_matching_answer_options_and_unique_complete_rows():
+    row = {"doc_id": 0, "doc_hash": "doc", "filter": "none", "target_hash": "target", "acc": 1,
+           "arguments": [["native prompt", "a"], ["native prompt", "b"]]}
+    official = {**row, "arguments": [["official prompt", "a"], ["official prompt", "b"]]}
+    assert paired_accuracy({"task": [row]}, {"task": [official]})["task"]["acc"]["n"] == 1
+    for changed in ({"target_hash": "other"}, {"arguments": list(reversed(official["arguments"]))}):
+        with pytest.raises(ValueError, match="Benchmark inputs differ"):
+            paired_accuracy({"task": [row]}, {"task": [{**official, **changed}]})
+    with pytest.raises(ValueError, match="Duplicate benchmark sample"):
+        paired_accuracy({"task": [row, row]}, {"task": [official, official]})
+    with pytest.raises(ValueError, match="Incomplete or nonbinary paired acc"):
+        paired_accuracy({"task": [row]}, {"task": [{**official, "acc": None}]})
 
 
 def test_paired_metrics_keep_strict_and_flexible_results_separate():

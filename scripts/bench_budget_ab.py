@@ -143,6 +143,7 @@ def driver(args):
                                ("scripts/chat_sft_core","old_sft")]:
             code = subprocess.check_output(["git","show",f"{OLD}:{source}.py"]).decode()
             (dest/(target+".py")).write_text(code)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("x") as stream:
             for r in range(args.rounds):
                 stages = ["sft","base"] if r%2==0 else ["base","sft"]
@@ -172,7 +173,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds",type=int,default=6)
     parser.add_argument("--steps",type=int,default=200)
     parser.add_argument("--warmup",type=int,default=40)
-    parser.add_argument("--out",type=Path,default=Path("docs/budget_ab_4060ti.jsonl"))
+    parser.add_argument("--out",type=Path,default=Path("outputs/budget_ab_4060ti.jsonl"))
     args = parser.parse_args()
     if args.trial:
         print(json.dumps(trial(args)))

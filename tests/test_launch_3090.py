@@ -13,9 +13,9 @@ from scripts.mid_train import compile_plan
 
 
 def test_plan_from_shell(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "runs" / "3090.sh"
+    script = Path(__file__).resolve().parents[1] / "runs" / "consumer.sh"
     result = subprocess.run(
-        ["bash", str(script), "--plan", "--base-steps=32", "--mid-steps=4", "--sft-steps=10",
+        ["bash", str(script), "curriculum", "--gpu-model=3090", "--plan", "--base-steps=32", "--mid-steps=4", "--sft-steps=10",
          "--run-dir", str(tmp_path / "new run"), "--dpo", "pref-train", "pref-val", "4"],
         env=os.environ | {"NANOCHAT_TRAIN_PYTHON": sys.executable, "CUDA_VISIBLE_DEVICES": ""},
         cwd=tmp_path, text=True, capture_output=True, check=True, timeout=90,

@@ -348,7 +348,7 @@ def test_exact_dedup_drop_prefers_validation_and_traces_rejections(tmp_path):
     assert len(rejections) == 2
     assert all(row["reason_codes"] == ["normalized_exact_duplicate"] for row in rejections)
     assert any(row["kept_sample_id"] == val_sample and row["split"] == "train" for row in rejections)
-    assert verify_manifest(directory, reject_cross_split=True)["status"] == "ok"
+    assert verify_manifest(directory, reject_cross_split=True, require_split_identities=False)["status"] == "ok"
     split_audit = audit_split_contamination(directory)
     assert split_audit["exact_cross_split_count"] == 0
     assert split_audit["exact_cross_split_detected_count"] == 1
@@ -458,7 +458,7 @@ def test_lccc_manifest_integrity(tmp_path):
     [manifest] = convert_datasets(config, tmp_path, tmp_path / "out", preserve_turns=True)
     dataset = tmp_path / "out/lccc"
     path = dataset / "manifest.json"
-    assert verify_manifest(dataset, reject_cross_split=True)["verified_shards"] == 3
+    assert verify_manifest(dataset, reject_cross_split=True, require_split_identities=False)["verified_shards"] == 3
     shards = manifest["splits"]["train"]["shards"]
     shards.append(shards[0])
     path.write_text(json.dumps(manifest))

@@ -1,4 +1,4 @@
-"""Summarize the fixed-source runs from bench_lccc_pipeline.sh."""
+"""Summarize the fixed-source LCCC pipeline benchmark runs."""
 import hashlib
 import json
 import os

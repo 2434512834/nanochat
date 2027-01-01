@@ -72,7 +72,7 @@ def test_same_text_and_physical_locations_across_formats(tmp_path, fmt):
     out = tmp_path / 'converted'
     manifest, = convert_datasets(config, tmp_path, out)
     assert manifest['rows_read'] == 66 and manifest['rows_skipped'] == 0
-    assert verify_manifest(out / 'formats', reject_cross_split=True)['status'] == 'ok'
+    assert verify_manifest(out / 'formats', reject_cross_split=True, require_split_identities=False)['status'] == 'ok'
     for split, rows in expected.items():
         for shard in sorted((out / 'formats' / split).glob('*.parquet')):
             for row in pq.read_table(shard).to_pylist():

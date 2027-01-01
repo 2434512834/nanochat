@@ -24,7 +24,9 @@ def main():
         return dt*1000/count.value
     for mode in ("sink","sink_nopickle","sink_notok"):
         measure(mode)
-    with Path("docs/budget_cpu_factors.jsonl").open("x") as out:
+    output = Path("outputs/budget_cpu_factors.jsonl")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x") as out:
         for r,order in enumerate(itertools.permutations(("sink","sink_nopickle","sink_notok")),1):
             for mode in order:
                 result=dict(round=r,mode=mode,batches=500,thread_ms=measure(mode))

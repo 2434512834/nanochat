@@ -149,7 +149,7 @@ def publish(staging, selected, rejected, duplicate_rows):
                             ("rejections.jsonl", "exact_duplicates.jsonl", "quality_report.json")},
     }
     (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    verify_manifest(staging, reject_cross_split=True)
+    verify_manifest(staging, reject_cross_split=True, require_split_identities=False)
 
 
 def main():

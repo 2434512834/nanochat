@@ -95,7 +95,7 @@ from nanochat.training_routes.decay import (
 )
 from nanochat.training_routes.parallel import checkpoint_weights, expert_shard_range, partition_experts
 from nanochat.training_routes.update_watch import watch_updates
-from scripts.training_cli import FULL_SEQUENCE_BACKENDS, cli_supplied, base_parser
+from scripts.training_cli import FULL_SEQUENCE_BACKENDS, cli_supplied as _cli_supplied, base_parser
 from nanochat.attention.config import (
     ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, DSA_TRAIN_BACKENDS, RECURRENT, REFERENCE, VARIANTS,
 )
@@ -111,12 +111,9 @@ print_banner()
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = base_parser()
-parser.add_argument("--parallel-config", help="Explicit multi-rank BASE contract JSON")
-parser.add_argument("--finalize-at-epoch-cap", action="store_true", default=None,
-                    help="Evaluate and finish normally at the configured packed-data epoch cap")
-parser.add_argument("--resume", action="store_true", help="Recover exactly one verified BASE run")
-parser.add_argument("--run-id", help="Select a specific BASE run when using --resume")
-args = parse_data_profile(parser, "base")
+provided_options = set()
+args = parse_data_profile(parser, "base", provided=provided_options)
+cli_supplied = partial(_cli_supplied, flags=provided_options)
 try:
     resolve_execution_args(args, base=True)
 except ValueError as error:

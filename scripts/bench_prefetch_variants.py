@@ -129,7 +129,8 @@ if __name__=='__main__':
             for m in rng.sample(modes,len(modes)):
                 rows[m].append(measure(shape,m,n))
             print(shape,r,[round(statistics.mean(v)*1000,1) for v in rows.values()],flush=True)
-            with open('docs/prefetch_variants_4060ti.json','w') as f:
+            os.makedirs('outputs', exist_ok=True)
+            with open('outputs/prefetch_variants_4060ti.json','w') as f:
                 json.dump(results,f,indent=2)
     writer.send(None)
     worker.join()

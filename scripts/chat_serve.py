@@ -9,8 +9,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import BoundedSemaphore, Event, Thread
 import time
-
-import torch
+from uuid import uuid4
 
 from nanochat.common import autodetect_device_type, compute_init
 from nanochat.continuous_batch import ContinuousBatch
@@ -27,7 +26,6 @@ class _Stream:
     settings: dict = field(default_factory=dict)
     events: Queue = field(default_factory=Queue)
     disconnected: Event = field(default_factory=Event)
-    peak_vram_bytes: int | None = field(default=None, init=False)
 
 
 class _Worker:
@@ -40,8 +38,6 @@ class _Worker:
 
     def run(self):
         streams = {}
-        device = getattr(self.scheduler, "device", None)
-        monitor_vram = device is not None and device.type == "cuda"
         while not self.stop.is_set():
             for request_id, stream in list(streams.items()):
                 if stream.disconnected.is_set():
@@ -65,19 +61,13 @@ class _Worker:
                     request_id = self.scheduler.submit(stream.tokens, stream.max_tokens,
                                                        submitted_at=stream.received_at, **stream.settings)
                 except (ValueError, TypeError, OverflowError) as error:
-                    stream.events.put({"error": str(error)})
+                    stream.events.put({"error": str(error), "status": 503 if isinstance(error, OverflowError) else 400})
                 else:
                     streams[request_id] = stream
             if not streams:
                 continue
             try:
-                if monitor_vram:
-                    torch.cuda.reset_peak_memory_stats(device)
                 events = self.scheduler.tick()
-                if monitor_vram:
-                    peak = torch.cuda.max_memory_allocated(device)
-                    for stream in streams.values():
-                        stream.peak_vram_bytes = max(stream.peak_vram_bytes or 0, peak)
                 for event in events:
                     streams[event.request_id].events.put(asdict(event))
                     if event.finish_reason:
@@ -100,109 +90,193 @@ class _Worker:
             self.incoming.get_nowait().events.put({"error":"Worker stopped"})
 
 
-def _handler(worker, tokenizer, max_new_tokens):
+def _handler(worker, tokenizer, max_new_tokens, model_id):
+    model = {"id": model_id, "object": "model", "created": int(time.time()), "owned_by": "local"}
+
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path != "/":
-                self.send_error(404)
-                return
-            page = Path(__file__).with_name("chat_serve.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(page)))
+        def respond(self, status, body, content_type="application/json"):
+            if isinstance(body, dict):
+                body = json.dumps(body, ensure_ascii=True).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(page)
+            self.wfile.write(body)
+
+        def error(self, status, message):
+            kind = "invalid_request_error" if status < 500 else "server_error"
+            self.respond(status, {"error": {"message": message, "type": kind}})
+
+        def do_GET(self):
+            if self.path == "/":
+                self.respond(200, Path(__file__).with_name("chat_serve.html").read_bytes(),
+                             "text/html; charset=utf-8")
+            elif self.path == "/health":
+                ready = not worker.stop.is_set()
+                self.respond(200 if ready else 503, {"status": "ok" if ready else "unavailable"})
+            elif self.path == "/v1/models":
+                self.respond(200, {"object": "list", "data": [model]})
+            else:
+                self.error(404, "Unknown endpoint")
 
         def do_POST(self):
-            stream_text = self.path == "/generate?stream=text"
-            if self.path != "/generate" and not stream_text:
-                self.send_error(404)
+            chat = self.path == "/v1/chat/completions"
+            if not chat and self.path != "/v1/completions":
+                self.error(404, "Unknown endpoint")
                 return
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 64 * 1024:
-                    raise ValueError("Expected a JSON body of at most 64 KiB")
-                self.connection.settimeout(30)
-                request = json.loads(self.rfile.read(size).decode("utf-8"), object_pairs_hook=unique_generation_fields)
-                from nanochat.request_sampling import Sampling
-                allowed = {k for k, f in Sampling.__dataclass_fields__.items() if f.init} | {"timeout"}
-                if not isinstance(request, dict) or request.keys() - allowed - {"prompt", "max_new_tokens"}:
-                    raise ValueError("Expected prompt and optional max_new_tokens")
-                prompt = request.get("prompt")
-                count = request.get("max_new_tokens", min(128, max_new_tokens))
-                if not isinstance(prompt, str) or not prompt.strip() or type(count) is not int or not 0 < count <= max_new_tokens:
-                    raise ValueError("Use a nonempty prompt and a supported max_new_tokens")
-                stream = _Stream(tokenizer.render_next_turn(prompt), count, time.monotonic(),
-                                 {k:v for k,v in request.items() if k in allowed})
-                if worker.stop.is_set():
-                    raise Full
-                if not worker.slots.acquire(blocking=False):
-                    raise Full
-                try:
-                    worker.incoming.put_nowait(stream)
-                except Full:
-                    worker.slots.release()
-                    raise
+                request, stream = self.read_request(chat)
+            except (ValueError, TypeError, OSError, RecursionError) as error:
+                self.error(400, str(error))
+                return
+            if worker.stop.is_set() or not worker.slots.acquire(blocking=False):
+                self.error(503, "Generation worker unavailable or queue full")
+                return
+            try:
+                worker.incoming.put_nowait(stream)
+                self.complete(chat, request.get("stream", False), stream)
             except Full:
-                self.send_error(503, "Generation queue is full")
-                return
-            except (ValueError, OSError, RecursionError) as error:
-                self.send_error(400, str(error))
-                return
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                tokens = []
-                last_token_seconds = None
-                while True:
-                    try:
-                        event = stream.events.get(timeout=.1)
-                    except Empty:
-                        if not worker.stop.is_set():
-                            continue
-                        event = {"error": "Worker stopped"}
-                    reason = event.get("finish_reason")
-                    if "token_id" in event and reason not in ("eos", "bos"):
-                        tokens.append(event["token_id"])
-                        last_token_seconds = event["elapsed_seconds"]
-                    if "result" in event:
-                        event["text"] = event["result"]["content"]
-                    elif reason or (stream_text and "token_id" in event):
-                        event["text"] = tokenizer.decode(tokens)
-                    if reason:
-                        first = event["time_to_first_token"] if tokens else None
-                        decode_seconds = last_token_seconds - first if len(tokens) > 1 else 0
-                        total_seconds = last_token_seconds or 0
-                        event["performance"] = {
-                            "prompt_tokens": len(stream.tokens),
-                            "generated_tokens": len(tokens),
-                            "ttft_ms": first * 1000 if first is not None else None,
-                            "decode_tpot_ms": decode_seconds * 1000 / (len(tokens) - 1) if decode_seconds > 0 else None,
-                            "generation_tokens_per_second": len(tokens) / total_seconds if total_seconds > 0 else None,
-                            "peak_vram_bytes": stream.peak_vram_bytes,
-                        }
-                    self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
-                    self.wfile.flush()
-                    if reason or "error" in event:
-                        break
+                self.error(503, "Generation queue full")
             except OSError:
                 pass
             finally:
                 stream.disconnected.set()
                 worker.slots.release()
 
+        def read_request(self, chat):
+            if self.headers.get_content_type() != "application/json":
+                raise ValueError("Expected Content-Type application/json")
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 64 * 1024:
+                raise ValueError("Expected a JSON body of at most 64 KiB")
+            self.connection.settimeout(30)
+            request = json.loads(self.rfile.read(size).decode("utf-8"),
+                                 object_pairs_hook=unique_generation_fields)
+            input_field = "messages" if chat else "prompt"
+            limit_field = "max_completion_tokens" if chat else "max_tokens"
+            sampling = {"temperature", "top_p", "seed", "frequency_penalty", "presence_penalty"}
+            allowed = sampling | {input_field, limit_field, "model", "stream"}
+            if not isinstance(request, dict):
+                raise ValueError("Expected a JSON object")
+            if unknown := request.keys() - allowed:
+                raise ValueError(f"Unsupported fields: {', '.join(sorted(unknown))}")
+            if request.get("model") != model_id:
+                raise ValueError(f"Use model {model_id}")
+            if type(request.get("stream", False)) is not bool:
+                raise ValueError("stream must be a boolean")
+            count = request.get(limit_field, min(128, max_new_tokens))
+            if type(count) is not int or not 0 < count <= max_new_tokens:
+                raise ValueError(f"{limit_field} must be an integer from 1 to {max_new_tokens}")
+            value = request.get(input_field)
+            if chat:
+                if not isinstance(value, list) or not value or any(
+                    not isinstance(message, dict) or message.keys() != {"role", "content"}
+                    or message["role"] not in ("system", "user", "assistant")
+                    or not isinstance(message["content"], str)
+                    for message in value
+                ):
+                    raise ValueError("Expected text messages with system, user or assistant roles")
+                tokens = tokenizer.render_for_completion({
+                    "messages": [*value, {"role": "assistant", "content": ""}],
+                })
+            else:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Expected a nonempty text prompt")
+                tokens = tokenizer.encode(value, prepend=tokenizer.get_bos_token_id())
+            return request, _Stream(tokens, count, time.monotonic(),
+                                    {key: request[key] for key in sampling & request.keys()})
+
+        def next_event(self, stream):
+            while True:
+                try:
+                    return stream.events.get(timeout=.1)
+                except Empty:
+                    if worker.stop.is_set():
+                        return {"error": "Worker stopped", "status": 503}
+
+        def send_event(self, body):
+            line = json.dumps(body) if isinstance(body, dict) else body
+            self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        def complete(self, chat, streaming, stream):
+            event = self.next_event(stream)
+            if "error" in event:
+                self.error(event.get("status", 500), event["error"])
+                return
+            response = {
+                "id": ("chatcmpl-" if chat else "cmpl-") + uuid4().hex,
+                "created": int(time.time()),
+                "model": model_id,
+                "object": ("chat.completion.chunk" if streaming else "chat.completion")
+                if chat else "text_completion",
+            }
+
+            def choice(content="", reason=None):
+                item = {"index": 0, "finish_reason": reason, "logprobs": None}
+                if chat:
+                    item["delta" if streaming else "message"] = content
+                else:
+                    item["text"] = content
+                return {**response, "choices": [item]}
+
+            if streaming:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if chat:
+                    self.send_event(choice({"role": "assistant"}))
+
+            def generated():
+                nonlocal event, completion_tokens
+                while "error" not in event:
+                    completion_tokens += 1
+                    reason = event["finish_reason"]
+                    if reason not in ("bos", "eos"):
+                        yield event["token_id"]
+                    if reason:
+                        return
+                    event = self.next_event(stream)
+
+            completion_tokens = 0
+            parts = tokenizer.decode_stream(generated())
+            if streaming:
+                for part in parts:
+                    self.send_event(choice({"content": part} if chat else part))
+            else:
+                content = "".join(parts)
+            if "error" in event:
+                if streaming:
+                    self.send_event({"error": {"message": event["error"], "type": "server_error"}})
+                else:
+                    self.error(event.get("status", 500), event["error"])
+                return
+            reason = "length" if event["finish_reason"] == "length" else "stop"
+            if streaming:
+                self.send_event(choice({} if chat else "", reason))
+                self.send_event("[DONE]")
+            else:
+                body = choice({"role": "assistant", "content": content} if chat else content, reason)
+                body["usage"] = {
+                    "prompt_tokens": len(stream.tokens),
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": len(stream.tokens) + completion_tokens,
+                }
+                self.respond(200, body)
+
     return Handler
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars="@")
     parser.add_argument("--source", default="sft")
     parser.add_argument("--model-tag")
+    parser.add_argument("--model-id", help="Model ID exposed by the HTTP API")
     parser.add_argument("--step", type=int)
     parser.add_argument("--device-type", choices=("cpu", "cuda", "mps"))
-    parser.add_argument("--continuous-batch-size", type=int, required=True)
+    parser.add_argument("--continuous-batch-size", type=int, default=4)
     parser.add_argument("--prefill-chunk-size", type=int,
                         help="Maximum prompt tokens per request per scheduler tick (default: whole prompt)")
     parser.add_argument("--batch-wait-ms", type=float, default=0.,
@@ -238,7 +312,7 @@ def main():
     worker = _Worker(scheduler, args.batch_wait_ms / 1000)
     thread = Thread(target=worker.run, daemon=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port),
-                             _handler(worker, tokenizer, args.max_new_tokens)) as server:
+                             _handler(worker, tokenizer, args.max_new_tokens, args.model_id or args.model_tag or "nanochat")) as server:
         print(f"Inference page: http://localhost:{server.server_port}", flush=True)
         thread.start()
         try:

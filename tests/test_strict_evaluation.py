@@ -48,7 +48,7 @@ def test_inventory_rejects_unscannable_row_and_can_retry(tmp_path, monkeypatch):
 
 
 def test_strict_configuration():
-    spec = strict.read(Path("runs/strict_cycle.json"))
+    spec = strict.read(Path("configs/training/strict_cycle.json"))
     cycle.validate(spec)
     assert len(strict.validate_policy(policy())) == 22
     spec["evaluations"][0]["min_accuracy"] = 0
@@ -167,7 +167,7 @@ def test_strict_training_pool(tmp_path, monkeypatch):
         path = args[-1]/"report.json"
         strict.publish(path,dict(scoring=dict(normalized=dict(overall=dict(accuracy=.8)))))
         return path
-    spec = strict.read(Path("runs/strict_cycle.json"))
+    spec = strict.read(Path("configs/training/strict_cycle.json"))
     root = tmp_path/"run"
     spec = {k:spec[k] for k in ("evaluations","strict_policy","version")}
     spec.update(run_dir=str(root),stages=[dict(mode="tokenizer"),dict(mode="base",steps=1)])

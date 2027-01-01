@@ -45,7 +45,7 @@ LCCC 源为 ModelScope `OmniData/LCCC` revision `f10e2a940db862dd744a4f92faa4c90
 
 ```bash
 cd /hy-tmp/nanochat-run3-src
-bash scripts/reproduce_final_acceptance.sh --python /hy-tmp/nanochat-run3-env/bin/python \
+python -m scripts.final_single_gpu_acceptance --python /hy-tmp/nanochat-run3-env/bin/python \
   --dataset /hy-tmp/lccc-derived-v1/lccc_base --tokenizer /hy-tmp/lccc-run1/tokenizer \
   --work /hy-tmp/lccc-run3 --stage base --stage evaluate --verify-existing
 ```
@@ -63,4 +63,4 @@ bash scripts/reproduce_final_acceptance.sh --python /hy-tmp/nanochat-run3-env/bi
   --work /hy-tmp/lccc-run3/10_long_context/probe --length 1048576 --steps 2 --resume
 ```
 
-完整回归：`/hy-tmp/nanochat-run3-env/bin/python -m pytest -q --timeout=120`。其他阶段可用 `scripts/reproduce_final_acceptance.sh --stage resume43|numerics|long|retrieval|regression` 独立运行；失败返回非零，`--continue-on-failure` 只用于继续收集独立失败。
+完整回归：`/hy-tmp/nanochat-run3-env/bin/python -m pytest -q --timeout=120`。其他阶段可用 `python -m scripts.final_single_gpu_acceptance --stage resume43|numerics|long|retrieval|regression` 独立运行；失败返回非零，`--continue-on-failure` 只用于继续收集独立失败。

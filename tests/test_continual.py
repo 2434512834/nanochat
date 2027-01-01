@@ -173,7 +173,7 @@ def test_example_thresholds_and_old_teacher(tmp_path):
     source = tmp_path/"source"
     save_checkpoint(source,0,model.state_dict(),None,bind_model_config(model.config),tokenizer=tok)
     trained,_,parent = build_model(source,0,torch.device("cpu"),"train")
-    policy = Path("runs/continual/policy.json")
+    policy = Path("configs/training/continual/policy.json")
     c = create(policy,trained,tok,"cpt",parent)
     assert not any(p.requires_grad for p in c.teacher.parameters())
     for n,a in zip(("chinese","math","code","logic"),(.85,.65,.70,.72)):

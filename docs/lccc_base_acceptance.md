@@ -132,11 +132,9 @@ Run2 终点 checkpoint 经独立进程载入并完整评估：Validation 19,986 
 
 ## 复现入口
 
-完整命令及路径变量在 `scripts/reproduce_lccc_base_acceptance.sh`。该脚本下载指定 ModelScope 单文件并校验 SHA256，然后执行正式数据转换、Tokenizer 训练、1000 步 BASE 训练、两份独立评估、缓存和恢复测试。复现需要足够的 `/hy-tmp` 空间、CUDA GPU 和 Python 依赖。`tmux` 可按以下方式让工作在 SSH 断开后继续：
+分阶段复测使用 `python -m scripts.prepare_modelscope_lccc_acceptance --help` 准备原始数据，
+然后使用 `python -m data.cli convert`、`python -m scripts.tok_train` 和
+`python -m scripts.dense_campaign`。缓存、过拟合和准确恢复可分别调用
+`scripts.accept_lccc_base_cache`、`scripts.accept_lccc_overfit`、`scripts.accept_lccc_resume`。
 
-```bash
-tmux new -d -s lccc-base 'cd /hy-tmp/nanochat && bash scripts/reproduce_lccc_base_acceptance.sh /hy-tmp/lccc-replay > /hy-tmp/lccc-replay.log 2>&1'
-tmux attach -t lccc-base
-```
-
-本地证据目录为 `outputs/lccc-base-acceptance/run1` 和 `outputs/lccc-base-acceptance/run2`。Run2 的精确复现命令见 `run2/reproduce_run2.sh`；完整从 ModelScope 下载并转换的入口仍为 `scripts/reproduce_lccc_base_acceptance.sh`。本地仅含 JSON、日志、曲线、Tokenizer 产物和测试证据；原始语料及模型权重留在云端。`/hy-tmp` 为实例本地临时盘，实例停止或迁移后可能失效。
+本地证据目录为 `outputs/lccc-base-acceptance/run1` 和 `outputs/lccc-base-acceptance/run2`。本地仅含 JSON、日志、曲线、Tokenizer 产物和测试证据；原始语料及模型权重留在云端。`/hy-tmp` 为实例本地临时盘，实例停止或迁移后可能失效。

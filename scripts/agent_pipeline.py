@@ -13,7 +13,7 @@ from nanochat.agent.pipeline import STAGES, compile_plan, encode_json
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config", type=Path, default=Path("runs/agent_tool_smoke.json"))
+    parser.add_argument("--config", type=Path, default=Path("configs/training/agent_tool_smoke.json"))
     parser.add_argument("--profile", choices=["cpu", "4060ti", "3090", "a800"])
     parser.add_argument("--source-dir", type=Path)
     parser.add_argument("--source-step", type=int)

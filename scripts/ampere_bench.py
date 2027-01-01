@@ -353,9 +353,9 @@ def main():
     for name in MODES:
         modes.add_argument("--" + name, dest="mode", action="store_const", const=name)
     p.add_argument(
-        "--data", type=Path, default="/hy-tmp/datasets/LCCC-Base/parquet/lccc_base"
+        "--data", type=Path, default="data-local/parquet/lccc_base"
     )
-    p.add_argument("--tokenizer", type=Path, default="/hy-tmp/lccc-bpe/tokenizer")
+    p.add_argument("--tokenizer", type=Path, default="data-local/tokenizer")
     p.add_argument("--scratch", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--tokens", type=int, default=2048)

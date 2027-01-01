@@ -1,10 +1,46 @@
 """Nominal hardware rooflines used only where model and device dtype match."""
 
+from contextlib import contextmanager
 import math
+import shutil
+import subprocess
+import threading
+import time
 
 import torch
 
 from nanochat.common import get_peak_bandwidth, get_peak_flops
+
+
+@contextmanager
+def gpu_samples():
+    """Sample whole-device utilization and memory on the first NVIDIA GPU."""
+    rows = []
+    if not shutil.which("nvidia-smi"):
+        yield rows
+        return
+    line_buffer = ["stdbuf", "-oL"] if shutil.which("stdbuf") else []
+    command = [*line_buffer, "nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu,memory.used",
+               "--format=csv,noheader,nounits", "--loop-ms=100"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+        def read():
+            for line in process.stdout:
+                fields = [field.strip() for field in line.split(",")]
+                if len(fields) == 2 and all(field.isdigit() for field in fields):
+                    rows.append((time.perf_counter(), *map(int, fields)))
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        try:
+            yield rows
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            thread.join()
 
 
 def nominal_peaks(device_name: str, compute_dtype) -> dict:

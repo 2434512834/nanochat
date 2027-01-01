@@ -331,7 +331,7 @@ def test_agent_pipeline_plan_and_pin(tiny):
 
     root, _, _ = tiny
     data, output = root/"bundle", root/"run"
-    config = json.loads(Path("runs/agent_tool_smoke.json").read_text(encoding="utf-8"))
+    config = json.loads(Path("configs/training/agent_tool_smoke.json").read_text(encoding="utf-8"))
     config["resources"]["cpu"]["sequence_length"] = 512
     recipe = root/"recipe.json"
     recipe.write_bytes(encode_json(config))

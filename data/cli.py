@@ -1,7 +1,6 @@
 """Inspect, validate, and convert local datasets."""
 
 import argparse
-from nanochat.validation import positive_int as _positive_int
 from collections.abc import Mapping
 from contextlib import closing
 from itertools import islice
@@ -20,11 +19,12 @@ from data.parquet.quality import (
     summarize_quality_review_labels, verify_manifest,
 )
 from nanochat.training_ops.quality import audit_sources
+from nanochat.validation import positive_int as _positive_int
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "parquet" / "datasets.example.yaml"
-DEFAULT_DATASET_PATH = Path("/mnt/d/LLM数据集")
-DEFAULT_OUTPUT_DIR = Path("/mnt/d/data/nanochat")
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs/data/datasets.example.yaml"
+DEFAULT_DATASET_PATH = Path("data-local/raw")
+DEFAULT_OUTPUT_DIR = Path("data-local/parquet")
 MAX_REPORTED_ERRORS = 10
 MAX_PREVIEW_CHARS = 200
 
@@ -172,8 +172,12 @@ def main(argv=None):
     verify_parser.add_argument("--dataset-dir", required=True, type=Path, help="Converted dataset directory containing manifest.json")
     verify_parser.add_argument(
         "--reject-cross-split", action="store_true",
-        help="Fail on remaining exact repeats or source groups or documents shared across splits",
+        help="Require complete split identities and fail on conflicts or remaining exact repeats across splits",
     )
+    verify_parser.add_argument("--require-split-identities", action="store_true", default=None,
+                               help="Require complete group and document identities and reject cross-split conflicts")
+    verify_parser.add_argument("--identity-not-applicable", action="append", default=[],
+                               choices=("group_id", "source_document_id"), help="Explicitly exempt an inapplicable identity field")
     near_parser = commands.add_parser("near-duplicates", help="Candidate report for manual cross-split review")
     near_parser.add_argument("--dataset-dir", required=True, type=Path)
     near_parser.add_argument("--threshold", type=float, default=0.85)
@@ -244,7 +248,9 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
             return 2 if report["status"] == "BLOCKED" else 0
         if args.command == "verify":
-            report = verify_manifest(args.dataset_dir, reject_cross_split=args.reject_cross_split)
+            report = verify_manifest(args.dataset_dir, reject_cross_split=args.reject_cross_split,
+                                     require_split_identities=args.require_split_identities,
+                                     identity_exemptions=args.identity_not_applicable)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.command == "near-duplicates":

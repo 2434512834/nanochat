@@ -17,7 +17,7 @@ from zh_test_helpers import read_training_rows
 
 
 def recipe(*selected):
-    cfg = parse_training_row(Path("runs/zh_tracks.json").read_bytes())
+    cfg = parse_training_row(Path("configs/training/zh_tracks.json").read_bytes())
     cfg["data"]["groups"] = {s: 2 for s in cfg["data"]["groups"]}
     return select_tracks(cfg, selected)
 
@@ -66,7 +66,7 @@ def test_applied_rewards_are_private_and_post_uses_mixed(tmp_path):
         assert result["correct"] is (None if row["review_required"] else True)
         cut = score_turn(row, answer, dict(completion=answer, finish_reason="length"))
         assert cut["components"]["reward"] == 0
-    settings = parse_training_row(Path("runs/zh_post.json").read_bytes())
+    settings = parse_training_row(Path("configs/training/zh_post.json").read_bytes())
     plan = compile_post(settings, root, {}, tmp_path / "post", ["preference", "rlvr"])
     assert "--verifier=mixed" in plan["stages"][1]["args"]
 

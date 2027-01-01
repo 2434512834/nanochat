@@ -14,7 +14,7 @@ from test_checkpoint_manager import make_tokenizer, small_config
 
 
 def settings():
-    return parse_training_row(Path("runs/zh_context.json").read_bytes())
+    return parse_training_row(Path("configs/training/zh_context.json").read_bytes())
 
 
 @pytest.mark.parametrize("kind", ["multi", "update"])

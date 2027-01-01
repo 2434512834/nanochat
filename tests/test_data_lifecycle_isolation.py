@@ -95,7 +95,7 @@ def test_fragment_containment_and_short_greetings_are_distinguished(tmp_path):
         scan_fragments(shards, max_docs=2)
 
 
-def approved_corpus(tmp_path, *, name="sample"):
+def approved_corpus(tmp_path, *, name="sample", identities=True):
     from data.parquet.convert_to_parquet import convert_datasets
     from nanochat.lifecycle_isolation import audit_corpus
 
@@ -107,12 +107,96 @@ def approved_corpus(tmp_path, *, name="sample"):
         "test": "Held-out geometric puzzles with entirely unique drawings.",
     }.items():
         (source / f"{split}.jsonl").write_text(json.dumps({"text": text, "origin": split}) + "\n", encoding="utf-8")
-    config = {"datasets": [{"name": name, "path": "source", "document_id_field": "origin",
+    config = {"datasets": [{"name": name, "path": "source",
+                            **({"document_id_field": "origin", "group_field": "origin"} if identities else {}),
                             "split_files": {split: f"{split}.jsonl" for split in ("train", "val", "test")}}]}
     convert_datasets(config, tmp_path, tmp_path / "out")
     root, proof = tmp_path / "out" / name, tmp_path / "proof"
-    assert audit_corpus(root, proof)["status"] == "PASS"
+    assert audit_corpus(root, proof)["status"] == ("PASS" if identities else "INCOMPLETE")
     return root, proof
+
+
+def test_strict_lifecycle_rejects_missing_lineage(tmp_path):
+    from data.cli import main
+    from data.parquet.quality import verify_manifest
+
+    root, proof = approved_corpus(tmp_path, identities=False)
+    assert "group_id: 0/3" in json.loads((proof / "split_isolation_report.json").read_bytes())["error"]
+    with pytest.raises(ValueError, match="group_id: 0/3"):
+        verify_manifest(root, reject_cross_split=True)
+    assert main(["verify", "--dataset-dir", str(root), "--reject-cross-split"]) == 1
+    assert verify_manifest(root, reject_cross_split=True, require_split_identities=False)["status"] == "ok"
+    with pytest.raises(ValueError, match="group_id: 0/3"):
+        verify_manifest(root, require_split_identities=True, identity_exemptions=("source_document_id",))
+    evidence = verify_manifest(root, require_split_identities=True,
+                               identity_exemptions=("group_id", "source_document_id"))["split_identities"]
+    assert evidence == {"total_rows": 3, "represented_rows": {"group_id": 0, "source_document_id": 0},
+                        "exemptions": ["group_id", "source_document_id"]}
+
+
+def test_tokenizer_rejects_two_train_paths_to_the_same_shard(tmp_path):
+    train, val = tmp_path / "train", tmp_path / "val"
+    train.mkdir()
+    val.mkdir()
+    source = train / "source.parquet"
+    pq.write_table(pa.table({"text": ["training text"]}), source)
+    pq.write_table(pa.table({"text": ["validation text"]}), val / "part.parquet")
+    hardlink = train / "hardlink.parquet"
+    hardlink.hardlink_to(source)
+    with pytest.raises(ValueError, match="aliases another Train shard"):
+        sampling_inputs([tmp_path])
+    assert "aliases another shard" in audit_split_isolation(tmp_path, check_text=False)["error"]
+    hardlink.unlink()
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="Dataset directory was supplied more than once"):
+        sampling_inputs([tmp_path, alias], ["original", "alias"])
+
+
+def test_tokenizer_detects_a_replaced_input_before_publication(tmp_path, monkeypatch, capsys):
+    from nanochat.tokenizer import RustBPETokenizer
+    from scripts.tok_train import main
+
+    data = tmp_path / "data"
+    write_splits(data, train=[{"text": "source material for the small tokenizer"}],
+                 val=[{"text": "reserved for validation"}])
+    output = tmp_path / "tokenizer"
+    fit = RustBPETokenizer.train_from_iterator
+
+    def replace_after_fit(*args, **kwargs):
+        trained = fit(*args, **kwargs)
+        replacement = tmp_path / "replacement.parquet"
+        pq.write_table(pa.table({"text": ["different corpus"]}), replacement)
+        replacement.replace(data / "train" / "part.parquet")
+        return trained
+
+    monkeypatch.setattr(RustBPETokenizer, "train_from_iterator", staticmethod(replace_after_fit))
+    monkeypatch.setenv("NANOCHAT_STRICT_DATA_ISOLATION", "1")
+    with pytest.raises(SystemExit) as error:
+        main(["--dataset-path", str(data), "--output-dir", str(output), "--vocab-size", "272"])
+    assert error.value.code == 2
+    assert "Strict tokenizer training requires --data-isolation-report" in capsys.readouterr().err
+    monkeypatch.delenv("NANOCHAT_STRICT_DATA_ISOLATION")
+    with pytest.raises(SystemExit) as error:
+        main(["--dataset-path", str(data), "--output-dir", str(output), "--vocab-size", "272"])
+    assert error.value.code == 2
+    assert "Tokenizer source shard changed during sampling" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_strict_lifecycle_blocks_an_old_report_without_coverage(tmp_path):
+    from data.parquet.quality import verify_manifest
+    from nanochat.lifecycle_isolation import bind_report
+
+    root, proof = approved_corpus(tmp_path)
+    with pytest.raises(ValueError, match="Identity exemption for group_id"):
+        verify_manifest(root, reject_cross_split=True, identity_exemptions=("group_id",))
+    path = proof / "split_isolation_report.json"
+    report = json.loads(path.read_bytes())
+    del report["split_identities"]
+    path.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete split identity coverage"):
+        bind_report(path, audit_split_isolation(root, check_text=False))
 
 
 @pytest.mark.parametrize("artifact", ["shard", "manifest", "near-review"])

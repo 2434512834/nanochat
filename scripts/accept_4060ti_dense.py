@@ -111,8 +111,8 @@ def compare_updates(left, right, count, keys):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("runs/4060ti_dense.yaml"))
-    parser.add_argument("--cycle", type=Path, default=Path("runs/4060ti_dense_cycle.json"))
+    parser.add_argument("--config", type=Path, default=Path("configs/training/4060ti_dense.yaml"))
+    parser.add_argument("--cycle", type=Path, default=Path("configs/training/4060ti_dense_cycle.json"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--smoke-lccc", type=Path,
                         help="Use an existing isolated LCCC subset and label evidence as a smoke run")

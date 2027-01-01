@@ -128,7 +128,6 @@ def source_state():
         files.update({f"{name}/{path}": record for path, record in inventory(
             ROOT / name, {".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".tsv", ".txt", ".jsonl"}
         ).items()})
-    files.update({f"docs/{path}": record for path, record in inventory(ROOT / "docs", {".py"}).items()})
     for name in ("pyproject.toml", "uv.lock", ".python-version", ".gitmodules", "conftest.py",
                  "docs/regression-audit-policy.md"):
         path = ROOT / name

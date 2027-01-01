@@ -63,7 +63,7 @@ def test_view_fails_closed(tmp_path, excluded, match):
 
 
 def test_strict_restart_rechecks_pool(tmp_path, monkeypatch):
-    spec = strict.read(Path("runs/strict_cycle.json"))
+    spec = strict.read(Path("configs/training/strict_cycle.json"))
     spec = dict(run_dir=str(tmp_path), stages=[dict(mode="tokenizer"), dict(mode="base", steps=1)],
                 strict_policy=strict.read(Path(spec["strict_policy"])), evaluations=spec["evaluations"])
     best = dict(dir="d", step=1, checkpoint_id="bound", mean=.8)

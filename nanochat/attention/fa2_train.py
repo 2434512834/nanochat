@@ -45,7 +45,7 @@ def preflight_packed_fa2(model, device):
         raise ValueError("FA2 packed preflight needs two input positions")
     for block, window in zip(model.transformer.h, model.window_sizes, strict=True):
         attn = block.attn
-        deterministic = bool(attn.fa2_deterministic)
+        deterministic = bool(getattr(attn, "fa2_deterministic", False))
         signature = (window, deterministic, attn.n_head, attn.n_kv_head, attn.head_dim)
         if signature in windows:
             continue

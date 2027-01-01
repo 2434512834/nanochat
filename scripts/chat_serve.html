@@ -1,357 +1,118 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f7f7fa">
-<title>Nanochat · 推理工作台</title>
+<title>Nanochat</title>
 <style>
-:root { color-scheme: light; font: 15px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; color: #201d34; background: #f7f7fa; --muted: #625f75; --border: #e6e3ee; --accent: #5438c3; }
-* { box-sizing: border-box; }
-body { margin: 0; }
-button, textarea, input { font: inherit; }
-button { cursor: pointer; }
-button:disabled { opacity: .5; cursor: default; }
-button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #775ded; outline-offset: 3px; }
-[hidden] { display: none !important; }
-header { background: white; border-bottom: 1px solid var(--border); }
-.bar, main { width: min(1380px, calc(100% - 80px)); margin: auto; }
-.bar { min-height: 68px; display: flex; align-items: center; gap: 12px; }
-.mark { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; background: #282044; color: #d1bfff; font-size: 21px; }
-.brand { font-size: 17px; letter-spacing: -.03em; }
-.bar .divider { width: 1px; height: 20px; background: var(--border); margin-inline: 5px; }
-.muted, .subtitle, .label, small { color: var(--muted); }
-.local { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: #3b3651; }
-.local::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #7153d6; }
-main { padding-block: 36px 44px; }
-h1, h2, p { margin: 0; }
-h1 { font-size: clamp(27px, 3vw, 38px); line-height: 1.2; letter-spacing: -.045em; }
-.subtitle { margin-top: 7px; font-size: 14px; }
-.grid { display: grid; grid-template-columns: minmax(0, 1fr) 344px; align-items: start; gap: 22px; margin-top: 24px; }
-.workspace, .settings { background: white; border: 1px solid var(--border); border-radius: 18px; }
-.workspace { min-height: 655px; display: flex; flex-direction: column; overflow: hidden; }
-.panel-head { min-height: 62px; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border); }
-h2 { font-size: 15px; letter-spacing: -.015em; }
-.actions { display: flex; align-items: center; gap: 8px; }
-.secondary { border: 1px solid var(--border); border-radius: 9px; color: #3f3957; background: white; padding: 7px 11px; font-size: 13px; }
-.secondary:hover:not(:disabled) { background: #f1edff; }
-.run { flex: 1; padding: 26px; min-height: 330px; display: flex; flex-direction: column; }
-.empty { margin: auto; width: min(100%, 540px); padding-block: 18px; }
-.empty .mark { width: 50px; height: 50px; background: #eee8ff; color: var(--accent); font-size: 29px; border-radius: 14px; margin-bottom: 16px; }
-.empty h2 { font-size: 23px; letter-spacing: -.04em; }
-.suggestions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin-top: 22px; }
-.suggestion { min-height: 70px; text-align: left; display: flex; flex-direction: column; justify-content: center; gap: 4px; border: 1px solid var(--border); padding: 9px 12px; border-radius: 11px; background: #faf9fd; color: #362957; }
-.suggestion:hover { border-color: #aa98ef; background: #f2edff; }
-.suggestion span { font-size: 12px; color: var(--muted); }
-.turn { width: min(100%, 760px); margin: 0 auto; }
-.turn + .turn { margin-top: 24px; }
-.turn-title { font-size: 12px; font-weight: 700; color: #514668; margin-bottom: 7px; }
-.turn p, pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
-.turn p { padding: 11px 15px; border-radius: 11px; background: #f2eeff; }
-.answer { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
-.answer .turn-title { margin: 0; }
-pre { min-height: 24px; }
-form { padding: 14px 20px 17px; border-top: 1px solid var(--border); }
-.composer { border: 1px solid #dcd5ef; border-radius: 13px; background: #fcfbff; }
-.composer:focus-within { border-color: #8c73e4; box-shadow: 0 0 0 3px #eee8ff; }
-textarea { display: block; width: 100%; min-height: 82px; max-height: 280px; padding: 12px 14px; resize: vertical; border: 0; border-radius: 13px; background: transparent; color: inherit; }
-textarea:focus-visible { outline: none; }
-.compose-bar { display: flex; align-items: center; gap: 8px; padding: 0 9px 9px 13px; }
-#status { font-size: 12px; overflow-wrap: anywhere; }
-#status[data-error="true"] { color: #a12141; }
-.primary { border: 0; border-radius: 9px; color: white; background: var(--accent); font-weight: 650; padding: 8px 15px; margin-left: auto; white-space: nowrap; }
-.primary:hover:not(:disabled) { background: #4329a9; }
-aside { display: grid; gap: 16px; }
-.performance { padding: 20px; color: #f7f4ff; background: #242039; border: 1px solid #30294a; border-radius: 18px; }
-.performance header { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: transparent; border: 0; }
-.performance header span { font-size: 11px; color: #cec2f6; }
-dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 13px 0 11px; gap: 1px; background: #4b4267; border: 1px solid #4b4267; border-radius: 11px; overflow: hidden; }
-dl div { padding: 10px 11px; min-width: 0; background: #302847; }
-dt { font-size: 11px; color: #d0c7e8; }
-dd { margin: 3px 0 0; font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.25; overflow-wrap: anywhere; }
-dd span { font-size: 10px; color: #d8c3ff; font-weight: 400; }
-.performance small { display: block; color: #c9c0dd; font-size: 11px; }
-.settings { padding: 15px 17px 17px; }
-.setting-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 10px; }
-.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.settings label { display: grid; gap: 4px; font-size: 12px; color: #49435e; }
-.settings input { width: 100%; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 7px; background: #faf9fd; padding: 5px 8px; color: #201d34; }
-.settings small { display: block; margin-top: 10px; font-size: 11px; }
-@media (max-width: 900px) { .bar, main { width: calc(100% - 40px); } .grid { grid-template-columns: minmax(0, 1fr) 298px; gap: 14px; } .run { padding: 18px; } }
-@media (max-width: 700px) { .grid { grid-template-columns: minmax(0, 1fr); } main { padding-top: 24px; } .workspace { min-height: 510px; } .run { min-height: 280px; } }
-@media (max-width: 420px) { .bar, main { width: calc(100% - 24px); } .suggestions { grid-template-columns: 1fr; } .suggestion { min-height: 46px; } .bar .muted, .bar .divider { display: none; } }
+  :root { color-scheme: light dark; font: 17px system-ui, sans-serif; }
+  main { max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+  article { padding: .8rem 1rem; margin: .75rem 0; border: 1px solid GrayText; border-radius: .6rem; }
+  article p { margin: .4rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  form { display: grid; gap: .65rem; margin-top: 1.5rem; }
+  textarea, button { font: inherit; padding: .6rem; }
+  .actions { display: flex; gap: .5rem; }
 </style>
-</head>
-<body>
-<header>
-  <div class="bar">
-    <span class="mark" aria-hidden="true">✦</span><strong class="brand">Nanochat</strong>
-    <span class="divider"></span><span class="muted">Playground</span>
-    <span class="local">本地推理</span>
-  </div>
-</header>
 <main>
-  <h1>推理工作台</h1>
-  <p class="subtitle">测试提示词、调节采样参数，查看每次生成的性能。</p>
-  <div class="grid">
-    <section class="workspace" aria-labelledby="workspace-title">
-      <div class="panel-head">
-        <h2 id="workspace-title">推理预览</h2>
-        <div class="actions">
-          <button class="secondary" type="button" id="retry" disabled>重新生成</button>
-          <button class="secondary" type="button" id="clear" disabled>清空</button>
-        </div>
-      </div>
-      <div class="run">
-        <div class="empty" id="empty">
-          <span class="mark" aria-hidden="true">✧</span>
-          <h2>试一条提示词</h2>
-          <div class="suggestions">
-            <button class="suggestion" type="button" data-prompt="用三句话解释什么是 KV Cache。">解释概念<span>KV Cache</span></button>
-            <button class="suggestion" type="button" data-prompt="写一个 Python 函数，统计列表中每个元素出现的次数。">代码生成<span>Python 计数</span></button>
-            <button class="suggestion" type="button" data-prompt="苹果 3 元一个，买 4 个后给了 20 元，应找回多少钱？简要说明。">数学推理<span>计算找零</span></button>
-          </div>
-        </div>
-        <article class="turn" id="prompt-turn" hidden>
-          <h3 class="turn-title">提示词</h3><p id="sent-prompt"></p>
-        </article>
-        <article class="turn" id="answer-turn" hidden>
-          <div class="answer"><h3 class="turn-title">Nanochat</h3><button class="secondary" id="copy" type="button" disabled>复制</button></div>
-          <pre id="output"></pre>
-        </article>
-      </div>
-      <form id="inference">
-        <div class="composer">
-          <textarea id="prompt" aria-label="提示词" placeholder="输入提示词…" required></textarea>
-          <div class="compose-bar">
-            <span id="status" class="muted" role="status">Ctrl / ⌘ + Enter 生成</span>
-            <button class="primary" id="generate" type="submit">生成 ↑</button>
-            <button class="primary" type="button" id="stop" hidden>停止</button>
-          </div>
-        </div>
-      </form>
-    </section>
-    <aside aria-label="性能与采样">
-      <section class="performance" aria-labelledby="metrics">
-        <header><h2 id="metrics">Inference Performance</h2><span id="measurement">等待生成</span></header>
-        <dl>
-          <div><dt>TTFT</dt><dd id="ttft_ms">—</dd></div>
-          <div><dt>Generation Speed</dt><dd id="generation_tokens_per_second">—</dd></div>
-          <div><dt>Decode TPOT</dt><dd id="decode_tpot_ms">—</dd></div>
-          <div><dt>Peak VRAM</dt><dd id="peak_vram_bytes">—</dd></div>
-          <div><dt>Prompt Tokens</dt><dd id="prompt_tokens">—</dd></div>
-          <div><dt>Generated Tokens</dt><dd id="generated_tokens">—</dd></div>
-        </dl>
-        <small>TTFT 含服务端排队。Peak VRAM 为 PyTorch CUDA 峰值分配量。</small>
-      </section>
-      <section class="settings" aria-labelledby="settings-title">
-        <div class="setting-title"><h2 id="settings-title">采样参数</h2><button class="secondary" id="reset" type="reset" form="inference" >重置参数</button></div>
-        <div class="settings-grid">
-          <label>Max New Tokens<input form="inference" id="max_new_tokens" type="number" min="1" step="1" placeholder="服务默认"></label>
-          <label>Temperature<input form="inference" id="temperature" type="number" min="0" step="any" value="0"></label>
-          <label>Top P<input form="inference" id="top_p" type="number" min="0" max="1" step="any" value="1"></label>
-          <label>Top K<input form="inference" id="top_k" type="number" min="1" step="1" placeholder="不限"></label>
-          <label>Seed<input form="inference" id="seed" type="number" min="0" max="9007199254740991" step="1" value="42"></label>
-          <label>Repetition Penalty<input form="inference" id="repetition_penalty" type="number" min="0" step="any" value="1.1"></label>
-        </div>
-        <small>Temperature 为 0 时使用确定性解码。</small>
-      </section>
-    </aside>
-  </div>
+  <h1>Nanochat</h1>
+  <p id="status" role="status"></p>
+  <section id="history" aria-label="对话"></section>
+  <form>
+    <label for="input">消息</label>
+    <textarea id="input" rows="3" required></textarea>
+    <div class="actions">
+      <button id="send" disabled>发送</button>
+      <button id="reset" type="button">新对话</button>
+    </div>
+  </form>
 </main>
 <script>
-const byId = (id) => document.getElementById(id);
-const form = byId("inference");
-const promptInput = byId("prompt");
-const output = byId("output");
-const status = byId("status");
-const settings = ["max_new_tokens", "temperature", "top_p", "top_k", "seed", "repetition_penalty"];
-const metrics = {
-  ttft_ms: [2, "ms"],
-  generation_tokens_per_second: [2, "tok/s"],
-  decode_tpot_ms: [2, "ms/tok"],
-  peak_vram_bytes: [1, "MiB", 2 ** 20],
-  prompt_tokens: [0, ""],
-  generated_tokens: [0, ""],
-};
-let current = null;
-let lastPrompt = "";
+  const form = document.querySelector("form");
+  const status = document.querySelector("#status");
+  const history = document.querySelector("#history");
+  const input = document.querySelector("#input");
+  const send = document.querySelector("#send");
+  const reset = document.querySelector("#reset");
+  const messages = [];
+  let model;
 
-function message(text, error = false) {
-  status.textContent = text;
-  status.dataset.error = error;
-}
-
-function showPerformance(values = {}) {
-  for (const [key, [digits, unit, scale = 1]] of Object.entries(metrics)) {
-    const cell = byId(key);
-    const value = values[key];
-    cell.textContent = value == null ? "—" : (value / scale).toFixed(digits);
-    if (value != null && unit) {
-      const suffix = document.createElement("span");
-      suffix.textContent = " " + unit;
-      cell.append(suffix);
-    }
-  }
-}
-
-function showRun(prompt) {
-  lastPrompt = prompt;
-  byId("empty").hidden = Boolean(prompt);
-  byId("prompt-turn").hidden = !prompt;
-  byId("answer-turn").hidden = !prompt;
-  byId("sent-prompt").textContent = prompt;
-  output.textContent = "";
-  byId("copy").disabled = true;
-  byId("retry").disabled = !prompt;
-  byId("clear").disabled = !prompt;
-  showPerformance();
-}
-
-function setRunning(running) {
-  byId("generate").hidden = running;
-  byId("stop").hidden = !running;
-  byId("stop").disabled = false;
-  byId("retry").disabled = running || !lastPrompt;
-  byId("clear").disabled = running || !lastPrompt;
-}
-
-function trimRepeatedEnding(text) {
-  const end = text.trimEnd().length;
-  for (let width = 4; width <= Math.min(64, Math.floor(end / 4)); width += 1) {
-    const start = end - 4 * width;
-    const fragment = text.slice(start, start + width);
-    if (fragment.trim().length >= 3 && text.slice(start, end) === fragment.repeat(4)) {
-      return text.slice(0, start + width).trimEnd();
-    }
-  }
-  return null;
-}
-
-async function readGeneration(reader) {
-  let pending = "";
-  let generated = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("生成流提前结束。");
-    pending += value;
-    const lines = pending.split("\n");
-    pending = lines.pop();
-    for (const line of lines) {
-      if (!line) continue;
-      const chunk = JSON.parse(line);
-      if (chunk.error) throw new Error(chunk.error);
-      if (typeof chunk.text === "string") {
-        const trimmed = trimRepeatedEnding(chunk.text);
-        output.textContent = trimmed ?? chunk.text;
-        if (trimmed !== null) return "repetition";
-      }
-      if (chunk.finish_reason) {
-        showPerformance(chunk.performance);
-        return chunk.finish_reason;
-      }
-      generated += 1;
-      showPerformance({ ttft_ms: chunk.time_to_first_token * 1000, generated_tokens: generated });
-    }
-  }
-}
-
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (current) return;
-  if (!promptInput.value.trim()) {
-    message("请输入提示词。", true);
-    promptInput.focus();
-    return;
-  }
-  const request = { prompt: promptInput.value };
-  for (const key of settings) {
-    const input = byId(key);
-    if (input.value !== "") request[key] = input.valueAsNumber;
-  }
-  current = new AbortController();
-  showRun(request.prompt);
-  setRunning(true);
-  message("正在生成…");
-  byId("measurement").textContent = "采集中";
-  try {
-    const response = await fetch("/generate?stream=text", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
-      signal: current.signal,
-    });
-    if (!response.ok) {
-      const errorPage = new DOMParser().parseFromString(await response.text(), "text/html");
-      throw new Error(errorPage.querySelector("p")?.textContent || "HTTP " + response.status);
-    }
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let reason;
+  async function loadModel() {
     try {
-      reason = await readGeneration(reader);
-    } finally {
-      await reader.cancel().catch(() => {});
+      const response = await fetch("/v1/models");
+      if (!response.ok) throw new Error("无法读取模型列表");
+      model = (await response.json()).data[0].id;
+      status.textContent = model;
+      send.disabled = false;
+    } catch (error) {
+      status.textContent = error.message;
     }
-    byId("measurement").textContent = "本次请求";
-    if (reason === "repetition") {
-      message("检测到重复输出，已提前停止。");
-    } else {
-      message(reason === "length" ? "已达到生成长度上限" : "生成完成");
-    }
-  } catch (error) {
-    if (current.signal.aborted) {
-      byId("measurement").textContent = "已停止";
-      message("已停止生成");
-    } else {
-      byId("measurement").textContent = "请求失败";
-      message("生成失败 · " + error.message, true);
-    }
-  } finally {
-    current = null;
-    byId("copy").disabled = !output.textContent;
-    setRunning(false);
   }
-});
 
-promptInput.addEventListener("keydown", (event) => {
-  if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+  function addMessage(label, content) {
+    const article = document.createElement("article");
+    const heading = document.createElement("strong");
+    const text = document.createElement("p");
+    heading.textContent = label;
+    text.textContent = content;
+    article.append(heading, text);
+    history.append(article);
+    return text;
+  }
+
+  reset.onclick = () => {
+    messages.length = 0;
+    history.replaceChildren();
+    input.value = "";
+    status.textContent = model || "";
+    input.focus();
+  };
+
+  form.onsubmit = async (event) => {
     event.preventDefault();
-    form.requestSubmit();
-  }
-});
-for (const button of document.querySelectorAll("[data-prompt]")) {
-  button.addEventListener("click", () => {
-    promptInput.value = button.dataset.prompt;
-    promptInput.focus();
-  });
-}
-byId("stop").addEventListener("click", () => {
-  byId("stop").disabled = true;
-  current?.abort();
-});
-byId("retry").addEventListener("click", () => {
-  promptInput.value = lastPrompt;
-  form.requestSubmit();
-});
-byId("clear").addEventListener("click", () => {
-  showRun("");
-  promptInput.value = "";
-  byId("measurement").textContent = "等待生成";
-  message("Ctrl / ⌘ + Enter 生成");
-  promptInput.focus();
-});
-byId("copy").addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(output.textContent);
-    message("已复制模型输出");
-  } catch {
-    message("无法访问剪贴板，请选中文本复制。", true);
-  }
-});
-form.addEventListener("reset", (event) => {
-  event.preventDefault();
-  for (const key of settings) byId(key).value = byId(key).defaultValue;
-});
+    if (send.disabled || !input.value.trim()) return;
+    const user = { role: "user", content: input.value.trim() };
+    const userText = addMessage("你", user.content);
+    const answer = addMessage(model, "");
+    send.disabled = reset.disabled = input.disabled = true;
+    status.textContent = "生成中";
+    try {
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages: [...messages, user], stream: true }),
+      });
+      if (!response.ok) throw new Error((await response.json()).error.message);
+      let pending = "";
+      let done = false;
+      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+        pending += chunk;
+        let boundary;
+        while ((boundary = pending.indexOf("\n\n")) !== -1) {
+          const data = pending.slice(0, boundary).slice(6);
+          pending = pending.slice(boundary + 2);
+          if (data === "[DONE]") {
+            done = true;
+            break;
+          }
+          const parsed = JSON.parse(data);
+          if (parsed.error) throw new Error(parsed.error.message);
+          answer.append(parsed.choices[0].delta.content || "");
+        }
+        if (done) break;
+      }
+      if (!done) throw new Error("生成连接提前关闭");
+      messages.push(user, { role: "assistant", content: answer.textContent });
+      input.value = "";
+      status.textContent = model;
+    } catch (error) {
+      userText.parentElement.remove();
+      answer.parentElement.remove();
+      status.textContent = error.message;
+    } finally {
+      send.disabled = reset.disabled = input.disabled = false;
+      input.focus();
+    }
+  };
+
+  loadModel();
 </script>
-</body>
 </html>

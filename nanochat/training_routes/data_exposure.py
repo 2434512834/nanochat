@@ -213,23 +213,36 @@ def _check_base_training(path, held_out, *, train):
                 held_out.add(("compact_prompt", compact_hash(prompt)))
         return
 
-    lineage_index, prompts, compact = set(), set(), set()
-    for kind, value in held_out:
+    for line, keys in matching_base_rows(path, held_out):
+        document_match = any(kind not in {"prompt", "compact", "compact_prompt"} for kind, _ in keys)
+        reason = "document" if document_match else "prompt or compact"
+        raise ValueError(f"Historical PRETRAIN_TRAIN {path}:{line}: Validation leakage ({reason})")
+
+
+def matching_base_rows(path, protected_keys):
+    """Stream the identities shared by a Base shard and the protected examples."""
+    lineage_index, prompts, compact = set(), set(), {}
+    for kind, value in protected_keys:
         if kind == "prompt":
             prompts.add(value)
         elif kind in {"compact", "compact_prompt"}:
-            compact.add(bytes.fromhex(value))
+            compact.setdefault(bytes.fromhex(value), []).append((kind, value))
         else:
             lineage_index.add((kind, value))
     for line, (text, lineage, turns) in enumerate(_base_rows(path), 1):
-        if not lineage_index.isdisjoint(lineage):
-            raise ValueError(f"Historical PRETRAIN_TRAIN {path}:{line}: Validation leakage (document)")
+        matches = lineage_index.intersection(lineage)
         for value in (text, *turns):
             normalized = unicodedata.normalize("NFKC", required_text(value, "document or turn"))
             words = normalized.split()
-            if (prompts and hashlib.sha256(" ".join(words).encode()).digest() in prompts
-                    or compact and hashlib.sha256("".join(words).casefold().encode()).digest() in compact):
-                raise ValueError(f"Historical PRETRAIN_TRAIN {path}:{line}: Validation leakage (prompt or compact)")
+            if prompts:
+                prompt = hashlib.sha256(" ".join(words).encode()).digest()
+                if prompt in prompts:
+                    matches.add(("prompt", prompt))
+            if compact:
+                digest = hashlib.sha256("".join(words).casefold().encode()).digest()
+                matches.update(compact.get(digest, ()))
+        if matches:
+            yield line, matches
 
 
 def check_sources(sources, held_out, *, train):

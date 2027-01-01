@@ -227,13 +227,15 @@ def _verify_row_counts(manifest, shard_rows):
     require(manifest.get("rows_read"), total + rejected, "rows_read")
 
 
+SPLIT_IDENTITY_FIELDS = ("group_id", "source_document_id")
+
+
 def _split_identity_audit(directory, splits):
     """Count represented identities and conflicts without retaining rows in memory."""
     import pyarrow.parquet as pq
 
-    identity_columns = ("group_id", "source_document_id")
     represented_rows = Counter()
-    missing_columns = set()
+    populated_rows = Counter()
     with tempfile.TemporaryDirectory(prefix="nanochat-split-audit-") as temporary_dir:
         index = Path(temporary_dir) / "identities.sqlite3"
         with closing(sqlite3.connect(index)) as connection, connection:
@@ -248,13 +250,14 @@ def _split_identity_audit(directory, splits):
                 for shard in info["shards"]:
                     with pq.ParquetFile(directory / shard) as parquet:
                         available = set(parquet.schema_arrow.names)
-                        columns = [name for name in identity_columns if name in available]
-                        missing_columns.update(set(identity_columns) - available)
+                        columns = [name for name in SPLIT_IDENTITY_FIELDS if name in available]
                         if not columns:
                             continue
                         for batch in parquet.iter_batches(batch_size=4096, columns=columns):
                             for name, values in batch.to_pydict().items():
-                                identities = [str(value) for value in values if value]
+                                populated_rows[name] += sum(value is not None for value in values)
+                                identities = [str(value).strip() for value in values
+                                              if type(value) in (str, int) and str(value).strip() and "\0" not in str(value)]
                                 represented_rows[name] += len(identities)
                                 connection.executemany(
                                     "INSERT INTO identities (field, id, split) VALUES (?, ?, ?) "
@@ -268,24 +271,39 @@ def _split_identity_audit(directory, splits):
     total = sum(info["rows"] for info in splits.values())
     return {
         "group_cross_split_count": conflicts.get("group_id", 0),
-        "group_audit_available": 0 < represented_rows["group_id"] == total and "group_id" not in missing_columns,
+        "group_audit_available": 0 < represented_rows["group_id"] == total,
         "document_cross_split_count": conflicts.get("source_document_id", 0),
         "document_audit_available": 0 < represented_rows["source_document_id"] == total,
+        "represented_rows": {field: represented_rows[field] for field in SPLIT_IDENTITY_FIELDS},
+        "populated_rows": {field: populated_rows[field] for field in SPLIT_IDENTITY_FIELDS},
+        "total_rows": total,
     }
 
 
 def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False,
-                    shard_sha256=None) -> dict:
+                    require_split_identities: bool | None = None, identity_exemptions=(), shard_sha256=None) -> dict:
     """Read every shard and compare its bytes and size with the manifest.
 
+    Cross-split admission requires complete identities by default. Conversion
+    callers can explicitly request conflict checks on partial lineage.
     This detects accidental mutation; SHA256 does not authenticate a manifest
     against a malicious actor who can rewrite both it and the data.
     """
     import pyarrow.parquet as pq
+    from nanochat.dataset_isolation import shard_stat
+
+    if require_split_identities is None:
+        require_split_identities = reject_cross_split
+    exemptions = set(identity_exemptions)
+    if exemptions - set(SPLIT_IDENTITY_FIELDS) or (exemptions and not require_split_identities):
+        raise ValueError("Identity exemptions are only allowed for known fields in strict split verification")
+    reject_cross_split = reject_cross_split or require_split_identities
 
     directory = Path(dataset_dir).resolve()
     shard_sha256 = sha256_file if shard_sha256 is None else shard_sha256
-    manifest = parse_training_row((directory / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = directory / "manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = parse_training_row(manifest_bytes)
     if not isinstance(manifest.get("name"), str) or not manifest["name"]:
         raise ValueError("manifest has no dataset name")
     expected = manifest.get("shard_integrity")
@@ -298,10 +316,19 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
     if actual != listed:
         raise ValueError("Parquet files on disk do not match listed shards")
     shard_rows = {}
+    snapshots = {}
+    physical_shards = set()
     for relative, metadata in expected.items():
-        candidate = (directory / relative).resolve()
+        logical = directory / relative
+        candidate = logical.resolve()
         if not candidate.is_relative_to(directory) or candidate.suffix != ".parquet":
             raise ValueError(f"invalid shard path: {relative}")
+        if reject_cross_split:
+            state = shard_stat(logical)
+            if candidate != logical or state[:2] in physical_shards:
+                raise ValueError(f"Parquet shard aliases another path: {relative}")
+            physical_shards.add(state[:2])
+            snapshots[logical] = state
         _verify_file_integrity(candidate, metadata, "shard", hash_file=shard_sha256)
         count = pq.read_metadata(candidate).num_rows
         if "rows" in metadata and (type(metadata["rows"]) is not int or metadata["rows"] != count):
@@ -332,7 +359,26 @@ def verify_manifest(dataset_dir: str | Path, *, reject_cross_split: bool = False
         for kind in ("group", "document"):
             if conflicts := identities[f"{kind}_cross_split_count"]:
                 raise ValueError(f"Source {kind} identity crosses dataset splits ({conflicts} conflicting IDs)")
-    return {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
+        if (manifest_path.read_bytes() != manifest_bytes
+                or {path.relative_to(directory).as_posix() for path in directory.rglob("*.parquet")} != listed
+                or any(path.resolve() != path or shard_stat(path) != state for path, state in snapshots.items())):
+            raise ValueError("Dataset changed during split identity verification")
+    result = {"dataset": manifest["name"], "verified_shards": len(expected), "status": "ok"}
+    if require_split_identities:
+        total = identities["total_rows"]
+        covered = identities["represented_rows"]
+        if not total:
+            raise ValueError("Strict split identity audit requires a nonempty corpus")
+        for field in SPLIT_IDENTITY_FIELDS:
+            if field in exemptions:
+                if populated := identities["populated_rows"][field]:
+                    raise ValueError(f"Identity exemption for {field} requires the field to be absent in all rows: "
+                                     f"{populated}/{total} rows contain a value")
+            elif covered[field] != total:
+                raise ValueError(f"Incomplete split identity coverage for {field}: {covered[field]}/{total} rows")
+        result["split_identities"] = {"total_rows": total, "represented_rows": covered,
+                                      "exemptions": sorted(exemptions)}
+    return result
 
 
 def _publish_near_review(directory, staged_candidates, report):

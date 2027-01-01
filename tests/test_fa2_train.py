@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from nanochat.attention.fa2_train import configure_training_layers, training_backend
+from nanochat.attention.fa2_train import configure_training_layers, preflight_packed_fa2, training_backend
 from nanochat.gpt import GPT, GPTConfig
 from scripts.training_cli import base_parser
 
@@ -27,6 +27,7 @@ def test_full_fa2_packed_forward_backward():
     model = GPT(cfg).cuda()
     model.init_weights()
     model.configure_attention_backend("cuda", "fa2")
+    assert preflight_packed_fa2(model, torch.device("cuda")) == len(set(model.window_sizes))
     configure_training_layers(model, base_parser().parse_args([]))
     ids = torch.randint(256, (2, 137), device="cuda")
     docs = (torch.arange(137, device="cuda")[None, :] >=

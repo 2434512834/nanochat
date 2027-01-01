@@ -22,7 +22,7 @@ def generate(task, n=1, **kwargs):
 
 
 def template():
-    path = Path(__file__).resolve().parents[1] / "runs/specialist_mixture.json"
+    path = Path(__file__).resolve().parents[1] / "configs/training/specialist_mixture.json"
     return json.loads(path.read_text(encoding="utf8"))
 
 

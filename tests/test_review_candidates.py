@@ -181,7 +181,7 @@ def _read(path):
 
 
 def _inputs(tmp_path):
-    config = json.loads(Path("runs/review_candidates.json").read_bytes())
+    config = json.loads(Path("configs/data/review_candidates.json").read_bytes())
     config["dev_permyriad"] = 5000
     groups = {"train": [], "dev": []}
     for i in range(128):

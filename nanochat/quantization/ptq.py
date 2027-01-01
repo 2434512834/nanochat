@@ -4,7 +4,7 @@ import hashlib
 import random
 import torch
 import torch.nn.functional as F
-from data.session_identity import compact_hash
+from data.session_identity import SESSION_VERSION, compact_hash
 from nanochat.training_routes.admission import read_jsonl_snapshot
 from .codec import encode, decode, limits, parameters, normalized, groups, pack4
 
@@ -35,8 +35,16 @@ def _identities(rows):
 
 
 def corpus_identities(path, split):
-    _, rows = _corpus(path, split)
-    return _identities(rows)
+    raw, rows = _corpus(path, split)
+    return dict(sha256=hashlib.sha256(raw).hexdigest(), **_identities(rows))
+
+
+def evaluation_binding(partitions):
+    return {
+        "development_sha256": partitions["development"]["sha256"],
+        "final_sha256": partitions["final"]["sha256"],
+        "normalization_version": SESSION_VERSION,
+    }
 
 
 def require_disjoint(before, after, *, description):

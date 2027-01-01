@@ -20,7 +20,7 @@ VERIFIERS = {"logic": "logic", "math": "calculation", "science": "calculation", 
 
 
 def sources():
-    """Routing from runs/formal_cycle.json, domain_repair.json and continual/formal.json."""
+    """Routing from configs/training/formal_cycle.json, domain_repair.json and continual/formal.json."""
     for domain in VERIFIERS:
         yield f"data/formal/{domain}.jsonl", "formal", "train", domain
     yield "data/formal/validation.jsonl", "formal", "validation", ""
@@ -32,7 +32,7 @@ def sources():
         yield f"data/repair/project-{split}.jsonl", "project", split, "code"
         yield f"{TEACHER}/{split}.jsonl", "teacher", split, ""
         for domain in ("code", "math", "logic", "chinese"):
-            yield f"runs/continual/{domain}.{split}.jsonl", "continual", split, domain
+            yield f"data/continual/{domain}.{split}.jsonl", "continual", split, domain
 
 
 def _decode(raw):

@@ -216,7 +216,7 @@ def test_three_source_committed_epoch_and_two_plus_two(tmp_path, monkeypatch):
     path.write_text(json.dumps(plan))
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NANOCHAT_OPS_PLAN", "NANOCHAT_TOKENIZER_SHA256"):
         monkeypatch.delenv(name, raising=False)
-    for name, value in dict(NANOCHAT_TRAINING_OPS=str(Path("runs/training_ops_micro.json").resolve()),
+    for name, value in dict(NANOCHAT_TRAINING_OPS=str(Path("configs/training/training_ops_micro.json").resolve()),
                             NANOCHAT_OFFLINE="1", WANDB_MODE="disabled", OMP_NUM_THREADS="1",
                             MKL_NUM_THREADS="1", TORCH_COMPILE_DISABLE="1").items():
         monkeypatch.setenv(name, value)

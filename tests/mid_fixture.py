@@ -5,7 +5,7 @@ from pathlib import Path
 
 def isolated_mid_plan(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    spec = json.loads((root / "runs/formal_cycle.json").read_bytes())
+    spec = json.loads((root / "configs/training/formal_cycle.json").read_bytes())
     mid = json.loads((root / spec["mid_training"]).read_bytes())
     files = {}
 

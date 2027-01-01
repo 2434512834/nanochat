@@ -1,0 +1,20 @@
+# Single A100 candidate for controlled comparisons. Requires a pinned 13K tokenizer for reuse.
+device: cuda
+compute_dtype: bfloat16
+seed: 42
+depth: 4
+aspect_ratio: 64
+head_dim: 64
+ffn_hidden_dim: 768
+context: 1024
+batch_size: 1
+base_steps: 2000
+sft_steps: 160
+sft_save_every: 20
+sft_accumulation: 4
+eval_tokens: 32768
+max_new_tokens: 256
+tokenizer_max_chars: 20000000
+vocab_size: 13000
+answer_weights: [1.5, 2.0]
+require_pinned_tokenizer: true

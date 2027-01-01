@@ -1,4 +1,0 @@
-{"mode": "off", "tensor_sha256": "b4fc3de0111833a8d0627c102eeee2a693a8bb91bd24b5114d2fdd2e1d317fae", "supervised_tokens": 1048576, "document_ids": [0], "cache_db_count": 0, "source_document": "Gutenberg 100"}
-{"mode": "miss", "tensor_sha256": "b4fc3de0111833a8d0627c102eeee2a693a8bb91bd24b5114d2fdd2e1d317fae", "supervised_tokens": 1048576, "document_ids": [0], "cache_db_count": 1, "source_document": "Gutenberg 100"}
-{"mode": "hit", "tensor_sha256": "b4fc3de0111833a8d0627c102eeee2a693a8bb91bd24b5114d2fdd2e1d317fae", "supervised_tokens": 1048576, "document_ids": [0], "cache_db_count": 1, "source_document": "Gutenberg 100"}
-{"mode": "resume", "tensor_sha256": "b4fc3de0111833a8d0627c102eeee2a693a8bb91bd24b5114d2fdd2e1d317fae", "supervised_tokens": 1048576, "document_ids": [0], "cache_db_count": 1, "source_document": "Gutenberg 100"}

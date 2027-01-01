@@ -1,0 +1,40 @@
+{
+  "seed": 42,
+  "min_ratio": 0.1,
+  "max_ratio": 0.4,
+  "kd_weight": 0.5,
+  "temperature": 2.0,
+  "teacher": "source",
+  "retries": 2,
+  "retry_factor": 0.5,
+  "domains": {
+    "chinese": {
+      "train": "../../../data/continual/chinese.train.jsonl",
+      "validation": "../../../data/continual/chinese.validation.jsonl",
+      "weight": 1,
+      "max_drop": 0.03,
+      "max_loss_increase": 0.1
+    },
+    "math": {
+      "train": "../../../data/continual/math.train.jsonl",
+      "validation": "../../../data/continual/math.validation.jsonl",
+      "weight": 1,
+      "max_drop": 0.02,
+      "max_loss_increase": 0.1
+    },
+    "code": {
+      "train": "../../../data/continual/code.train.jsonl",
+      "validation": "../../../data/continual/code.validation.jsonl",
+      "weight": 1,
+      "max_drop": 0.03,
+      "max_loss_increase": 0.1
+    },
+    "logic": {
+      "train": "../../../data/continual/logic.train.jsonl",
+      "validation": "../../../data/continual/logic.validation.jsonl",
+      "weight": 1,
+      "max_drop": 0.02,
+      "max_loss_increase": 0.1
+    }
+  }
+}

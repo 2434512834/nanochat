@@ -504,10 +504,9 @@ def test_missing_interpreter_and_dataset_do_not_start_a_stage(tmp_path, monkeypa
     assert "--dataset" in acceptance.read_json(report)[0]["error"]
 
 
-def test_public_shell_exit_is_preserved_through_tee(tmp_path):
+def test_public_cli_exit_is_preserved_through_tee(tmp_path):
     checkout = tmp_path / "checkout"
-    for name in ("runs/final_single_gpu_acceptance.sh", "scripts/reproduce_final_acceptance.sh",
-                 "scripts/final_single_gpu_acceptance.py"):
+    for name in ("scripts/final_single_gpu_acceptance.py",):
         target = checkout / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(acceptance.ROOT / name, target)
@@ -525,15 +524,15 @@ fi
     log = tmp_path / "tee.log"
     result = subprocess.run(
         ["bash", "-o", "pipefail", "-c",
-         'bash runs/final_single_gpu_acceptance.sh --work "$1" --python "$2" --device cpu --stage collect | tee "$3"',
-         "p01-test", str(work), str(interpreter), str(log)], cwd=checkout,
+         '"$4" -m scripts.final_single_gpu_acceptance --work "$1" --python "$2" --device cpu --stage collect | tee "$3"',
+         "p01-test", str(work), str(interpreter), str(log), sys.executable], cwd=checkout,
         env={**os.environ, "NANOCHAT_RUNNER_PYTHON": sys.executable}, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 7 and log.is_file()
     receipt = acceptance.read_json(work / "stages" / "collect.json")
     assert receipt["status"] == "failed" and receipt["commands"][0]["exit_code"] == 7
     verification = subprocess.run(
-        ["bash", "runs/final_single_gpu_acceptance.sh", "--work", str(work), "--python", str(interpreter),
+        [sys.executable, "-m", "scripts.final_single_gpu_acceptance", "--work", str(work), "--python", str(interpreter),
          "--device", "cpu", "--stage", "collect", "--verify-existing"], cwd=checkout,
         env={**os.environ, "NANOCHAT_RUNNER_PYTHON": sys.executable}, capture_output=True, text=True, timeout=60,
     )

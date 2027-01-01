@@ -9,6 +9,10 @@ eval_bundle/
 
 # Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Local setup
 CLAUDE.md
@@ -16,29 +20,52 @@ wandb/
 
 # Local backups and exported bundles
 /.local-pull-backup/
+/.qwen-followup/
 /nanochat-*.tar.gz
 /nanochat-*.zip
 /nanochat-*.zip.sha256
 /muon-*-results-*.tar.gz
 
+# Local migration scripts and command captures
+/.shell-migration-*.py
+/.sync_ampere_tmp.py
+/--help
+/=4.18
+/muon_gdn_ab.csv
+/muon_local_ab.csv
+/work_items.csv
+/docs/*.local-before-*.md
+
 # Local training data
+/data-local/
 /data/base/
 /data/dialogue/
 /data/mid/
 /data/mid_reviewed/
 /data/mid_specialist/
 
-# Run artifacts only. Keep reproduction scripts, patches and notes visible.
-/outputs/**/*.pt
-/outputs/**/*.bin
-/outputs/**/*.parquet
-/outputs/**/*.json
-/outputs/**/*.jsonl
-/outputs/**/*.log
-/outputs/**/*.lock
-/outputs/**/*.xml
-/outputs/**/*.tar.gz
-# Windows Git cannot traverse the reserved AUX path used by these runs.
-/outputs/skill_transfer_*/aux/
-/outputs/scale-pilot/
-/outputs/**/node_modules/
+# Generated runs and local audit bundles
+/artifacts/
+/outputs/
+/reports/
+/docs/branch_validation/
+/docs/llm_training_audit/
+/docs/moe_expert_audit/
+/docs/training_algorithm_audit/
+/实验报告/
+/checkpoints/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.log
+*.prof
+.coverage
+htmlcov/
+/dist/
+/build/
+*.egg-info/
+/experiments/modifier/generated.jsonl
+/experiments/modifier/results.json

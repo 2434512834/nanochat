@@ -67,7 +67,7 @@ def test_extension_requires_full_length_in_primary_train():
 
 def test_levels_and_probe_evidence():
     tok = make_tokenizer()
-    spec = json.loads(Path("runs/context_curriculum.example.json").read_bytes())
+    spec = json.loads(Path("configs/training/context_curriculum.example.json").read_bytes())
     stages = validate(spec)
     assert [
         int(next(a.split("=")[1] for a in s["args"] if a.startswith("--extend-context-to")))
@@ -152,7 +152,7 @@ def test_real_cpt_and_context_probe(tmp_path, monkeypatch):
     assert report["failures"]
 
 def test_8k_context_plan():
-    spec = json.loads(Path("runs/context_8k.example.json").read_bytes())
+    spec = json.loads(Path("configs/training/context_8k.example.json").read_bytes())
     stages = validate(spec)
     assert "--context-overlap=256" in stages[1]["args"]
     assert [s["args"][0] for s in stages[2:]] == ["--extend-context-to=4096", "--extend-context-to=8192"]

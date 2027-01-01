@@ -4,6 +4,7 @@ Only one local partition is prepared per rank. Rendering happens once, before
 the LR horizon is chosen; the training packer then reads those exact results.
 """
 
+from array import array
 from collections import Counter
 import hashlib
 import json
@@ -464,6 +465,7 @@ class PreparedExamples:
             content = hashlib.sha256()
             accepted = examples = 0
             reasons = Counter()
+            lengths = array("Q")
             for index, payload in self.connection.execute("SELECT logical_id, payload FROM examples ORDER BY logical_id"):
                 if index != identity["rank"] + examples * identity["world_size"]:
                     raise ValueError("SFT admission cache logical indices differ")
@@ -475,7 +477,9 @@ class PreparedExamples:
                 content.update(len(data).to_bytes(8, "big"))
                 content.update(data)
                 examples += 1
-                accepted += rendered is not None
+                if rendered is not None:
+                    accepted += 1
+                    lengths.append(len(rendered[0]))
                 if reason is not None:
                     reasons[reason] += 1
             actual = {
@@ -486,6 +490,7 @@ class PreparedExamples:
             if actual != self.plan or _file_identity(self.path) != before:
                 raise ValueError("SFT admission cache content differs from its plan")
             _reject_sidecars(self.path)
+            self._lengths = lengths
         except Exception:
             self.close()
             raise
@@ -514,6 +519,13 @@ class PreparedExamples:
         reader = copy(self)
         reader.connection = sqlite3.connect(self.path.as_uri() + "?mode=ro&immutable=1", uri=True)
         return reader
+
+    def packing_lengths(self):
+        """Iterate only admitted lengths in the verified shard order."""
+        _reject_sidecars(self.path)
+        if _file_identity(self.path) != self.identity:
+            raise ValueError("SFT admission cache changed before counting packed batches")
+        return iter(self._lengths)
 
     def get(self, index):
         _reject_sidecars(self.path)

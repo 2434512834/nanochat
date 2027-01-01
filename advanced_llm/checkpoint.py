@@ -10,7 +10,7 @@ import tempfile
 import torch
 
 from .config import unique
-from scripts.bench_dense_zh import digest
+from nanochat.corpus.fixed_batches import digest
 
 
 def publish(path, data):

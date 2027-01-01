@@ -83,7 +83,7 @@ def test_validation_restores_mode(training, fail):
 
 
 def test_example_sft_batch_matches_long_context():
-    stages = json.loads(Path("runs/training_cycle.example.json").read_bytes())["stages"]
+    stages = json.loads(Path("configs/training/training_cycle.example.json").read_bytes())["stages"]
     context = [s for s in stages if s["mode"] == "context"][-1]
     capacity, = [int(a.split("=")[1]) for a in context["args"] if a.startswith("--extend-context-to=")]
     args = sft_parser().parse_args(next(s["args"] for s in stages if s["mode"] == "sft"))

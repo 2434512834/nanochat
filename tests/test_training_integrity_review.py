@@ -168,7 +168,7 @@ def test_warmup_decay_accumulation_and_resume(device, tmp_path):
 
 @pytest.mark.parametrize(
     "source",
-    ["runs/formal_cycle.json", "runs/mid_training.json", "eval/strict_policy.json"],
+    ["configs/training/formal_cycle.json", "configs/training/mid_training.json", "eval/strict_policy.json"],
 )
 def test_formal_duplicate_keys_rejected(monkeypatch, source):
     read = Path.read_bytes

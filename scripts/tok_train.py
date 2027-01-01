@@ -150,6 +150,7 @@ def sampling_inputs(dataset_paths, root_ids=None):
         root_ids = ["local:" + canonical_sha256(root.resolve().as_posix()) for root in roots]
 
     held_out = _held_out_shard_ids(roots)
+    train_identities = set()
     paths, stamps, ordered, labels, resolved_shards = [], [], [], [], {}
     for root, root_id in zip(roots, root_ids):
         resolved_root = root.resolve()
@@ -170,6 +171,9 @@ def sampling_inputs(dataset_paths, root_ids=None):
                 if resolved_shards[key] != resolved:
                     raise ValueError(f"Conflicting tokenizer shard mapping for {root_id!r}: {relative}")
                 raise ValueError(f"Duplicate tokenizer shard mapping for {root_id!r}: {relative}")
+            if stamp[:2] in train_identities:
+                raise ValueError(f"Tokenizer shard aliases another Train shard: {path}")
+            train_identities.add(stamp[:2])
             resolved_shards[key] = resolved
             paths.append(path)
             stamps.append(stamp)
@@ -189,6 +193,17 @@ def _check_shard_stamps(paths, stamps):
     for path, stamp in zip(paths, stamps):
         if _file_stamp(path.stat()) != stamp:
             raise ValueError(f"Tokenizer source shard changed during sampling: {path}")
+
+
+def _check_sampling_inventory(dataset_paths, paths, stamps):
+    roots = list(_dataset_directories(dataset_paths))
+    current = [Path(path) for path in get_parquet_paths("train", roots)]
+    if current != paths:
+        raise ValueError("Tokenizer Train shard inventory changed during sampling")
+    held_out = _held_out_shard_ids(roots)
+    if any(stamp[:2] in held_out for stamp in stamps):
+        raise ValueError("Tokenizer Train shard aliases a held-out shard during sampling")
+    _check_shard_stamps(paths, stamps)
 
 
 def sample_stats():
@@ -412,6 +427,8 @@ def main(argv=None):
         parser.error("--retrain requires a new --output-dir")
     if args.retrain and args.verify_sampled_stream:
         parser.error("--retrain and --verify-sampled-stream cannot be used together")
+    if os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1" and not args.data_isolation_report:
+        parser.error("Strict tokenizer training requires --data-isolation-report")
 
     directory = get_tokenizer_dir(args.output_dir)
     print(f"max_chars: {args.max_chars:,}")
@@ -478,7 +495,7 @@ def _train_or_reuse(args, directory):
                     or not isinstance(recorded, dict)
                     or any(recorded.get(key) != stats[key] for key in ("characters", "documents", "utf8_bytes"))):
                 raise ValueError("Replayed tokenizer sample stream differs from the training manifest")
-        _check_shard_stamps(paths, stamps)
+        _check_sampling_inventory(args.dataset_path, paths, stamps)
         tokenizer = RustBPETokenizer.from_directory(directory)
         print(json.dumps({"status": "reused", "directory": str(directory), "identity_sha256": manifest["identity_sha256"],
                           "sampled_stream_verified": args.verify_sampled_stream, **tokenizer_artifact_info(tokenizer)}))
@@ -499,7 +516,7 @@ def _train_or_reuse(args, directory):
         tokenizer = tokenizer.with_instruction_tokens()
     train_time = time.perf_counter() - started
     print(f"Training time: {train_time:.2f}s")
-    _check_shard_stamps(paths, stamps)
+    _check_sampling_inventory(args.dataset_path, paths, stamps)
     if admission is not None and bind_report(
         args.data_isolation_report, audit_split_isolation(args.dataset_path, check_text=False)
     ) != admission:

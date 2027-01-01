@@ -158,7 +158,7 @@ def test_full_pipeline_conservation_and_real_loader(tmp_path):
     assert stats["splits"]["val"]["isolated"] == 1
     _check_published_rows(tmp_path / "raw", out)
     assert check(out)["status"] == "PASS"
-    assert verify_manifest(out / "accepted", reject_cross_split=True)["status"] == "ok"
+    assert verify_manifest(out / "accepted", reject_cross_split=True, require_split_identities=False)["status"] == "ok"
     report = json.loads((out / "accepted/manifest.json").read_text())
     assert reconcile(report) == dict(raw=14, filtered=6, duplicates_dropped=0, accepted=8)
     loader = LCCC(out / "accepted", "train")

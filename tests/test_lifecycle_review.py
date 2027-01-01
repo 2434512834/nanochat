@@ -36,8 +36,8 @@ def test_blind_review_does_not_score_keywords_or_accept_changed_predictions():
 
 
 def test_stage_budget_resolves_existing_cli(capsys):
-    main(["a800", "--no-teacher", "--dry-run", "--mid-budget", "runs/mid_coverage.example.json",
-          "--stage-budgets", "runs/stage_budgets.example.json"])
+    main(["a800", "--no-teacher", "--dry-run", "--mid-budget", "configs/training/mid_coverage.example.json",
+          "--stage-budgets", "configs/training/stage_budgets.example.json"])
     summary = json.loads(capsys.readouterr().out)
     assert summary["mid_budget_error"] is None
     by_mode = {s["mode"]:s for s in summary["stages"]}

@@ -20,7 +20,7 @@ def test_formal_run_needs_measured_primary_budget(capsys):
     assert info["mid_input_ceiling"] == 1740800 and info["mid_budget_error"]
     assert info["stages"][1]["planned_input_tokens"] == 34359738368
     assert next(s for s in info["stages"] if s["mode"] == "joint")["initial_trajectories"] == 16000
-    launch_text.main(["a100", "--plan", "--no-teacher", "--mid-budget", "runs/mid_coverage.example.json"])
+    launch_text.main(["a100", "--plan", "--no-teacher", "--mid-budget", "configs/training/mid_coverage.example.json"])
     spec = json.loads(capsys.readouterr().out)
     require_budget(spec)
     del spec["mid_training"]["supervision_budget"]["math"]["min_train_coverage"]

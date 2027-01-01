@@ -11,14 +11,14 @@ from data.arithmetic_keys import expression_keys
 
 def test_smoke_and_pilot_use_the_config_loader():
     root = Path(__file__).resolve().parents[1]
-    smoke = read_config(root / "runs" / "reasoning_smoke.yaml")
-    pilot = read_config(root / "runs" / "reasoning_pilot.yaml")
+    smoke = read_config(root / "configs/training/reasoning_smoke.yaml")
+    pilot = read_config(root / "configs/training/reasoning_pilot.yaml")
     assert smoke.sft_steps < pilot.sft_steps
     assert smoke.vocab_size == 13000
     assert smoke.answer_weights == (2.0,)
     assert pilot.answer_weights == (2.0, 4.0)
     assert pilot.sft_save_every == 20
-    candidate = read_config(root / "runs" / "reasoning_a100_candidate.yaml")
+    candidate = read_config(root / "configs/training/reasoning_a100_candidate.yaml")
     assert candidate.require_pinned_tokenizer and candidate.vocab_size == 13000
     assert candidate.answer_weights == (1.5, 2.0)
 

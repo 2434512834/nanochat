@@ -43,7 +43,7 @@ def _read(directory, split):
 
 
 def _check_isolated(directory):
-    verify_manifest(directory, reject_cross_split=True)
+    verify_manifest(directory, reject_cross_split=True, require_split_identities=False)
     manifest = json.loads((directory / "manifest.json").read_bytes())
     quality = manifest["quality_report"]
     exact = quality["exact_duplicates"]
@@ -151,7 +151,7 @@ def test_multiline_boundaries_survive_and_duplicates_reference_the_right_session
     entry = _source(tmp_path, rows)
     [manifest] = conversion.convert_datasets({"datasets": [entry]}, tmp_path, tmp_path / "out", preserve_turns=True)
     directory = tmp_path / "out/lccc_base"
-    verify_manifest(directory, reject_cross_split=True)
+    verify_manifest(directory, reject_cross_split=True, require_split_identities=False)
     val, train = _read(directory, "val"), _read(directory, "train")
     assert [r["turns"] for r in val] == [r["text"] for r in rows["val"]]
     assert [r["turns"] for r in train] == [r["text"] for r in rows["train"][:2]]

@@ -10,8 +10,8 @@ import pytest
 
 from nanochat.agent.evaluation import evaluate, run_episode, update_report
 from nanochat.agent.inference import GenerationLimit, ModelResponder, report_file
-from nanochat.agent.json_decoding import json_prefix
-from nanochat.agent.protocol import public_prompt, serialize
+from nanochat.agent.json_decoding import ObjectDecoder, json_prefix
+from nanochat.agent.protocol import TOOL_ACTION_FORMAT, public_prompt, serialize
 from scripts import agent_eval
 from scripts.agent_chat import environment
 
@@ -111,11 +111,54 @@ def test_inference_offline_permissions_and_invalid_action_trace(tmp_path):
         environment(args)
 
 
+def test_expected_steps_preserve_actual_generation_failure():
+    row = _side(23)
+
+    def limited(history, turn):
+        raise GenerationLimit("REPLY_LIMIT")
+
+    limited.last = dict(raw_text="{", tokens=1, prompt_tokens=2, prompt_sha256="same", seconds=0.1)
+    result = run_episode(row["prompt"], row["environment"], limited, expected_steps=2)
+    assert result["failure"] == "REPLY_LIMIT"
+    assert result["generated_tokens"] == 1 and not result["passed"]
+
+
+def test_default_scripted_control_uses_case_action_format():
+    rows = [_side(23), _side(71)]
+    for row in rows:
+        row["environment"]["action_format"] = TOOL_ACTION_FORMAT
+        row["prompt"] = public_prompt(row["environment"], "给出文件记录第一行的值。")
+    trace = []
+    evaluate(rows, "scripted", save=trace.append)
+    for record in trace:
+        first, last = record["trace"]
+        assert json.loads(first["action"]) == {"action": {"tool": "list"}}
+        assert first["event"]["execution_status"] == "ok"
+        assert last["event"]["tool_name"] == "finish" and last["event"]["valid_format"]
+
+
 def test_json_decoder_prefix_preserves_fragmented_utf8_and_nested_values():
     doc = '{"tool":"查询","条件":[true,false,null,1.5e-2,{"a":"\\u4e00"}]}'.encode()
     assert all(json_prefix(doc[:i]) for i in range(len(doc) + 1))
     for bad in (b'{"a":}', b'{"a":00', b'{"key":"\xff', b'[]', b'{}{}', b'{"a":"\\x'):
         assert not json_prefix(bad)
+
+
+def test_json_decoder_greedy_fast_path_keeps_stable_fallback_and_rejects_masked_logits():
+    import torch
+
+    pieces = (b"x", b"{", b"{", b"}")
+    tokenizer = SimpleNamespace(get_special_tokens=lambda: ["<|assistant_end|>"], encode_special=lambda _: 4,
+                                get_vocab_size=lambda: 5, decode_single_token_bytes=pieces.__getitem__)
+    decoder = ObjectDecoder(tokenizer)
+    logits = [[20, 10, 10, 5, 0], [0, 5, 5, 20, 0], [20, 10, 10, 5, 0]]
+    model = SimpleNamespace(context_policy=SimpleNamespace(check_request=lambda *a, **k: None),
+                            get_device=lambda: torch.device("cpu"),
+                            forward=lambda ids, **_: torch.tensor([[logits[ids.shape[-1] - 1]]]).float())
+    assert list(decoder.generate(model, [0], 3, temperature=0.0, seed=0)) == [1, 3, 4]
+    logits[0] = [20, -torch.inf, -torch.inf, -torch.inf, -torch.inf]
+    with pytest.raises(ValueError, match="after JSON constraint"):
+        list(decoder.generate(model, [0], 3, temperature=0.0, seed=0))
 
 
 def test_real_dense_generation_counts_incomplete_outputs_and_context(tmp_path):

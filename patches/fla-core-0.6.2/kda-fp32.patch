@@ -1,0 +1,33 @@
+--- a/fla/ops/kda/chunk.py
++++ b/fla/ops/kda/chunk.py
+@@ -7,6 +7,7 @@
+ 
+ # related files are modified and supported by the Moonshot AI Team
+ 
++import os
+ import warnings
+ 
+ import torch
+@@ -503,7 +504,16 @@
+ 
+     if scale is None:
+         scale = K ** -0.5
+-    return ChunkKDAFunction.apply(
++    promote = q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
++    if promote:
++        from triton import knobs
++        from fla.ops.kda.chunk_fwd_intra import SOLVE_TRIL_DOT_PRECISION
++
++        if (knobs.language.fp32_default != 'ieee' or os.environ.get('FLA_TRIL_PRECISION') != 'ieee'
++                or SOLVE_TRIL_DOT_PRECISION.value != 'ieee'):
++            raise RuntimeError("FP32 KDA requires TRITON_F32_DEFAULT=ieee and FLA_TRIL_PRECISION=ieee before import")
++        q, k, v = q.float(), k.float(), v.float()
++    result = ChunkKDAFunction.apply(
+         q,
+         k,
+         v,
+@@ -530,3 +540,4 @@
+         use_graph,
+         max_num_seqs,
+     )
++    return (result[0].bfloat16(), *result[1:]) if promote else result

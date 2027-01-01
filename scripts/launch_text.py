@@ -40,33 +40,31 @@ def choose_device(family, requested, *, live):
         raise ValueError("Expected a GPU model name")
     requested = detect.normalize(requested)
     allowed = ("4060", "4090", "5090") if family == "rtx" else (family,)
-    key = requested
-    if live:
-        import torch
-        if int(os.getenv("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ or "RANK" in os.environ:
-            raise ValueError("Use one standalone process, without torchrun")
-        if torch.cuda.device_count() != 1:
-            raise ValueError("Exactly one CUDA device must be visible")
-        profile = detect.resolve(requested, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
-        # The A100/A800 policy is shared, but CLI hardware identity still
-        # distinguishes the two devices for safety checks and run metadata.
-        device_key = family if profile is not None and profile.name == "a100a800" else (
-            profile.name if profile is not None else None)
-        if device_key not in allowed:
-            raise ValueError(f"Device 0 does not match {allowed}")
-        if family == "3090":
-            # Catch missing BF16 and old SDPA builds before staging a training view.
-            if not torch.cuda.is_bf16_supported():
-                raise ValueError("The 3090 experiment needs BF16")
-            try:
-                probe_gqa("cuda")
-            except (RuntimeError, TypeError) as exc:
-                raise ValueError(f"3090 BF16 GQA preflight failed on torch {torch.__version__}: {exc}") from exc
-        key = device_key
-    elif requested == "auto":
-        key = allowed[0]
+    if requested not in ("auto", *allowed):
+        raise ValueError(f"Expected one of {allowed}, got {requested}")
+    if not live:
+        return allowed[0] if requested == "auto" else requested
+
+    import torch
+
+    if int(os.getenv("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ or "RANK" in os.environ:
+        raise ValueError("Use one standalone process, without torchrun")
+    if torch.cuda.device_count() != 1:
+        raise ValueError("Exactly one CUDA device must be visible")
+    # A100 and A800 share a profile, so check against the actual requested model.
+    if requested == "auto" and len(allowed) == 1:
+        requested = allowed[0]
+    profile = detect.resolve(requested, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
+    key = profile.name if requested == "auto" and profile is not None else requested
     if key not in allowed:
-        raise ValueError(f"Expected one of {allowed}, got {key}")
+        raise ValueError(f"Device 0 does not match {allowed}")
+    if family == "3090":
+        if not torch.cuda.is_bf16_supported():
+            raise ValueError("The 3090 experiment needs BF16")
+        try:
+            probe_gqa("cuda")
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(f"3090 BF16 GQA preflight failed on torch {torch.__version__}: {exc}") from exc
     return key
 
 

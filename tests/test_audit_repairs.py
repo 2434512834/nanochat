@@ -152,13 +152,14 @@ def test_formal_cpt_profile_guard_and_replay_gate(tmp_path):
         read_manifest(plan)
 
 
-def test_formal_launch_requires_budget():
-    import os
+def test_dense_campaign_requires_explicit_step_counts():
     import subprocess
-    env = dict(os.environ, NANOCHAT_4060_PROFILE="formal")
-    env.pop("BASE_STEPS", None)
-    result = subprocess.run(["bash", "runs/4060.sh"], env=env, text=True, capture_output=True)
-    assert result.returncode and "explicit BASE_STEPS" in result.stderr
+    import sys
+
+    result = subprocess.run([sys.executable, "-m", "scripts.dense_campaign", "--dataset", "data",
+                             "--run-dir", "unused"], text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "--base-steps" in result.stderr and "--sft-steps" in result.stderr
 
 
 def test_disk_guard_and_sampling_parity():

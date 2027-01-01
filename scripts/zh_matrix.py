@@ -75,7 +75,7 @@ def main(argv=None):
     from nanochat.flash_attention import add_attention_backend_argument
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_attention_backend_argument(p)
-    p.add_argument("--config", type=Path, default=zh_eval.ROOT/"runs"/"zh_eval.json")
+    p.add_argument("--config", type=Path, default=zh_eval.ROOT/"configs/training/zh_eval.json")
     p.add_argument("--checkpoint-dir", type=Path, required=True)
     p.add_argument("--step", type=int, required=True)
     p.add_argument("--device-type", choices=("cpu", "cuda"), default="cpu")

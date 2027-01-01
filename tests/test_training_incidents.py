@@ -35,7 +35,7 @@ def test_categories(error, kind):
 
 
 def test_termination_hook_keeps_original_error(monkeypatch, tmp_path):
-    policy = runtime.read_config(Path(__file__).resolve().parents[1] / "runs/incident_policy.json")
+    policy = runtime.read_config(Path(__file__).resolve().parents[1] / "configs/training/incident_policy.json")
     policy["recovery"]["incidents"]["enabled"] = True
     monkeypatch.setattr(runtime, "operations", lambda: policy)
     seen = []

@@ -297,8 +297,10 @@ def _plan_datasets(config, dataset_path):
             if value is not None and (not isinstance(value, str) or not value.strip()
                                       or value != value.strip()):
                 raise ValueError(f"{name}: {field} must be a nonempty source field name")
-        if reader_options.get("document_id_field") and (reader_options.get("group_field") or session_isolation):
-            raise ValueError(f"{name}: document_id_field cannot be combined with group_field or session_isolation")
+        if reader_options.get("document_id_field") and (
+            session_isolation or (reader_options.get("group_field") and boundaries is not None)
+        ):
+            raise ValueError(f"{name}: declaring both document and group identity requires explicit splits without session_isolation")
         yield _DatasetPlan(
             name, path, reader_options, files, seed, boundaries, rows_per_shard,
             row_group_size, domain, quality_rules, duplicate_policy, cleaning_fingerprint, session_isolation,
@@ -936,7 +938,9 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
     if reuse_existing and all(destination.is_dir() for destination in destinations):
         manifests = []
         for plan, destination in zip(plans, destinations):
-            verify_manifest(destination, reject_cross_split=plan.session_isolation)
+            require_identity = bool(plan.options.get("document_id_field") and plan.options.get("group_field"))
+            verify_manifest(destination, reject_cross_split=plan.session_isolation,
+                            require_split_identities=require_identity)
             manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
             if (manifest.get("source_fingerprint") != _source_fingerprint_for_plan(plan)
                     or manifest.get("conversion_fingerprint") != _conversion_fingerprint(plan, preserve_turns)):
@@ -996,14 +1000,18 @@ def convert_datasets(config, dataset_path, output_dir, workers=1, *, preserve_tu
         offset = 0
         for plan in plans:
             end = offset + len(plan.files)
-            manifests.append(_finalize_dataset(plan, results[offset:end], stage / "datasets" / plan.name,
+            destination = stage / "datasets" / plan.name
+            manifests.append(_finalize_dataset(plan, results[offset:end], destination,
                                                preserve_turns=preserve_turns))
+            if plan.options.get("document_id_field") and plan.options.get("group_field"):
+                verify_manifest(destination, require_split_identities=True)
             offset = end
         with FileLock(output / ".nanochat-convert.lock"):
             _check_destinations(plans, output)
             for plan, manifest in zip(plans, manifests):
                 if plan.session_isolation:
-                    verify_manifest(stage / "datasets" / plan.name, reject_cross_split=True)
+                    verify_manifest(stage / "datasets" / plan.name, reject_cross_split=True,
+                                    require_split_identities=False)
                     if manifest["source_fingerprint"] != _source_fingerprint_for_plan(plan):
                         raise ValueError(f"Source file changed during conversion: {plan.name}")
             for plan in plans:

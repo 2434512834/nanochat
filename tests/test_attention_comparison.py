@@ -26,7 +26,7 @@ def _config(name, **kw):
 
 
 def test_comparison_covers_all_choices_and_has_distinct_bound_configs():
-    path = Path(__file__).parents[1] / "runs/attention_comparison.json"
+    path = Path(__file__).parents[1] / "configs/attention/attention_comparison.json"
     spec = json.loads(path.read_text())
     parser = base_parser()
     digests, choices, budgets, tiny = set(), set(), set(), set()

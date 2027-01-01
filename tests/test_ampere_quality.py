@@ -1,7 +1,6 @@
 """Formal single-card plans, response-only CE and held-out quality gates."""
 import json
 from pathlib import Path
-import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,13 +17,19 @@ from test_checkpoint_manager import make_tokenizer
 from test_quality_routes import DEVICES, model
 
 
-def test_legacy_ampere_base_flags_match_current_parser():
+def test_hardware_defaults_match_base_parser():
+    from scripts.run_training import GIB, trainer_args
     from scripts.training_cli import base_parser
-    source = Path("runs/ampere_base.sh").read_text(encoding="utf8")
-    launch = source.split("-m scripts.base_train", 1)[1].split("local final_step", 1)[0]
-    options = set(re.findall(r"(?<!\S)--[a-z0-9-]+", launch))
-    assert "--device-batch-size" in options
-    assert options <= set(base_parser()._option_string_actions)
+
+    devices = [{"memory_bytes": 40 * GIB, "bf16": True}] * 2
+    flags = trainer_args("base", ["--max-seq-len=1024"], devices, 3)
+    args = base_parser().parse_args(flags)
+    assert args.device_batch_size == 4
+    assert args.total_batch_size == 24576
+    assert args.compute_dtype == "bfloat16"
+    assert trainer_args("base", ["--resume-from-step=4"], devices, None) == [
+        "--resume-from-step=4", "--device-type=cuda",
+    ]
 
 
 def test_shared_ampere_plan(tmp_path, capsys):

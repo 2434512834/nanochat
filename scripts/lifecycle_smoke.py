@@ -50,7 +50,7 @@ def fixture(root):
              "--max-seq-len=128", "--total-batch-size=128", "--eval-every=-1", "--eval-tokens=128",
              "--chatcore-every=-1", "--min-val-examples=1", "--min-val-targets=1",
              "--min-val-task-examples=1", "--mmlu-epochs=0", "--gsm8k-epochs=0"])]
-    mid = json.loads(Path("runs/mid_training.json").read_bytes())
+    mid = json.loads(Path("configs/training/mid_training.json").read_bytes())
     mid.update(runtime_args=["--device=cpu"], max_replay_increase=1.,
                replay=row("replay", text="early language"),
                replay_validation=row("retention", text="old knowledge"),
@@ -87,6 +87,7 @@ def fixture(root):
 
 def verify(root):
     previous = None
+    old = {}
     results = []
     for index in range(1, 14):
         record = json.loads((root/"run"/f"decision-{index}.json").read_bytes())

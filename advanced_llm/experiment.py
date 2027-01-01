@@ -14,7 +14,7 @@ import time
 import torch
 
 from nanochat.training_routes.decay import experimental_lr_multiplier
-from scripts.bench_dense_zh import gpu_samples
+from nanochat.hardware_metrics import gpu_samples
 
 from .checkpoint import publish, read, record, restore, save, source_id
 from .config import ArchivedTraining, load

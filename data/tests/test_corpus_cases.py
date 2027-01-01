@@ -169,7 +169,7 @@ def test_synthetic_outputs_and_sft_pairs(tmp_path):
     out = tmp_path / "converted"
     convert_datasets(config, audit.PROJECT_ROOT, out, preserve_turns=True)
     articles = out / "articles"
-    assert verify_manifest(articles, reject_cross_split=True)["status"] == "ok"
+    assert verify_manifest(articles, reject_cross_split=True, require_split_identities=False)["status"] == "ok"
     pending = {key: row for _, key, row in EXAMPLES if key[0] in ("articles", "dialogue")}
     # A raw LCCC reader can also be used before classification. It should
     # never present an invisible answer as a supervised reply.
@@ -190,7 +190,7 @@ def test_synthetic_outputs_and_sft_pairs(tmp_path):
     result = check(view, source=out / "dialogue")
     assert result["status"] == "PASS"
     assert result["reconciliation"] == {"input": 45, "accepted": 26, "quarantine": 19}
-    assert verify_manifest(view / "accepted", reject_cross_split=True)["status"] == "ok"
+    assert verify_manifest(view / "accepted", reject_cross_split=True, require_split_identities=False)["status"] == "ok"
 
     # Compare with the original files independently of the production reader.
     expected_sft = {}

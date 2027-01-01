@@ -29,7 +29,7 @@ def smoke_config(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path,
-                        default=Path(__file__).parents[1] / "runs/attention_ablation.json")
+                        default=Path(__file__).parents[1] / "configs/attention/attention_ablation.json")
     parser.add_argument("--steps", type=int, default=32)
     options = parser.parse_args()
     if options.steps < 1:

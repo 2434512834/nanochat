@@ -93,7 +93,6 @@ def eager(case, tokens, warmup, steps, *, attention_policy="best"):
                gradients_finite=all(p.grad is None or torch.isfinite(p.grad).all().item() for p in model.parameters()),
                parameters_finite=all(torch.isfinite(p).all().item() for p in model.parameters()),
                policy=policy.as_dict(), samples_gpu_ms=gpu)
-    del model, optimizer
     return row
 
 

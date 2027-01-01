@@ -11,7 +11,7 @@ from scripts.training_cycle import NATIVE, validate
 
 
 def test_grid():
-    spec = json.loads(Path("runs/formal_scaling.json").read_bytes())
+    spec = json.loads(Path("configs/training/formal_scaling.json").read_bytes())
     parser = base_parser()
     jobs = dict(plan(spec))
     assert len(jobs) == 12
@@ -89,7 +89,7 @@ def test_formal_tasks():
     from nanochat.training_routes.pipeline_audit import audit_stage_splits
     from scripts.stage_train import sampling_schedule
     from test_checkpoint_manager import make_tokenizer
-    spec = json.loads(Path("runs/formal_cycle.json").read_bytes())
+    spec = json.loads(Path("configs/training/formal_cycle.json").read_bytes())
     stages = validate(spec)
     cold = next(s for s in stages if s["mode"]=="cold_start")
     check_cold(cold, make_tokenizer())
@@ -100,7 +100,7 @@ def test_formal_tasks():
     for key in names | {"validation"}:
         name = "math" if key == "train" else key
         read_tasks(f"data/formal/{name}.jsonl","validation" if key=="validation" else "train")
-    phases,_ = sampling_schedule(Path("runs/formal_joint_schedule.json"),names,500)
+    phases,_ = sampling_schedule(Path("configs/training/formal_joint_schedule.json"),names,500)
     assert all(set(keys)==names for keys,weights in phases.values())
 
 
@@ -108,7 +108,7 @@ def test_formal_tasks():
 def test_domain_gates(tmp_path):
     from scripts.stage_pipeline import read_manifest
     from eval.promotion import GateRejected, enforce_gates
-    spec = json.loads(Path("runs/formal_cycle.json").read_bytes())
+    spec = json.loads(Path("configs/training/formal_cycle.json").read_bytes())
     joint = next(s for s in spec["stages"] if s["mode"]=="joint")
     joint.update(name="joint",output_dir=str(tmp_path/"out"))
     path = tmp_path/"manifest.json"

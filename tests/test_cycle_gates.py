@@ -207,7 +207,7 @@ def test_stage_metrics_require_valid_measurements_and_direction():
 def test_formal_base_requires_improvement_on_same_validation():
     from eval.promotion import assess_stage, validate_stage_promotion
 
-    rules = json.loads(Path("runs/formal_cycle.json").read_bytes())["stage_promotion"]
+    rules = json.loads(Path("configs/training/formal_cycle.json").read_bytes())["stage_promotion"]
     validate_stage_promotion(rules, cycle.ORDER)
     rule = rules["base"]
     initial = dict(fingerprint="a" * 64, bpb=1.5, scored_bytes=256)
@@ -230,12 +230,12 @@ def test_example_plan(tmp_path):
     from scripts.stage_pipeline import read_manifest
     from scripts.stage_train import sampling_schedule
     from scripts.training_cli import base_parser
-    spec = json.loads(Path("runs/training_cycle.example.json").read_bytes())
+    spec = json.loads(Path("configs/training/training_cycle.example.json").read_bytes())
     stages = cycle.validate(spec)
     for gate in spec["evaluations"]:
         cycle.load_suite(gate["suite"], expected_sha256=gate["sha256"])
     assert base_parser().parse_args(stages[1]["args"]).mtp_depth == 0
-    sampling_schedule(Path("runs/joint_schedule.example.json"), {"train", "agent"}, 100)
+    sampling_schedule(Path("configs/training/joint_schedule.example.json"), {"train", "agent"}, 100)
     for stage in stages:
         if stage["mode"] in cycle.NATIVE:
             item = dict(stage, name="candidate", mode=cycle.NATIVE[stage["mode"]], output_dir=str(tmp_path/"out"))

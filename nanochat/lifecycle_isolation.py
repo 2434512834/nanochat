@@ -12,7 +12,7 @@ import unicodedata
 import pyarrow.parquet as pq
 
 from data.document_identity import IDENTITY_VERSION, LINEAGE_COLUMNS
-from data.parquet.quality import FULL_SCAN_METHOD, near_duplicate_full_scan, verify_manifest
+from data.parquet.quality import FULL_SCAN_METHOD, SPLIT_IDENTITY_FIELDS, near_duplicate_full_scan, verify_manifest
 from data.session_identity import compact_hash, compact_text, session_keys
 from nanochat.dataset_isolation import NORMALIZATION_VERSION, audit_split_isolation, checked_sha256
 from nanochat.training_routes.admission import SplitGuard, parse_training_row, prompt_key
@@ -139,7 +139,7 @@ def audit_corpus(directory, output, *, casefold=False):
             raise ValueError(exact.get("error", "Exact scan incomplete"))
         if any(not exact["splits"].get(split, {}).get("documents") for split in PROTECTED):
             raise ValueError("Strict data isolation requires populated Train, Validation and Test")
-        verify_manifest(directory, reject_cross_split=True)
+        report["split_identities"] = verify_manifest(directory, require_split_identities=True)["split_identities"]
         near = near_duplicate_full_scan(directory, output_dir=output)
         for name in ("near_duplicate_report.json", "near_duplicate_review.jsonl"):
             dependencies[name] = file_binding(output / name)
@@ -183,6 +183,10 @@ def bind_report(path, inventory):
     if not inventory["passed"] or report["corpus"] != corpus_binding(inventory):
         raise ValueError("Dataset inventory differs from its isolation report")
     documents = sum(report["splits"][split]["documents"] for split in PROTECTED)
+    if documents <= 0 or report.get("split_identities") != {
+        "total_rows": documents, "represented_rows": dict.fromkeys(SPLIT_IDENTITY_FIELDS, documents), "exemptions": [],
+    }:
+        raise ValueError("Isolation report has incomplete split identity coverage; rerun the strict audit")
     if (report["near"] != {"method": FULL_SCAN_METHOD, "candidate_pairs": 0, "compared_documents": documents}
             or report["fragments"]["documents"] != documents or report["fragments"]["candidate_pairs"]
             or report["fragments"]["truncated"]):

@@ -3,6 +3,7 @@ import os
 import random
 import json
 import time
+from itertools import chain
 from pathlib import Path
 
 import torch
@@ -22,7 +23,12 @@ def trial(data,mode):
     losses=[]
     waits=[]
     try:
-        for i in range(bench.WARM+bench.N):
+        started = time.perf_counter()
+        first = next(source)
+        first_wait = time.perf_counter() - started
+        x, y = (torch.empty_like(tensor) for tensor in first[:2])
+        batches = chain((first,), source)
+        for i in range(bench.WARM + bench.N):
             if i==bench.WARM:
                 torch.cuda.synchronize()
                 if capture:
@@ -33,10 +39,8 @@ def trial(data,mode):
                 before=type(pack).produced
                 start=time.perf_counter()
             t=time.perf_counter()
-            a,b,*_=next(source)
-            waits.append(time.perf_counter()-t)
-            if i==0:
-                x,y=torch.empty_like(a),torch.empty_like(b)
+            a,b,*_=next(batches)
+            waits.append(time.perf_counter()-t if i else first_wait)
             x.copy_(a)
             y.copy_(b)
             if capture and i>=bench.WARM:
@@ -61,7 +65,9 @@ def main():
     bench.VOCAB=data[1].get_vocab_size()
     modes=["auto","d8","graph_auto","graph_d8"]
     rng=random.Random(44)
-    with Path("docs/budget_graph_live.jsonl").open("x") as out:
+    output = Path("outputs/budget_graph_live.jsonl")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x") as out:
         for r in range(4):
             if r%2==0:
                 rng.shuffle(modes)

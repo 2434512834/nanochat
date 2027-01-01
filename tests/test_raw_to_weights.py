@@ -21,9 +21,10 @@ def test_raw_to_weights(tmp_path):
         texts = [f"{split} 训练文本 Example {i} alpha beta" for i in range(16)]
         if split == "train":
             texts.extend([texts[0], ""])
-        (raw / name).write_text("".join(json.dumps(dict(text=t)) + "\n" for t in texts), encoding="utf8")
+        (raw / name).write_text("".join(json.dumps(dict(text=t, origin=t)) + "\n" for t in texts), encoding="utf8")
     config = {"datasets": [dict(name="fixture", path="raw", domain="mixed", split_files=splits,
-                                duplicate_policy="drop", rows_per_shard=8, row_group_size=4)]}
+                                duplicate_policy="drop", rows_per_shard=8, row_group_size=4,
+                                group_field="origin", document_id_field="origin")]}
     out = tmp_path / "parquet"
     [manifest] = convert_datasets(config, tmp_path, out)
     data = out / "fixture"

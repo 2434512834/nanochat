@@ -274,13 +274,13 @@ def main():
     commands = parser.add_subparsers(dest="operation", required=True)
     for name in ("register", "review", "documents", "base"):
         command = commands.add_parser(name)
-        command.add_argument("--config", type=Path, default=Path("runs/corpus_registry.json"))
+        command.add_argument("--config", type=Path, default=Path("configs/data/corpus_registry.json"))
         command.add_argument("--output", type=Path, required=True)
         if name == "documents":
             command.add_argument("--dataset-id", required=True)
-            command.add_argument("--documents", dest="options", type=Path, default=Path("runs/base_corpus.json"))
+            command.add_argument("--documents", dest="options", type=Path, default=Path("configs/data/base_corpus.json"))
         if name == "review":
-            command.add_argument("--quality", dest="options", type=Path, default=Path("runs/corpus_quality.json"))
+            command.add_argument("--quality", dest="options", type=Path, default=Path("configs/data/corpus_quality.json"))
         if name == "base":
             command.add_argument("--review-dir", type=Path, required=True)
             command.add_argument(

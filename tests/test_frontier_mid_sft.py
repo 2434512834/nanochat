@@ -37,8 +37,8 @@ def test_mid_rows_complete_groups(tmp_path, count):
 
 
 def test_mid_repetition_budget(tmp_path):
-    spec = json.loads(Path("runs/mid_training.json").read_bytes())
-    budgets = json.loads(Path("runs/mid_coverage.example.json").read_bytes())
+    spec = json.loads(Path("configs/training/mid_training.json").read_bytes())
+    budgets = json.loads(Path("configs/training/mid_coverage.example.json").read_bytes())
     for row in budgets.values():
         row.update(max_train_repeat_ratio=.25)
     result = mid_train.apply_budget(spec, budgets)
@@ -81,7 +81,7 @@ def test_primary_floor_and_coverage():
 @pytest.mark.parametrize("context", [2048, 4096, 8192, 12288])
 def test_no_context_reversal(tmp_path, capsys, context):
     launch_text.main(["a800", "--plan", "--no-teacher", "--base-context", str(context),
-                      "--stage-budgets", "runs/base_equal_context.example.json"])
+                      "--stage-budgets", "configs/training/base_equal_context.example.json"])
     plan = json.loads(capsys.readouterr().out)
     assert plan["stages"][1]["steps"] == 3
     summary = mid_train.budget_summary(dict(plan, stages=plan["stages"][:2]))

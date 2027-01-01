@@ -162,7 +162,8 @@ def _probe(ctx, row):
         last, row["decode_trace"] = _profile(lambda: cached(length - 1, length), ctx, backend)
         errors["cache"] = compare(torch.cat((prefix, last), 1), expected[0], TOL[ctx.dtype], "cached attention")
         require(torch.equal(keys, k) and torch.equal(values, v), "incorrect KV writes")
-        del actual, expected, keys, values, prefix, last
+        del actual, expected, prefix, last
+        keys = values = None
         samples, peak = _measure(step, ctx)
     stats = distribution(samples)
     row.update(status="PASS", samples_ms=samples, latency_ms=stats, peak_allocated_bytes=peak,

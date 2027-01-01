@@ -1,0 +1,25 @@
+tokenizer:
+  mode: jieba
+  vocab_size: 13000
+  max_chars: 2000000
+  doc_cap: 10000
+  seed: 42
+model:
+  depth: 2
+  aspect_ratio: 128
+  head_dim: 64
+  attention: gqa-2
+  attention_backend: sdpa
+  ffn_activation: swiglu
+  # Optional ffn_align (128), and either ffn_expansion (default 2.76)
+  # or ffn_hidden_dim. Omit both to use the common expansion.
+  context: 1024
+sft:
+  sparse_lm_head_capacity: 0
+evaluation:
+  tokens: 4096
+  sft_every: 2
+  sft_min_examples: 16
+  sft_min_targets: 512
+  sft_min_task_examples: 8
+  sft_early_stop_patience: 0

@@ -22,8 +22,8 @@ from scripts.training_cli import base_parser
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = ROOT / "runs/model_attention_profiles.json"
-GRID = ROOT / "runs/attention_comparison.json"
+PROFILE = ROOT / "configs/attention/model_attention_profiles.json"
+GRID = ROOT / "configs/attention/attention_comparison.json"
 
 
 def catalog(supplement=False):
@@ -162,7 +162,7 @@ def run_case(key, job, backend, repeats):
             row["sink_norm"] = [p.norm().item() for n,p in model.named_parameters() if "sink" in n]
             if len(row["sink_norm"]) != cfg.n_layer or min(row["sink_norm"]) <= 0:
                 raise ValueError("Expected a learned sink in every layer")
-        del opt
+        opt = None
         model.zero_grad(set_to_none=True)
         row.update(check_cache(model, inputs[0]))
     return row

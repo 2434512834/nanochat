@@ -70,7 +70,9 @@ def main():
     while bench.others():
         time.sleep(2)
     bench.VOCAB=bench.corpus()[1].get_vocab_size()
-    with Path("docs/budget_transport.jsonl").open("x") as out:
+    output = Path("outputs/budget_transport.jsonl")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x") as out:
         for r in range(4):
             for mode in (("thread","process") if r%2==0 else ("process","thread")):
                 row=dict(round=r+1,mode=mode,**bench.exclusive(trial,mode))

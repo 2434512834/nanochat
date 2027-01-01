@@ -176,7 +176,7 @@ def test_streaming_http_entry_point(chunk_size):
     model.configure_attention_backend("cpu", "sdpa")
     worker = _Worker(ContinuousBatch(Engine(model, tokenizer), 2, prefill_chunk_size=chunk_size), batch_wait=0)
     inference = Thread(target=worker.run, daemon=True)
-    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(worker, tokenizer, 8)) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(worker, tokenizer, 8, "test-model")) as server:
         serving = Thread(target=server.serve_forever, daemon=True)
         serving.start()
         inference.start()
@@ -185,39 +185,63 @@ def test_streaming_http_entry_point(chunk_size):
             connection.request("GET", "/")
             page = connection.getresponse()
             assert page.status == 200
-            assert b"Inference Performance" in page.read()
-            connection.request("POST", "/generate", '{"prompt":"hello","prompt":"override"}')
-            rejected = connection.getresponse()
-            assert rejected.status == 400
-            rejected.read()
-            for invalid_limit in (float("nan"), float("inf"), -float("inf")):
-                request = json.dumps({"prompt": "hello", "max_new_tokens": invalid_limit})
-                connection.request("POST", "/generate", request)
-                rejected = connection.getresponse()
-                assert rejected.status == 400
-                rejected.read()
-            connection.request("POST", "/generate", json.dumps({"prompt": "hello", "max_new_tokens": 1}))
+            assert b"/v1/chat/completions" in page.read()
+            for endpoint in ("/health", "/v1/models"):
+                connection.request("GET", endpoint)
+                reply = connection.getresponse()
+                assert reply.status == 200
+                assert json.loads(reply.read())
+
+            endpoint = "/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            chat = {
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": "hi"},
+                    {"role": "user", "content": "again"},
+                ],
+                "max_completion_tokens": 4,
+            }
+            for invalid in (
+                '{"model":"test-model","model":"other"}',
+                json.dumps({**chat, "max_completion_tokens": float("nan")}),
+                json.dumps({**chat, "messages": chat["messages"][:-1]}),
+                json.dumps({**chat, "temperature": -1}),
+            ):
+                connection.request("POST", endpoint, invalid, headers)
+                reply = connection.getresponse()
+                assert reply.status == 400
+                assert json.loads(reply.read())["error"]["message"]
+
+            connection.request("POST", endpoint, json.dumps(chat), headers)
             reply = connection.getresponse()
             assert reply.status == 200
-            output, = [json.loads(line) for line in reply.read().splitlines()]
-            assert output["finish_reason"] in ("length", "eos", "bos")
-            assert output["time_to_first_token"] > 0 and isinstance(output["text"], str)
-            connection.request("POST", "/generate?stream=text", json.dumps({"prompt": "hello", "max_new_tokens": 4}))
+            result = json.loads(reply.read())
+            assert result["object"] == "chat.completion"
+            choice, = result["choices"]
+            assert choice["finish_reason"] in ("length", "stop")
+            assert result["usage"]["prompt_tokens"] == len(tokenizer.render_for_completion({
+                "messages": [*chat["messages"], {"role": "assistant", "content": ""}],
+            }))
+
+            connection.request("POST", endpoint, json.dumps({**chat, "stream": True}), headers)
             reply = connection.getresponse()
             assert reply.status == 200
-            events = [json.loads(line) for line in reply.read().splitlines()]
-            assert all(isinstance(event["text"], str) for event in events)
-            performance = events[-1]["performance"]
-            assert performance["prompt_tokens"] == len(tokenizer.render_next_turn("hello"))
-            assert performance["generated_tokens"] == sum(
-                event["finish_reason"] not in ("eos", "bos") for event in events
-            )
-            assert performance["peak_vram_bytes"] is None
-            if performance["generated_tokens"] > 1:
-                assert performance["decode_tpot_ms"] > 0
-            if performance["generated_tokens"]:
-                assert performance["ttft_ms"] > 0
-                assert performance["generation_tokens_per_second"] > 0
+            assert reply.headers["Content-Type"] == "text/event-stream"
+            events = [line.removeprefix("data: ") for line in reply.read().decode().splitlines() if line]
+            assert events[-1] == "[DONE]"
+            chunks = [json.loads(event)["choices"][0] for event in events[:-1]]
+            assert chunks[0]["delta"] == {"role": "assistant"}
+            assert chunks[-1]["finish_reason"] == choice["finish_reason"]
+            assert "".join(chunk["delta"].get("content", "") for chunk in chunks) == choice["message"]["content"]
+
+            connection.request("POST", "/v1/completions", json.dumps({
+                "model": "test-model", "prompt": "hello", "max_tokens": 1,
+            }), headers)
+            reply = connection.getresponse()
+            assert reply.status == 200
+            assert isinstance(json.loads(reply.read())["choices"][0]["text"], str)
         finally:
             connection.close()
             worker.stop.set()

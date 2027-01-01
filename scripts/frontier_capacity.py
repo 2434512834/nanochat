@@ -27,7 +27,7 @@ def _build(scale, variant, options, parser):
              f"--total-batch-size={options.batch_tokens}", "--ffn-activation=swiglu", "--ffn-align=128",
              "--compute-dtype=bfloat16", "--embedding-precision=C", "--window-pattern=L", "--mtp-depth=0"]
     if scale == "D32":
-        contract = Path(__file__).resolve().parents[1] / "runs" / "d32_preflight.json"
+        contract = Path(__file__).resolve().parents[1] / "configs/training/d32_preflight.json"
         flags.append(f"--ffn-hidden-dim={json.loads(contract.read_bytes())['ffn']}")
     if variant == "dsa":
         flags.extend(["--attention=dsa", "--dsa-top-k=128", "--dsa-score-gap=4"])

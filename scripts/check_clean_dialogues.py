@@ -123,7 +123,7 @@ def check(root, workers=1, *, source=None):
     manifest = accepted / "manifest.json"
     if manifest.exists() or manifest.is_symlink() or (Path(root) / "catalog.json").exists():
         try:
-            verify_manifest(accepted, reject_cross_split=True)
+            verify_manifest(accepted, reject_cross_split=True, require_split_identities=False)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             return {"status": "FAIL", "splits": {}, "errors": {"manifest": 1}, "error_type": type(exc).__name__}
     paths = {split: [] for split in _SPLITS}

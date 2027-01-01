@@ -27,7 +27,7 @@ def main(argv=None):
     from scripts.sft_cycle import bind, complete
 
     root = a.output.resolve()
-    cfg = parse_training_row(Path("runs/zh_smoke.json").read_bytes())
+    cfg = parse_training_row(Path("configs/training/zh_smoke.json").read_bytes())
     tok = (RustBPETokenizer.from_directory(a.tokenizer_dir,
                                            expected_sha256=os.getenv("NANOCHAT_TOKENIZER_SHA256"))
            if a.tokenizer_dir else get_tokenizer())

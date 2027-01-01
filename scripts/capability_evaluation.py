@@ -9,7 +9,7 @@ from nanochat.training_routes.admission import parse_training_row, read_jsonl_sn
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--config", type=Path, default=Path("runs/capability_evaluation.json"))
+    parser.add_argument("--config", type=Path, default=Path("configs/training/capability_evaluation.json"))
     parser.add_argument("--cases", required=True, type=Path)
     parser.add_argument("--cases-sha256", required=True)
     parser.add_argument("--stage", required=True)

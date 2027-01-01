@@ -296,7 +296,7 @@ def test_moe_residual_recipe_shape_preflight_all_profiles():
     from scripts.scaling_law import plan
     from scripts.training_cli import base_parser
 
-    spec = json.loads(Path("runs/moe_residual_ablation.json").read_bytes())
+    spec = json.loads(Path("configs/training/moe_residual_ablation.json").read_bytes())
     checked = []
     for name, flags in plan(spec, True):
         args = base_parser().parse_args(flags)

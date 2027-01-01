@@ -11,7 +11,7 @@ from scripts.scaling_law import _verify_matched_trial, analysis, main, plan
 from scripts.training_cli import base_parser
 
 
-RECIPE = Path("runs/gate_ablation.json")
+RECIPE = Path("configs/training/gate_ablation.json")
 
 
 def test_gate_estimate_entrypoint(tmp_path, monkeypatch, capsys):

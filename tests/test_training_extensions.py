@@ -60,7 +60,7 @@ def test_episode():
 
 
 def test_experiments():
-    configs = [json.loads(Path(f"runs/{name}.example.json").read_bytes()) for name in ("scaling", "ablation")]
+    configs = [json.loads(Path(f"configs/training/{name}.example.json").read_bytes()) for name in ("scaling", "ablation")]
     assert len(list(plan(configs[0]))) == 4
     compute = dict(configs[0], target_flops=[10**15])
     del compute["steps"]
