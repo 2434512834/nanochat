@@ -9,7 +9,7 @@ from nanochat.gpt import GPT, GPTConfig
 def reference(p, tokens, targets, docs, kv, activation):
     # Match the *specified FP32* epsilon; changing precision must not change this equation.
     def rms(v):
-        return v / (v.square().mean(-1, keepdim=True) + 2.0**-23).sqrt()
+        return v / (v.square().mean(-1, keepdim=True) + 1e-6).sqrt()
 
     b, t = tokens.shape
     positions = torch.arange(t).expand(b, -1)

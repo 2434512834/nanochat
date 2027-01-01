@@ -378,8 +378,9 @@ def numerics(ctx):
     derivative = compare(z.grad, truth.grad, tol, "CE derivative")
     require(not z.grad[2].count_nonzero(), "ignored label has gradient")
     x = torch.randn(4, 64, device=ctx.device, dtype=dtype)[:, ::2]
-    normalized = x.double() / (x.double().square().mean(1, keepdim=True) + 1e-6).sqrt()
-    rms = compare(norm(x), normalized, tol, "RMSNorm")
+    rms_input = x * 1e-3
+    normalized = rms_input.double() / (rms_input.double().square().mean(1, keepdim=True) + 1e-6).sqrt()
+    rms = compare(norm(rms_input), normalized, tol, "RMSNorm")
     gate = compare(swiglu(x, x), x.double().square() * x.double().sigmoid(), tol, "SwiGLU")
     # Explicitly distinguish a saturated but nonzero FP64 derivative from a lost derivative.
     tail = torch.tensor([[0., -20.]], device=ctx.device, dtype=dtype, requires_grad=True)
