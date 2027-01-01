@@ -6,7 +6,6 @@ import torch.nn.functional as F
 
 from nanochat.generation.cache import KVCache
 from nanochat.gpt import GPT, GPTConfig
-from scripts.minimind_train import stage_command
 
 
 @pytest.mark.parametrize("backend", ["sdpa-flash", "sdpa-fa2"])
@@ -17,14 +16,18 @@ def test_pinned_torch_flash_rejects_packed_documents_before_allocation(backend):
         resolve_attention_backend("cuda", torch.bfloat16, 96, backend, packed=True)
 
 
-def test_minimind3_recipe_uses_the_reference_shape_and_context(tmp_path):
+def test_minimind3_profile_uses_the_reference_shape_and_context():
     from scripts.model_scale import preview_model
     from scripts.training_cli import base_parser
 
-    command = stage_command("base", tmp_path, {"MINIMIND_ARCHITECTURE": "minimind3"}, [])
-    options = base_parser().parse_args(command[command.index("scripts.base_train") + 1:])
+    options = base_parser().parse_args([
+        "--text-profile=minimind3", "--depth=8", "--aspect-ratio=96", "--head-dim=96",
+        "--attention=gqa-4", "--window-pattern=L", "--max-seq-len=340",
+        "--ffn-activation=swiglu", "--ffn-hidden-dim=2432", "--tie-word-embeddings",
+        "--embedding-precision=C",
+    ])
     model = preview_model(options, 6400, "float32")
-    assert options.model_tag == "minimind-zero-64m-minimind3"
+    assert model.config.text_profile == "minimind3"
     assert model.rotary_capacity == 32768
     assert model.num_scaling_params()["total"] == 63_912_192
     assert model.transformer.h[0].attn.q_norm.eps == 1e-6

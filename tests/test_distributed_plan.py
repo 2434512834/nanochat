@@ -270,6 +270,8 @@ def test_concurrent_publication(tmp_path):
     [
         ("dp", {"n_layer": 1, "conditional_embedding": True}),
         ("dp", {"learned_rms_norm": True}),
+        ("dp", {"learned_qk_norm": True}),
+        ("dp", {"learned_rms_norm": True, "learned_qk_norm": False}),
         ("ddp", {"text_profile": "plain", "ffn_activation": "relu2"}),
         ("fsdp2", {"embedding_precision": "C"}),
         ("ep", {"shared_expert": True, "expert_hidden_dim": 96, "router_bias_rate": 0.1}),

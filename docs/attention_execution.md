@@ -11,6 +11,10 @@ CUDA 训练默认使用 BF16。需要数值诊断时显式使用 `--compute-dtyp
 `sdpa-flash` 和 `sdpa-fa2` 均固定 PyTorch 的 Flash SDPA 内核；
 `fa2-torch` 是单独保留的 PyTorch FA2 对照路径。外部 `fa2` 必须已安装。
 旧的 `sdpa` 选项仍保留 BF16 训练时的 Math 数值参考行为。
+比较外部 FA2 的梯度与首步更新时，显式选择 `sdpa-fa2` 作为 PyTorch 对照。
+在无文档掩码、全因果的 CUDA BF16 标准 GQA 训练中，这两条路径都将缩放系数折入 Q，
+并将内核的 softmax 缩放设为 ln(2)。该变换保留原有的分数公式。
+`sdpa-flash` 仍使用普通缩放。严格比较的构建步骤见[开发指南](../CONTRIBUTING.md#fa2-梯度验收)。
 
 A100 和 A800 共用 `a100a800` SM80 配置，BF16 默认选择外部 FA2。
 FA3 在 Ampere 上仅供显式实验，常规基线仍是 FA2。

@@ -29,7 +29,7 @@ class TokenizerTrainingConfig:
 
     def __post_init__(self):
         if self.mode not in TOKENIZER_MODES:
-            raise ValueError(f"Invalid tokenizer mode {self.mode!r}; choose bpe or character")
+            raise ValueError(f"Invalid tokenizer mode {self.mode!r}; choose bpe")
         minimum = 256 + len(SPECIAL_TOKEN_IDS_V1)
         if type(self.vocab_size) is not int or not minimum <= self.vocab_size <= MAX_TOKENIZER_VOCAB_SIZE:
             raise ValueError(f"Tokenizer vocabulary size must be an integer in [{minimum}, {MAX_TOKENIZER_VOCAB_SIZE}]")

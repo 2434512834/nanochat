@@ -24,8 +24,8 @@ EXAMPLES = (
 @pytest.fixture(scope="module")
 def chinese_tokenizer():
     corpus = (["我爱吃苹果", "苹果很好吃", "我在北京大学学习", "人工智能正在改变世界"] * 100
-              + list(EXAMPLES) * 20 + ["Python代码 32768\r\nEmoji🌍 \ufffd"] * 20)
-    return RustBPETokenizer.train_from_iterator(iter(corpus), 1024, mode="character")
+              + list(EXAMPLES) * 20 + ["Python代码 32768\r\nEmoji🌍 \ufffd", "\ufffd"] * 20)
+    return RustBPETokenizer.train_from_iterator(iter(corpus), 1024)
 
 
 @pytest.mark.parametrize("text", EXAMPLES + ("", "def f(x):\n  return 3", "A  B\r\nC\t", "\ufffd"))

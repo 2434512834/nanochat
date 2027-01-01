@@ -31,7 +31,7 @@ SOURCE_ROOT_FILES = ("pyproject.toml",)
 SOURCE_ADDITIONAL_FILES = (
     "experiments/arithmetic/profiles.json",
     "data/cli.py", "data/dataset_reader.py", "data/document_identity.py", "data/verifiable_tasks.py",
-    "configs/training/4060.yaml", "configs/training/minimind_64m.json", "configs/training/minimind_zero_64m.json",
+    "configs/training/4060.yaml",
     "data/reasoning_corpus.py", "configs/training/reasoning_smoke.yaml", "configs/training/reasoning_pilot.yaml",
 )
 ENVIRONMENT_KEYS = (

@@ -106,6 +106,7 @@ class GPTConfig:
     qsa_index_reuse: bool = False
     qsa_dynamic_rope: bool = False
     learned_rms_norm: bool = DEFAULTS["learned_rms_norm"]
+    learned_qk_norm: bool | None = DEFAULTS["learned_qk_norm"]
     rms_norm_eps: float = DEFAULTS["rms_norm_eps"]
     smear: bool = DEFAULTS["smear"]
     backout: bool = DEFAULTS["backout"]
@@ -134,6 +135,12 @@ class GPTConfig:
     @property
     def uses_learned_rms_norm(self):
         return self.learned_rms_norm or self.text_profile == "minimind3"
+
+    @property
+    def uses_learned_qk_norm(self):
+        if self.learned_qk_norm is None:
+            return self.uses_learned_rms_norm
+        return self.learned_qk_norm
 
     @property
     def backout_layer(self):

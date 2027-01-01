@@ -24,8 +24,6 @@ def main(argv=None):
             source = p.add_mutually_exclusive_group(required=True)
             source.add_argument("--data-dir",type=Path)
             source.add_argument("--xlsx",type=Path,help="Workbook containing 训练集、验证集、测试集 worksheets")
-            p.add_argument("--character",action="store_true",
-                              help="Train a Unicode character vocabulary with UTF-8 byte fallback")
             p.add_argument("--keep-workbook-rows", action="store_true", help="Use all workbook rows as provided")
             p.add_argument("--vocab-size",type=int,help="Vocabulary cap including special tokens (default 32768)")
             p.add_argument("--smoke",action="store_true",help="Use dev for a functional check; no blind score")

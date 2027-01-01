@@ -293,7 +293,7 @@ def run(args):
         raise SystemExit("GPU or data preflight failed. See status.json.")
 
     def tokenizer():
-        from nanochat.tokenizer import get_tokenizer, native_tokenizer_mode, tokenizer_artifact_info
+        from nanochat.tokenizer import get_tokenizer, tokenizer_artifact_info
         from nanochat.tokenizer_config import TokenizerTrainingConfig
 
         policy = TokenizerTrainingConfig.from_mapping(config["tokenizer"])
@@ -305,7 +305,6 @@ def run(args):
         second = get_tokenizer(directory, expected_sha256=sha)
         prompts = ["你好，今天怎么样？", "LCCC-BASE", "123"]
         if (first.get_vocab_size() != policy.vocab_size
-                or native_tokenizer_mode(first.pretokenizer) != policy.mode
                 or first.encode(prompts) != second.encode(prompts)):
             raise ValueError("Tokenizer vocabulary or reload mismatch")
         env.update(NANOCHAT_TOKENIZER_DIR=str(directory), NANOCHAT_TOKENIZER_SHA256=sha)

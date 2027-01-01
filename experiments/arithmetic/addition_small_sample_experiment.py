@@ -257,7 +257,7 @@ def main(argv=None):
     else:
         tokenizer = RustBPETokenizer.train_from_iterator(
             ("".join(format_example(a, b, args.format)) + "\n" + BASE_END for a, b in calibration),
-            768, mode="character")
+            768)
         tokenizer.save(root / "tokenizer")
         tokenizer_source = {"type": "disjoint_calibration", "examples": len(calibration)}
     tokenizer = RustBPETokenizer.from_directory(root / "tokenizer")

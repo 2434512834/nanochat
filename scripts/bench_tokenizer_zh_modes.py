@@ -1,4 +1,4 @@
-"""Compare three tokenizers on paired Train samples and independent manual gold."""
+"""Compare two BPE vocabulary sizes on paired Train samples and independent manual gold."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
 from scripts.tok_train import _sampled_report, sample_stats, sampling_inputs, text_iterator
 
 
-ARMS = (("A", 8192, "bpe"), ("C", 32768, "bpe"), ("E", 32768, "character"))
+ARMS = (("A", 8192), ("C", 32768))
 
 
 def main(argv=None):
@@ -46,9 +46,9 @@ def main(argv=None):
               "train_han_share": stats["han_characters"] / stats["characters"],
               "versions": {name: version(name) for name in ("rustbpe", "tiktoken", "regex")},
               "arms": {}}
-    for name, size, mode in ARMS:
+    for name, size in ARMS:
         started = time.perf_counter()
-        tok = RustBPETokenizer.train_from_iterator(iter(corpus), size, mode=mode)
+        tok = RustBPETokenizer.train_from_iterator(iter(corpus), size)
         fit = time.perf_counter() - started
         result = boundaries(tok, labels["samples"])
         cases = []
@@ -59,8 +59,8 @@ def main(argv=None):
         report["arms"][name] = {"target_vocab_size": size, "actual_vocab_size": tok.get_vocab_size(),
                                 "vocabulary_underfilled": tok.get_vocab_size() < size,
                                 "vocabulary_fill_rate": tok.get_vocab_size() / size,
-                                "underfill_reason": underfill_reason(mode) if tok.get_vocab_size() < size else None,
-                                "mode": mode, "snapshot_sha256": tokenizer_sha256(tok),
+                                "underfill_reason": underfill_reason() if tok.get_vocab_size() < size else None,
+                                "mode": "bpe", "snapshot_sha256": tokenizer_sha256(tok),
                                 "special_token_registry_version": tok.registry_version,
                                 "training_seconds": fit,
                                 "first_gold_example": {"text": first["text"], "gold_words": first["words"],

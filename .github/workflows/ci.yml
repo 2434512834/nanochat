@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v7
       - name: Install locked CPU environment
-        run: uv sync --locked --python ${{ matrix.python }} --extra cpu --extra hf --group dev
+        run: uv sync --locked --python ${{ matrix.python }} --extra cpu --extra hf --extra eval --group dev
       - name: Check formatting, source, and launchers
         run: |
           .venv/bin/ruff check nanochat scripts data eval advanced_llm tests experiments tasks rsi
@@ -53,6 +53,10 @@ jobs:
             tests/test_catalog_specialists.py tests/test_validation_runner.py tests/test_training_resource_ops.py \
             tests/test_data_lifecycle_isolation.py tests/test_lifecycle_review.py \
             tests/regression data/tests data/data_auditor/tests
+      - name: Verify offline LM Evaluation Harness and Hugging Face scoring
+        run: |
+          .venv/bin/python -c "from lm_eval.models.huggingface import HFLM"
+          .venv/bin/python -m pytest -q tests/test_minimind_eval.py
       - name: Verify CPU compiled embedding
         run: .venv/bin/python -m pytest -q tests/test_phase5_embedding.py
       - name: Verify CPU training, recovery and inference
@@ -67,5 +71,11 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked --extra gpu --group dev
       - run: .venv/bin/python -m nanochat train gpu auto check
+      - name: Verify CUDA precision isolation and GPU profiles
+        run: |
+          .venv/bin/python -m pytest -q \
+            experiments/bf16_feasibility/tests/test_precision.py::OptimizerTest::test_native_a_and_pure_state \
+            tests/test_ampere_quality.py::test_response_ce_gradients_and_state \
+            tests/test_swiglu_budget.py::test_swiglu_against_cpu_double tests/test_gpu_required.py
       - run: .venv/bin/python -m pytest -q tests/test_gpu_integration_regressions.py tests/test_kv_cache_gpt.py
       - run: .venv/bin/python -m nanochat smoke --device-type cuda --mode smoke

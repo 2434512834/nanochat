@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.minimind_eval import _encode_boundary, _native_lm, _portable_metrics, paired_accuracy
+from scripts.minimind_eval import _baseline_lm, _encode_boundary, _native_lm, _portable_metrics, paired_accuracy
 
 
 class CharacterTokenizer:
@@ -68,6 +68,53 @@ def test_native_likelihood_batches_causal_spans_and_reuses_one_token_choices():
     assert model.inputs == [[[3, 4, 5, 6], [1, 2, 3, 0]], [[1], [0]]]
     assert model.projected_rows == [3, 2]
     assert lm.truncated == 1
+
+
+def test_hf_likelihood_matches_qwen3_causal_logits():
+    """Exercise the real HF adapter with no model downloads or tokenizer files."""
+    prompts = [("a", " b"), ("a", " c"), ("a b", " c"), ("a", "")]
+    requests = [request("loglikelihood", *pair) for pair in prompts]
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    import transformers
+    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+
+    vocab = {"<s>": 0, "<pad>": 1, "</s>": 2, "a": 3, "b": 4, "c": 5}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<pad>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<s>", eos_token="</s>", pad_token="<pad>",
+    )
+    common = dict(
+        vocab_size=len(vocab), hidden_size=16, intermediate_size=32,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, max_position_embeddings=16,
+        bos_token_id=0, eos_token_id=2, pad_token_id=1,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(21)
+        model = Qwen3ForCausalLM(Qwen3Config(**common, num_hidden_layers=1))
+        _check_hf_scores(model.eval(), tokenizer, requests)
+        # The project pins Transformers 4. Optional 5.x compatibility runs
+        # also cover a full Qwen3.5 cycle of three linear layers and one GQA.
+        if hasattr(transformers, "Qwen3_5ForCausalLM"):
+            config = transformers.Qwen3_5TextConfig(
+                **common, num_hidden_layers=4, linear_num_key_heads=1, linear_num_value_heads=2,
+                linear_key_head_dim=8, linear_value_head_dim=8,
+                layer_types=["linear_attention"] * 3 + ["full_attention"],
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                 "mrope_section": [1, 1, 2], "partial_rotary_factor": 1.0},
+            )
+            _check_hf_scores(transformers.Qwen3_5ForCausalLM(config).eval(), tokenizer, requests)
+
+
+def _check_hf_scores(model, tokenizer, requests):
+    adapter = _baseline_lm(model, tokenizer, torch.device("cpu"), 16, 2, 4)
+    actual = adapter.loglikelihood(requests, disable_tqdm=True)
+    with torch.inference_mode():
+        logits = model(torch.tensor([[3, 4]])).logits[0].log_softmax(-1)
+    for (score, exact), (pos, target) in zip(actual[:3], [(0, 4), (0, 5), (1, 5)], strict=True):
+        assert score == pytest.approx(logits[pos, target].item(), abs=1e-6)
+        assert exact == (logits[pos].argmax().item() == target)
+    assert actual[3:] == [(0.0, True)]
 
 
 def test_rolling_scores_every_token_once_and_uses_no_next_document_context():

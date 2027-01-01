@@ -87,6 +87,9 @@ hf = [
     "safetensors>=0.4",
     "transformers>=4.57,<5",
 ]
+eval = [
+    "lm-eval[hf]==0.4.13",
+]
 
 [tool.uv]
 default-groups = []

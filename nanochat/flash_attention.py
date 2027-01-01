@@ -453,6 +453,31 @@ def _cpu_sdpa_inputs(q, k, v, backend, dropout_p):
     return q, k, v, promote
 
 
+def _cpu_packed_reference(q, k, v, mask, attention):
+    """Keep CPU BF16 inference reductions local to each document before rounding."""
+    # For causal document masks, the first subdiagonal identifies boundaries.
+    # A zero-width window already isolates every position in one call.
+    adjacent = mask[:, 0].diagonal(offset=-1, dim1=-2, dim2=-1)
+    enable_gqa = _enable_gqa(q, k)
+    if adjacent.all() or not adjacent.any():
+        return attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
+
+    rows = []
+    for row, visible in enumerate(mask[:, 0]):
+        boundaries = (~adjacent[row]).nonzero().flatten().add(1).tolist()
+        start = 0
+        parts = []
+        for end in [*boundaries, q.size(2)]:
+            span = slice(start, end)
+            parts.append(attention(
+                q[row:row + 1, :, span], k[row:row + 1, :, span], v[row:row + 1, :, span],
+                attn_mask=visible[span, span], enable_gqa=enable_gqa,
+            ))
+            start = end
+        rows.append(torch.cat(parts, dim=2))
+    return torch.cat(rows, dim=0)
+
+
 def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0, *, backend=None):
     """Causal SDPA whose keys are restricted to the query's packed document."""
     if backend is not None:
@@ -464,9 +489,14 @@ def _document_sdpa_attention(q, k, v, mask, dropout_p=0.0, *, backend=None):
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     q, k, v, promote = _cpu_sdpa_inputs(q, k, v, backend, dropout_p)
     attention = partial(_selected_sdpa, backend=backend or SDPA, training=True)
-    output = attention(
-        q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
-    )
+    if (promote and not dropout_p and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and (backend is None or backend.cpu_attention == "reference")):
+        # Masked keys change the FP32 reduction order at BF16 rounding ties.
+        output = _cpu_packed_reference(q, k, v, mask, attention)
+    else:
+        output = attention(
+            q, k, v, attn_mask=mask, enable_gqa=_enable_gqa(q, k), dropout_p=dropout_p,
+        )
     return (output.bfloat16() if promote else output).transpose(1, 2)
 
 

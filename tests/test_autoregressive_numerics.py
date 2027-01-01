@@ -334,6 +334,8 @@ def test_decoder_first_update_and_adam_moments_match(decoder, bf16_device, route
     other = copy.deepcopy(decoder)
     options = {}
     if route == "fa2":
+        # Generic sdpa deliberately selects Math for BF16 training.
+        assert decoder.configure_attention_backend("cuda", "sdpa-fa2") == "sdpa-fa2"
         assert other.configure_attention_backend("cuda", "fa2") == "fa2"
     else:
         options = dict(sparse_lm_head_capacity=1113, sparse_lm_head_targets_verified=True)
@@ -371,7 +373,8 @@ def test_bf16_fa2_gqa_gradient_against_sdpa(decoder, bf16_device, length):
     pytest.importorskip("flash_attn")
     model = decoder
     x, labels = _gqa_batch(model, bf16_device, length)
-    assert model.configure_attention_backend("cuda", "sdpa") == "sdpa"
+    # Pin PyTorch FlashAttention. The Math oracle is in test_cuda_sdpa_reference.
+    assert model.configure_attention_backend("cuda", "sdpa-fa2") == "sdpa-fa2"
     expected = _backward(model, model(x, labels))
     assert model.configure_attention_backend("cuda", "fa2") == "fa2"
     _check_gradient(_backward(model, model(x, labels)), expected)

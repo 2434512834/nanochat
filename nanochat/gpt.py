@@ -277,6 +277,9 @@ class GPT(ModelStats, nn.Module):
                 padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([self.block_type(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
+        if config.learned_qk_norm is True and not any(
+                isinstance(getattr(block.attn, "q_norm", None), LearnedRMSNorm) for block in self.transformer.h):
+            raise ValueError("learned_qk_norm requires a layer with dense Q/K projections")
         self.control_embedding = None
         if config.conditional_embedding:
             self.enable_conditional_embedding()
@@ -508,7 +511,7 @@ class GPT(ModelStats, nn.Module):
 
         if self.config.text_profile != "plain":
             self._init_native_mixing()
-        if self.config.learned_rms_norm:
+        if self.config.uses_learned_rms_norm or self.config.uses_learned_qk_norm:
             for module in self.modules():
                 if isinstance(module, LearnedRMSNorm):
                     module.reset_parameters()
@@ -672,8 +675,7 @@ class GPT(ModelStats, nn.Module):
         layer_tables = [p for block in self.transformer.h if block.ple is not None
                         for p in block.ple.lookup.parameters()]
         table_set = set(layer_tables)
-        norm_params = ([module.weight for module in self.modules() if isinstance(module, LearnedRMSNorm)]
-                       if self.final_norm is not None else [])
+        norm_params = [module.weight for module in self.modules() if isinstance(module, LearnedRMSNorm)]
         nonmatrix_params = table_set | set(norm_params)
         matrix_params = [p for p in self.transformer.h.parameters() if p not in nonmatrix_params]
         if self.stream_readout is not None:

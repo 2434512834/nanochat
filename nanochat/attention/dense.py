@@ -126,7 +126,8 @@ class AttentionBase(nn.Module):
                 and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
                 and document_mask is None and _observe_qk is None
                 and (window_size[0] < 0 or window_size[0] >= T - 1)
-                and attention_backend is not None and attention_backend.name in ("fa2", "sdpa")):
+                and attention_backend is not None and attention_backend.name in ("fa2", "sdpa", "sdpa-fa2")):
+            # Match the score scale of FA2 and its pinned SDPA counterpart.
             # Both Flash kernels use exp2. With scale * log2(e) == 1 the
             # score and row maximum cannot round differently when scaled
             # before vs after subtraction. Keep the standard Q/K gains
@@ -197,7 +198,7 @@ class CausalSelfAttention(AttentionBase):
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
         self.minimind3 = config.text_profile == "minimind3"
         # A specialized project() may implement its own Q/K normalization.
-        learned_qk = config.uses_learned_rms_norm and type(self).project is CausalSelfAttention.project
+        learned_qk = config.uses_learned_qk_norm and type(self).project is CausalSelfAttention.project
         self.q_norm = LearnedRMSNorm(self.head_dim, config.rms_norm_eps) if learned_qk else None
         self.k_norm = LearnedRMSNorm(self.head_dim, config.rms_norm_eps) if learned_qk else None
 

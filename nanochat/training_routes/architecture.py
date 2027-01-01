@@ -13,7 +13,7 @@ DEFAULTS = dict(**QSA_DEFAULTS, depth_init="legacy", attention_block_size=16, tp
                 qsa_tie_policy="stable", qsa_reference_graph=False, ngram_eos_id=None, mtp_attention=False, text_profile="native", attention_layout="standard", attention_last_readout="periodic", attention_readout_stride=4, dsa_mla=False, dsa_index_heads=None, dsa_index_dim=None, dsa_index_pattern=None,
                 qsa_index_dim=None, qsa_rope_dim=None, qsa_kv_heads=None,
                 attention_dropout=0.0, position=None, tie_word_embeddings=False,
-                learned_rms_norm=False, rms_norm_eps=1e-6,
+                learned_rms_norm=False, learned_qk_norm=None, rms_norm_eps=1e-6,
                 smear=False, backout=False, residual_lambda=False,
                 first_dense_layers=0, expert_hidden_dim=None, shared_expert_hidden_dim=None, expert_latent_dim=None,
                 router_bias_rate=0., residual_mode="standard", residual_streams=3, qwen_gated_streams=False,
@@ -51,7 +51,10 @@ def architecture_options(parser):
                         help="Share the token embedding with the output projection")
     parser.add_argument("--learned-rms-norm", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["learned_rms_norm"],
-                        help="Learn RMSNorm scales in transformer blocks, dense Q/K projections and final norm")
+                        help="Learn block and final RMSNorm scales, and dense Q/K scales unless overridden (default: off)")
+    parser.add_argument("--learned-qk-norm", action=argparse.BooleanOptionalAction,
+                        default=DEFAULTS["learned_qk_norm"],
+                        help="Override whether dense Q/K normalization has learned scales")
     parser.add_argument("--rms-norm-eps", type=float, default=DEFAULTS["rms_norm_eps"],
                         help="Epsilon for learned RMSNorm (default: 1e-6)")
     parser.add_argument("--attention-layout", choices=("standard", "grouped-qsa"), default="standard")
@@ -173,11 +176,15 @@ def validate_extensions(c):
             raise ValueError(f"{name} requires the native or kimi-pro text profile")
     if type(c.learned_rms_norm) is not bool:
         raise ValueError("learned_rms_norm must be boolean")
+    if c.learned_qk_norm is not None and type(c.learned_qk_norm) is not bool:
+        raise ValueError("learned_qk_norm must be boolean or null")
+    if c.text_profile == "minimind3" and c.learned_qk_norm is False:
+        raise ValueError("minimind3 requires learned Q/K normalization")
     if (type(c.rms_norm_eps) not in (int, float)
             or not float.fromhex("0x1p-126") <= c.rms_norm_eps <= float.fromhex("0x1.fffffep127")):
         raise ValueError("rms_norm_eps must be a positive normal FP32 value")
-    if not c.uses_learned_rms_norm and c.rms_norm_eps != DEFAULTS["rms_norm_eps"]:
-        raise ValueError("rms_norm_eps requires learned_rms_norm or the minimind3 profile")
+    if not (c.uses_learned_rms_norm or c.uses_learned_qk_norm) and c.rms_norm_eps != DEFAULTS["rms_norm_eps"]:
+        raise ValueError("rms_norm_eps requires learned_rms_norm, learned_qk_norm, or the minimind3 profile")
     if type(c.attention_output_gate) is not bool or c.attention_output_gate and (
             c.text_profile != "native" or c.experts
             or c.use_mla or c.dsa_top_k or c.qsa_budget or c.attention_variant):

@@ -68,7 +68,7 @@ def _inputs(config):
     p.check_experts(m.experts)
     if (p.fsdp or p.reducer == "ddp") and m.experts:
         raise ValueError("FSDP2 and DDP require dense BF16/FP32")
-    if p.fsdp and m.learned_rms_norm:
+    if p.fsdp and (m.uses_learned_rms_norm or m.uses_learned_qk_norm):
         raise ValueError("FSDP2 block sharding requires two-dimensional block parameters")
     if any(
         width % p.tensor_parallel
@@ -159,11 +159,12 @@ def _stage(p, m, t, index):
             add("smear_lambda", (1,), kind=smear_kind)
         if hi == m.n_layer:
             add("backout_lambda", (1,), kind=None if m.backout_layer is not None else "frozen")
-    if m.learned_rms_norm:
+    if m.uses_learned_rms_norm:
         add("block_norm", (d,), 2 * count)
-        add("query_key_norm", (m.attention_head_dim,), 2 * count)
         if hi == m.n_layer:
             add("final_norm", (d,))
+    if m.uses_learned_qk_norm:
+        add("query_key_norm", (m.attention_head_dim,), 2 * count)
 
     matrix = "muon"
     add("q", (d // tp, d), count, matrix)

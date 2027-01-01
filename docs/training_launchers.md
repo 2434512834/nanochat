@@ -39,7 +39,6 @@ bash runs/consumer.sh base -- --help
 | 3090、4060 全课程启动器 | `bash runs/consumer.sh curriculum -- --plan --no-teacher`。3090 配方加 `--gpu-model=3090`。消融用 `curriculum -- ablation SPEC --output DIR --estimate`。正式课程用单卡 |
 | 4060 Dense Campaign、A800 限时 Dense | 选择对应硬件入口并传入 `dense -- --dataset PARQUET --run-dir RUN --base-steps N --sft-steps N`。默认配方为 `configs/training/4060.yaml`，其他配方通过 `--config FILE` 指定。数据转换使用 `--preserve-turns --session-isolation`。预算使用 `--gpu-budget-hours`、`--reserve-seconds`、`--expected-step-seconds`。正式质量提供 `--suite`、`--quality-policy` 和 `--split-audit`。当前 Campaign 用 `--resume`。旧 Campaign 可用原检查点和训练参数从 BASE 或 SFT 恢复 |
 | 4060 Ti Dense 验收 | 按 `configs/training/4060ti_dense.yaml` 设置语料路径，再运行 `python -m scripts.accept_4060ti_dense --root RUN` |
-| MiniMind Zero 实验辅助脚本 | 用 `python -m experiments.nanochat_64m_zero_v1.audit WORK` 和 `python -m experiments.nanochat_64m_zero_v1.run WORK` 审计与执行原云端 Zero 实验。 |
 | CPU 与 RL 启动器 | `python -m scripts.run_training cpu base --ranks 2 --threads 4 -- TRAINER_FLAGS`，也支持 `sft` 和 `--numa-node`。RL 用 GPU 脚本的 `rl` 模式或 `python -m scripts.chat_rl --require-explicit-source` |
 | H100 Speedrun、Miniseries、Scaling Laws | BASE 用 `python -m scripts.distributed_train` 或 `torchrun -m scripts.base_train`；FP8 用 `python -m scripts.fp8_preflight` 预检；网格用 `python -m scripts.scaling_law`，完成记录用 `python -m scripts.training_result`。评估用 `eval.base_eval` 和 `eval.chat_eval` |
 | Advanced LLM、算术、原生蒸馏 | `python -m advanced_llm.experiment`、`python -m experiments.arithmetic`、`python -m scripts.distill_train` |

@@ -48,6 +48,22 @@ def test_cpu_bf16_sdpa_rounds_after_attention(packed):
         torch.testing.assert_close(x.grad, ref.grad.bfloat16(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(("left", "seed"), [(-1, 14), (4, 62), (0, 21)])
+@torch.no_grad()
+def test_cpu_bf16_packed_inference_matches_document_rounding(left, seed):
+    # These FP32 attention outputs include values near BF16 rounding ties.
+    generator = torch.Generator().manual_seed(seed)
+    inputs = [torch.randn(2, 29, 4, 8, generator=generator).bfloat16() for _ in range(3)]
+    docs = torch.tensor([[1] * 5 + [2] * 24, [1] * 13 + [2] * 11 + [1] * 5])
+    options = dict(causal=True, window_size=(left, 0), backend=fa_module.SDPA)
+    packed = flash_attn.flash_attn_func(*inputs, document_ids=docs, **options)
+    for row, edges in enumerate(((0, 5, 29), (0, 13, 24, 29))):
+        for start, end in zip(edges[:-1], edges[1:], strict=True):
+            part = [x[row:row + 1, start:end] for x in inputs]
+            expected = flash_attn.flash_attn_func(*part, **options)
+            torch.testing.assert_close(packed[row:row + 1, start:end], expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("left", [-1, 0, 4])
 def test_document_attention_uses_full_sequence(left):
     ids = torch.tensor([[1, 1, 1, 2, 2, 1, 1, 1, 1, 1], [0] * 10])

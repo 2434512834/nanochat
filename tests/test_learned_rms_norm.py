@@ -26,13 +26,33 @@ def test_learned_rms_norm_config_is_opt_in_and_used_by_base_preview():
     new = preview_model(parser.parse_args([*dimensions, "--learned-rms-norm", "--rms-norm-eps=2e-5"]),
                         128, "float32")
     legacy = bind_model_config(old.config)
-    assert {"learned_rms_norm", "rms_norm_eps"}.isdisjoint(legacy["model_config"])
+    assert {"learned_rms_norm", "learned_qk_norm", "rms_norm_eps"}.isdisjoint(legacy["model_config"])
     assert not parse_model_config(legacy).learned_rms_norm
     assert old.final_norm is None
+    assert all(block.attn.q_norm is None for block in old.transformer.h)
     binding = bind_model_config(new.config)
     assert bind_model_config(parse_model_config(binding)) == binding
     assert new.final_norm.eps == 2e-5
     assert new.num_scaling_params()["total"] - old.num_scaling_params()["total"] == 5 * 64 + 4 * 32
+
+
+@pytest.mark.parametrize("flags, block_norms, qk_norms", [
+    (["--learned-qk-norm"], False, True),
+    (["--learned-rms-norm", "--no-learned-qk-norm"], True, False),
+])
+def test_learned_qk_norm_cli_override_round_trips(flags, block_norms, qk_norms):
+    from scripts.model_scale import preview_model
+    from scripts.training_cli import base_parser
+
+    dimensions = ["--depth=2", "--aspect-ratio=32", "--head-dim=32", "--attention=mha", "--max-seq-len=8"]
+    args = base_parser().parse_args([*dimensions, *flags, "--rms-norm-eps=2e-5"])
+    model = preview_model(args, 128, "float32")
+    binding = bind_model_config(model.config)
+    assert binding["model_config"]["learned_qk_norm"] is qk_norms
+    loaded = GPT(parse_model_config(binding))
+    assert (loaded.final_norm is not None) is block_norms
+    assert all((block.attn.q_norm is not None) is qk_norms for block in loaded.transformer.h)
+    loaded.load_state_dict(model.state_dict(), assign=True)
 
 
 @pytest.mark.parametrize("eps", [0.0, -1e-6, float("nan"), float("inf"), 1e-300])
@@ -63,12 +83,14 @@ def test_learned_qk_scales_are_applied_before_rotary():
 
 
 @pytest.mark.parametrize("device_type", ["cpu", "cuda"])
-def test_learned_norms_initialize_update_and_decode(device_type):
+@pytest.mark.parametrize("block_norms", [False, True])
+def test_learned_norms_initialize_update_and_decode(device_type, block_norms):
     if device_type == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         pytest.skip("CUDA BF16 unavailable")
     device = torch.device(device_type)
     dtype_name = "bfloat16" if device_type == "cuda" else "float32"
-    config = _config(learned_rms_norm=True, rms_norm_eps=2e-5, compute_dtype=dtype_name)
+    config = _config(learned_rms_norm=block_norms, learned_qk_norm=None if block_norms else True,
+                     rms_norm_eps=2e-5, compute_dtype=dtype_name)
     with torch.device("meta"):
         model = GPT(config)
     model.to_empty(device=device)
@@ -76,7 +98,7 @@ def test_learned_norms_initialize_update_and_decode(device_type):
     model.configure_attention_backend(device, "sdpa-math")
     assert model.cos.dtype == model.compute_dtype
     norms = [module for module in model.modules() if isinstance(module, LearnedRMSNorm)]
-    assert len(norms) == 9
+    assert len(norms) == (9 if block_norms else 4)
     for module in norms:
         torch.testing.assert_close(module.weight, torch.ones_like(module.weight), rtol=0, atol=0)
 

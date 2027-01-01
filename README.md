@@ -32,7 +32,7 @@ python -m nanochat smoke --device-type cpu --mode smoke
 安装后运行 `source .venv/bin/activate`，下文的 `python` 命令使用这个环境。改用 `uv run` 时，保留同步时的 `--extra cpu` 或 `--extra gpu`。不带 extra 时，PyTorch 来自默认包索引，在 WSL 上会安装带 CUDA 依赖的版本。CPU 和 GPU extra 互斥。FlashAttention 2 面向 Linux x86_64，源码构建需要可用的 CUDA Toolkit 和 `nvcc`，非标准安装路径可通过 `CUDA_HOME` 指定。
 
 需要流式 JSON 或 Excel 数据处理时，给安装命令加上 `--extra data`。运行测试时显式启用开发依赖，完整命令见下文的测试部分。
-Hugging Face 格式导入和导出使用 `--extra hf`，研究 Notebook 使用 `--group research`。
+Hugging Face 格式导入和导出使用 `--extra hf`，基准评估使用 `--extra eval` 安装 [EleutherAI LM Evaluation Harness](https://github.com/EleutherAI/lm-evaluation-harness/releases/tag/v0.4.13) 及 Hugging Face 后端。研究 Notebook 使用 `--group research`。
 
 ## 训练
 
@@ -90,7 +90,7 @@ python -m nanochat infer --source=sft --model-tag=zh-sft --step="$sft_step" \
 
 九阶段正式训练使用 [formal_stages.py](scripts/formal_stages.py) 和 [配置模板](configs/training/nine_stage_formal.example.json)。运行前填写冻结语料、Tokenizer、教师模型和评估资产。
 
-专项训练见 [MiniMind 对照实验](docs/minimind_comparison.md)、[九阶段训练](docs/nine_stage_training.md)、[训练计算预算](docs/training_compute.md)与[精度实验](docs/precision_experiments.md)。
+专项训练见 [九阶段训练](docs/nine_stage_training.md)、[训练计算预算](docs/training_compute.md)与[精度实验](docs/precision_experiments.md)。
 
 ## 本地对话服务
 
@@ -150,7 +150,7 @@ python -m nanochat eval-base --model-tag zh-base --step "$base_step" \
 ## 测试与文档
 
 ```bash
-uv sync --locked --extra cpu --extra hf --group dev
+uv sync --locked --extra cpu --extra hf --extra eval --group dev
 source .venv/bin/activate
 python -m pytest -q tests/test_training_entrypoints.py tests/test_checkpoint_execution.py
 python -m pytest -q

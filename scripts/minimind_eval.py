@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+from importlib.util import find_spec
 from importlib.metadata import version
 import json
 import math
@@ -452,6 +453,8 @@ def main():
     if args.output.exists() or min(args.context, args.output_tokens, args.batch_size) < 1:
         parser.error("Use a new output path and positive context, output and batch sizes")
     evaluation_code_sha256 = sha256_file(Path(__file__))
+    if not args.dialogue and find_spec("lm_eval") is None:
+        parser.error("Benchmark evaluation needs lm-eval. Add --extra eval to your uv sync command.")
     device = torch.device(args.device)
     try:
         official, official_tok, baseline = load_baseline(args.baseline, args.baseline_dir,

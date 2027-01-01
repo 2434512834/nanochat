@@ -36,7 +36,7 @@ from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
-    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, native_split_pattern, read_tokenizer_snapshot,
+    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, SPLIT_PATTERN, read_tokenizer_snapshot,
     tokenizer_artifact_info, tokenizer_sha256,
 )
 from nanochat.common import setup_default_logging
@@ -371,7 +371,7 @@ def _publish_checkpoint(directory, stage, step, checkpoint_id, model_data, meta_
     tokenizer_dir.mkdir(exist_ok=True)
     _check_tokenizer_directory(directory, step)
     snapshot_path = tokenizer_dir / f"{digest}.json"
-    if tokenizer.enc._pat_str != native_split_pattern(tokenizer.pretokenizer):
+    if tokenizer.enc._pat_str != SPLIT_PATTERN:
         raise ValueError("Unapproved tokenizer split pattern for checkpoint")
     snapshot = tokenizer.to_snapshot_bytes()
     if snapshot_path.is_symlink():

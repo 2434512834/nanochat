@@ -70,7 +70,7 @@ def test_required_cpu_loss_rejected():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 def test_strict_profile_refuses_partial_activation(monkeypatch):
     from nanochat.gpu_profiles import tiles
-    from nanochat.gpu_profiles.graph import GraphedTrainStep
+    from nanochat.gpu_profiles.graph import GraphedTrainStep, _batch_layout
 
     model = GPT(GPTConfig(sequence_len=64, n_layer=2, n_embd=128, n_head=2, n_kv_head=2,
                           vocab_size=512, experts=4, expert_top_k=2, expert_hidden_dim=128,
@@ -95,8 +95,13 @@ def test_strict_profile_refuses_partial_activation(monkeypatch):
     args.moe_fusion = None
     report = runtime.configure(model, args, device, False, profile)
     assert report["fused"] == 0 and report["moe_fallbacks"]["moe_fusion"]
+    assert not report["fused_ce"] and not model.require_fused_ce
     last.k = 2
+    # The explicit CLI request takes precedence over NANOCHAT_FUSED_CE=0.
+    args.fused_ce = "on"
+    args.cuda_graph = "on"
     report = runtime.configure(model, args, device, False, profile)
+    assert model.require_fused_ce
     assert report["grouped"] == report["fused"] == 2 and report["graph"] and report["fused_ce"]
     last.grouped = False
     with pytest.raises(RuntimeError, match="grouped-gemm=on"):
@@ -108,6 +113,7 @@ def test_strict_profile_refuses_partial_activation(monkeypatch):
     graph = GraphedTrainStep(model, {})
     graph.warmups, graph.graph = 3, object()
     graph.x = graph.y = x
+    graph.batch_layout = _batch_layout(x, x, None)
     graph.divisor = 128
     with pytest.raises(RuntimeError, match="cannot replay"):
         graph(x, x, 64)

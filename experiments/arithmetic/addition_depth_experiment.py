@@ -293,7 +293,7 @@ def main(argv=None):
     splits["ood_length"] = extrapolation(args.seed + 1, args.ood_per_length)
     dataset = publish(root, splits, args.reasoning)
     run(root, "scripts.tok_train", "--dataset-path", dataset, "--vocab-size", 320,
-        "--max-chars", 2000000, "--seed", args.seed, "--mode=character")
+        "--max-chars", 2000000, "--seed", args.seed)
     tokenizer = RustBPETokenizer.from_directory(root / "tokenizer")
     if any(len(tokenizer.encode(char)) != 1 for char in "0123456789"):
         raise ValueError("Each digit must encode to one token")

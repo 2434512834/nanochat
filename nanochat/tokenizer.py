@@ -12,7 +12,6 @@ import pickle
 import re
 import stat
 import threading
-from collections import Counter
 from contextlib import contextmanager
 from functools import cached_property, lru_cache
 from importlib.metadata import version
@@ -111,28 +110,16 @@ MAX_SPECIAL_NAME_BYTES = 256
 MAX_PATTERN_BYTES = 4096
 _MAX_MANIFEST_BYTES = 4 * 1024**2
 _TIKTOKEN_VERSION = "0.11.0"  # Tested encoder version pinned in uv.lock.
-CHARACTER_PRETOKENIZER = "unicode-character-v1"
-CHARACTER_PATTERN = r"(?s:.)"
-TOKENIZER_MODES = ("bpe", "character")
-_PRETOKENIZERS = {"bpe": None, "character": CHARACTER_PRETOKENIZER}
-def native_split_pattern(pretokenizer):
-    """The split pattern allowed for a native tokenizer mode."""
-    return CHARACTER_PATTERN if pretokenizer == CHARACTER_PRETOKENIZER else SPLIT_PATTERN
-
-
-def native_tokenizer_mode(pretokenizer):
-    return "character" if pretokenizer == CHARACTER_PRETOKENIZER else "bpe"
+TOKENIZER_MODES = ("bpe",)
 
 
 def tokenizer_behavior(mode):
     """Identify the versioned rules used for new tokenizer training."""
     if mode not in TOKENIZER_MODES:
         raise ValueError(f"Invalid tokenizer mode {mode!r}")
-    pretokenizer = _PRETOKENIZERS[mode]
-    pattern = native_split_pattern(pretokenizer)
     return {
         "mode": mode, "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
-        "pretokenizer": pretokenizer, "split_pattern_sha256": hashlib.sha256(pattern.encode("utf-8")).hexdigest(),
+        "pretokenizer": None, "split_pattern_sha256": hashlib.sha256(SPLIT_PATTERN.encode("utf-8")).hexdigest(),
     }
 
 
@@ -243,7 +230,7 @@ def _validate_vocab(mergeable_ranks, special_tokens, registry_version=1):
         raise ValueError("Tokenizer registry v1 requires each base byte ID to equal its byte value.")
 
 
-def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, registry_version=1, pretokenizer=None):
+def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, registry_version=1):
     snapshot = {
         "format_version": SNAPSHOT_FORMAT_VERSION,
         "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
@@ -257,17 +244,13 @@ def _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, regist
         "special_token_registry_version": registry_version,
         "bos_token_id": special_tokens[bos_token],
     }
-    if pretokenizer is not None:
-        snapshot["pretokenizer"] = pretokenizer
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 class RustBPETokenizer:
     """Build native vocabularies and encode them with tiktoken."""
 
-    def __init__(self, enc, bos_token, *, versions=None, pretokenizer=None):
-        if pretokenizer not in (None, CHARACTER_PRETOKENIZER):
-            raise ValueError("Unsupported tokenizer pretokenizer.")
+    def __init__(self, enc, bos_token, *, versions=None):
         self.registry_version = {f"{_FIXED_ENCODING_PREFIX}{i}": i for i in _APPENDED_SPECIAL_TOKENS}.get(enc.name)
         self._fixed_special_ids = self.registry_version is not None
         if self._fixed_special_ids:
@@ -278,13 +261,12 @@ class RustBPETokenizer:
         elif enc.name.startswith(_FIXED_ENCODING_PREFIX):
             raise ValueError(f"Unsupported tokenizer registry encoding: {enc.name!r}.")
         self.enc = enc
-        self.pretokenizer = pretokenizer
         self._bos_token = bos_token
         self.bos_token_id = self.encode_special(bos_token)
         self._encoding_versions = {"tiktoken": version("tiktoken")} if versions is None else dict(versions)
 
     def __setstate__(self, state):
-        if state.get("pretokenizer") not in (None, CHARACTER_PRETOKENIZER):
+        if state.get("pretokenizer") is not None:
             raise ValueError("Unsupported tokenizer pretokenizer.")
         self.__dict__.update(state)
 
@@ -313,15 +295,11 @@ class RustBPETokenizer:
             raise ValueError("Expanded tokenizer exceeds the maximum vocabulary size")
         enc = tiktoken.Encoding(name=f"{_FIXED_ENCODING_PREFIX}{registry_version}", pat_str=self.enc._pat_str,
                                 mergeable_ranks=ranks.copy(), special_tokens=special_tokens)
-        return type(self)(enc, _BOS_TOKEN, versions=self.get_encoding_versions(), pretokenizer=self.pretokenizer)
+        return type(self)(enc, _BOS_TOKEN, versions=self.get_encoding_versions())
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None, character=False):
-        legacy_mode = "character" if character else None
-        if mode is not None and legacy_mode is not None and mode != legacy_mode:
-            raise ValueError("Tokenizer mode conflicts with the legacy mode flag.")
-        mode = mode if mode is not None else legacy_mode or "bpe"
-        if mode not in TOKENIZER_MODES:
+    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None):
+        if mode is not None and mode not in TOKENIZER_MODES:
             raise ValueError(f"Invalid tokenizer mode {mode!r}.")
         special_tokens = dict(SPECIAL_TOKEN_IDS_V1)
         if type(vocab_size) is not int or vocab_size > MAX_TOKENIZER_VOCAB_SIZE:
@@ -340,8 +318,6 @@ class RustBPETokenizer:
         if first is None:
             raise ValueError("Tokenizer training requires nonempty text.")
         texts = chain((first,), texts)
-        if mode == "character":
-            return cls._train_characters(texts, vocab_size_no_special - _BYTE_VOCAB_SIZE)
         tokenizer = rustbpe.Tokenizer()
         tokenizer.train_from_iterator(texts, vocab_size_no_special, pattern=SPLIT_PATTERN)
         # Shift every learned merge by the same amount to reserve the fixed IDs and preserve merge priority.
@@ -358,22 +334,6 @@ class RustBPETokenizer:
         )
         versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
         return cls(enc, _BOS_TOKEN, versions=versions)
-
-    @classmethod
-    def _train_characters(cls, texts, capacity):
-        # ASCII already has stable single-byte IDs. Only non-ASCII scalars
-        # compete for the remaining vocabulary slots.
-        counts = Counter()
-        for text in texts:
-            if not text.isascii():
-                counts.update(char for char in text if not char.isascii())
-        learned = sorted(counts, key=lambda char: (-counts[char], char))[:capacity]
-        ranks = {bytes([byte]): byte for byte in range(_BYTE_VOCAB_SIZE)}
-        ranks.update((char.encode("utf-8"), rank) for rank, char in enumerate(
-            learned, start=_BYTE_VOCAB_SIZE + len(SPECIAL_TOKEN_IDS_V1)))
-        enc = tiktoken.Encoding(name=_FIXED_ENCODING_NAME, pat_str=CHARACTER_PATTERN,
-                                mergeable_ranks=ranks, special_tokens=dict(SPECIAL_TOKEN_IDS_V1))
-        return cls(enc, _BOS_TOKEN, pretokenizer=CHARACTER_PRETOKENIZER)
 
     @classmethod
     def from_directory(cls, tokenizer_dir, *, expected_sha256=None):
@@ -418,9 +378,9 @@ class RustBPETokenizer:
             if identity != manifest.get("identity_sha256"):
                 raise ValueError("Tokenizer training manifest sampling identity differs.")
             behavior = policy.get("tokenizer_behavior")
-            if (("tokenizer_behavior" in policy and behavior != tokenizer_behavior(native_tokenizer_mode(self.pretokenizer)))
+            if (("tokenizer_behavior" in policy and behavior != tokenizer_behavior("bpe"))
                     or policy.get("pattern") != self.enc._pat_str
-                    or policy.get("tokenizer_mode") != self.pretokenizer
+                    or policy.get("tokenizer_mode") is not None
                     or policy.get("special_token_registry_version") != self.registry_version
                     or type(policy.get("vocab_size")) is not int
                     or not self.get_vocab_size() <= policy["vocab_size"] <= MAX_TOKENIZER_VOCAB_SIZE):
@@ -453,7 +413,6 @@ class RustBPETokenizer:
         # This is the actual encoder configuration, including any stored training pattern.
         data = _encode_snapshot(
             self.enc._pat_str, self.enc._mergeable_ranks, self.enc._special_tokens, self._bos_token, self.registry_version,
-            self.pretokenizer,
         )
         if len(data) > MAX_TOKENIZER_SNAPSHOT_BYTES:
             raise ValueError(f"Tokenizer snapshot exceeds {MAX_TOKENIZER_SNAPSHOT_BYTES} bytes.")
@@ -479,11 +438,8 @@ class RustBPETokenizer:
             raise ValueError(f"Unsupported tokenizer encoding behavior version: {behavior_version!r}.")
         fields = {"format_version", "encoding_behavior_version", "pattern", "bos_token",
                   "mergeable_ranks", "special_tokens", "special_token_registry_version", "bos_token_id"}
-        pretokenizer = snapshot.get("pretokenizer")
         if "pretokenizer" in snapshot:
-            if pretokenizer != CHARACTER_PRETOKENIZER:
-                raise ValueError("Unsupported tokenizer pretokenizer.")
-            fields.add("pretokenizer")
+            raise ValueError("Unsupported tokenizer pretokenizer.")
         registry_version = snapshot.get("special_token_registry_version")
         if type(registry_version) is not int or registry_version not in _APPENDED_SPECIAL_TOKENS:
             raise ValueError("Unsupported tokenizer special token registry version.")
@@ -492,7 +448,7 @@ class RustBPETokenizer:
 
         pattern, bos_token = snapshot["pattern"], snapshot["bos_token"]
         _bounded_text(pattern, MAX_PATTERN_BYTES, "split pattern")
-        if pattern != native_split_pattern(pretokenizer):
+        if pattern != SPLIT_PATTERN:
             raise UnapprovedTokenizerPattern("Unapproved tokenizer split pattern.")
         _bounded_text(bos_token, MAX_SPECIAL_NAME_BYTES, "BOS token name")
         merge_entries, special_entries = snapshot["mergeable_ranks"], snapshot["special_tokens"]
@@ -536,16 +492,9 @@ class RustBPETokenizer:
                 raise ValueError("Invalid tokenizer Base64 entry.") from error
             if not 1 <= len(token) <= MAX_TOKEN_BYTES or token in mergeable_ranks:
                 raise ValueError("Duplicate, empty or oversized tokenizer byte token.")
-            if pretokenizer == CHARACTER_PRETOKENIZER and len(token) > 1:
-                try:
-                    scalar = token.decode("utf-8")
-                except UnicodeDecodeError as error:
-                    raise ValueError("Invalid UTF-8 character token.") from error
-                if len(scalar) != 1:
-                    raise ValueError("Each learned character token must represent one Unicode character.")
             mergeable_ranks[token] = rank
         _validate_vocab(mergeable_ranks, special_tokens, registry_version)
-        canonical = _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, registry_version, pretokenizer)
+        canonical = _encode_snapshot(pattern, mergeable_ranks, special_tokens, bos_token, registry_version)
         if canonical != data:
             raise ValueError("Tokenizer snapshot JSON is not canonical.")
 
@@ -556,7 +505,7 @@ class RustBPETokenizer:
             mergeable_ranks=mergeable_ranks,
             special_tokens=special_tokens,
         )
-        tokenizer = cls(enc, bos_token, versions={} if versions is None else versions, pretokenizer=pretokenizer)
+        tokenizer = cls(enc, bos_token, versions={} if versions is None else versions)
         tokenizer._snapshot_bytes = canonical
         return tokenizer
 
@@ -782,8 +731,8 @@ def tokenizer_artifact_info(tokenizer):
     return {
         "tokenizer_dir": str(path.parent) if path is not None else None,
         "tokenizer_snapshot": str(path) if path is not None else None,
-        "tokenizer_mode": native_tokenizer_mode(tokenizer.pretokenizer) if native else "external",
-        "pretokenizer": tokenizer.pretokenizer,
+        "tokenizer_mode": "bpe" if native else "external",
+        "pretokenizer": None,
         "target_vocab_size": getattr(tokenizer, "_target_vocab_size", None),
         "actual_vocab_size": tokenizer.get_vocab_size(),
         "tokenizer_sha256": tokenizer_sha256(tokenizer) if native else None,

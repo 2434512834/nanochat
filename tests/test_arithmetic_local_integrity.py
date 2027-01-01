@@ -17,7 +17,7 @@ def test_chinese_variable_lengths_match_unpadded_loss_and_update(device):
         pytest.skip("requires CUDA")
     rows = examples([(1, 1), (9, 9), (37, 58), (99, 99), (100, 100)])
     tok = RustBPETokenizer.train_from_iterator(
-        (row[field] for row in rows for field in ("prompt", "answer")), 512, mode="character")
+        (row[field] for row in rows for field in ("prompt", "answer")), 512)
     encoded = encode_rows(tok, rows, 128)
     assert len({len(y) for _, y in encoded}) >= 2
     bos, eos = tok.get_bos_token_id(), tok.encode_special("<|assistant_end|>")
@@ -74,7 +74,7 @@ def test_chinese_audit_independently_verifies_trace_and_eos():
 
 
 def test_audit_requires_authentic_terminal_token_and_no_tokens_after_eos():
-    tok = RustBPETokenizer.train_from_iterator(["答案"], 512, mode="character")
+    tok = RustBPETokenizer.train_from_iterator(["答案"], 512)
     eos = tok.encode_special("<|assistant_end|>")
     ids = tok.encode("答案")
     row = {"output": "答案", "ended": True, "generated_ids": ids + [eos]}
@@ -151,7 +151,7 @@ def test_small_groups_share_calibration_and_frozen_test():
     groups = [{small.pair_key(*pair) for pair in rows} for rows in (pool, val, calibration, test)]
     assert sum(map(len, groups)) == len(set.union(*groups))
     tokens = RustBPETokenizer.train_from_iterator(
-        ("".join(small.format_example(*pair)) + "\n" for pair in calibration), 768, mode="character")
+        ("".join(small.format_example(*pair)) + "\n" for pair in calibration), 768)
     assert small.packable(tokens, pool + val + calibration, "chinese") < small.CONTEXT
     _, output = small.format_example(37, 58)
     assert small.score_prediction(37, 58, output, True, sft=True, style="chinese")["exact"]
@@ -198,7 +198,7 @@ def test_window_sum_exact_two_step_resume(tmp_path):
     from experiments.arithmetic.arithmetic_run import assert_optimizer_equal
 
     tokenizer = RustBPETokenizer.train_from_iterator(
-        [window_sum.question(12, 39), window_sum.reference(12, 39), "0123456789+"], 512, mode="character")
+        [window_sum.question(12, 39), window_sum.reference(12, 39), "0123456789+"], 512)
     tokenizer.save(tmp_path / "tokenizer")
     common = ["--tokenizer", str(tmp_path / "tokenizer"), "--device", "cpu", "--steps", "2", "--batch-size", "2",
               "--width", "64", "--train-size", "8", "--validation-per-count", "1"]

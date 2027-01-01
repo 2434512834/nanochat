@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from nanochat.tokenizer import CHARACTER_PRETOKENIZER, RustBPETokenizer
+from nanochat.tokenizer import RustBPETokenizer
 from eval.tok_benchmark import benchmark
 from scripts.tok_train import main, quota_budgets, sample_stats, sampling_inputs, text_iterator
 
@@ -36,7 +36,7 @@ def test_bpe_training_and_reuse_record_actual_vocab(tmp_path):
     assert tokenizer.decode(tokenizer.encode("复制🙂ABC 123")) == "复制🙂ABC 123"
 
 
-def test_character_training_uses_only_train_shards_and_binds_mode(tmp_path):
+def test_tokenizer_training_uses_only_train_shards(tmp_path):
     data = tmp_path / "source"
     for split, text in (("train", "复制苹果ABC\n"), ("val", "龙")):
         directory = data / split
@@ -44,20 +44,16 @@ def test_character_training_uses_only_train_shards_and_binds_mode(tmp_path):
         pq.write_table(pa.table({"text": [text]}), directory / "part.parquet")
     output = tmp_path / "tokenizer"
     args = ["--dataset-path", str(data), "--output-dir", str(output), "--instruction-tokens"]
-    assert main([*args, "--character"]) == 0
-    assert main([*args, "--character", "--verify-sampled-stream"]) == 0
+    assert main(args) == 0
+    assert main([*args, "--verify-sampled-stream"]) == 0
     manifest = json.loads((output / "training_manifest.json").read_text(encoding="utf8"))
-    assert manifest["sampling_policy"]["tokenizer_mode"] == CHARACTER_PRETOKENIZER
+    assert "tokenizer_mode" not in manifest["sampling_policy"]
+    assert manifest["sampled"]["documents"] == 1
     tokenizer = RustBPETokenizer.from_directory(output)
-    assert tokenizer.get_vocab_size() == 271 == manifest["actual_vocab_size"]
-    assert tokenizer.encode("复制ABC\n") == [
-        tokenizer.encode("复")[0], tokenizer.encode("制")[0], 65, 66, 67, 10,
-    ]
+    assert tokenizer.get_vocab_size() == manifest["actual_vocab_size"]
+    assert tokenizer.decode(tokenizer.encode("复制ABC\n")) == "复制ABC\n"
     assert tokenizer.encode("龙") == list("龙".encode())
-    assert tokenizer.encode_special("<|understand|>") == 269
-    for flags in ([], ["--jieba", "--character"]):
-        with pytest.raises(SystemExit):
-            main([*args, *flags])
+    assert tokenizer.encode_special("<|understand|>") == tokenizer.get_vocab_size() - 2
 
 
 @pytest.mark.parametrize(

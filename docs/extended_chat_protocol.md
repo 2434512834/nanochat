@@ -13,7 +13,6 @@ export NANOCHAT_TOKENIZER_DIR=/path/to/chat-tokenizer
 普通 token 和特殊 token 的 ID，词表增加八项。新模型的词表须绑定最终
 tokenizer。新训练与精确续训使用同一 tokenizer 快照和对话协议 v4
 checkpoint 绑定。旧协议 checkpoint 不在本次迁移范围内。
-MiniMind 6400 基准继续使用原有命令和 tokenizer。
 
 | 内容 | 原有注册表 | 扩展注册表 |
 | --- | --- | --- |

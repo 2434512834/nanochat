@@ -84,6 +84,9 @@ class OptimizerTest(unittest.TestCase):
             cls.addClassCleanup(torch._dynamo.reset_code, code)
 
     def test_native_a_and_pure_state(self):
+        # Each BF16 arm enables TF32 process-wide, including under unittest.
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        self.addCleanup(setattr, torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
         for arm in CFG["arms"]:
             with self.subTest(arm=arm):
                 self.check_arm(arm)

@@ -131,9 +131,7 @@ def speed(tok, samples, repeats):
 
 
 
-def underfill_reason(mode):
-    if mode == "character":
-        return "The sampled Train stream contains fewer distinct non-ASCII Unicode characters than the available slots."
+def underfill_reason():
     return "The sampled Train stream and split rules supply fewer eligible BPE merges than the available slots."
 
 

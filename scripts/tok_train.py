@@ -23,7 +23,7 @@ import torch
 
 from nanochat.dataset import DATASET_SPLITS, _dataset_directories, _parquet_files, add_dataset_path_argument, get_parquet_paths
 from nanochat.tokenizer import (
-    CHARACTER_PATTERN, CHARACTER_PRETOKENIZER, CHAT_TOKENS,
+    CHAT_TOKENS,
     ISN_TOKENS, MULTIMODAL_TOKENS, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKENS,
     TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
     get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
@@ -398,7 +398,6 @@ def main(argv=None):
     parser.add_argument("--multimodal-tokens", action="store_true",
                         help="Reserve seven vision and audio markers in a new tokenizer")
     parser.add_argument("--mode", choices=TOKENIZER_MODES, help="Tokenizer mode (default: bpe)")
-    parser.add_argument("--character", action="store_true", help="Train a Unicode character vocabulary with UTF-8 byte fallback")
     parser.add_argument("--seed", type=int, help="Seed for shuffling and choosing document windows (default: 42)")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
@@ -408,16 +407,12 @@ def main(argv=None):
     parser.add_argument("--verify-sampled-stream", action="store_true",
                         help="Replay the sampler on a reusable tokenizer and verify its recorded input stream")
     args = parser.parse_args(argv)
-    legacy_mode = "character" if args.character else None
     try:
         yaml_settings = read_tokenizer_config(args.config) if args.config else {}
         configured = TokenizerTrainingConfig.from_mapping(yaml_settings)
-        modes = {mode for mode in (args.mode, legacy_mode, yaml_settings.get("mode")) if mode is not None}
-        if len(modes) > 1:
-            raise ValueError("Conflicting tokenizer mode in --mode, legacy flags or YAML configuration")
         values = {name: getattr(args, name) if getattr(args, name) is not None else getattr(configured, name)
                   for name in ("vocab_size", "max_chars", "doc_cap", "seed")}
-        config = TokenizerTrainingConfig(mode=next(iter(modes), configured.mode), **values)
+        config = TokenizerTrainingConfig(mode=args.mode or configured.mode, **values)
         reserved_count = (len(ISN_TOKENS) if args.instruction_tokens else 0)
         reserved_count += len(MULTIMODAL_TOKENS) if args.multimodal_tokens else 0
         reserved_count += len(CHAT_TOKENS) if args.chat_tokens else 0
@@ -459,15 +454,14 @@ def _train_or_reuse(args, directory, *, reserved_count):
             raise ValueError("Tokenizer input shards differ from the admitted Train partition")
         _check_shard_stamps(paths, stamps)
     budgets = quota_budgets(args.quotas_json, args.max_chars)
-    packages = ("tiktoken",) if args.mode == "character" else ("rustbpe", "tiktoken")
-    encoding_versions = {name: version(name) for name in packages}
+    encoding_versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
     policy = {
         "sampling_policy_version": SAMPLING_POLICY_VERSION,
         **input_identity,
         **({"data_isolation": admission} if admission is not None else {}),
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
-        "vocab_size": args.vocab_size, "pattern": CHARACTER_PATTERN if args.mode == "character" else SPLIT_PATTERN,
+        "vocab_size": args.vocab_size, "pattern": SPLIT_PATTERN,
         "tokenizer_behavior": tokenizer_behavior(args.mode),
         "special_token_registry_version": (
             1 + int(args.instruction_tokens) + 2 * int(args.multimodal_tokens) + 4 * int(args.chat_tokens)
@@ -476,8 +470,6 @@ def _train_or_reuse(args, directory, *, reserved_count):
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,
     }
-    if args.mode == "character":
-        policy["tokenizer_mode"] = CHARACTER_PRETOKENIZER
     identity = canonical_sha256(policy)
     stats = sample_stats()
     texts = text_iterator(paths, budgets, stats, seed=args.seed, doc_cap=args.doc_cap,

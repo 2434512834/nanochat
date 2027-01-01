@@ -164,7 +164,7 @@ def evaluate(tokenizer, *, dataset_path, splits, labels):
     return {
         **artifact,
         "vocabulary_fill_rate": ratio(actual, target) if target is not None else None,
-        "underfill_reason": underfill_reason(artifact["tokenizer_mode"]) if target is not None and actual < target else None,
+        "underfill_reason": underfill_reason() if target is not None and actual < target else None,
         "documents": results,
         "chinese": chinese,
     }

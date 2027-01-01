@@ -213,7 +213,7 @@ class Verification:
     def tokenizer(self, root, data, *, replay=False):
         from scripts.tok_train import canonical_sha256, file_record
 
-        command = ["-m", "scripts.tok_train", f"--dataset-path={data}", "--character", "--vocab-size=320"]
+        command = ["-m", "scripts.tok_train", f"--dataset-path={data}", "--vocab-size=320"]
         self.launch(root, command)
         if replay:
             self.launch(root, [*command, "--verify-sampled-stream"])

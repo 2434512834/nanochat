@@ -150,6 +150,8 @@ def test_base_rejects_bad_schedule_before_allocating_model(
         "scripts.base_train", "--device-type=cpu", "--attention-backend=sdpa",
         "--depth=4", "--eval-every=-1", "--eval-tokens=0", *launch_args,
     ])
+    # Run the CLI in a fresh module even after entry-point discovery tests.
+    monkeypatch.delitem(sys.modules, "scripts.base_train", raising=False)
     with pytest.raises(SystemExit) as error:
         runpy.run_module("scripts.base_train", run_name="__main__")
     assert error.value.code == 2

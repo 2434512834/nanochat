@@ -47,10 +47,9 @@ class EncodingDataset(Dataset):
                 "reopened": reopened.encode([text])[0], "sha": tokenizer_sha256(reopened)}
 
 
-@pytest.mark.parametrize("mode", ["bpe", "character"])
-def test_ids_workers_checkpoint_and_inference(mode, tmp_path, monkeypatch):
+def test_ids_workers_checkpoint_and_inference(tmp_path, monkeypatch):
     torch.set_num_threads(1)
-    original = RustBPETokenizer.train_from_iterator(iter(CONTROLLED), 384, mode=mode)
+    original = RustBPETokenizer.train_from_iterator(iter(CONTROLLED), 384)
     original = original.with_instruction_tokens()
     labels, _ = gold(GOLD_DEFAULT)
     samples = [row["text"] for row in labels["samples"]]
@@ -118,19 +117,25 @@ def test_yaml_routing_manifest_and_immutable_publication(tmp_path, monkeypatch):
     make_split(data, "train", CONTROLLED)
     directory = tmp_path / "published"
     config = tmp_path / "run.yaml"
-    config.write_text("tokenizer:\n  mode: character\n  vocab_size: 384\n  max_chars: 4000\n  doc_cap: 200\n  seed: 7\n")
+    config.write_text("tokenizer:\n  mode: bpe\n  vocab_size: 320\n  max_chars: 4000\n  doc_cap: 200\n  seed: 7\n")
     args = ["--config", str(config), "--dataset-path", str(data), "--output-dir", str(directory)]
     with pytest.raises(SystemExit):
-        train([*args, "--mode", "bpe"])
+        train([*args, "--mode", "character"])
+    with pytest.raises(SystemExit):
+        train([*args, "--character"])
+    removed_mode = tmp_path / "character.yaml"
+    removed_mode.write_text(config.read_text().replace("  mode: bpe\n", "  mode: character\n"))
+    with pytest.raises(SystemExit):
+        train([*args, "--config", str(removed_mode)])
     with pytest.raises(SystemExit):
         train([*args, "--retrain", "--verify-sampled-stream"])
     with pytest.raises(SystemExit):
         train([*args, "--verify-sampled-stream"])
     assert train([*args, "--retrain"]) == 0
-    assert train([*args, "--character", "--verify-sampled-stream"]) == 0
-    legacy_yaml = tmp_path / "without_mode.yaml"
-    legacy_yaml.write_text(config.read_text().replace("  mode: character\n", ""))
-    assert train([*args, "--config", str(legacy_yaml), "--character", "--verify-sampled-stream"]) == 0
+    assert train([*args, "--mode", "bpe", "--verify-sampled-stream"]) == 0
+    without_mode = tmp_path / "without_mode.yaml"
+    without_mode.write_text(config.read_text().replace("  mode: bpe\n", ""))
+    assert train([*args, "--config", str(without_mode), "--verify-sampled-stream"]) == 0
     with pytest.raises(SystemExit):
         train([*args, "--retrain"])
 
@@ -147,7 +152,7 @@ def test_yaml_routing_manifest_and_immutable_publication(tmp_path, monkeypatch):
     content = {path.name: path.read_bytes() for path in directory.iterdir()}
     same = get_tokenizer(directory, expected_sha256=sha256(snapshot).hexdigest())
     same.save(directory)
-    different = RustBPETokenizer.train_from_iterator(CONTROLLED, same.get_vocab_size(), mode="bpe")
+    different = RustBPETokenizer.train_from_iterator([text[::-1] for text in CONTROLLED], same.get_vocab_size())
     assert different.get_vocab_size() == same.get_vocab_size()
     with pytest.raises(ValueError, match="overwrit"):
         different.save(directory)
@@ -155,7 +160,7 @@ def test_yaml_routing_manifest_and_immutable_publication(tmp_path, monkeypatch):
 
     manifest_path = directory / "training_manifest.json"
     manifest = json.loads(manifest_path.read_bytes())
-    assert manifest["sampling_policy"]["tokenizer_behavior"]["mode"] == "character"
+    assert manifest["sampling_policy"]["tokenizer_behavior"]["mode"] == "bpe"
     byte_path = directory / "token_bytes.pt"
     lengths = torch.load(BytesIO(content[byte_path.name]), weights_only=True)
     lengths[0] = 7
@@ -177,7 +182,7 @@ def test_multimodal_markers_reserve_vocab_slots_and_round_trip(tmp_path, instruc
     data = tmp_path / "data"
     make_split(data, "train", CONTROLLED)
     output = tmp_path / "tokenizer"
-    args = ["--dataset-path", str(data), "--output-dir", str(output), "--mode", "character",
+    args = ["--dataset-path", str(data), "--output-dir", str(output),
             "--vocab-size", "280", "--multimodal-tokens"]
     if instruction_tokens:
         args.append("--instruction-tokens")
@@ -202,9 +207,9 @@ def test_invalid_training_sources_and_sizes(tmp_path):
     with pytest.raises(ValueError, match="surrogate"):
         RustBPETokenizer.train_from_iterator(["\ud800"], 280)
     with pytest.raises(ValueError, match="at least"):
-        RustBPETokenizer.train_from_iterator(["正文"], 264, mode="character")
-    with pytest.raises(ValueError, match="conflicts"):
-        RustBPETokenizer.train_from_iterator(["正文"], 300, mode="bpe", character=True)
+        RustBPETokenizer.train_from_iterator(["正文"], 264)
+    with pytest.raises(ValueError, match="Invalid tokenizer mode"):
+        RustBPETokenizer.train_from_iterator(["正文"], 300, mode="character")
     root = tmp_path / "data"
     make_split(root, "train", ["", "", ""])
     directory = tmp_path / "never-published"
@@ -214,7 +219,7 @@ def test_invalid_training_sources_and_sizes(tmp_path):
 
 
 def test_only_ours_evaluation_counts_all_batches_and_supports_empty_inputs(tmp_path, monkeypatch, capsys):
-    original = RustBPETokenizer.train_from_iterator(CONTROLLED, 384, mode="character")
+    original = RustBPETokenizer.train_from_iterator(CONTROLLED, 384)
     directory, data, report = (tmp_path / name for name in ("tokenizer", "data", "report.json"))
     original.save(directory)
     rows = ["你好  ", "", "第二个段落"]
@@ -228,7 +233,7 @@ def test_only_ours_evaluation_counts_all_batches_and_supports_empty_inputs(tmp_p
     rendered = capsys.readouterr().out
     assert "Bytes/token" in rendered and "dataset-train" in rendered and "Chinese gold" in rendered
     selected = json.loads(report.read_text())["tokenizers"]["ours"]
-    assert selected["tokenizer_mode"] == "character"
+    assert selected["tokenizer_mode"] == "bpe"
     assert selected["documents"]["dataset-train"]["documents"] == 3
     assert selected["documents"]["dataset-train"]["tokens"] == sum(len(original.encode(t)) for t in rows)
     assert selected["documents"]["dataset-val"]["utf8_bytes_per_token"] is None

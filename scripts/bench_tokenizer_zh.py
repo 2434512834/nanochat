@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 from data.parquet.quality import sha256_file as digest
 from eval.tokenizer_metrics import underfill_reason
 from nanochat.tokenizer import (
-    RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, TOKENIZER_MODES, native_split_pattern, tokenizer_behavior,
+    RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN, TOKENIZER_MODES, tokenizer_behavior,
 )
 from scripts.tok_train import SAMPLED_TEXT_STREAM_PREFIX
 from tasks.lccc import classify_lccc_turns
@@ -165,7 +165,7 @@ def benchmark(train, val, chats, sizes, runs, warmup, *, mode="bpe"):
             fitted = RustBPETokenizer.train_from_iterator(iter(train), size, mode=mode)
             fit_seconds = time.perf_counter() - start
             if fitted.get_vocab_size() != size:
-                raise ValueError(f"Expected {size} entries, fitted {fitted.get_vocab_size()}. {underfill_reason(mode)}")
+                raise ValueError(f"Expected {size} entries, fitted {fitted.get_vocab_size()}. {underfill_reason()}")
             snapshot = fitted.to_snapshot_bytes()
             sha = hashlib.sha256(snapshot).hexdigest()
             tok = RustBPETokenizer.from_snapshot_bytes(snapshot, expected_vocab_size=size)
@@ -212,7 +212,7 @@ def main(argv=None):
     behavior = tokenizer_behavior(args.mode)
     report = dict(environment=env, train=train_info, validation=val_info, warmup=args.warmup,
                   order=list(args.sizes), order_policy="alternating", tokenizer_behavior=behavior,
-                  pattern=native_split_pattern(behavior["pretokenizer"]),
+                  pattern=SPLIT_PATTERN,
                   script_sha256=digest(Path(__file__)), results=results)
     payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
