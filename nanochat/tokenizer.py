@@ -21,7 +21,6 @@ from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import regex
 
 from nanochat import chat_protocol
 
@@ -39,6 +38,16 @@ SPECIAL_TOKEN_IDS_V1 = {
 }
 SPECIAL_TOKENS = list(SPECIAL_TOKEN_IDS_V1)
 ISN_TOKENS = ("<|understand|>", "<|execute|>")
+MULTIMODAL_TOKENS = (
+    "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
+    "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
+)
+_APPENDED_SPECIAL_TOKENS = {
+    1: (),
+    2: ISN_TOKENS,
+    3: MULTIMODAL_TOKENS,
+    4: (*ISN_TOKENS, *MULTIMODAL_TOKENS),
+}
 
 
 def tokenizer_sha256(tokenizer):
@@ -47,9 +56,8 @@ def tokenizer_sha256(tokenizer):
 
 def _registry_ids(registry_version, merge_count):
     ids = dict(SPECIAL_TOKEN_IDS_V1)
-    if registry_version == 2:
-        first = merge_count + len(ids)
-        ids.update({name: first + index for index, name in enumerate(ISN_TOKENS)})
+    first = merge_count + len(ids)
+    ids.update({name: first + index for index, name in enumerate(_APPENDED_SPECIAL_TOKENS[registry_version])})
     return ids
 
 _BYTE_VOCAB_SIZE = 256
@@ -96,28 +104,16 @@ MAX_SPECIAL_NAME_BYTES = 256
 MAX_PATTERN_BYTES = 4096
 _MAX_MANIFEST_BYTES = 4 * 1024**2
 _TIKTOKEN_VERSION = "0.11.0"  # Tested encoder version pinned in uv.lock.
-JIEBA_PRETOKENIZER = "jieba-0.42.1-default-no-hmm"
-JIEBA_PRETOKENIZER_V2 = "jieba-0.42.1-default-no-hmm-script-v2"
-JIEBA_DEFAULT_DICTIONARY_SHA256 = "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8"
-REGEX_PRETOKENIZER_VERSION = "2025.9.1"
 CHARACTER_PRETOKENIZER = "unicode-character-v1"
 CHARACTER_PATTERN = r"(?s:.)"
-TOKENIZER_MODES = ("bpe", "jieba", "character")
-_PRETOKENIZERS = {"bpe": None, "jieba": JIEBA_PRETOKENIZER_V2, "character": CHARACTER_PRETOKENIZER}
-_JIEBA_V2_PIECES = regex.compile(
-    r"\p{Han}+|[\p{L}\p{M}--\p{Han}]+|\p{N}+|\p{P}+|\p{S}+"
-    r"|\r\n|\r|\n|[^\S\r\n]+|(?s:.)", regex.V1,
-)
-
-
+TOKENIZER_MODES = ("bpe", "character")
+_PRETOKENIZERS = {"bpe": None, "character": CHARACTER_PRETOKENIZER}
 def native_split_pattern(pretokenizer):
     """The split pattern allowed for a native tokenizer mode."""
     return CHARACTER_PATTERN if pretokenizer == CHARACTER_PRETOKENIZER else SPLIT_PATTERN
 
 
 def native_tokenizer_mode(pretokenizer):
-    if pretokenizer in (JIEBA_PRETOKENIZER, JIEBA_PRETOKENIZER_V2):
-        return "jieba"
     return "character" if pretokenizer == CHARACTER_PRETOKENIZER else "bpe"
 
 
@@ -130,51 +126,7 @@ def tokenizer_behavior(mode):
     return {
         "mode": mode, "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
         "pretokenizer": pretokenizer, "split_pattern_sha256": hashlib.sha256(pattern.encode("utf-8")).hexdigest(),
-        **({"dictionary_sha256": JIEBA_DEFAULT_DICTIONARY_SHA256, "regex_version": REGEX_PRETOKENIZER_VERSION}
-           if mode == "jieba" else {}),
     }
-
-
-@lru_cache(maxsize=1)
-def _jieba_tokenizer():
-    from importlib.metadata import PackageNotFoundError
-
-    try:
-        installed = version("jieba")
-    except PackageNotFoundError:
-        installed = None
-    if installed != "0.42.1":
-        raise ValueError(f"Jieba pretokenization requires jieba==0.42.1; found {installed or 'not installed'}. "
-                         "Install the project dependencies before training or loading this tokenizer.")
-    import jieba
-    from importlib.resources import files
-
-    dictionary = files("jieba").joinpath("dict.txt").read_bytes()
-    if hashlib.sha256(dictionary).hexdigest() != JIEBA_DEFAULT_DICTIONARY_SHA256:
-        raise ValueError("Jieba default dictionary differs from the tokenizer's pinned dictionary")
-
-    segmenter = jieba.Tokenizer()
-    # Build the frequency table from the verified bytes.
-    segmenter.FREQ, segmenter.total = segmenter.gen_pfdict(BytesIO(dictionary))
-    segmenter.initialized = True
-    return segmenter
-
-
-def _jieba_v2_pieces(text, segmenter):
-    """Keep Jieba word boundaries, then isolate scripts and punctuation losslessly."""
-    for word in segmenter.cut(text, HMM=False):
-        yield from _JIEBA_V2_PIECES.findall(word)
-
-
-def _check_jieba_v2_runtime():
-    from importlib.metadata import PackageNotFoundError
-
-    try:
-        installed = version("regex")
-    except PackageNotFoundError:
-        installed = "not installed"
-    if installed != REGEX_PRETOKENIZER_VERSION:
-        raise ValueError(f"Jieba v2 tokenizer requires regex=={REGEX_PRETOKENIZER_VERSION}; found {installed}.")
 
 
 class UnapprovedTokenizerPattern(ValueError):
@@ -307,7 +259,9 @@ class RustBPETokenizer:
     """Build native vocabularies and encode them with tiktoken."""
 
     def __init__(self, enc, bos_token, *, versions=None, pretokenizer=None):
-        self.registry_version = {f"{_FIXED_ENCODING_PREFIX}{i}": i for i in (1, 2)}.get(enc.name)
+        if pretokenizer not in (None, CHARACTER_PRETOKENIZER):
+            raise ValueError("Unsupported tokenizer pretokenizer.")
+        self.registry_version = {f"{_FIXED_ENCODING_PREFIX}{i}": i for i in _APPENDED_SPECIAL_TOKENS}.get(enc.name)
         self._fixed_special_ids = self.registry_version is not None
         if self._fixed_special_ids:
             _validate_encoding_runtime()
@@ -318,40 +272,39 @@ class RustBPETokenizer:
             raise ValueError(f"Unsupported tokenizer registry encoding: {enc.name!r}.")
         self.enc = enc
         self.pretokenizer = pretokenizer
-        if pretokenizer == JIEBA_PRETOKENIZER_V2:
-            _check_jieba_v2_runtime()
-        self._segmenter = (_jieba_tokenizer() if pretokenizer in (JIEBA_PRETOKENIZER, JIEBA_PRETOKENIZER_V2)
-                           else None)
         self._bos_token = bos_token
         self.bos_token_id = self.encode_special(bos_token)
         self._encoding_versions = {"tiktoken": version("tiktoken")} if versions is None else dict(versions)
 
-    def __getstate__(self):
-        # Jieba owns a process-local RLock. Rebuild it from the pinned default
-        # dictionary in each dataloader worker instead of pickling its internals.
-        return {key: value for key, value in self.__dict__.items() if key != "_segmenter"}
-
     def __setstate__(self, state):
+        if state.get("pretokenizer") not in (None, CHARACTER_PRETOKENIZER):
+            raise ValueError("Unsupported tokenizer pretokenizer.")
         self.__dict__.update(state)
-        if self.pretokenizer == JIEBA_PRETOKENIZER_V2:
-            _check_jieba_v2_runtime()
-        self._segmenter = (_jieba_tokenizer() if self.pretokenizer in (JIEBA_PRETOKENIZER, JIEBA_PRETOKENIZER_V2)
-                           else None)
 
     def with_instruction_tokens(self):
         """Create an append-only registry-v2 branch of a native v1 tokenizer."""
-        if self.registry_version != 1 or self.get_vocab_size() + 2 > MAX_TOKENIZER_VOCAB_SIZE:
+        if self.registry_version != 1:
             raise ValueError("ISN expansion requires an eligible registry-v1 tokenizer")
+        return self._with_special_registry(2)
+
+    def with_multimodal_tokens(self):
+        """Append reserved multimodal markers to a native v1 or v2 tokenizer."""
+        if self.registry_version not in (1, 2):
+            raise ValueError("Multimodal expansion requires a registry-v1 or registry-v2 tokenizer")
+        return self._with_special_registry(3 if self.registry_version == 1 else 4)
+
+    def _with_special_registry(self, registry_version):
         ranks = self.enc._mergeable_ranks
-        enc = tiktoken.Encoding(name=f"{_FIXED_ENCODING_PREFIX}2", pat_str=self.enc._pat_str,
-                                mergeable_ranks=ranks.copy(), special_tokens=_registry_ids(2, len(ranks)))
+        special_tokens = _registry_ids(registry_version, len(ranks))
+        if len(ranks) + len(special_tokens) > MAX_TOKENIZER_VOCAB_SIZE:
+            raise ValueError("Expanded tokenizer exceeds the maximum vocabulary size")
+        enc = tiktoken.Encoding(name=f"{_FIXED_ENCODING_PREFIX}{registry_version}", pat_str=self.enc._pat_str,
+                                mergeable_ranks=ranks.copy(), special_tokens=special_tokens)
         return type(self)(enc, _BOS_TOKEN, versions=self.get_encoding_versions(), pretokenizer=self.pretokenizer)
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None, jieba=False, character=False):
-        if jieba and character:
-            raise ValueError("Jieba and Unicode character modes are mutually exclusive.")
-        legacy_mode = "jieba" if jieba else "character" if character else None
+    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None, character=False):
+        legacy_mode = "character" if character else None
         if mode is not None and legacy_mode is not None and mode != legacy_mode:
             raise ValueError("Tokenizer mode conflicts with the legacy mode flag.")
         mode = mode if mode is not None else legacy_mode or "bpe"
@@ -377,11 +330,6 @@ class RustBPETokenizer:
         if mode == "character":
             return cls._train_characters(texts, vocab_size_no_special - _BYTE_VOCAB_SIZE)
         tokenizer = rustbpe.Tokenizer()
-        pretokenizer = _PRETOKENIZERS[mode]
-        if mode == "jieba":
-            _check_jieba_v2_runtime()
-            segmenter = _jieba_tokenizer()
-            texts = (piece for text in texts for piece in _jieba_v2_pieces(text, segmenter))
         tokenizer.train_from_iterator(texts, vocab_size_no_special, pattern=SPLIT_PATTERN)
         # Shift every learned merge by the same amount to reserve the fixed IDs and preserve merge priority.
         mergeable_ranks = {
@@ -396,9 +344,7 @@ class RustBPETokenizer:
             explicit_n_vocab=len(mergeable_ranks) + len(special_tokens),
         )
         versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
-        if mode == "jieba":
-            versions.update(jieba=version("jieba"), regex=version("regex"))
-        return cls(enc, _BOS_TOKEN, versions=versions, pretokenizer=pretokenizer)
+        return cls(enc, _BOS_TOKEN, versions=versions)
 
     @classmethod
     def _train_characters(cls, texts, capacity):
@@ -522,11 +468,11 @@ class RustBPETokenizer:
                   "mergeable_ranks", "special_tokens", "special_token_registry_version", "bos_token_id"}
         pretokenizer = snapshot.get("pretokenizer")
         if "pretokenizer" in snapshot:
-            if pretokenizer not in (JIEBA_PRETOKENIZER, JIEBA_PRETOKENIZER_V2, CHARACTER_PRETOKENIZER):
+            if pretokenizer != CHARACTER_PRETOKENIZER:
                 raise ValueError("Unsupported tokenizer pretokenizer.")
             fields.add("pretokenizer")
         registry_version = snapshot.get("special_token_registry_version")
-        if type(registry_version) is not int or registry_version not in (1, 2):
+        if type(registry_version) is not int or registry_version not in _APPENDED_SPECIAL_TOKENS:
             raise ValueError("Unsupported tokenizer special token registry version.")
         if set(snapshot) != fields:
             raise ValueError("Invalid tokenizer snapshot fields.")
@@ -655,14 +601,6 @@ class RustBPETokenizer:
                 pass  # Some pretrained tiktoken encodings have gaps in their IDs.
         raise ValueError(f"{argument} must be a valid token ID or a registered special token name.")
 
-    def _encode_ordinary(self, text):
-        if self._segmenter is None:
-            return self.enc.encode_ordinary(text)
-        pieces = (_jieba_v2_pieces(text, self._segmenter) if self.pretokenizer == JIEBA_PRETOKENIZER_V2
-                  else self._segmenter.cut(text, HMM=False))
-        return [token for piece in pieces
-                for token in self.enc.encode_ordinary(piece)]
-
     def encode(self, text, prepend=None, append=None, num_threads=8):
         """Encode ordinary text in order. num_threads is a batch worker limit."""
         prepend_id = self._boundary_token_id(prepend, "prepend")
@@ -670,7 +608,7 @@ class RustBPETokenizer:
 
         if isinstance(text, str):
             _validate_text(text)
-            ids = self._encode_ordinary(text)
+            ids = self.enc.encode_ordinary(text)
             if prepend is not None:
                 ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
             if append is not None:
@@ -683,9 +621,9 @@ class RustBPETokenizer:
             # tiktoken creates a fresh executor for each batch. Short documents
             # cost less to encode directly than to dispatch as individual jobs.
             # Bound total serial work as well as the mean length per document.
-            if (self._segmenter is not None or num_threads == 1 or len(text) <= 1
+            if (num_threads == 1 or len(text) <= 1
                     or sum(map(len, text)) <= min(192 * len(text), 24576)):
-                ids = [self._encode_ordinary(document) for document in text]
+                ids = [self.enc.encode_ordinary(document) for document in text]
             else:
                 ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
             if prepend is not None:

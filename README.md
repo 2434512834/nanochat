@@ -64,7 +64,7 @@ python -m data.cli convert --dataset-path "$raw" --output-dir "$converted" \
 dataset="$converted/lccc_base"
 python -m data.cli verify --dataset-dir "$dataset" --reject-cross-split \
   --identity-not-applicable source_document_id
-python -m scripts.tok_train --dataset-path "$dataset" --jieba
+python -m scripts.tok_train --dataset-path "$dataset"
 ```
 
 Tokenizer 只采样 Train。使用 Val 进行训练期间评估和模型选择，把 Test 留给冻结模型后的评估。首次检查入口时，可以用仓库自带的合成语料执行 `python -m scripts.verify_text_training --device-type=cpu --mode=all`。下列示例使用消费级 CUDA 入口，A100 或 A800 可替换 `launcher`。模型配置和训练预算按显存和语料调整。

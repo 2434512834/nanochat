@@ -24,7 +24,7 @@ python -m data.cli convert --config configs/data/datasets.example.yaml \
   --output-dir "$NANOCHAT_DATASET_DIR"
 python -m data.cli verify --dataset-dir "$NANOCHAT_DATASET_DIR" --reject-cross-split \
   --identity-not-applicable source_document_id
-python -m scripts.tok_train --dataset-path "$NANOCHAT_DATASET_DIR" --jieba
+python -m scripts.tok_train --dataset-path "$NANOCHAT_DATASET_DIR"
 ```
 
 Tokenizer 默认词表目标为 32,768，仅从 Train 抽样。训练清单记录输入 shard、抽样参数和实际词表。小语料可得到更小的词表，Base 将使用快照中的实际词表大小。

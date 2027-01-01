@@ -1,6 +1,5 @@
 import hashlib
 import json
-from importlib.metadata import version
 import shutil
 import subprocess
 import sys
@@ -9,14 +8,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from nanochat.tokenizer import (CHARACTER_PRETOKENIZER, JIEBA_DEFAULT_DICTIONARY_SHA256,
-                                JIEBA_PRETOKENIZER_V2, RustBPETokenizer)
+from nanochat.tokenizer import CHARACTER_PRETOKENIZER, RustBPETokenizer
 from eval.tok_benchmark import benchmark
 from scripts.tok_train import main, quota_budgets, sample_stats, sampling_inputs, text_iterator
 
 
-def test_jieba_training_and_reuse_record_actual_vocab(tmp_path):
-    assert version("jieba") == "0.42.1"
+def test_bpe_training_and_reuse_record_actual_vocab(tmp_path):
     data = tmp_path / "source"
     (data / "train").mkdir(parents=True)
     (data / "val").mkdir()
@@ -24,16 +21,13 @@ def test_jieba_training_and_reuse_record_actual_vocab(tmp_path):
     pq.write_table(pa.table({"text": ["验证"]}), data / "val" / "part.parquet")
     output = tmp_path / "tokenizer"
     args = ["--dataset-path", str(data), "--output-dir", str(output), "--max-chars", "64",
-            "--jieba", "--instruction-tokens"]
+            "--instruction-tokens"]
     assert main(args) == 0
     assert main([*args, "--verify-sampled-stream"]) == 0
     tokenizer = RustBPETokenizer.from_directory(output)
     manifest = json.loads((output / "training_manifest.json").read_text(encoding="utf8"))
     assert manifest["sampling_policy"]["vocab_size"] == 32768
-    assert manifest["encoding_versions"]["jieba"] == "0.42.1"
-    assert manifest["encoding_versions"]["regex"] == "2025.9.1"
-    assert manifest["sampling_policy"]["tokenizer_mode"] == JIEBA_PRETOKENIZER_V2
-    assert manifest["sampling_policy"]["jieba_dictionary_sha256"] == JIEBA_DEFAULT_DICTIONARY_SHA256
+    assert manifest["sampling_policy"]["tokenizer_behavior"]["mode"] == "bpe"
     assert manifest["sampled"]["han_characters"] > 0
     assert manifest["sampled"]["distinct_han_characters"] > 0
     assert manifest["vocabulary_diagnostics"]["actual_vocab_size"] == tokenizer.get_vocab_size()
@@ -54,7 +48,6 @@ def test_character_training_uses_only_train_shards_and_binds_mode(tmp_path):
     assert main([*args, "--character", "--verify-sampled-stream"]) == 0
     manifest = json.loads((output / "training_manifest.json").read_text(encoding="utf8"))
     assert manifest["sampling_policy"]["tokenizer_mode"] == CHARACTER_PRETOKENIZER
-    assert "jieba" not in manifest["encoding_versions"]
     tokenizer = RustBPETokenizer.from_directory(output)
     assert tokenizer.get_vocab_size() == 271 == manifest["actual_vocab_size"]
     assert tokenizer.encode("复制ABC\n") == [

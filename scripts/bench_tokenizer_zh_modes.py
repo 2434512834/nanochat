@@ -1,4 +1,4 @@
-"""Compare five tokenizers on paired Train samples and independent manual gold."""
+"""Compare three tokenizers on paired Train samples and independent manual gold."""
 
 import argparse
 import json
@@ -12,8 +12,7 @@ from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
 from scripts.tok_train import _sampled_report, sample_stats, sampling_inputs, text_iterator
 
 
-ARMS = (("A", 8192, "bpe"), ("B", 8192, "jieba"), ("C", 32768, "bpe"),
-        ("D", 32768, "jieba"), ("E", 32768, "character"))
+ARMS = (("A", 8192, "bpe"), ("C", 32768, "bpe"), ("E", 32768, "character"))
 
 
 def main(argv=None):
@@ -45,7 +44,7 @@ def main(argv=None):
               "gold_sha256": gold_sha, "annotation_standard": labels["annotation_standard"],
               "gold_samples": len(labels["samples"]), "gold_substrings_in_train": 0,
               "train_han_share": stats["han_characters"] / stats["characters"],
-              "versions": {name: version(name) for name in ("jieba", "rustbpe", "tiktoken", "regex")},
+              "versions": {name: version(name) for name in ("rustbpe", "tiktoken", "regex")},
               "arms": {}}
     for name, size, mode in ARMS:
         started = time.perf_counter()

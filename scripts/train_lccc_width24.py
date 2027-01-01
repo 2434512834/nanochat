@@ -74,7 +74,7 @@ def main():
     parser.add_argument("--sft-steps", type=int, default=3000)
     parser.add_argument("--early-stop-patience", type=int, default=0, help="SFT validation patience (0 disables early stopping)")
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--tokenizer-mode", choices=TOKENIZER_MODES, default="jieba")
+    parser.add_argument("--tokenizer-mode", choices=TOKENIZER_MODES, default="bpe")
     parser.add_argument("--use-prepared", action="store_true", help="Reuse a prepared tokenizer and multi-turn split")
     parser.add_argument("--start-sft", action="store_true", help="Start from the completed BASE checkpoint")
     args = parser.parse_args()

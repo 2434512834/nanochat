@@ -11,7 +11,7 @@ from scripts.bench_tokenizer_zh_modes import boundaries, gold
 def test_gold_and_boundary_metrics_on_real_token_bytes():
     labels, digest = gold("data/tokenizer_zh_gold.json")
     assert len(digest) == 64 and len(labels["samples"]) == 11
-    tok = RustBPETokenizer.train_from_iterator(iter(["我爱吃苹果"] * 50), 400, jieba=True)
+    tok = RustBPETokenizer.train_from_iterator(iter(["我爱吃苹果"] * 50), 400)
     result = boundaries(tok, labels["samples"])
     assert result["roundtrip_success_rate"] == 1
     assert result["counts"]["gold_boundaries"] > 0

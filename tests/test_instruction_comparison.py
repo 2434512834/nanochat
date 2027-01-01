@@ -106,18 +106,14 @@ def test_workbook_keeps_test_and_isolates_literal_copy_targets():
     validate_splits({name: records[name] for name in ("train", "dev", "test")})
 
 
-def test_jieba_regex_snapshot_preserves_text_and_phase_tokens():
-    jieba = pytest.importorskip("jieba")
+def test_bpe_snapshot_preserves_text_and_phase_tokens():
     from nanochat.tokenizer import RustBPETokenizer
 
     texts = ["研究生命起源 123\r\n", "复制ABC🙂\t", "  ", ""]
-    tok = RustBPETokenizer.train_from_iterator(iter(texts * 4), 400, jieba=True).with_instruction_tokens()
+    tok = RustBPETokenizer.train_from_iterator(iter(texts * 4), 400).with_instruction_tokens()
     restored = RustBPETokenizer.from_snapshot_bytes(tok.to_snapshot_bytes(), expected_vocab_size=tok.get_vocab_size())
     assert tok.get_vocab_size() < 402
     assert restored.encode(texts) == tok.encode(texts)
-    pieces = list(jieba.cut(texts[0], HMM=False))
-    assert len(pieces) > 1
-    assert restored.encode(texts[0]) == [token for piece in pieces for token in restored.enc.encode_ordinary(piece)]
     assert [restored.decode(ids) for ids in restored.encode(texts)] == texts
     assert restored.encode_special("<|understand|>") not in restored.encode("<|understand|>")
     understanding = list(supervision_rows({"input": texts[0], "understanding": "复制ABC", "answer": "ABC"}))[0]

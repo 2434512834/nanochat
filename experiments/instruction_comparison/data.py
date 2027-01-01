@@ -175,10 +175,9 @@ def prepare(args):
         raise FileExistsError(f"Choose a new comparison directory: {root}")
     if (args.parent is None) != (args.parent_step is None):
         raise ValueError("--parent and --parent-step must be supplied together")
-    jieba = getattr(args, "jieba", False)
     character = getattr(args, "character", False)
     requested_vocab = getattr(args, "vocab_size", None)
-    if args.parent is not None and (jieba or character or requested_vocab is not None):
+    if args.parent is not None and (character or requested_vocab is not None):
         raise ValueError("The parent checkpoint already determines the tokenizer")
     workbook_path = getattr(args, "xlsx", None)
     workbook_raw = workbook_path.read_bytes() if workbook_path is not None else None
@@ -214,7 +213,7 @@ def prepare(args):
             requested_vocab = DEFAULT_VOCAB_SIZE if requested_vocab is None else requested_vocab
             texts = (value for row in splits["train"] for value in triple(row).values())
             tok = RustBPETokenizer.train_from_iterator(
-                texts, requested_vocab - 2, jieba=jieba, character=character).with_instruction_tokens()
+                texts, requested_vocab - 2, character=character).with_instruction_tokens()
             cfg = GPTConfig(sequence_len=args.context, vocab_size=tok.get_vocab_size(), n_layer=3, n_embd=96,
                             n_head=3, n_kv_head=1, compute_dtype="float32", text_profile="plain")
             model = GPT(cfg)
