@@ -7,7 +7,7 @@ import time
 
 from nanochat.training_routes.admission import parse_training_json, required_text
 from .inference import GenerationLimit, ModelResponder, fingerprint
-from .protocol import serialize, tool_definitions
+from .protocol import action_format, action_payload, serialize, tool_definitions
 from .session import Session, validate_interactive
 
 
@@ -17,6 +17,8 @@ SUITE_MODES = ("replay", "scripted", *MODEL_MODES)
 
 def run_episode(prompt, env, respond, *, expected_steps=None):
     """A refused, malformed or truncated generation is still an observed attempt."""
+    if isinstance(respond, ModelResponder) and respond.action_format != action_format(env):
+        raise ValueError("Tool evaluation environment differs from the checkpoint action format")
     session = Session(env)
     messages = [dict(role="user", content=prompt)]
     trace = []
@@ -256,10 +258,13 @@ def metrics(cases, pairs, *, generated, worlds=()):
 def _native_decision(prompt, env, responder):
     """Free first turn only. Do not execute a tool or reveal an observation."""
     from .protocol import ActionError, FINISH, parse_json, validate_arguments
+    if responder.action_format != action_format(env):
+        raise ValueError("Tool evaluation environment differs from the checkpoint action format")
     valid_json = valid_schema = False
     try:
-        action = parse_json(responder([dict(role="user", content=prompt)], 0))
+        reply = parse_json(responder([dict(role="user", content=prompt)], 0))
         valid_json = True
+        action = action_payload(reply, action_format(env))
         if isinstance(action, dict) and isinstance(action.get("tool"), str):
             schemas = {d["name"]: d["parameters"] for d in tool_definitions(env)}
             schemas["finish"] = FINISH

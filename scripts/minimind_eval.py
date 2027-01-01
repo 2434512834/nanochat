@@ -1,4 +1,4 @@
-"""Compare a native checkpoint with the official MiniMind-3 Dense checkpoint."""
+"""Compare a native checkpoint with an official MiniMind-3 Dense baseline."""
 
 import argparse
 from collections import Counter
@@ -16,6 +16,9 @@ from nanochat.training_routes.admission import parse_training_row
 
 BASELINE = "jingyaogong/minimind-3"
 BASELINE_REVISION = "f92512d4cd6142fa9acc0d6022375049a8974bf6"
+ZERO_BASELINE = "jingyaogong/minimind-3-pytorch"
+ZERO_REVISION = "166b173067fd30451e9bebc8cfaccb80c92755cc"
+ZERO_SHA256 = "7712add52ebd96be7df8dc69418a2638663f0621d8305196788483ac5e716b2a"
 BASELINE_FILES = {
     "chat_template.jinja": "97c6a9ef3f8d35044f435bb7773f1af160a7328ab6e8d2e9d67702941320a711",
     "config.json": "efcfa39ede9bbb5b64ded2bb90969e4b840f0f9e1e36725d386acb7eca1c6d05",
@@ -26,6 +29,43 @@ BASELINE_FILES = {
     "tokenizer.json": "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668",
 }
 TASKS = ("ceval-valid", "cmmlu", "arc_easy", "piqa", "openbookqa", "hellaswag", "social_iqa")
+
+
+def load_baseline(profile, directory, weights, device):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+
+    if profile == "zero":
+        if weights is None or not weights.is_file() or sha256_file(weights) != ZERO_SHA256:
+            raise ValueError("Zero requires the pinned official full_sft_zero_768.pth")
+    elif weights is not None:
+        raise ValueError("--baseline-weights only applies to the official Zero checkpoint")
+
+    names = BASELINE_FILES.keys() - ({"model.safetensors"} if profile == "zero" else set())
+    if directory is None:
+        from huggingface_hub import snapshot_download
+
+        directory = Path(snapshot_download(BASELINE, revision=BASELINE_REVISION, allow_patterns=sorted(names)))
+    for name in sorted(names):
+        path = directory / name
+        if not path.is_file() or sha256_file(path) != BASELINE_FILES[name]:
+            raise ValueError(f"MiniMind snapshot differs from the pinned release: {name}")
+    tokenizer = AutoTokenizer.from_pretrained(directory, trust_remote_code=False, local_files_only=True)
+    if profile == "zero":
+        # The official Dense converter uses the Qwen3 layout and a strict state-dict load.
+        config = AutoConfig.from_pretrained(directory, trust_remote_code=False, local_files_only=True)
+        model = AutoModelForCausalLM.from_config(config, trust_remote_code=False, torch_dtype=torch.float32)
+        model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=True)
+        model.generation_config = GenerationConfig.from_pretrained(directory, local_files_only=True)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(directory, trust_remote_code=False, use_safetensors=True,
+                                                     local_files_only=True, torch_dtype=torch.float32)
+    metadata = dict(baseline_profile=profile, baseline=ZERO_BASELINE if profile == "zero" else BASELINE,
+                    baseline_revision=ZERO_REVISION if profile == "zero" else BASELINE_REVISION,
+                    baseline_weights_sha256=ZERO_SHA256 if profile == "zero" else BASELINE_FILES["model.safetensors"],
+                    baseline_tokenizer_revision=BASELINE_REVISION,
+                    baseline_tokenizer_sha256=BASELINE_FILES["tokenizer.json"],
+                    baseline_template_sha256=BASELINE_FILES["chat_template.jinja"])
+    return model.to(device).eval(), tokenizer, metadata
 
 
 def _completion_prefix(tokenizer, messages, final_prefix=False):
@@ -97,13 +137,13 @@ def _native_lm(model, tokenizer, digest, device, capacity):
     return lm
 
 
-def benchmark(args, model, tokenizer, metadata, device, capacity):
+def benchmark(args, model, tokenizer, metadata, official, official_tok, device, capacity):
     from lm_eval import simple_evaluate
     from lm_eval.models.huggingface import HFLM
 
     native = _native_lm(model, tokenizer, metadata["tokenizer"]["sha256"], device, capacity)
-    baseline = HFLM(pretrained=args.baseline_source, revision=BASELINE_REVISION, trust_remote_code=False,
-                    dtype="float32", max_length=capacity, batch_size=args.batch_size, device=str(device))
+    baseline = HFLM(pretrained=official, tokenizer=official_tok, max_length=capacity,
+                    batch_size=args.batch_size, device=str(device))
     options = dict(tasks=args.tasks, limit=args.limit, num_fewshot=args.num_fewshot,
                    apply_chat_template=True, log_samples=True, bootstrap_iters=1000)
     current, reference = [simple_evaluate(model=runner, **options) for runner in (native, baseline)]
@@ -117,16 +157,10 @@ def benchmark(args, model, tokenizer, metadata, device, capacity):
 
 
 @torch.inference_mode()
-def dialogue(args, model, tokenizer, device, capacity):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def dialogue(args, model, tokenizer, official, official_tok, device, capacity):
     from nanochat.engine import Engine
     from eval.fixed_scoring import collect_generation
 
-    official_tok = AutoTokenizer.from_pretrained(args.baseline_source, revision=BASELINE_REVISION,
-                                                trust_remote_code=False)
-    official = AutoModelForCausalLM.from_pretrained(args.baseline_source, revision=BASELINE_REVISION,
-                                                   trust_remote_code=False, use_safetensors=True,
-                                                   torch_dtype=torch.float32).to(device).eval()
     engine = Engine(model, tokenizer)
     rows, seen, finishes = [], set(), Counter()
     with args.dialogue.open("rb") as stream:
@@ -169,7 +203,9 @@ def main():
     parser.add_argument("--step", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--baseline", choices=("full", "zero"), default="full")
     parser.add_argument("--baseline-dir", type=Path, help="Local copy of the pinned MiniMind snapshot")
+    parser.add_argument("--baseline-weights", type=Path, help="Pinned official .pth file for --baseline zero")
     parser.add_argument("--tasks", nargs="+", default=list(TASKS))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--num-fewshot", type=int, default=0)
@@ -180,22 +216,23 @@ def main():
     args = parser.parse_args()
     if args.output.exists() or min(args.context, args.output_tokens) < 1:
         parser.error("Use a new output path and positive context and output budgets")
-    args.baseline_source = BASELINE
-    if args.baseline_dir:
-        for name, expected in BASELINE_FILES.items():
-            if sha256_file(args.baseline_dir / name) != expected:
-                parser.error(f"MiniMind snapshot differs from the pinned release: {name}")
-        args.baseline_source = str(args.baseline_dir.resolve())
     device = torch.device(args.device)
+    try:
+        official, official_tok, baseline = load_baseline(args.baseline, args.baseline_dir,
+                                                        args.baseline_weights, device)
+    except ValueError as error:
+        parser.error(str(error))
     precision = resolve_precision_policy(device, "float32", strict_fp32=True)
     model, tokenizer, metadata = build_model(args.checkpoint, args.step, device, "eval", attention_backend="sdpa",
                                              precision_policy=precision)
     capacity = min(args.context, model.config.sequence_len)
-    report = (dialogue(args, model, tokenizer, device, capacity) if args.dialogue
-              else benchmark(args, model, tokenizer, metadata, device, capacity))
+    report = (dialogue(args, model, tokenizer, official, official_tok, device, capacity) if args.dialogue
+              else benchmark(args, model, tokenizer, metadata, official, official_tok, device, capacity))
     with args.output.open("x", encoding="utf8") as stream:
-        json.dump(dict(nanochat_checkpoint=metadata["checkpoint_id"], baseline=BASELINE,
-                       baseline_revision=BASELINE_REVISION, **report), stream, ensure_ascii=False, indent=2)
+        json.dump(dict(nanochat_checkpoint=metadata["checkpoint_id"],
+                       nanochat_tokenizer_sha256=metadata["tokenizer"]["sha256"],
+                       evaluation_precision="float32", **baseline, **report),
+                  stream, ensure_ascii=False, indent=2)
         stream.write("\n")
 
 

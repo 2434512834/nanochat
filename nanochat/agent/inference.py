@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from nanochat.generation_config import validate_sampling_config
+from .protocol import LEGACY_ACTION_FORMAT, action_format as resolve_action_format
 
 
 class GenerationLimit(ValueError):
@@ -33,7 +34,7 @@ class ModelResponder:
     """One independent conversation at a time. Only visible turns enter the model."""
 
     def __init__(self, model, tokenizer, checkpoint_id, *, temperature=0., reply_budget=256,
-                 episode_budget=1024, seed=42, constrained=False):
+                 episode_budget=1024, seed=42, constrained=False, action_format=LEGACY_ACTION_FORMAT):
         temperature, _ = validate_sampling_config(temperature, None)
         if type(seed) is not int:
             raise ValueError("Expected integer seed")
@@ -42,6 +43,7 @@ class ModelResponder:
         if not hasattr(tokenizer, "render_for_completion") or not checkpoint_id:
             raise ValueError("Expected a local nanochat model and checkpoint identity")
         self.model, self.tokenizer, self.checkpoint_id = model, tokenizer, checkpoint_id
+        self.action_format = resolve_action_format({"action_format": action_format})
         self.temperature, self.seed = temperature, seed
         self.reply_budget, self.episode_budget = reply_budget, episode_budget
         self.special = {tokenizer.encode_special(name) for name in tokenizer.get_special_tokens()}
@@ -60,7 +62,10 @@ class ModelResponder:
         if not Path(source_dir).is_dir() or type(source_step) is not int or source_step < 0:
             raise ValueError("Provide an existing local checkpoint directory and nonnegative step")
         model, tokenizer, metadata = build_model(source_dir, source_step, torch.device(device), "eval")
-        return cls(model, tokenizer, metadata["checkpoint_id"], **options)
+        bound_format = metadata.get("tool_action_format", LEGACY_ACTION_FORMAT)
+        if "action_format" in options and options["action_format"] != bound_format:
+            raise ValueError("Requested tool action format differs from checkpoint metadata")
+        return cls(model, tokenizer, metadata["checkpoint_id"], **{**options, "action_format": bound_format})
 
     def _prefix(self, messages, turn):
         if turn == 0:

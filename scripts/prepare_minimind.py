@@ -14,7 +14,9 @@ import pyarrow.parquet as pq
 from data.parquet.quality import raw_hash, sample_identity, sha256_file
 from data.review_candidates import Reject, convert, prompts
 from data.session_identity import compact_hash
+from nanochat.agent.protocol import TOOL_ACTION_FORMAT
 from nanochat.chat_protocol import chat_protocol_record, render_complete_supervised_prefix
+from nanochat.reasoning.protocol import REGION_NAMES
 from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
 from nanochat.training_ops.quality_rules import configuration
 from nanochat.training_routes.admission import SplitGuard, prompt_key
@@ -28,6 +30,42 @@ SFT_KINDS = ("single_turn", "multi_turn", "reasoning", "tools", "reasoning_tools
 BASE_SCHEMA = pa.schema([("text", pa.string()), ("sample_id", pa.string())])
 SFT_SCHEMA = pa.schema([("text", pa.string()), ("messages_json", pa.string()), ("sample_id", pa.string()),
                         ("source_file", pa.string()), ("source_position", pa.int64())])
+
+
+def converter_sha256():
+    root = Path(__file__).resolve().parents[1]
+    names = ("scripts/prepare_minimind.py", "scripts/prepare_downloads.py", "data/review_candidates.py",
+             "nanochat/chat_protocol.py", "nanochat/reasoning/protocol.py", "nanochat/agent/protocol.py",
+             "nanochat/agent/runtime.py", "nanochat/calculator.py")
+    return raw_hash({name: sha256_file(root / name) for name in names})
+
+
+def _source_traits(row):
+    """Classify the source before rejection, prompt conversion or context clipping."""
+    raw = row.get("conversations")
+    turns = [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+    assistants = [m for m in turns if m.get("role") == "assistant"]
+    observations = sum(m.get("role") in ("tool", "function", "observation") for m in turns)
+
+    def nonempty(value):
+        return value.strip() not in ("", "[]") if isinstance(value, str) else bool(value)
+
+    def has_calls(message):
+        body = message.get("content")
+        return (any(nonempty(message.get(field)) for field in ("tool_calls", "function_call"))
+                or isinstance(body, str) and "<tool_call>" in body)
+
+    menu = nonempty(row.get("tools")) or any(nonempty(m.get("tools")) for m in turns)
+    reasoning = any(isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip()
+                    for m in assistants)
+    calls = [m for m in assistants if has_calls(m)]
+    preamble = any(isinstance(m.get("content"), str) and m["content"].strip()
+                   and "<tool_call>" not in m["content"] for m in calls)
+    last = turns[-1] if turns else {}
+    return dict(tool_menu=int(menu), tool_call_turns=len(calls), tool_observations=observations,
+                explicit_reasoning=int(bool(reasoning)), tool_preamble=int(preamble),
+                final_reply=int(last.get("role") == "assistant" and nonempty(last.get("content"))
+                                and not has_calls(last)))
 
 
 def _without_empty_fields(row):
@@ -47,13 +85,21 @@ def _without_empty_fields(row):
     return {**row, "conversations": clean}
 
 
-def _sft_record(row, tokenizer, context, quality):
+def _sft_record(row, tokenizer, context, quality, *, traits=None):
+    traits = _source_traits(row) if traits is None else traits
     row = _without_empty_fields(row)
     kind, record = adapt(row, "sft")
-    if kind in ("reasoning", "tools"):
+    if (kind == "tools" or traits["tool_menu"] or traits["tool_call_turns"] or traits["tool_observations"]):
+        kind = "reasoning_tools" if traits["explicit_reasoning"] else "tools"
+    elif traits["explicit_reasoning"]:
+        kind = "reasoning"
+    if kind in ("reasoning", "tools", "reasoning_tools"):
         try:
-            record = convert(row, kind, tokenizer, quality=quality,
-                             max_seq_len=context, min_reasoning_chars=1, fit_for_training=True)
+            tool_format = TOOL_ACTION_FORMAT if kind != "reasoning" else None
+            record = convert(row, "tools" if tool_format else kind, tokenizer, quality=quality,
+                             max_seq_len=context, min_reasoning_chars=1, fit_for_training=True,
+                             tool_format=tool_format)
+            record.update(task=kind, original_final_retained=True)
         except Reject as error:
             return kind, None, str(error)
         except ValueError:
@@ -69,10 +115,11 @@ def _sft_record(row, tokenizer, context, quality):
             return kind, None, "invalid_conversation"
         if rendered is None:
             return kind, None, "no_complete_reply_in_context"
-        ids, mask, _, cropped = rendered
-        record.update(task=kind, inputs=len(ids) - 1, supervised=sum(mask), cropped=cropped)
-    if kind == "tools" and any(isinstance(turn["content"], list) for turn in record["messages"]):
-        kind = "reasoning_tools"
+        ids, mask, regions, cropped = rendered
+        record.update(task=kind, inputs=len(ids) - 1, supervised=sum(mask), cropped=cropped,
+                      original_final_retained=not cropped,
+                      region_target_counts=Counter(REGION_NAMES[region] for region, target in zip(regions, mask)
+                                                   if target))
     return kind, record, None
 
 
@@ -105,6 +152,7 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
     schema = SFT_SCHEMA if is_sft else BASE_SCHEMA
     quality = configuration({"near_method": "off", "reject": []})
     seen, rejected, coverage = Counter(), defaultdict(Counter), defaultdict(lambda: defaultdict(Counter))
+    source_traits, region_counts = defaultdict(Counter), defaultdict(lambda: defaultdict(Counter))
     with _publish(output, [(source, expected)]) as stage, ExitStack() as stack:
         db = stack.enter_context(closing(sqlite3.connect(stage.parent / "prompts.sqlite"))) if is_sft else None
         if db is not None:
@@ -116,8 +164,10 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
         for number, _, row in _rows(source, expected):
             sample = dict(sample_id=sample_identity(expected, number))
             if is_sft:
-                kind, record, reason = _sft_record(row, tokenizer, context, quality)
+                traits = _source_traits(row)
+                kind, record, reason = _sft_record(row, tokenizer, context, quality, traits=traits)
                 seen[kind] += 1
+                source_traits[kind].update(traits)
                 if record is None:
                     rejected[kind][reason] += 1
                     continue
@@ -151,7 +201,11 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
                     continue
                 val_rows += split == "val"
                 coverage[split][kind].update(inputs=record["inputs"], supervised=record["supervised"],
-                                             cropped_rows=bool(record.get("cropped")))
+                                             cropped_rows=bool(record.get("cropped")),
+                                             cropped_tokens=record.get("cropped", 0),
+                                             original_final_retained=record["original_final_retained"],
+                                             complete_tool_episodes=int(kind in ("tools", "reasoning_tools")))
+                region_counts[split][kind].update(record["region_target_counts"])
                 if number % 4096 == 0:
                     db.commit()
             coverage[split][kind]["rows"] += 1
@@ -171,14 +225,16 @@ def prepare(source, output, expected, *, tokenizer=None, context=768, seed=42,
                 writers[split].write_table(pa.Table.from_pylist(batch, schema=schema))
         for writer in writers.values():
             writer.close()
-        report = dict(source=source.name, source_sha256=expected, seed=seed, dev_permyriad=dev_permyriad,
+        report = dict(source=source.name, source_sha256=expected, converter_sha256=converter_sha256(),
+                      seed=seed, dev_permyriad=dev_permyriad,
                       max_dev_rows=max_dev_rows if is_sft else None, context=context if is_sft else None,
                       per_kind_val_limit=per_kind_val_limit if is_sft else None,
                       source_rows=seen, rejected=rejected, coverage=coverage,
                       files={p.relative_to(stage).as_posix(): sha256_file(p) for p in sorted(stage.rglob("*.parquet"))})
         if is_sft:
             report.update(tokenizer_sha256=tokenizer_sha256(tokenizer), chat_protocol=chat_protocol_record(),
-                          vocab_size=tokenizer.get_vocab_size())
+                          vocab_size=tokenizer.get_vocab_size(), tool_action_format=TOOL_ACTION_FORMAT,
+                          source_traits=source_traits, prepared_region_target_counts=region_counts)
         (stage / "coverage.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     return report
 

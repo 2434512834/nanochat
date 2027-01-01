@@ -8,7 +8,7 @@ python -m pytest tests/test_execution.py -v
 import os
 import time
 import pytest
-from nanochat.execution import execute_code
+from nanochat.execution import CODE_OUTPUT_BYTES, execute_code, execute_isolated_code, require_code_sandbox
 
 
 def test_happy_path():
@@ -25,6 +25,20 @@ def test_exception_is_captured():
 
 def test_zero_system_exit_remains_successful_generic_execution():
     assert execute_code("raise SystemExit(0)").success
+
+
+def test_kernel_isolation_for_generated_code(tmp_path, monkeypatch):
+    host_file = tmp_path / "host-only.txt"
+    host_file.write_text("outside the sandbox", encoding="utf-8")
+    monkeypatch.setenv("NANOCHAT_HOST_TEST", "outside the sandbox")
+    try:
+        require_code_sandbox()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    code = f"import os; print(os.path.exists({str(host_file)!r}), 'NANOCHAT_HOST_TEST' in os.environ)"
+    result = execute_isolated_code(code)
+    assert result.success and result.stdout == "False False\n"
+    assert len(execute_isolated_code(f"print('x' * {2 * CODE_OUTPUT_BYTES})").stdout) <= CODE_OUTPUT_BYTES
 
 
 def test_timeout_kills_infinite_loop():

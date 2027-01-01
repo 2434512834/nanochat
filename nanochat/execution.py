@@ -25,7 +25,10 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional
+
+from nanochat.agent.sandbox import KERNEL_SANDBOX
 
 # -----------------------------------------------------------------------------
 
@@ -38,6 +41,40 @@ class ExecutionResult:
     error: Optional[str] = None
     timeout: bool = False
     memory_exceeded: bool = False
+
+
+CODE_OUTPUT_BYTES = 65536
+CODE_SANDBOX = [*KERNEL_SANDBOX, "--uid", "65534", "--gid", "65534", "--remount-ro", "/",
+                "/usr/bin/prlimit", "--cpu=5", "--as=268435456", "--nproc=1",
+                f"--fsize={CODE_OUTPUT_BYTES}", "--nofile=16", "--core=0", "--",
+                "/usr/bin/python3", "-I", "-S", "-B", "-c"]
+
+
+@lru_cache(maxsize=1)
+def require_code_sandbox():
+    try:
+        subprocess.run([*CODE_SANDBOX, "pass"], check=True, timeout=5, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Executing generated code requires working Linux bubblewrap isolation") from error
+
+
+def execute_isolated_code(code: str, timeout: float = 5.0) -> ExecutionResult:
+    """Run a benchmark submission with kernel isolation and bounded output."""
+    require_code_sandbox()
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        try:
+            process = subprocess.run([*CODE_SANDBOX, code], stdin=subprocess.DEVNULL,
+                                     stdout=stdout_file, stderr=stderr_file, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return ExecutionResult(False, "", "", error="Execution timed out", timeout=True)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout = stdout_file.read(CODE_OUTPUT_BYTES).decode("utf-8", errors="replace")
+        stderr = stderr_file.read(CODE_OUTPUT_BYTES).decode("utf-8", errors="replace")
+    error = None if process.returncode == 0 else (stderr.splitlines() or ["Execution failed"])[-1]
+    return ExecutionResult(process.returncode == 0, stdout, stderr, error=error,
+                           memory_exceeded="MemoryError" in stderr)
 
 
 # The guard runs in the subprocess before the untrusted code. It applies the

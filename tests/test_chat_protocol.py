@@ -170,16 +170,24 @@ def test_smoltalk_raw_preflight_uses_cached_parquet(tmp_path, monkeypatch, extra
 
 
 def test_packing_restore_rejects_invalid_buffer_values(tokenizer):
-    row = {"messages": [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]}
-    packer = ConversationPacker([row], tokenizer.render_conversation, tokenizer.get_bos_token_id(),
-                                32, 1, vocab_size=tokenizer.get_vocab_size())
-    ids, mask, regions = protocol.render_supervised_conversation(tokenizer, row)
-    state = packer.state_dict()
-    state["buffer"] = [(0, 0, list(ids), list(mask), list(regions))]
+    rows = [dict(messages=[dict(role="user", content="问"), dict(role="assistant", content=answer)])
+            for answer in ("甲", "乙", "丙")]
+    capacity = max(len(tokenizer.render_conversation(row)[0]) for row in rows)
+    args = rows, tokenizer.render_conversation, tokenizer.get_bos_token_id(), capacity, 1
+    original = ConversationPacker(*args, vocab_size=tokenizer.get_vocab_size())
+    next(original)
+    state = original.state_dict()
+    assert len(state["buffer"]) == 2
+    packer = ConversationPacker(*args, vocab_size=tokenizer.get_vocab_size())
     packer.load_state_dict(state)
     for index, invalid in ((2, tokenizer.get_vocab_size()), (3, 2), (4, 10_000)):
         corrupted = copy.deepcopy(state)
         corrupted["buffer"][0][index][-1] = invalid
         with pytest.raises(ValueError, match="IDs, supervision mask or regions"):
             packer.load_state_dict(corrupted)
+    with pytest.raises(ValueError, match="IDs, supervision mask or regions"):
+        packer.load_state_dict(dict(state, cursor=0))
+    with pytest.raises(ValueError, match="IDs, supervision mask or regions"):
+        packer.load_state_dict(dict(state, buffer=[state["buffer"][0]] * 2))
     assert packer.buffer == state["buffer"]
+    assert list(packer) == list(original)

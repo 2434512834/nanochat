@@ -121,6 +121,42 @@ def verify(path, job):
         raise ValueError(f"size or SHA256 mismatch for {job['relative']}")
 
 
+def resolve_minimind_training_sources(root, profile):
+    """Verify and select the two training inputs in the flat or download layout."""
+    if profile not in ("minimind-mini", "minimind-full"):
+        raise ValueError(f"Unknown MiniMind training corpus profile: {profile}")
+    root = Path(root).resolve(strict=True)
+    files = {name: path for name, path in inventory(profile)[MINI].items()
+             if path.startswith(("base/", "sft/"))}
+    manifest = root / "sources.json"
+    if manifest.is_symlink():
+        raise ValueError("unexpected inventory link")
+    entries = json.loads(manifest.read_bytes()) if manifest.exists() else []
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        raise ValueError("invalid MiniMind source manifest")
+    selected = {}
+    for name, layered in files.items():
+        entries_for_name = [entry for entry in entries if entry.get("repo") == MINI and entry.get("name") == name]
+        if len(entries_for_name) > 1:
+            raise ValueError(f"duplicate MiniMind source manifest entry for {name}")
+        entry = entries_for_name[0] if entries_for_name else {}
+        preferred = entry.get("relative", layered)
+        if entry and (preferred not in (name, layered) or entry.get("size") != SIZES[name]
+                      or entry.get("sha256") != PINS[name]
+                      or not re.fullmatch(r"[a-f0-9]{40}", str(entry.get("revision")))):
+            raise ValueError(f"invalid MiniMind source manifest entry for {name}")
+        candidates = [root / relative for relative in (name, layered)
+                      if (root / relative).exists() or (root / relative).is_symlink()]
+        if not candidates:
+            raise FileNotFoundError(f"Missing MiniMind training input {name} under {root}")
+        for path in candidates:
+            if path.resolve() != path or not path.is_file():
+                raise ValueError(f"MiniMind training input must be a regular file: {path}")
+            verify(path, {"size": SIZES[name], "sha256": PINS[name], "relative": str(path)})
+        selected[layered.split("/", 1)[0]] = root / preferred if root / preferred in candidates else candidates[0]
+    return selected
+
+
 def receive(job, part):
     offset = part.stat().st_size if part.exists() else 0
     total = job["size"]

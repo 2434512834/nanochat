@@ -82,10 +82,12 @@ def main(argv=None):
     env = environment(args)
     if env is None and args.constrained:
         parser.error("JSON constraints require tool mode")
-    prompt = public_prompt(env, args.question) if env else args.question
     options = model_options(args, args.constrained)
     with report_file(args.trace) as save:
         policy = ModelResponder.from_checkpoint(args.source_dir, args.source_step, **options)
+        if env is not None:
+            env["action_format"] = policy.action_format
+        prompt = public_prompt(env, args.question) if env else args.question
         result = run_episode(prompt, env, policy) if env else _plain(prompt, policy)
         events = [step["event"] for step in result["trace"] if step["event"]]
         result.update(mode=args.mode if env else "chat", checkpoint_id=policy.checkpoint_id,

@@ -539,6 +539,36 @@ def test_base_two_rank_terminal_checkpoint_and_clean_shutdown(tmp_path):
     assert metadata["loop_state"]["cumulative_data_metrics"]["supervised_tokens"] > 0
 
 
+@pytest.mark.skipif(not dist.is_available(), reason="requires torch.distributed")
+def test_finite_base_two_rank_tail_synchronizes_last_actual_batch(tmp_path):
+    root, dataset = tmp_path / "base", tmp_path / "data"
+    _make_tokenizer(root / "tokenizer")
+    args = _periodic_args(dataset, validate=True, steps=6, save_every=1)
+    pq.write_table(pa.table({"text": ["abc", "def", "ghi"]}), dataset / "train" / "tiny.parquet",
+                   row_group_size=1)
+    parallel = tmp_path / "parallel.json"
+    parallel.write_text(json.dumps({"parallel": {"data_parallel": 2, "reducer": "ddp"}}), encoding="utf-8")
+    policy = tmp_path / "controls.json"
+    policy.write_text(json.dumps({"training_budget": {"max_epoch": 1}}), encoding="utf-8")
+    args.extend(["--eval-final-only", "--max-seq-len=4", "--total-batch-size=32", "--eval-tokens=16",
+                 "--finalize-at-epoch-cap", f"--parallel-config={parallel}"])
+    env = os.environ | {
+        "NANOCHAT_BASE_DIR": str(root), "NANOCHAT_DTYPE": "float32", "NANOCHAT_STRICT_REPLAY": "1",
+        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "WANDB_MODE": "disabled", "NANOCHAT_OFFLINE": "0",
+        "NANOCHAT_TRAINING_OPS": str(policy),
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+         "-m", "scripts.base_train", *args], env=env, cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-5000:]
+    metadata = json.loads((root / "base_checkpoints/periodic/meta_000001.json").read_text())
+    assert metadata["loop_state"]["cumulative_data_metrics"]["supervised_tokens"] == 9
+    assert metadata["training_schedule"]["num_iterations"] == 1
+    assert metadata["optimization_run"]["final_evaluation_complete"]
+
+
 def test_base_auto_lr_survives_exit_immediately_after_replayed_validation(tmp_path, monkeypatch):
     full, split = tmp_path / "full", tmp_path / "split"
     for root in (full, split):

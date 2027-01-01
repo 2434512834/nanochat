@@ -28,6 +28,9 @@ from pathlib import Path
 from collections import Counter
 from bisect import bisect_right
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+strict_replay = os.getenv("NANOCHAT_STRICT_REPLAY") == "1"
+if strict_replay:
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import time
 launch_started = time.monotonic()
 import wandb
@@ -48,7 +51,7 @@ from nanochat.checkpoint_manager import load_model, load_optimizer_checkpoint, p
 from nanochat.checkpoint_manager import _sync_directory, _verify_bound_tokenizer_snapshot, optimizer_restore_guard
 from nanochat.dataset_isolation import shard_stat
 from eval.loss_eval import evaluate_sft_metrics
-from nanochat.reasoning.protocol import REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
+from nanochat.reasoning.protocol import CHAT_REGION_NAMES, REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION
 from nanochat.supervised_loss import (
     coefficients_for_window, count_target_regions, regional_metrics, resolve_region_weights, sum_region_losses,
 )
@@ -111,6 +114,8 @@ except ValueError as error:
     parser.error(str(error))
 if args.run_id is not None and not args.resume:
     parser.error("--run-id requires --resume")
+if strict_replay:
+    torch.use_deterministic_algorithms(True)
 from nanochat.training_ops.runtime import Controls, operations, activation_sampling
 ops_config = operations()
 if args.train_profile_steps < 1:
@@ -452,6 +457,8 @@ else:
     saved_sft_config = {}
 if resuming and saved_sft_config.get("lr_policy") != SFT_LR_POLICY:
     parser.error("SFT checkpoint uses a removed learning-rate schedule")
+if resuming and saved_sft_config.get("strict_replay", False) is not strict_replay:
+    parser.error("NANOCHAT_STRICT_REPLAY differs from the SFT checkpoint")
 if resuming:
     for name in ("num_iterations", "warmup_steps", "warmdown_ratio", "final_lr_frac", "sft_lr_multiplier"):
         saved_value = saved_sft_config[name]
@@ -485,7 +492,8 @@ if resuming:
     for name in (
         "early_stop_patience", "early_stop_min_delta", "chatcore_context_len", "chatcore_max_new_tokens",
         "chatcore_temperature", "chatcore_top_k", "chatcore_seed", "chatcore_tools", "min_val_examples",
-        "min_val_targets", "min_val_task_examples", "adamw_weight_decay", "sparse_lm_head_capacity",
+        "min_val_targets", "min_val_task_examples", "eval_tokens", "eval_every", "adamw_weight_decay",
+        "sparse_lm_head_capacity",
         "budget_reserve_seconds", "budget_expected_step_seconds",
     ):
         saved_value = saved_sft_config[name]
@@ -494,6 +502,19 @@ if resuming:
         setattr(args, name, saved_value)
     user_config.update(vars(args))
     validate_data_policy()
+
+prepared_report = None
+if args.sft_dataset_path:
+    prepared_report_path = Path(args.sft_dataset_path) / "coverage.json"
+    if prepared_report_path.is_file():
+        prepared_report = json.loads(prepared_report_path.read_bytes())
+tool_action_format = (prepared_report or {}).get("tool_action_format")
+if tool_action_format is not None:
+    from nanochat.agent.protocol import TOOL_ACTION_FORMAT
+    if tool_action_format != TOOL_ACTION_FORMAT:
+        parser.error("Structured SFT data has an unsupported tool action format")
+if resuming and meta.get("tool_action_format") != tool_action_format:
+    parser.error("The prepared tool action format differs from the SFT checkpoint")
 
 saved_loss_policy = saved_sft_config.get("loss_policy")
 requested_loss_flags = args.loss_mode is not None or args.region_loss_weight
@@ -513,7 +534,8 @@ except (KeyError, TypeError, ValueError) as error:
     parser.error(f"Invalid SFT loss policy: {error}")
 loss_policy = {
     "mode": args.loss_mode, "normalization": "global-update-weight-sum-v1",
-    "region_schema_version": REGION_SCHEMA_VERSION, "region_weights": dict(zip(REGION_NAMES, region_weights)),
+    "region_schema_version": REGION_SCHEMA_VERSION,
+    "region_weights": dict(zip(REGION_NAMES if tool_action_format else CHAT_REGION_NAMES, region_weights)),
 }
 if args.loss_mode != "uniform":
     loss_policy["answer_alignment_version"] = 2
@@ -526,7 +548,7 @@ if local_mix:
     if args.num_iterations != -1 or args.chatcore_every > 0 or args.verify_rl_holdout:
         parser.error("Local recipes require a single epoch, --chatcore-every=-1 and separate RL validation")
     args.mmlu_epochs = args.gsm8k_epochs = 0
-track_regions = bool(args.reasoning_corpus or local_mix or args.loss_mode == "token_weighted")
+track_regions = bool(tool_action_format or args.reasoning_corpus or local_mix or args.loss_mode == "token_weighted")
 user_config["loss_policy"] = loss_policy
 saved_trim = saved_sft_config.get("sft_eval_trim_padding", False)
 if args.sft_eval_trim_padding is None:
@@ -621,6 +643,11 @@ from nanochat.gpu_profiles.stage_graph import admit_training_graph, configure_st
 saved_execution = (meta.get("user_config") or {}) if resuming else None
 try:
     resolve_execution_args(args, saved=saved_execution)
+    if strict_replay:
+        if args.execution_mode not in (None, "auto", "eager") or args.cuda_graph == "on":
+            raise ValueError("SFT strict replay requires eager execution")
+        args.execution_mode = "eager"
+        args.cuda_graph = "off"
     graph_available = admit_training_graph(args, device, ddp_world_size,
                                            eager_required=activation_sampling(ops_config))
 except ValueError as error:
@@ -751,10 +778,9 @@ elif args.sft_dataset_path:
     if train_dataset.structured != val_dataset.structured:
         raise ValueError("SFT train and validation must use the same dialogue representation")
     if train_dataset.structured:
-        report_path = Path(args.sft_dataset_path) / "coverage.json"
-        report = json.loads(report_path.read_bytes())
-        if (report["tokenizer_sha256"] != chat_binding["tokenizer_sha256"]
-                or report["chat_protocol"] != chat_binding["protocol"] or report["context"] != args.max_seq_len):
+        if (prepared_report is None or prepared_report["tokenizer_sha256"] != chat_binding["tokenizer_sha256"]
+                or prepared_report["chat_protocol"] != chat_binding["protocol"]
+                or prepared_report["context"] != args.max_seq_len):
             raise ValueError("Structured SFT requires the tokenizer, chat protocol and context used in preparation")
     print0(f"Local LCCC SFT: {len(train_dataset):,} train rows, {len(val_dataset):,} validation rows")
 else:
@@ -1052,6 +1078,8 @@ if validation_partition is not None:
 resume_meta = dict(saved_sft_state, config=saved_sft_config) if resuming else None
 resume_config["device_type"] = device_type
 resume_config["actual_attention_backend"] = orig_model.attention_backend
+if strict_replay:
+    resume_config["strict_replay"] = True
 
 
 def effective_optimizer_groups(saved=None):
@@ -1932,6 +1960,7 @@ def save_sft_boundary(*, final_eval_pending, stop_status, best_metric=None):
         optimizer.state_dict(),
         {
             **curriculum_meta,
+            **({"tool_action_format": tool_action_format} if tool_action_format else {}),
             **(continual.metadata() if continual else {}),
             **controls.metadata(),
             **({"sampling_state": {"recipe_sha256": recipe["recipe_sha256"],
@@ -2592,7 +2621,9 @@ while True:
     update_probe = (capture_update_probe(optimizer) if (step + 1) % 10 == 0 else None)
     if cpu_execution is not None:
         cpu_execution.check_update_memory(device)
-    with profile_region("nanochat.train.optimizer_and_communication"):
+    # Match Base strict replay so cold compilation cannot change Muon arithmetic.
+    with profile_region("nanochat.train.optimizer_and_communication"), (
+            torch.compiler.set_stance("force_eager") if strict_replay else nullcontext()):
         if continual:
             continual.step(optimizer)
         else:

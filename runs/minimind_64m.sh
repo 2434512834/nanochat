@@ -13,32 +13,44 @@ cd "$repo"
 export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$work/checkpoints}"
 export NANOCHAT_OFFLINE=1
 python_cmd=${MINIMIND_PYTHON:-.venv/bin/python}
-tag=${MINIMIND_TAG:-minimind-mini-64m}
+profile=${MINIMIND_PROFILE:-zero}
+if [[ -z ${MINIMIND_PROFILE:-} && ${MINIMIND_TAG:-} == minimind-full-64m ]]; then
+    profile=full
+fi
+case "$profile" in
+    zero|mini)
+        profile=zero
+        budget="$repo/runs/minimind_zero_64m.json"
+        ;;
+    full)
+        budget="$repo/runs/minimind_64m.json"
+        ;;
+    *)
+        echo "Unknown MiniMind profile: $profile" >&2
+        exit 2
+        ;;
+esac
+tag=${MINIMIND_TAG:-minimind-$profile-64m}
+
+resume=0
+previous=""
+for arg in "$@"; do
+    case "$arg" in
+        --resume|--resume-step=*|--resume-from-step=[0-9]*) resume=1 ;;
+    esac
+    if [[ $arg =~ ^[0-9]+$ && ( $previous == --resume-step || $previous == --resume-from-step ) ]]; then
+        resume=1
+    fi
+    previous=$arg
+done
 
 case "$phase" in
     base)
-        export NANOCHAT_TRAINING_OPS="${NANOCHAT_TRAINING_OPS:-$repo/runs/minimind_64m.json}"
+        export NANOCHAT_TRAINING_OPS="${NANOCHAT_TRAINING_OPS:-$budget}"
         export NANOCHAT_TRIAL_VOCAB=6400
-        horizon=$("$python_cmd" -c '
-import sys
-import math
-import pyarrow.parquet as pq
-from nanochat.dataset import get_parquet_paths
-from nanochat.tokenizer import RustBPETokenizer
-
-rows = sum(pq.read_metadata(path).num_rows for path in get_parquet_paths("train", sys.argv[1]))
-tokenizer = RustBPETokenizer.from_directory(sys.argv[2])
-tokens = samples = 0
-for path in get_parquet_paths("val", sys.argv[1]):
-    with pq.ParquetFile(path) as parquet:
-        stride = max(1, parquet.num_row_groups // 8)
-        for group in range(0, parquet.num_row_groups, stride):
-            texts = parquet.read_row_group(group, columns=["text"]).column("text").to_pylist()
-            tokens += sum(len(ids) + 1 for ids in tokenizer.encode(texts))
-            samples += len(texts)
-positions_per_doc = max(340, math.ceil(tokens * 1.25 / samples))
-print(max(1, math.ceil(2 * rows * positions_per_doc / 21760)))
-' "$work/base" "$work/tokenizer")
+        if (( resume )); then
+            exec "$python_cmd" -m scripts.base_train --dataset-path="$work/base" --model-tag="$tag" "$@"
+        fi
         exec "$python_cmd" -m scripts.base_train \
             --dataset-path="$work/base" --tokenizer-dir="$work/tokenizer" --model-tag="$tag" \
             --depth=8 --aspect-ratio=96 --head-dim=96 --attention=gqa-4 --window-pattern=L \
@@ -48,7 +60,7 @@ print(max(1, math.ceil(2 * rows * positions_per_doc / 21760)))
             --matrix-optimizer=adamw --embedding-lr=0.00245 --adamw-matrix-lr=0.00245 \
             --adamw-matrix-weight-decay=0.01 --max-grad-norm=1 \
             --device-batch-size=16 --total-batch-size=21760 \
-            --num-iterations="$horizon" --finalize-at-epoch-cap --eval-final-only --eval-tokens=43520 \
+            --finalize-at-epoch-cap --eval-final-only --eval-tokens=43520 \
             --save-every-seconds=3600 --core-metric-every=-1 --sample-every=-1 "$@"
         ;;
     sft|sft-second)
@@ -56,9 +68,17 @@ print(max(1, math.ceil(2 * rows * positions_per_doc / 21760)))
         output="$tag-sft"
         parent=$tag
         if [[ $phase == sft-second ]]; then
+            if [[ $profile != full ]]; then
+                echo "The Zero profile has only one SFT pass" >&2
+                exit 2
+            fi
             source=sft
             parent=$output
             output="$tag-sft-2"
+        fi
+        if (( resume )); then
+            exec "$python_cmd" -m scripts.chat_sft --sft-dataset-path="$work/sft" --model-tag="$output" \
+                --save-every-seconds=3600 "$@"
         fi
         exec "$python_cmd" -m scripts.chat_sft \
             --sft-dataset-path="$work/sft" --init-source="$source" --init-model-tag="$parent" \

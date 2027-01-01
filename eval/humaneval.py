@@ -6,7 +6,7 @@ It is a coding benchmark.
 
 import re
 from uuid import uuid4
-from nanochat.execution import execute_code
+from nanochat.execution import execute_isolated_code, require_code_sandbox
 from tasks.common import Task, load_hub_dataset
 
 def extract_imports(prompt):
@@ -48,6 +48,7 @@ class HumanEval(Task):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        require_code_sandbox()
         # note: this dataset has no named subsets, its parquet config on the hub is "openai_humaneval"
         self.ds = load_hub_dataset("openai/openai_humaneval", subset="openai_humaneval", split="test").shuffle(seed=42)
 
@@ -102,5 +103,5 @@ class HumanEval(Task):
             f"exec(compile({program!r}, '<humaneval>', 'exec'), {{'__name__': '__main__'}})\n"
             f"print('\\n' + {completion_marker!r})\n"
         )
-        result = execute_code(checked_program)
+        result = execute_isolated_code(checked_program)
         return result.success and completion_marker in result.stdout.splitlines()

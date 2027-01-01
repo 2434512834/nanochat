@@ -1,0 +1,5 @@
+{
+  "training_budget": {
+    "max_epoch": 1
+  }
+}

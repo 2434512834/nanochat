@@ -12,7 +12,7 @@ from nanochat.rewards import schema_validator
 
 from .behavior import validate_goal
 from .protocol import (
-    ActionError, ERRORS, FINISH, RETRYABLE, parse_json, serialize, tool_definitions,
+    ActionError, ERRORS, FINISH, RETRYABLE, action_format, action_payload, parse_json, serialize, tool_definitions,
     validate_arguments,
 )
 from .simulation import Simulation
@@ -28,6 +28,7 @@ def validate_environment(env: dict, *, require_goal: bool) -> list[dict]:
     if (env.get("interactive") is not True or "tools" not in env
             or env.keys() & {"transitions", "build", "public_tests", "editable"}):
         raise ValueError("v2 accepts only offline interactive tool environments")
+    action_format(env)
     definitions = tool_definitions(env)
     for field, minimum, limit in (("max_steps", 1, 256), ("max_tool_calls", 0, 1024), ("max_retries", 0, 256)):
         value = env.get(field, minimum)
@@ -197,8 +198,9 @@ class ToolRuntime:
         return _output(results, user_update), list(zip(calls, results))
 
     def _run(self, session, text, event, user_update):
-        action = parse_json(text)
+        reply = parse_json(text)
         event["valid_json"] = True
+        action = action_payload(reply, action_format(self.env))
         name, canonical, args = self._arguments(action, event)
         if name == "finish":
             session.done = True

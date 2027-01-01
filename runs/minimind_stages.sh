@@ -1,125 +1,169 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 3 || ( $3 != mini && $3 != full ) ]]; then
-    echo "Usage: bash runs/minimind_stages.sh RAW_DIR WORK_DIR {mini|full}" >&2
+if [[ $# -lt 3 ]]; then
+    echo "Usage: bash runs/minimind_stages.sh RAW_DIR WORK_DIR {zero|full} [--resume] [--evaluate]" >&2
     exit 2
 fi
 raw=$(realpath "$1")
 work=$(realpath -m "$2")
 profile=$3
-suffix=""
-if [[ $profile == mini ]]; then
-    suffix="_mini"
-fi
+shift 3
+case "$profile" in
+    mini) profile=zero ;;
+    zero|full) ;;
+    *) echo "Unknown MiniMind profile: $profile" >&2; exit 2 ;;
+esac
+resume=()
+evaluate=0
+for arg in "$@"; do
+    case "$arg" in
+        --resume) resume=(--resume) ;;
+        --evaluate) evaluate=1 ;;
+        *) echo "Unknown workflow option: $arg" >&2; exit 2 ;;
+    esac
+done
+
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
 export MINIMIND_PYTHON="${MINIMIND_PYTHON:-$repo/.venv/bin/python}"
+export MINIMIND_PROFILE="$profile"
 export MINIMIND_TAG="${MINIMIND_TAG:-minimind-$profile-64m}"
-export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$work/checkpoints}"
+export NANOCHAT_BASE_DIR="$(realpath -m "${NANOCHAT_BASE_DIR:-$work/checkpoints}")"
 export HF_HOME="${HF_HOME:-$work/huggingface}"
+device="${MINIMIND_DEVICE_TYPE:-cuda}"
+official="${MINIMIND_OFFICIAL_DIR:-$repo/../official}"
+
 mkdir -p "$work"
+exec {lock_fd}>"$work/.workflow.lock"
+if ! flock -n "$lock_fd"; then
+    echo "MiniMind workflow is already active in $work" >&2
+    exit 1
+fi
 exec > >(tee -a "$work/stages.log") 2>&1
 
-echo "Verifying source files"
-"$MINIMIND_PYTHON" - "$raw" <<'PY'
-from pathlib import Path
-import sys
-from scripts.fetch_training_corpora import PINS, SIZES, verify
+corpora=$("$MINIMIND_PYTHON" -m scripts.minimind_workflow sources "$raw" "$profile")
+mapfile -t source < <(printf '%s\n' "$corpora")
+"$MINIMIND_PYTHON" -m scripts.minimind_workflow bind "$work" "$profile" "$MINIMIND_TAG" \
+    "$NANOCHAT_BASE_DIR" "${resume[@]}"
 
-root = Path(sys.argv[1])
-for name in ("pretrain_t2t_mini.jsonl", "sft_t2t_mini.jsonl",
-             "pretrain_t2t.jsonl", "sft_t2t.jsonl", "rlaif.jsonl"):
-    path = root / name
-    if path.exists():
-        verify(path, dict(size=SIZES[name], sha256=PINS[name], relative=name))
-        print(f"VERIFIED {name} {SIZES[name]} {PINS[name]}", flush=True)
-PY
+if [[ ! -e "$work/base" ]]; then
+    "$MINIMIND_PYTHON" -m scripts.prepare_minimind "${source[0]}" --output "$work/base"
+fi
+"$MINIMIND_PYTHON" -m scripts.minimind_workflow verify-prepared "$work/base" "$(basename "${source[0]}")" \
+    --binding "$work/base-data.sha256"
 
-echo "Preparing Base data and auditing the tokenizer"
-if [[ ${MINIMIND_REUSE_PREP:-0} == 1 && -f "$work/base/coverage.json" ]]; then
-    "$MINIMIND_PYTHON" - "$work/base/coverage.json" "pretrain_t2t$suffix.jsonl" <<'PY'
+if [[ ! -e "$work/tokenizer" ]]; then
+    tokenizer_args=(--dataset-path "$work/base" --max-chars 128000000)
+    if [[ -n ${MINIMIND_TOKENIZER_TRAIN_DATA:-} ]]; then
+        tokenizer_args=(--dataset-path "$MINIMIND_TOKENIZER_TRAIN_DATA"
+                        --max-chars "${MINIMIND_TOKENIZER_CHARS:-64000000}"
+                        --quota-field domain --quotas-json "${MINIMIND_TOKENIZER_QUOTAS:?Missing tokenizer quotas}")
+    fi
+    "$MINIMIND_PYTHON" -m scripts.tok_train "${tokenizer_args[@]}" --vocab-size 6400 \
+        --output-dir "$work/tokenizer" > "$work/tokenizer.log" 2>&1
+fi
+if [[ -f "$official/tokenizer.json" && ! -e "$work/tokenizer-audit.json" ]]; then
+    "$MINIMIND_PYTHON" -m scripts.minimind_tokenizer_audit --tokenizer-dir "$work/tokenizer" \
+        --validation-data "$work/base" --official-tokenizer "$official/tokenizer.json" \
+        --output "$work/tokenizer-audit.json"
+fi
+
+run_stage() {
+    local phase=$1 family=$2 model_tag=$3 parent_id=${4:-}
+    local ref directory folder
+    local -a identity=(--data-dir "$work/$family") train_options=()
+    if [[ -n "$parent_id" ]]; then
+        identity+=(--parent-id "$parent_id")
+    fi
+    ref=$("$MINIMIND_PYTHON" -m scripts.minimind_workflow final "$NANOCHAT_BASE_DIR" "$family" "$model_tag" \
+        "$work/tokenizer" "${identity[@]}")
+    if [[ -n "$ref" ]]; then
+        echo "$phase already has a verified final checkpoint"
+    else
+        if [[ "$family" == base ]]; then
+            folder=base_checkpoints
+        else
+            folder=chatsft_checkpoints
+        fi
+        directory="$NANOCHAT_BASE_DIR/$folder/$model_tag"
+        if compgen -G "$directory/meta_*.json" > /dev/null; then
+            if (( ${#resume[@]} == 0 )); then
+                echo "Found an interrupted $phase stage, use --resume" >&2
+                return 1
+            fi
+            train_options=(--resume)
+        elif [[ -n "$parent_id" ]]; then
+            train_options=(--init-checkpoint-id "$parent_id")
+        fi
+        if ! bash runs/minimind_64m.sh "$phase" "$work" --device-type="$device" --attention-backend=sdpa \
+            "${train_options[@]}" >> "$work/$phase.log" 2>&1; then
+            echo "$phase failed, see $work/$phase.log" >&2
+            return 1
+        fi
+        ref=$("$MINIMIND_PYTHON" -m scripts.minimind_workflow final "$NANOCHAT_BASE_DIR" "$family" "$model_tag" \
+            "$work/tokenizer" "${identity[@]}")
+        if [[ -z "$ref" ]]; then
+            echo "$phase has no verified final checkpoint, see $work/$phase.log" >&2
+            return 1
+        fi
+    fi
+    IFS=$'\t' read -r step checkpoint_id checkpoint <<<"$ref"
+}
+
+run_stage base base "$MINIMIND_TAG"
+if [[ ! -e "$work/sft" ]]; then
+    "$MINIMIND_PYTHON" -m scripts.prepare_minimind "${source[1]}" --output "$work/sft" \
+        --tokenizer-dir "$work/tokenizer" --context 768 > "$work/sft-data.log" 2>&1
+fi
+rows=$("$MINIMIND_PYTHON" -m scripts.minimind_workflow verify-prepared "$work/sft" "$(basename "${source[1]}")" \
+    --tokenizer-dir "$work/tokenizer" --binding "$work/sft-data.sha256")
+"$MINIMIND_PYTHON" - "$rows" <<'PY'
 import json
-from pathlib import Path
-import sys
-from scripts.fetch_training_corpora import PINS
-
-report = json.loads(Path(sys.argv[1]).read_bytes())
-if report["source"] != sys.argv[2] or report["source_sha256"] != PINS[sys.argv[2]]:
-    raise ValueError("Prepared Base artifact is from a different corpus")
-PY
-else
-    "$MINIMIND_PYTHON" -m scripts.prepare_minimind "$raw/pretrain_t2t$suffix.jsonl" --output "$work/base"
-fi
-tokenizer_args=(--dataset-path "$work/base" --max-chars 128000000)
-if [[ -n ${MINIMIND_TOKENIZER_TRAIN_DATA:-} ]]; then
-    tokenizer_args=(--dataset-path "$MINIMIND_TOKENIZER_TRAIN_DATA"
-                    --max-chars "${MINIMIND_TOKENIZER_CHARS:-64000000}"
-                    --quota-field domain --quotas-json "${MINIMIND_TOKENIZER_QUOTAS:?Missing tokenizer quotas}")
-fi
-"$MINIMIND_PYTHON" -m scripts.tok_train "${tokenizer_args[@]}" --vocab-size 6400 \
-    --output-dir "$work/tokenizer" > "$work/tokenizer.log" 2>&1
-revision=f92512d4cd6142fa9acc0d6022375049a8974bf6
-official=${MINIMIND_OFFICIAL_DIR:-$repo/../official}
-if [[ -f "$official/tokenizer.json" ]]; then
-    cp "$official/tokenizer.json" "$work/minimind-tokenizer.json"
-else
-    curl --fail --silent --show-error --location --retry 3 \
-        "${HF_ENDPOINT:-https://huggingface.co}/jingyaogong/minimind-3/resolve/$revision/tokenizer.json" \
-        -o "$work/minimind-tokenizer.json"
-fi
-"$MINIMIND_PYTHON" -m scripts.minimind_tokenizer_audit --tokenizer-dir "$work/tokenizer" \
-    --validation-data "$work/base" --official-tokenizer "$work/minimind-tokenizer.json" \
-    --output "$work/tokenizer-audit.json"
-
-echo "Training Base and preparing the SFT corpus"
-"$MINIMIND_PYTHON" -m scripts.prepare_minimind "$raw/sft_t2t$suffix.jsonl" --output "$work/sft" \
-    --tokenizer-dir "$work/tokenizer" --context 768 > "$work/sft-data.log" 2>&1 &
-sft_prepare=$!
-bash runs/minimind_64m.sh base "$work" --device-type=cuda --attention-backend=sdpa > "$work/base.log" 2>&1
-wait "$sft_prepare"
-"$MINIMIND_PYTHON" - "$work/sft/coverage.json" <<'PY'
-import json
-from pathlib import Path
 import sys
 
-report = json.loads(Path(sys.argv[1]).read_bytes())
-rows = report["coverage"]["train"]
+rows = json.loads(sys.argv[1])
 if not all(any(rows.get(kind, {}).get("rows", 0) for kind in kinds) for kinds in (
     ("single_turn", "multi_turn"), ("reasoning", "reasoning_tools"), ("tools", "reasoning_tools")
 )):
-    raise ValueError("SFT has no training coverage for at least one capability")
+    raise ValueError(f"SFT lacks ordinary reply, reasoning, or executable tool coverage: {rows}")
 print("VERIFIED SFT coverage:", rows)
 PY
 
-echo "Training the two SFT passes"
-bash runs/minimind_64m.sh sft "$work" --device-type=cuda --attention-backend=sdpa > "$work/sft.log" 2>&1
-bash runs/minimind_64m.sh sft-second "$work" --device-type=cuda --attention-backend=sdpa > "$work/sft-second.log" 2>&1
-
-echo "Running dialogue and benchmark comparisons"
-read -r checkpoint step < <("$MINIMIND_PYTHON" - "$NANOCHAT_BASE_DIR" "$MINIMIND_TAG" <<'PY'
-import json
-from pathlib import Path
-import sys
-from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
-
-checkpoint = Path(sys.argv[1]) / CHECKPOINT_FAMILIES["sft"] / f"{sys.argv[2]}-sft-2"
-print(checkpoint, json.loads((checkpoint / "labels.json").read_bytes())["final"]["step"])
-PY
-)
-baseline=()
-if [[ -f "$official/model.safetensors" ]]; then
-    baseline=(--baseline-dir "$official")
+run_stage sft sft "$MINIMIND_TAG-sft" "$checkpoint_id"
+if [[ "$profile" == full ]]; then
+    run_stage sft-second sft "$MINIMIND_TAG-sft-2" "$checkpoint_id"
 fi
-"$MINIMIND_PYTHON" -m scripts.minimind_eval "$checkpoint" --step "$step" --output "$work/dialogue.json" "${baseline[@]}" \
-    --dialogue configs/eval/minimind_dialogue.jsonl > "$work/dialogue.log" 2>&1
-(
-    eval_data=${MINIMIND_EVAL_DATA_DIR:-$repo/../benchmark-data}
-    if [[ -f "$eval_data/READY" ]]; then
-        cd "$eval_data"
-        export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
-        export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+printf 'Final MiniMind %s checkpoint at step %s (%s)\n%s\n' "$profile" "$step" "$checkpoint_id" "$checkpoint"
+
+if (( evaluate )); then
+    baseline=(--baseline "$profile")
+    if [[ -d "$official" ]]; then
+        baseline+=(--baseline-dir "$official")
     fi
-    "$MINIMIND_PYTHON" -m scripts.minimind_eval "$checkpoint" --step "$step" --output "$work/benchmark.json" "${baseline[@]}"
-) > "$work/benchmark.log" 2>&1
-echo "Training and comparisons complete"
+    if [[ "$profile" == zero ]]; then
+        weights="${MINIMIND_ZERO_WEIGHTS:-$official/full_sft_zero_768.pth}"
+        if [[ ! -f "$weights" ]]; then
+            echo "Zero evaluation requires pinned local MiniMind Zero weights: $weights" >&2
+            exit 1
+        fi
+        baseline+=(--baseline-weights "$weights")
+    fi
+    if [[ ! -e "$work/dialogue.json" ]]; then
+        "$MINIMIND_PYTHON" -m scripts.minimind_eval "$checkpoint" --step "$step" --device "$device" \
+            --output "$work/dialogue.json" "${baseline[@]}" --dialogue configs/eval/minimind_dialogue.jsonl \
+            > "$work/dialogue.log" 2>&1
+    fi
+    if [[ ! -e "$work/benchmark.json" ]]; then
+        (
+            eval_data=${MINIMIND_EVAL_DATA_DIR:-$repo/../benchmark-data}
+            if [[ -f "$eval_data/READY" ]]; then
+                cd "$eval_data"
+                export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
+                export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+            fi
+            "$MINIMIND_PYTHON" -m scripts.minimind_eval "$checkpoint" --step "$step" --device "$device" \
+                --output "$work/benchmark.json" "${baseline[@]}"
+        ) > "$work/benchmark.log" 2>&1
+    fi
+fi

@@ -3,11 +3,11 @@ import functools
 import json
 import subprocess
 
-COMMAND = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
-           "--die-with-parent", "--clearenv", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
-           "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--chdir", "/",
-           "/usr/bin/prlimit", "--cpu=1", "--as=134217728", "--nproc=1", "--fsize=0", "--nofile=16",
-           "--core=0", "--", "/usr/bin/python3", "-I", "-S", "-B", "-c"]
+KERNEL_SANDBOX = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
+                  "--die-with-parent", "--clearenv", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
+                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--chdir", "/"]
+COMMAND = [*KERNEL_SANDBOX, "/usr/bin/prlimit", "--cpu=1", "--as=134217728", "--nproc=1", "--fsize=0",
+           "--nofile=16", "--core=0", "--", "/usr/bin/python3", "-I", "-S", "-B", "-c"]
 
 RUNNER = """
 import ast, json, sys

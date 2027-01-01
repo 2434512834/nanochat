@@ -372,6 +372,45 @@ identity._git_revision = lambda _: None
     assert finished["status"] == "budget_stopped" and finished["step"] == committed
 
 
+def test_finite_base_tail_prefetch_and_terminal_recovery(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import test_base_signal_resume as base
+    from test_base_four_step_resume import _prepare
+
+    root, _, args = _prepare(tmp_path, monkeypatch, """
+import nanochat.run_identity as identity
+identity._git_revision = lambda _: None
+""")
+    pq.write_table(pa.table({"text": ["abc"]}), tmp_path / "dataset" / "train" / "sample.parquet")
+    policy = tmp_path / "controls.json"
+    policy.write_text(json.dumps({"training_budget": {"max_epoch": 1}}))
+    monkeypatch.setenv("NANOCHAT_TRAINING_OPS", str(policy))
+    replace = {"--max-seq-len=8": "--max-seq-len=4", "--total-batch-size=16": "--total-batch-size=8"}
+    args = [replace.get(arg, arg) for arg in args] + ["--finalize-at-epoch-cap", "--prefetch", "--eval-final-only"]
+    result = base._run_training(args, base_dir=root, send_signal=True, profile=False)
+    assert result.returncode == 130, result.stdout[-6000:] + result.stderr[-4000:]
+    events = [row for log in root.rglob("events.jsonl") for row in base._events(log.parent)]
+    update, = [row for row in events if row["event"] == "update"]
+    assert (update["valid_targets"], update["nominal_tokens"], update["lr_multiplier"]) == (3, 4, 1.0)
+    checkpoint = root / "base_checkpoints" / "trajectory"
+    path = checkpoint / "meta_000001.json"
+    interrupted = json.loads(path.read_text())
+    assert interrupted["training_schedule"]["finite_epoch_limit"] == 1
+    assert interrupted["dataloader"]["states"][0]["finite_eof"]
+    assert not interrupted["optimization_run"]["final_evaluation_complete"]
+
+    monkeypatch.setenv("NANOCHAT_TEST_NO_TRAIN_READ", "1")
+    result = base._run_training(["--device-type=cpu", "--model-tag=trajectory", "--resume-from-step=1"],
+                                base_dir=root, send_signal=False, profile=False, offline=True)
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-4000:]
+    completed = json.loads(path.read_text())
+    assert completed["checkpoint_id"] == interrupted["checkpoint_id"]
+    assert completed["optimization_run"]["final_evaluation_complete"]
+    events = [row for log in root.rglob("events.jsonl") for row in base._events(log.parent)]
+    assert sum(row["event"] == "update" for row in events) == 1
+
+
 def test_dpo_preflight_run_identity_and_exact_resume(tmp_path, monkeypatch):
     import sys
     from nanochat import run_identity

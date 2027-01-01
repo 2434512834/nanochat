@@ -25,6 +25,9 @@ class Tokenizer:
     def decode(self, ids):
         return bytes(ids).decode(errors="replace")
 
+    def decode_single_token_bytes(self, token):
+        return bytes([token])
+
     def encode_special(self, name):
         return SPECIAL_TOKEN_IDS_V1[name]
 

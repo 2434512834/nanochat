@@ -76,6 +76,23 @@ def test_replay_with_unconsumed_ring_and_partial_documents(inputs):
     ref.close()
 
 
+def test_finite_prefetch_drains_shuffled_long_documents_before_eof(inputs):
+    args, kwargs = inputs
+    kwargs = dict(kwargs, max_train_epochs=2, track_packed_refs=True, packing_policy="obfd")
+    reference = online(*args, **kwargs)
+    actual = prefetch.prefetch(*args, **kwargs, batches=None, capacity=2 * 1024**2, slots=2)
+    counts = {1: 0, 2: 0}
+    for expected, batch in zip(reference, actual, strict=True):
+        assert all(torch.equal(expected[i], batch[i]) for i in (0, 1, 3))
+        assert expected[2] == batch[2]
+        for record in batch[2]["packed_refs"]:
+            counts[record["ref"][0]] += record["supervised_tokens"]
+    assert batch[2]["finite_eof"]
+    source = pq.read_table(kwargs["data_dir"] / "train" / "part.parquet")["text"].to_pylist()
+    expected_targets = sum(len(tokens) for tokens in args[0].encode(source))
+    assert counts == {1: expected_targets, 2: expected_targets}
+
+
 def test_oversize_batch_fails_instead_of_skipping(inputs):
     args, kwargs = inputs
     with pytest.raises(RuntimeError, match="Batch requires"):

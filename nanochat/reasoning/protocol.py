@@ -4,7 +4,9 @@ from dataclasses import dataclass
 
 
 REGION_SCHEMA_VERSION = 1
-REGION_NAMES = ("ignore", "general", "plan", "reasoning", "verification", "answer", "format", "end", "tool_call")
+CHAT_REGION_NAMES = ("ignore", "general", "plan", "reasoning", "verification", "answer", "format", "end", "tool_call")
+# Tool envelope regions are additive. Legacy IDs and the ordinary chat contract stay stable.
+REGION_NAMES = (*CHAT_REGION_NAMES, "preamble", "tool_argument")
 REGION_IDS = {name: index for index, name in enumerate(REGION_NAMES)}
 ANSWER_MODES = ("chat", "direct", "steps")
 HEADINGS = {"plan": "【拆解】", "reasoning": "【推导】", "verification": "【校验】", "final": "【答案】"}

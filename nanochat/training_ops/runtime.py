@@ -190,7 +190,7 @@ class Controls:
     def stopped(self):
         return self.reason is not None or (self.health is not None and self.health.stop_requested)
 
-    def reserve(self, tokens, samples, per_token, *, epoch=None):
+    def reserve(self, tokens, samples, per_token, *, epoch=None, supervised_tokens=None):
         if self.stopped:
             return False
         if self.timed:
@@ -204,7 +204,9 @@ class Controls:
                 if self.stage == "base" and admitted_epoch is not None:
                     # Buffered documents can be committed out of read order.
                     admitted_epoch = max(admitted_epoch, self.budget.state["epoch"])
-                if not self.budget.reserve(input_tokens=tokens, supervised_tokens=tokens, samples=samples,
+                if not self.budget.reserve(input_tokens=tokens,
+                                           supervised_tokens=tokens if supervised_tokens is None else supervised_tokens,
+                                           samples=samples,
                                            flops=int(tokens*per_token),
                                            epoch=admitted_epoch):
                     return self.budget.reason or "budget exhausted"

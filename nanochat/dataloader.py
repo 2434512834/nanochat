@@ -296,7 +296,8 @@ def _read_group(pq_idx, rg_idx, pf, row_group_cache):
 
 
 def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_batch_size,
-                               shuffle_seed, rank, world_size, row_group_cache=None, bad_sample_policy="error"):
+                               shuffle_seed, rank, world_size, row_group_cache=None, bad_sample_policy="error",
+                               max_train_epochs=None):
     """Yield shuffled training documents with physical refs and a logical next-read cursor."""
     if len(groups) < world_size:
         raise ValueError(
@@ -319,10 +320,14 @@ def _shuffled_document_batches(parquet_paths, groups, resume_cursor, tokenizer_b
         or start_group_pos % world_size != rank or start_row_pos < 0
     ):
         raise ValueError("Invalid shuffled dataloader cursor position for this rank.")
+    if max_train_epochs is not None and epoch > max_train_epochs and (
+        epoch != max_train_epochs + 1 or start_group_pos != rank or start_row_pos != 0
+    ):
+        raise ValueError("Invalid cursor beyond the finite epoch limit.")
 
     file_cache = _ParquetFileCache(parquet_paths)
     try:
-        while True:
+        while max_train_epochs is None or epoch <= max_train_epochs:
             group_order = list(range(len(groups)))
             random.Random(_shuffle_seed(shuffle_seed, epoch, "groups")).shuffle(group_order)
             for group_pos in _rank_group_positions(start_group_pos, len(groups), rank, world_size):
@@ -399,13 +404,18 @@ def _mixed_windows(source, start, seed, batch_size, capacity, active_groups, byt
     if type(offset) is not int or offset < 0:
         raise ValueError("Invalid shuffle window offset.")
     pending = None
+    exhausted = False
     while True:
         items = []
         payload = 0
         groups_seen = set()
         end = start
         while len(items) < capacity and payload < byte_limit:
-            docs, info = pending if pending is not None else next(source)
+            item = pending if pending is not None else next(source, None)
+            if item is None:
+                exhausted = True
+                break
+            docs, info = item
             pending = None
             if "rejection" in info:
                 if items:
@@ -428,6 +438,8 @@ def _mixed_windows(source, start, seed, batch_size, capacity, active_groups, byt
             end = info["cursor"]
             if end["epoch"] != start["epoch"] or (len(groups_seen) >= active_groups and end["row_pos"] == 0):
                 break
+        if exhausted and not items and offset == 0:
+            return
         if offset >= len(items):
             raise ValueError("Shuffle window offset exceeds reconstructed window.")
         rng = random.Random(_shuffle_seed(seed, start["epoch"], "window",
@@ -444,6 +456,8 @@ def _mixed_windows(source, start, seed, batch_size, capacity, active_groups, byt
                 "refs": refs, "cursor": cursor,
             }
         start, offset = end, 0
+        if exhausted:
+            return
 
 
 def _document_batches(
@@ -451,7 +465,7 @@ def _document_batches(
     parquet_paths=None, include_row_offset=False, shuffle_seed=None, row_groups=None,
     row_group_cache=None, bad_sample_policy="error",
     allow_empty_rank=False, finite=False, shuffle_buffer_size=0, shuffle_active_groups=4,
-    shuffle_buffer_bytes=256 * 1024**2,
+    shuffle_buffer_bytes=256 * 1024**2, max_train_epochs=None,
 ):
     """
     Iterate over document batches (list of text strings) from Parquet files.
@@ -472,6 +486,7 @@ def _document_batches(
         source = _shuffled_document_batches(
             parquet_paths, row_groups, start, raw_size,
             shuffle_seed, ddp_rank, ddp_world_size, row_group_cache, bad_sample_policy,
+            max_train_epochs=max_train_epochs,
         )
         if not shuffle_buffer_size:
             yield from source
@@ -747,6 +762,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     context_overlap=None, long_doc_fraction=None,
     fim_rate=0.0, fim_spm_rate=0.0,
     finite=None,
+    max_train_epochs=None,
     isolation_snapshot=None,
     tokenized_cache_dir=None,
     packing_policy="fifo_bestfit",
@@ -823,7 +839,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     bos_token = tokenizer.get_bos_token_id()
     get_vocab_size = getattr(tokenizer, "get_vocab_size", None)
     vocab_size = get_vocab_size() if callable(get_vocab_size) else None
-    shuffle_enabled = split == "train" and not finite
+    if max_train_epochs is not None:
+        if split != "train" or type(max_train_epochs) is not int or max_train_epochs < 1:
+            raise ValueError("max_train_epochs must be a positive integer on the train split")
+        finite = True
+    shuffle_enabled = split == "train" and (not finite or max_train_epochs is not None)
     if (type(shuffle_buffer_size) is not int or shuffle_buffer_size < 0
             or type(shuffle_active_groups) is not int or shuffle_active_groups < 1
             or type(shuffle_buffer_bytes) is not int or shuffle_buffer_bytes < 1):
@@ -927,6 +947,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             "shuffle_algorithm": _SHUFFLE_ALGORITHM if shuffle_enabled else "sequential",
             "packing_algorithm": packing_algorithm,
             "finite": finite,
+            **({"max_train_epochs": max_train_epochs} if max_train_epochs is not None else {}),
             "independent_documents": independent_documents,
             "bad_sample_policy": bad_sample_policy,
             "max_document_chars": max_document_chars,
@@ -1001,6 +1022,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         allow_empty_rank=(world_size > 1 and (finite or split != "train")
                           and (not _track_state or allow_empty_eval_rank)),
         finite=finite,
+        max_train_epochs=max_train_epochs,
     )
     _resources.callback(batches.close)
 
@@ -1094,7 +1116,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     read_epoch = epoch_progress["epoch"] if epoch_progress is not None else None
     accepted_in_epoch = epoch_progress["accepted"] if epoch_progress is not None else 0
     pending_batch = None
-    source_exhausted = False
+    source_exhausted = exact_resume and resume_state_dict.get("source_exhausted", False)
+    if (type(source_exhausted) is not bool or (source_exhausted and max_train_epochs is None)
+            or (exact_resume and resume_state_dict.get("finite_eof") and not source_exhausted)
+            or (exact_resume and resume_state_dict.get("finite_eof") and doc_buffer)):
+        raise ValueError("Invalid terminal state for finite training data")
 
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch, cursor, read_epoch, accepted_in_epoch, empty_rank, pending_batch
@@ -1132,7 +1158,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             if epoch < read_epoch:
                 raise ValueError("Dataloader read epoch moved backwards.")
             if accepted_in_epoch == 0:
-                if bad_sample_policy == "skip" and world_size > 1:
+                if bad_sample_policy == "skip" and world_size > 1 and max_train_epochs is not None:
+                    # Shuffled ownership changes each epoch; continue until a legal
+                    # record arrives or this rank reaches its finite end.
+                    pass
+                elif bad_sample_policy == "skip" and world_size > 1:
                     empty_rank = True
                     pending_batch = (doc_batch, position)
                     exhausted_epoch = read_epoch
@@ -1143,10 +1173,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                         "yielding zero-target batches for global training.", rank, exhausted_epoch,
                     )
                     return
-                raise ValueError(
-                    f"The '{split}' split had no valid documents in complete read epoch {read_epoch} "
-                    f"on rank {rank}; rejected {bad_sample_stats['rejected_rows']} rows."
-                )
+                else:
+                    raise ValueError(
+                        f"The '{split}' split had no valid documents in complete read epoch {read_epoch} "
+                        f"on rank {rank}; rejected {bad_sample_stats['rejected_rows']} rows."
+                    )
             read_epoch = epoch
             accepted_in_epoch = 0
 
@@ -1232,6 +1263,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                                         "complete_from_start": True},
             }
             state_dict["buffer_offsets"] = doc_offsets.copy()
+            if max_train_epochs is not None:
+                state_dict["source_exhausted"] = source_exhausted
             if length_mix:
                 state_dict["length_mix_state"] = [balance, rows_seen]
         rejected_before = bad_sample_stats["rejected_rows"]
@@ -1382,8 +1415,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if independent_documents:
                     document_rows[row_idx, pos:] = -1
 
-        if source_exhausted and not batch_metrics["documents_packed"] and not empty_rank:
-            return
+        terminal = source_exhausted and not batch_metrics["documents_packed"] and not empty_rank
+        if terminal:
+            if max_train_epochs is None:
+                return
+            # Carry a replayable terminal cursor, including any rejected
+            # documents consumed while attempting to fill this final batch.
+            state_dict.update(finite_eof=True, source_exhausted=True,
+                              cursor=None if cursor is None else cursor.copy(),
+                              bad_sample_stats=json.loads(json.dumps(bad_sample_stats)),
+                              read_epoch_progress={"epoch": read_epoch, "accepted": accepted_in_epoch,
+                                                   "complete_from_start": True})
         if empty_rank:
             batch_metrics["dummy_no_valid_data"] = True
 
@@ -1439,11 +1481,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             yield inputs, targets, state_dict, document_ids
         else:
             yield inputs, targets, state_dict
+        if terminal:
+            return
         if empty_rank and split == "train":
             # Retry the next read epoch after this synchronized zero-target
             # batch; shuffled group ownership can change between epochs.
             empty_rank = False
-        if finite and (empty_rank or (source_exhausted and not doc_buffer)):
+        if finite and max_train_epochs is None and (empty_rank or (source_exhausted and not doc_buffer)):
             return
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, report_eval_stats=False, **kwargs):

@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+from collections import Counter
 
 from data.text_signals import has_visible_text
 from nanochat.reasoning.protocol import (
-    HEADINGS, MODE_INSTRUCTIONS, REGION_IDS, REGION_NAMES, REGION_SCHEMA_VERSION,
+    CHAT_REGION_NAMES, HEADINGS, MODE_INSTRUCTIONS, REGION_IDS, REGION_SCHEMA_VERSION,
     normalize_part_text, structured_answer_mode,
 )
 
@@ -23,7 +24,7 @@ _DESCRIPTOR = {
     "reasoning_text": "Encode each heading plus newline and each trimmed body separately, encode inter-section newline separately",
     "reasoning_headings": HEADINGS,
     "reasoning_mode_instructions": MODE_INSTRUCTIONS,
-    "region_names": REGION_NAMES,
+    "region_names": CHAT_REGION_NAMES,
     "region_schema_version": REGION_SCHEMA_VERSION,
     "supervise": ["assistant_text", "python_expression_and_markers", "assistant_end"],
     "ignore": ["bos", "user_turn", "assistant_start", "python_output_and_markers"],
@@ -194,6 +195,66 @@ def validate_chat_structure(conversation, *, allow_empty_assistant=False):
     return messages, first_user, modes
 
 
+def tool_json_regions(tokenizer, text, token_ids):
+    """Assign each whole-JSON BPE token to one region by maximal byte overlap."""
+    from nanochat.agent.protocol import TOOL_ACTION_FORMAT, action_payload, parse_json, serialize
+
+    parsed = parse_json(text)
+    action_payload(parsed, TOOL_ACTION_FORMAT)
+    if serialize(parsed) != text:
+        raise ValueError("Tool supervision requires canonical JSON")
+
+    labels = bytearray()
+
+    def assign(fragment, region="format"):
+        labels.extend([REGION_IDS[region]] * len(fragment.encode("utf-8")))
+
+    def walk(value, path=()):
+        if isinstance(value, dict):
+            assign("{")
+            for index, (key, child) in enumerate(value.items()):
+                assign(("," if index else "") + serialize(key) + ":")
+                walk(child, (*path, key))
+            assign("}")
+        elif isinstance(value, list):
+            assign("[")
+            for index, child in enumerate(value):
+                if index:
+                    assign(",")
+                walk(child, (*path, index))
+            assign("]")
+        else:
+            if len(path) == 1:
+                region = path[0] if path[0] in ("reasoning", "preamble") else "format"
+            elif len(path) == 2 or len(path) == 4 and path[1] == "calls" and isinstance(path[2], int):
+                region = {"tool": "tool_call", "answer": "answer"}.get(path[-1], "tool_argument")
+            else:
+                region = "answer" if path[:2] == ("action", "answer") else "tool_argument"
+            encoded = serialize(value)
+            if isinstance(value, str):
+                assign('"')
+                assign(encoded[1:-1], region)
+                assign('"')
+            else:
+                assign(encoded, region)
+
+    walk(parsed)
+    raw = text.encode("utf-8")
+    offset, regions = 0, []
+    for token in token_ids:
+        piece = tokenizer.decode_single_token_bytes(token)
+        end = offset + len(piece)
+        if not piece or raw[offset:end] != piece or end > len(labels):
+            raise ValueError("Tool JSON token bytes do not match serialization")
+        overlap = Counter(labels[offset:end])
+        # On a tie prefer the region encountered first in the token's byte span.
+        regions.append(max(overlap, key=overlap.__getitem__))
+        offset = end
+    if offset != len(labels) or offset != len(raw):
+        raise ValueError("Tool JSON token regions do not cover the complete reply")
+    return regions
+
+
 def render_conversation(tokenizer, conversation, max_tokens=None, *, allow_empty_assistant=False):
     """
     Tokenize a single Chat conversation (which we call a "doc" or "document" here).
@@ -262,7 +323,17 @@ def render_supervised_conversation(tokenizer, conversation, max_tokens=None, *, 
             if isinstance(content, str):
                 # simple string => simply add the tokens
                 value_ids = tokenizer.encode(content)
-                add_tokens(value_ids, "general")
+                tool_format = _tool_format(message)
+                if tool_format is None:
+                    add_tokens(value_ids, "general")
+                else:
+                    from nanochat.agent.protocol import TOOL_ACTION_FORMAT
+                    if tool_format != TOOL_ACTION_FORMAT:
+                        raise ValueError("Unsupported tool supervision action format")
+                    token_regions = tool_json_regions(tokenizer, content, value_ids)
+                    ids.extend(value_ids)
+                    mask.extend([1] * len(value_ids))
+                    regions.extend(token_regions)
             elif isinstance(content, list):
                 mode = modes[i]
                 started_sections = False
@@ -352,6 +423,8 @@ def render_complete_assistant_prefix(tokenizer, conversation, max_tokens, assist
     if type(max_tokens) is not int or max_tokens < 1:
         raise ValueError("SFT max_tokens must be a positive integer")
     ids, mask = tokenizer.render_conversation(conversation, max_tokens=None)
+    if len(ids) > max_tokens and _requires_complete_tool_episode(conversation):
+        return None
     for end in range(min(len(ids), max_tokens), 0, -1):
         if ids[end - 1] == assistant_end and mask[end - 1]:
             return ids[:end], mask[:end], len(ids) - end
@@ -363,7 +436,18 @@ def render_complete_supervised_prefix(tokenizer, conversation, max_tokens, assis
     if type(max_tokens) is not int or max_tokens < 1:
         raise ValueError("SFT max_tokens must be a positive integer")
     ids, mask, regions = render_supervised_conversation(tokenizer, conversation)
+    if len(ids) > max_tokens and _requires_complete_tool_episode(conversation):
+        return None
     for end in range(min(len(ids), max_tokens), 0, -1):
         if ids[end - 1] == assistant_end and regions[end - 1] == REGION_IDS["end"]:
             return ids[:end], mask[:end], regions[:end], len(ids) - end
     return None
+
+
+def _requires_complete_tool_episode(conversation):
+    return any(_tool_format(message) is not None for message in conversation["messages"])
+
+
+def _tool_format(message):
+    metadata = message.get("metadata")
+    return metadata.get("tool_action_format") if isinstance(metadata, dict) else None

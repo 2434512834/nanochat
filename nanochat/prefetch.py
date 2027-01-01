@@ -10,11 +10,13 @@ import sys
 import traceback
 from collections import deque
 from contextlib import ExitStack, redirect_stdout
+from itertools import count as count_forever
 from pathlib import Path
 
 DEFAULT_BATCHES = 16
 HEADER = struct.Struct("<Q")
 DIRECT = b"ncdirect"
+END_OF_STREAM = b"nceofend"
 EVENT_COUNT = struct.Struct("@Q")
 _libc = ctypes.CDLL(None, use_errno=True) if sys.platform == "linux" else None
 SUPPORTED = _libc is not None and all(
@@ -176,7 +178,7 @@ def _produce(fd, ready, released, count, slots):
             budget.resize(size-free)
 
         pressure = False
-        for i in range(count):
+        for i in count_forever() if count == -1 else range(count):
             if len(pending) >= slots:
                 while len(pending) > low:
                     if 0 in select.select([released, 0], [], [])[0]:
@@ -185,7 +187,10 @@ def _produce(fd, ready, released, count, slots):
             if i % 32 == 0:
                 total, available = memory_limits()
                 pressure = available < total // 5
-            x, y, state, *docs = next(loader)
+            batch = next(loader, None)
+            if batch is None:
+                break
+            x, y, state, *docs = batch
             # The CPU loader reuses its tensors. Freeze data AND pre-batch
             # replay state together before requesting the next batch.
             data = pickle.dumps((x.numpy(), y.numpy(), state, [d.numpy() for d in docs]), protocol=5)
@@ -226,6 +231,10 @@ def _produce(fd, ready, released, count, slots):
             if 0 in readable:
                 return
             reclaim()
+        # Send EOF only after all queued records have been acknowledged. Empty
+        # stdout without this marker still means the worker ended unexpectedly.
+        sys.__stdout__.buffer.write(END_OF_STREAM)
+        sys.__stdout__.buffer.flush()
 
 
 def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
@@ -250,14 +259,15 @@ def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
         ring = Ring(stack.enter_context(mmap.mmap(fd, capacity)))
         ready = own(_eventfd(semaphore=True))
         released = own(_eventfd())
-        cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, batches, slots))]
+        limit = -1 if batches is None else batches
+        cmd = [sys.executable, "-m", "nanochat.prefetch", *map(str, (fd, ready, released, limit, slots))]
         proc = subprocess.Popen(cmd, pass_fds=(fd, ready, released, budget.fd, budget.lock), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, start_new_session=True,
                                 env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
         try:
             pickle.dump((args, kwargs, budget), proc.stdin, protocol=5)
             proc.stdin.flush()
-            for _ in range(batches):
+            for _ in count_forever() if batches is None else range(batches):
                 readable, _, _ = select.select([ready, proc.stdout], [], [])
                 if ready in readable or select.select([ready], [], [], 0)[0]:
                     _read_events(ready)
@@ -265,6 +275,8 @@ def prefetch(*args, batches, capacity, slots=DEFAULT_BATCHES, **kwargs):
                     _notify_event(released)
                 else:
                     marker = proc.stdout.read(len(DIRECT))
+                    if marker == END_OF_STREAM:
+                        return
                     if marker != DIRECT:
                         error = (marker + proc.stdout.read()).decode(errors="replace")
                         raise RuntimeError(f"Prefetch process stopped: {error}")

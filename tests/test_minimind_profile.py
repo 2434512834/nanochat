@@ -5,8 +5,12 @@ import torch
 
 from data.parquet.quality import raw_hash, sha256_file
 from data.session_identity import compact_hash
+from nanochat.agent.evaluation import run_episode
+from nanochat.agent.protocol import TOOL_ACTION_FORMAT, public_prompt, serialize
+from nanochat.chat_protocol import render_complete_supervised_prefix, render_supervised_conversation
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config, parse_model_config
+from nanochat.reasoning.protocol import REGION_IDS
 from nanochat.training_routes.admission import prompt_key
 from scripts.fetch_training_corpora import MINI, PINS, SIZES, inventory, validate
 from scripts.chat_sft_core import supervision_labels
@@ -53,9 +57,9 @@ def test_prepared_sft_trains_plain_reasoning_and_tool_episodes(tmp_path):
             int(raw_hash([42, prompt_key(text := f"{prefix} {n}").hex()]), 16) % 10000 < 5000
         ) == val)
 
-    candidate = _tool()
-    candidate["conversations"][1]["content"] = question("weather", False)
-    candidate["conversations"][2]["reasoning_content"] = "Check both cities first."
+    candidate = _calculator()
+    candidate["conversations"][1]["content"] = question("calculator", False)
+    candidate["conversations"][2]["reasoning_content"] = "先核对公式。"
     original = [dialogue(question("plain", True)), dialogue(question("other", False)),
                 _reason(question("reason", False)), candidate]
     source = tmp_path / "sft_t2t.jsonl"
@@ -68,8 +72,10 @@ def test_prepared_sft_trains_plain_reasoning_and_tool_episodes(tmp_path):
     assert supervision_labels({"task": "reasoning_tools", "path": "train.parquet"}) == (
         "reasoning_tools", "train.parquet")
     mixed = LCCC(output, "train")[2]["messages"]
-    assert any(isinstance(row["content"], list) for row in mixed)
+    assert any(row.get("metadata", {}).get("tool_action_format") == TOOL_ACTION_FORMAT for row in mixed)
     assert any(row.get("metadata", {}).get("observation") for row in mixed)
+    assert summary["prepared_region_target_counts"]["train"]["reasoning_tools"]["tool_argument"] > 0
+    assert summary["tool_action_format"] == TOOL_ACTION_FORMAT
 
 
 def test_tied_model_roundtrip_and_reserved_context():
@@ -109,11 +115,91 @@ def test_training_conversion_keeps_original_final_when_reasoning_is_long():
 
 
 def test_training_conversion_accepts_tool_menu_without_system_text_and_a_call_preamble():
-    raw = _tool()
-    raw["conversations"][0]["content"] = None
-    raw["conversations"][2]["content"] = "First I will look up both cities."
+    raw = _calculator("先计算。")
     kind, row, error = _sft_record(raw, TOK, 2048, configuration({"reject": []}))
+    assert kind == "tools" and error is None
+    action = json.loads(row["messages"][1]["content"])
+    assert action == dict(preamble="先计算。", action=dict(tool="calculator", expression="6*7"))
+    ids, mask, regions = render_supervised_conversation(TOK, row)
+    assert regions.count(REGION_IDS["preamble"]) > 0
+    assert regions.count(REGION_IDS["tool_argument"]) > 0
+    assert sum(row["region_target_counts"].values()) == sum(mask)
+    user_start, user_end = (TOK.encode_special(f"<|user_{suffix}|>") for suffix in ("start", "end"))
+    observation_start = max(i for i, token in enumerate(ids) if token == user_start)
+    observation_end = max(i for i, token in enumerate(ids) if token == user_end)
+    assert not any(mask[observation_start:observation_end + 1])
+    assert render_complete_supervised_prefix(TOK, row, len(ids) - 1, TOK.encode_special("<|assistant_end|>")) is None
+
+    env = dict(protocol_version=2, action_format=TOOL_ACTION_FORMAT, interactive=True,
+               tools=["calculator"], max_steps=3, max_tool_calls=2, goal={"answer": "42"})
+    replies = [message["content"] for message in row["messages"] if message["role"] == "assistant"]
+    prompt = public_prompt(env, raw["conversations"][1]["content"])
+    assert prompt == row["messages"][0]["content"]
+    trace = run_episode(prompt, env, lambda _messages, turn: replies[turn], expected_steps=2)
+    assert trace["passed"] and trace["answer"] == "42"
+    assert trace["trace"][0]["observation"] == row["messages"][2]["content"]
+    assert trace["trace"][0]["event"]["effective_arguments"] == {"expression": "6*7"}
+
+
+def test_strict_tool_admission_preserves_raw_class_on_rejection():
+    quality = configuration({"reject": []})
+    raw = _calculator()
+    raw["conversations"][2]["reasoning_content"] = "核对原始数据。"
+    assert _sft_record(raw, TOK, 10, quality) == ("reasoning_tools", None, "overlong")
+    raw["conversations"][3]["content"] = '{"result":41}'
+    assert _sft_record(raw, TOK, 2048, quality) == ("reasoning_tools", None, "unverified_calculator_result")
+    raw["conversations"][3]["content"] = '{"error":"not verified"}'
+    assert _sft_record(raw, TOK, 2048, quality) == ("reasoning_tools", None, "unknown_tool_error")
+    assert _sft_record(_tool(), TOK, 2048, quality) == ("tools", None, "unsupported_runtime_tool")
+
+
+def test_tool_menu_allows_no_call_but_requires_one_terminal_finish():
+    quality = configuration({"reject": []})
+    raw = _calculator()
+    del raw["conversations"][2:4]
+    kind, row, error = _sft_record(raw, TOK, 2048, quality)
+    assert kind == "tools" and error is None
+    assert row["messages"][-1]["content"] == serialize({"action": {"tool": "finish", "answer": "42"}})
+    raw["conversations"].extend([dict(role="user", content="再做一次"), dict(role="assistant", content="42")])
+    assert _sft_record(raw, TOK, 2048, quality) == ("tools", None, "finish_before_episode_end")
+
+
+def test_verified_error_and_retry_have_exact_runtime_observations():
+    from copy import deepcopy
+
+    quality = configuration({"reject": []})
+    raw = _calculator("先确认数字。")
+    call_and_result = deepcopy(raw["conversations"][2:4])
+    raw["conversations"][2]["reasoning_content"] = "这个算式可直接核验。"
+    raw["conversations"][3]["content"] = '{"ok":false,"error":"TIMEOUT","error_type":"TIMEOUT"}'
+    raw["conversations"][4:4] = call_and_result
+    kind, row, error = _sft_record(raw, TOK, 2048, quality)
     assert kind == "reasoning_tools" and error is None
-    trace, action = next(m["content"] for m in row["messages"] if isinstance(m["content"], list))
-    assert trace["text"] == "First I will look up both cities."
-    assert json.loads(action["text"])["tool"] == "batch"
+    steps = [{"tool": "calculator", "error": "TIMEOUT"}, {"tool": "calculator"}]
+    env = dict(protocol_version=2, action_format=TOOL_ACTION_FORMAT, interactive=True,
+               tools=["calculator"], faults={"calculator": ["TIMEOUT", None]},
+               max_steps=4, max_tool_calls=3, max_retries=1,
+               goal={"answer": "42", "constraints": {"steps": steps}})
+    replies = [message["content"] for message in row["messages"] if message["role"] == "assistant"]
+    first = json.loads(replies[0])
+    assert set(first) == {"reasoning", "preamble", "action"}
+    run = run_episode(row["messages"][0]["content"], env, lambda _messages, turn: replies[turn], expected_steps=3)
+    assert run["passed"]
+    assert [turn["observation"] for turn in run["trace"][:2]] == [
+        message["content"] for message in row["messages"] if message.get("metadata", {}).get("observation")]
+    assert all(turn["event"]["effective_arguments"] == {"expression": "6*7"} for turn in run["trace"][:2])
+    raw["conversations"][6:6] = deepcopy(call_and_result)
+    assert _sft_record(raw, TOK, 2048, quality) == ("reasoning_tools", None, "duplicate_or_excess_retry")
+
+
+def _calculator(phrase=""):
+    name = "calculate_math"
+    parameters = {"type": "object", "properties": {"expression": {"type": "string"}},
+                  "required": ["expression"], "additionalProperties": False}
+    return dict(conversations=[
+        dict(role="system", content=None, tools=[dict(function=dict(name=name, parameters=parameters))]),
+        dict(role="user", content="请计算六乘七。"),
+        dict(role="assistant", content=phrase, tool_calls=[dict(function=dict(name=name, arguments={"expression": "6*7"}))]),
+        dict(role="tool", name=name, content='{"result":42}'),
+        dict(role="assistant", content="42"),
+    ])

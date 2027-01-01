@@ -201,7 +201,8 @@ if args.target_flops != -1 and (not math.isfinite(args.target_flops) or args.tar
     parser.error("--target-flops must be -1 or positive and finite")
 if args.target_param_data_ratio != -1 and (not math.isfinite(args.target_param_data_ratio) or args.target_param_data_ratio <= 0):
     parser.error("--target-param-data-ratio must be -1 or positive and finite")
-if args.num_iterations == -1 and args.target_flops == -1 and args.target_param_data_ratio == -1:
+if (args.num_iterations == -1 and args.target_flops == -1 and args.target_param_data_ratio == -1
+        and not (args.finalize_at_epoch_cap or args.resume or args.resume_from_step >= 0)):
     parser.error("specify a positive --num-iterations, --target-flops, or --target-param-data-ratio")
 if args.warmup_steps < 0 or not math.isfinite(args.warmdown_ratio) or not 0 <= args.warmdown_ratio <= 1:
     parser.error("--warmup-steps must be nonnegative and --warmdown-ratio must be in [0, 1]")
@@ -710,6 +711,14 @@ if args.finalize_at_epoch_cap is None:
     args.finalize_at_epoch_cap = bool(resuming and meta_data.get("user_config", {}).get("finalize_at_epoch_cap"))
 if args.finalize_at_epoch_cap and (not packed_epoch_budget or args.eval_every <= 0):
     parser.error("--finalize-at-epoch-cap requires max_epoch and Base validation")
+finite_epoch_limit = (saved_schedule.get("finite_epoch_limit") if resuming else
+                      ops_config["training_budget"]["max_epoch"] if args.finalize_at_epoch_cap else None)
+if finite_epoch_limit is not None:
+    if (not args.finalize_at_epoch_cap or not packed_epoch_budget
+            or finite_epoch_limit != ops_config["training_budget"]["max_epoch"]):
+        parser.error("The finite Base epoch cap must match the checkpoint schedule")
+    if args.length_warmup:
+        parser.error("Finite Base epoch planning requires a fixed context length")
 if packed_epoch_budget and not resuming:
     if args.track_packed_refs is False:
         parser.error("max_epoch requires packed reference tracking")
@@ -830,9 +839,59 @@ def resolve_training_batch(m):
     return scaling_params, target_tokens, d_ref, b_ref, batch_size, local_tokens, world_tokens, grad_steps
 
 
+def train_loader_options(resume_state, loader_device):
+    return dict(
+        split="train", device=loader_device, resume_state_dict=resume_state, data_dir=args.dataset_path,
+        shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
+        shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
+        shuffle_buffer_bytes=args.shuffle_buffer_bytes, buffer_size=args.packing_buffer_size,
+        fim_rate=args.fim_rate, fim_spm_rate=args.fim_spm_rate, packing_policy=args.packing_policy,
+        context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
+        row_group_cache_bytes=args.row_group_cache_bytes, tokenized_cache_dir=args.tokenized_cache_dir,
+        bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
+        max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
+        reject_cross_split_duplicates=args.reject_cross_split_duplicates,
+        isolation_snapshot=isolation_snapshot, max_train_epochs=finite_epoch_limit,
+        **({"tokenizer_threads": 1} if cpu_execution is not None else {}),
+    )
+
+
+def finite_training_horizon(accumulation):
+    from nanochat.training_routes.lr_schedule import effective_update_steps
+
+    options = train_loader_options(None, "cpu")
+    # Source attribution does not affect packing or the target mask.
+    options["track_packed_refs"] = False
+    local_targets = []
+    failure = None
+    try:
+        for _, _, state, *_ in tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                tokenizer, args.device_batch_size, args.max_seq_len, **options):
+            if not state.get("finite_eof"):
+                local_targets.append(state["batch_metrics"]["supervised_tokens"])
+    except Exception as error:
+        failure = f"{type(error).__name__}: {error}"
+    raise_if_distributed_loader_error(failure, "Finite Base schedule planning failed")
+    rank_batches = [local_targets]
+    if distributed:
+        rank_batches = [None] * ddp_world_size
+        dist.all_gather_object(rank_batches, local_targets)
+    return effective_update_steps(rank_batches, accumulation)
+
+
 def resolve_training_horizon(m, batch_size, target_tokens):
     """Reject a rounded-down zero-step schedule before allocating fresh weights."""
-    if args.num_iterations > 0:
+    if finite_epoch_limit is not None and not resuming:
+        with measure_phase("finite_epoch_plan"):
+            iterations = finite_training_horizon(grad_accum_steps)
+        if args.num_iterations > 0:
+            iterations = min(iterations, args.num_iterations)
+        elif args.target_flops > 0:
+            iterations = min(iterations, flops_budget_steps(args.target_flops, m.estimate_flops(), batch_size))
+        label = "Exact number of valid optimizer windows in the finite Base schedule"
+        if iterations == 0:
+            parser.error("The finite Base schedule contains no authorized optimizer updates")
+    elif args.num_iterations > 0:
         iterations = args.num_iterations
         label = "Using user-provided number of iterations"
     elif args.target_flops > 0:
@@ -987,9 +1046,9 @@ else:
     param_counts = model.num_scaling_params()
     (num_scaling_params, target_tokens, D_REF, B_REF, total_batch_size,
      tokens_per_fwdbwd, world_tokens_per_fwdbwd, grad_accum_steps) = resolve_training_batch(model)
+    isolation_snapshot, training_data_identity, validation_data_fingerprint, train_split = audit_training_data()
     num_iterations, horizon_label = resolve_training_horizon(model, total_batch_size, target_tokens)
     num_flops_per_token = model.estimate_flops()
-    isolation_snapshot, training_data_identity, validation_data_fingerprint, train_split = audit_training_data()
     with measure_phase("model_init"):
         if expert_group is not None:
             partition_experts(model, None, expert_group)
@@ -1476,25 +1535,11 @@ with measure_phase("data_init"):
         factory = tokenizing_distributed_data_loader_with_state_bos_bestfit
         if use_prefetch:
             # Include the unconsumed batch used to anchor the final checkpoint.
-            remaining = (num_iterations - start_step) * grad_accum_steps + 1
+            remaining = (None if finite_epoch_limit is not None else
+                         (num_iterations - start_step) * grad_accum_steps + 1)
             factory = partial(prefetch.prefetch, batches=remaining, capacity=capacity)
-        return factory(
-            tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
-            resume_state_dict=resume_state, data_dir=args.dataset_path,
-            shuffle_seed=args.data_shuffle_seed, independent_documents=args.independent_documents,
-            shuffle_buffer_size=args.shuffle_buffer_size, shuffle_active_groups=args.shuffle_active_groups,
-            shuffle_buffer_bytes=args.shuffle_buffer_bytes,
-            buffer_size=args.packing_buffer_size, fim_rate=args.fim_rate, fim_spm_rate=args.fim_spm_rate,
-            packing_policy=args.packing_policy,
-            context_overlap=args.context_overlap, long_doc_fraction=args.long_doc_fraction,
-            row_group_cache_bytes=args.row_group_cache_bytes,
-            tokenized_cache_dir=args.tokenized_cache_dir,
-            bad_sample_policy=args.bad_sample_policy, max_document_chars=args.max_document_chars,
-            max_document_tokens=args.max_document_tokens, track_packed_refs=args.track_packed_refs,
-            reject_cross_split_duplicates=args.reject_cross_split_duplicates,
-            isolation_snapshot=isolation_snapshot,
-            **({"tokenizer_threads": 1} if cpu_execution is not None else {}),
-        )
+        return factory(tokenizer, args.device_batch_size, args.max_seq_len,
+                       **train_loader_options(resume_state, device))
 
     train_loader = None if evaluation_only else make_train_loader(
         dataloader_resume_state_dict, max(0, args.resume_from_step),
@@ -1715,6 +1760,7 @@ if modeled_training_flops is None:
                                   for length, tokens in length_plan.state(step)["input_tokens"].items())
                               if length_plan else step * projected_update_flops(step))
 launch_valid_targets = 0
+launch_input_positions = 0
 resume_quality_work = bool(
     resuming
     and meta_data.get("optimization_run", {}).get("status") in (
@@ -2016,6 +2062,7 @@ def save_training_boundary(run_status, best_validation_metric=None):
                 **({"strict_replay": True} if strict_replay else {}),
                 **({"strict_eager_model": True} if strict_eager_model else {}),
                 "num_iterations": num_iterations,
+                **({"finite_epoch_limit": finite_epoch_limit} if finite_epoch_limit is not None else {}),
                 "total_batch_size": total_batch_size,
                 "grad_accum_steps": grad_accum_steps,
                 "warmup_steps": args.warmup_steps,
@@ -2136,12 +2183,13 @@ while True:
 
     # Reduce timings at reporting and checkpoint boundaries, outside the training step.
     if step == first_timing_report or step % 100 == 0 or eval_now or save_now or last_step or signal_stopped or budget_stopped:
+        previous_steady_inputs = training_window.input_tokens
         window_steps, window_seconds = training_window.summarize(max_across_ranks)
         if window_steps:
             total_training_time += window_seconds
             steady_steps += window_steps
             steady_seconds += window_seconds
-            throughput = window_steps * total_batch_size / window_seconds
+            throughput = (training_window.input_tokens - previous_steady_inputs) / window_seconds
             stats = training_snapshot(training_window, device, max_across_ranks, time.monotonic() - process_started)
             log_run_event("steady_training", step=step, metrics=stats, warmup_steps=args.timing_warmup_steps)
             print0(f"Step {step:05d} | Steady-state throughput: {throughput:,.0f} tok/s | steps: {window_steps}")
@@ -2371,7 +2419,12 @@ while True:
     # -------------------------------------------------------------------------
     update_flops = projected_update_flops(step)
     update_flops_rate = update_flops / total_batch_size
+    update_input_positions = total_batch_size
+    reserved_samples = total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size
+    reserved_targets = None
+    window_microsteps = grad_accum_steps
     staged_batches = None
+    rank_terminal_batch = None
     packed_epoch = None
     if packed_epoch_budget:
         # A batch can contain buffered documents from earlier epochs. Inspect
@@ -2382,20 +2435,56 @@ while True:
         try:
             for micro_step in range(grad_accum_steps):
                 batch_x, batch_y, batch_state, batch_docs = batch
+                if finite_epoch_limit is not None and batch_state.get("finite_eof"):
+                    rank_terminal_batch = batch
+                    break
                 staged_batches.append((batch_x.clone(), batch_y.clone(), batch_state,
                                        None if batch_docs is None else batch_docs.clone()))
                 if micro_step + 1 < grad_accum_steps:
                     batch = next_train_batch()
-            packed_epoch = max(ref["ref"][0] for _, _, state, _ in staged_batches
-                               for ref in state["packed_refs"])
+            packed_epoch = max((ref["ref"][0] for _, _, state, _ in staged_batches
+                                for ref in state["packed_refs"]), default=0)
+            if finite_epoch_limit is None and not packed_epoch:
+                raise ValueError("Epoch-bounded Base accumulation has no packed references")
         except Exception as error:
             staging_error = f"{type(error).__name__}: {error}"
         raise_if_distributed_loader_error(staging_error, f"BASE epoch admission failed at step {step}")
+        if finite_epoch_limit is not None:
+            window_microsteps = int(max_across_ranks([len(staged_batches)])[0])
+            if not window_microsteps:
+                raise RuntimeError("The finite Base stream exhausted before its planned update count")
+            local_counts = [sum(state["batch_metrics"][name] for _, _, state, _ in staged_batches)
+                            for name in ("supervised_tokens", "documents_packed")]
+            if distributed:
+                counts = torch.tensor(local_counts, dtype=torch.int64, device=device)
+                dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+                local_counts = counts.tolist()
+            reserved_targets, reserved_samples = local_counts
+            if not reserved_targets:
+                advance_error = None
+                try:
+                    batch = rank_terminal_batch if rank_terminal_batch is not None else next_train_batch()
+                except Exception as error:
+                    advance_error = f"{type(error).__name__}: {error}"
+                raise_if_distributed_loader_error(advance_error, "Empty finite Base window advance failed")
+                x, y, dataloader_state_dict, document_ids = batch
+                continue
+            if len(staged_batches) < window_microsteps:
+                pad_x, pad_y, pad_state, pad_docs = rank_terminal_batch
+                # A finished rank still joins every forward/backward collective.
+                # Repeated padding has no source references or supervised targets.
+                dummy_state = dict(pad_state, batch_metrics={"padding_tokens": tokens_per_fwdbwd,
+                                                           "input_tokens": tokens_per_fwdbwd},
+                                   packed_refs=[], read_refs=[])
+                staged_batches.extend((pad_x, pad_y, dummy_state, pad_docs)
+                                      for _ in range(window_microsteps - len(staged_batches)))
+            update_input_positions = window_microsteps * world_tokens_per_fwdbwd
+            update_flops = update_input_positions * update_flops_rate
         x, y, dataloader_state_dict, document_ids = staged_batches[0]
         packed_epoch = int(max_across_ranks([packed_epoch])[0])
     if controls.timed and not controls.reserve(
-            total_batch_size, total_batch_size + ddp_world_size * grad_accum_steps * args.device_batch_size,
-            update_flops_rate, epoch=packed_epoch):
+            update_input_positions, reserved_samples, update_flops_rate, epoch=packed_epoch,
+            supervised_tokens=reserved_targets):
         continue
     # single training step
     # evaluate the gradient
@@ -2418,7 +2507,7 @@ while True:
     # over the complete accumulation window. The optimizer averages gradients
     # across ranks, so nominal_global / actual_global yields equal weight for
     # every valid target even when document boundaries make counts unequal.
-    nominal_local_targets = grad_accum_steps * tokens_per_fwdbwd
+    nominal_local_targets = window_microsteps * tokens_per_fwdbwd
     lrm = optimizer_lr_multiplier(step, num_iterations, args.warmup_steps,
                                   args.warmdown_ratio, args.final_lr_frac)
     muon_momentum = get_muon_momentum(step) if args.matrix_optimizer == "muon" else None
@@ -2457,7 +2546,7 @@ while True:
     window_packed_refs_by_micro = []
     window_read_refs_by_micro = []
     window_loader_error = None
-    for micro_step in range(grad_accum_steps):
+    for micro_step in range(window_microsteps):
         for name, value in dataloader_state_dict.get("batch_metrics", {}).items():
             if name == "pending_tail_tokens":
                 window_data_metrics[name] = value  # last committed microbatch per rank
@@ -2486,7 +2575,7 @@ while True:
                 if ddp_reducer:
                     loss_sum = parallel_runtime.ddp_microbatch(
                         train_model, bx, by, options, nominal_local_targets,
-                        sync=micro_step + 1 == grad_accum_steps,
+                        sync=micro_step + 1 == window_microsteps,
                         profile=args.train_profile_dir,
                     )
                 else:
@@ -2519,8 +2608,10 @@ while True:
             break
         try:
             fetch_start = time.perf_counter_ns()
-            if staged_batches is not None and micro_step + 1 < grad_accum_steps:
+            if staged_batches is not None and micro_step + 1 < window_microsteps:
                 x, y, dataloader_state_dict, document_ids = staged_batches[micro_step + 1]
+            elif rank_terminal_batch is not None:
+                x, y, dataloader_state_dict, document_ids = rank_terminal_batch
             else:
                 x, y, dataloader_state_dict, document_ids = next_train_batch()
             window_data_metrics["fetch_ns"] = (
@@ -2565,7 +2656,7 @@ while True:
             "router_z_loss": {"raw_sum": z_sum, "weight": args.router_z_loss,
                               "weighted_sum": args.router_z_loss * z_sum},
             "router_scope": "rank-local forward batch over all positions, averaged across routed layers",
-            "router_input_positions": total_batch_size,
+            "router_input_positions": update_input_positions,
             "routed_layers": orig_model.config.n_layer - orig_model.config.first_dense_layers if args.experts else 0,
             "mtp": {"raw_sum": mtp_sum, "weight": args.mtp_weight if args.mtp_depth else 0.0,
                     "weighted_sum": args.mtp_weight * mtp_sum, "targets_across_horizons": int(mtp_targets)},
@@ -2579,6 +2670,8 @@ while True:
     if valid_targets == 0:
         model.zero_grad(set_to_none=True)
         raise ValueError("Base training accumulation window has zero valid targets across all ranks.")
+    if reserved_targets is not None and reserved_targets != valid_targets:
+        raise RuntimeError("Finite Base window target count differs from its pre-forward count")
     if reduced_metrics[DATA_METRIC_NAMES.index("supervised_tokens")] != valid_targets:
         raise ValueError("Dataloader supervised-token metrics disagree with final Base targets.")
     if args.track_packed_refs:
@@ -2734,9 +2827,10 @@ while True:
         synchronize()
     dt = time.perf_counter() - t0
     launch_valid_targets += int(valid_targets)
+    launch_input_positions += update_input_positions
     modeled_training_flops += update_flops
     if ops_config:
-        controls.complete(dt, total_batch_size, int(valid_targets),
+        controls.complete(dt, update_input_positions, int(valid_targets),
                           int(reduced_metrics[DATA_METRIC_NAMES.index("documents_packed")]), update_flops_rate)
     if health:
         health_report = health.commit(step + 1, train_loss_f, step_seconds=dt, valid_targets=int(valid_targets),
@@ -2745,7 +2839,7 @@ while True:
             log_run_event("health", step=step + 1, **health_report)
     step_compile_seconds = compile_timer.seconds - compile_before_step
     if training_window.record_step(dt, compiled=step_compile_seconds > 0,
-                                   input_tokens=total_batch_size, supervised_tokens=valid_targets):
+                                   input_tokens=update_input_positions, supervised_tokens=valid_targets):
         max_observed_step_seconds = max(max_observed_step_seconds, dt * 1.25)
     if train_profiler is not None and profile_started and not profile_closed:
         train_profiler.step(seconds=dt, valid_targets=valid_targets)
@@ -2764,7 +2858,7 @@ while True:
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
     pct_done = 100 * step / num_iterations
-    tok_per_sec = int(total_batch_size / dt)
+    tok_per_sec = int(update_input_positions / dt)
     supervised_tok_per_sec = int(valid_targets / dt)
     mfu = modeled_utilization_percent(
         update_flops, dt,
@@ -2797,7 +2891,7 @@ while True:
             "train/lrm": lrm,
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
-            "train/input_tok_per_sec": total_batch_size / dt,
+            "train/input_tok_per_sec": update_input_positions / dt,
             "train/valid_targets": valid_targets,
             "train/valid_tok_per_sec": supervised_tok_per_sec,
             "data/input_tokens": cumulative_data_metrics.get("input_tokens", 0),
@@ -2825,7 +2919,7 @@ while True:
         if fp8_scale_stats is not None:
             log_data["train/fp8_weight_scale_samples"] = fp8_scale_stats
         log_data["data/mean_fetch_ms"] = (
-            reduced_metrics[DATA_METRIC_NAMES.index("fetch_ns")] / (1e6 * ddp_world_size * grad_accum_steps)
+            reduced_metrics[DATA_METRIC_NAMES.index("fetch_ns")] / (1e6 * ddp_world_size * window_microsteps)
         )
         body = cumulative_data_metrics["document_body_tokens"]
         slots = max(1, cumulative_data_metrics["input_tokens"])
@@ -2896,7 +2990,7 @@ while True:
         parameter_update_probe=update_probe_stats,
         **({"residual_gate_probe": gate_stats} if gate_stats is not None else {}),
         fp8_weight_scale_samples=fp8_scale_stats,
-        step_seconds=dt, nominal_tokens=total_batch_size,
+        step_seconds=dt, nominal_tokens=update_input_positions,
         modeled_update_flops=update_flops, modeled_training_flops=modeled_training_flops,
         compiled=step_compile_seconds > 0,
         profiled=bool(args.train_profile_dir),
@@ -2929,7 +3023,7 @@ if budget_guard is not None:
         "schedule_complete": run_status == "complete",
     }
 if steady_steps:
-    throughput = steady_steps * total_batch_size / steady_seconds
+    throughput = training_window.input_tokens / steady_seconds
     print0(f"Run steady-state throughput: {throughput:,.0f} tok/s | steps: {steady_steps}")
     summary["train/run_steady_tok_per_sec"] = throughput
     summary["train/run_steady_steps"] = steady_steps
@@ -2998,7 +3092,7 @@ log_run_event("finished", step=step, status=run_status,
               checkpoint_saved_this_launch=bool(save_now),
               attempt_updates=step - first_step,
               attempt_wall_seconds=time.monotonic() - process_started,
-              nominal_tokens=(step - first_step) * total_batch_size,
+              nominal_tokens=launch_input_positions,
               valid_targets=launch_valid_targets,
               attempt_update_seconds=training_window.all_seconds,
               cumulative_update_seconds=(None if previous_update_seconds is None else

@@ -1,0 +1,152 @@
+"""Verify local data and checkpoint identities for the MiniMind training profiles."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+
+from data.parquet.quality import sha256_file
+from scripts.fetch_training_corpora import PINS, resolve_minimind_training_sources
+
+
+def bind_workflow(work, profile, tag, checkpoints, *, resume=False):
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", tag):
+        raise ValueError("invalid MiniMind model tag")
+    path = work / "workflow.json"
+    if path.is_symlink():
+        raise ValueError("unexpected MiniMind workflow manifest link")
+    requested = {"version": 1, "profile": profile, "tag": tag, "checkpoints": str(checkpoints.resolve())}
+    if path.exists():
+        if json.loads(path.read_bytes()) != requested:
+            raise ValueError("MiniMind work directory belongs to a different profile or checkpoint root")
+        if not resume:
+            raise ValueError("MiniMind workflow already exists; use --resume or a new work directory")
+    else:
+        if resume:
+            raise ValueError("MiniMind work directory has no recorded workflow to resume")
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(requested, stream, indent=2)
+            stream.write("\n")
+
+
+def verified_prepared(output, source, tokenizer_dir=None, *, context=768,
+                      seed=42, dev_permyriad=100, max_dev_rows=2048, binding=None):
+    from nanochat.agent.protocol import TOOL_ACTION_FORMAT
+    from nanochat.chat_protocol import chat_protocol_record
+    from nanochat.dataset import get_parquet_paths
+    from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
+    from scripts.prepare_minimind import converter_sha256
+
+    path = output / "coverage.json"
+    if path.is_symlink():
+        raise ValueError("unexpected MiniMind coverage report link")
+    report = json.loads(path.read_bytes())
+    expected = {"source": source, "source_sha256": PINS[source], "seed": seed,
+                "dev_permyriad": dev_permyriad, "converter_sha256": converter_sha256(),
+                "context": None, "max_dev_rows": None}
+    if tokenizer_dir is not None:
+        tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+        expected.update(context=context, max_dev_rows=max_dev_rows, tokenizer_sha256=tokenizer_sha256(tokenizer),
+                        chat_protocol=chat_protocol_record(), vocab_size=tokenizer.get_vocab_size(),
+                        tool_action_format=TOOL_ACTION_FORMAT)
+    if any(report.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"Prepared MiniMind artifact has different source or conversion settings: {output}")
+    shards = [Path(filename) for split in ("train", "val") for filename in get_parquet_paths(split, output)]
+    actual = {shard.relative_to(output).as_posix(): sha256_file(shard) for shard in shards}
+    if actual != report.get("files"):
+        raise ValueError(f"Prepared MiniMind artifact has different Parquet contents or splits: {output}")
+    if binding is not None:
+        digest = sha256_file(path)
+        if binding.is_symlink():
+            raise ValueError("unexpected MiniMind artifact binding link")
+        if binding.exists():
+            if binding.read_text(encoding="utf-8").strip() != digest:
+                raise ValueError(f"Prepared MiniMind artifact differs from the workflow snapshot: {output}")
+        else:
+            with binding.open("x", encoding="utf-8") as stream:
+                stream.write(digest + "\n")
+    return report
+
+
+def final_checkpoint(root, stage, tag, tokenizer_dir, *, parent_id=None, data_dir=None):
+    from nanochat.checkpoint_manager import CHECKPOINT_FAMILIES
+    from nanochat.checkpoint_selection import resolve_checkpoint
+    from nanochat.tokenizer import RustBPETokenizer, tokenizer_sha256
+
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", tag):
+        raise ValueError("invalid MiniMind model tag")
+    family = root / CHECKPOINT_FAMILIES[stage]
+    directory = family / tag
+    label = directory / "labels.json"
+    if label.is_symlink():
+        raise ValueError("unexpected MiniMind checkpoint label link")
+    if not label.is_file() or "final" not in json.loads(label.read_bytes()):
+        return None
+    tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
+    checkpoint = resolve_checkpoint(family, source=stage, purpose="evaluate", model_tag=tag,
+                                    tokenizer_sha256=tokenizer_sha256(tokenizer))
+    if parent_id is not None and checkpoint.metadata.get("sft_parent_id") != parent_id:
+        raise ValueError(f"Final MiniMind checkpoint belongs to a different parent: {directory}")
+    if data_dir is not None:
+        data_dir = data_dir.resolve()
+        data_key = "dataset_path" if stage == "base" else "sft_dataset_path"
+        saved_path = checkpoint.metadata["user_config"].get(data_key)
+        if stage == "base" and isinstance(saved_path, list) and len(saved_path) == 1:
+            saved_path = saved_path[0]
+        if not isinstance(saved_path, str) or Path(saved_path).resolve() != data_dir:
+            raise ValueError(f"Final MiniMind checkpoint uses a different dataset: {directory}")
+        if stage == "base":
+            shards = checkpoint.metadata["training_data_identity"]["shards"]
+            expected = json.loads((data_dir / "coverage.json").read_bytes())["files"]
+            recorded = {Path(shard["path"]).relative_to(data_dir).as_posix(): shard["sha256"]
+                        for shard in shards}
+            if recorded != expected:
+                raise ValueError(f"Final MiniMind Base checkpoint uses different Parquet shards: {directory}")
+    return checkpoint
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    sources = subparsers.add_parser("sources")
+    sources.add_argument("root", type=Path)
+    sources.add_argument("profile", choices=("zero", "full"))
+    workflow = subparsers.add_parser("bind")
+    workflow.add_argument("work", type=Path)
+    workflow.add_argument("profile", choices=("zero", "full"))
+    workflow.add_argument("tag")
+    workflow.add_argument("checkpoints", type=Path)
+    workflow.add_argument("--resume", action="store_true")
+    prepared = subparsers.add_parser("verify-prepared")
+    prepared.add_argument("output", type=Path)
+    prepared.add_argument("source", choices=tuple(PINS))
+    prepared.add_argument("--tokenizer-dir", type=Path)
+    prepared.add_argument("--binding", type=Path)
+    final = subparsers.add_parser("final")
+    final.add_argument("checkpoints", type=Path)
+    final.add_argument("stage", choices=("base", "sft"))
+    final.add_argument("tag")
+    final.add_argument("tokenizer", type=Path)
+    final.add_argument("--parent-id")
+    final.add_argument("--data-dir", type=Path)
+    args = parser.parse_args()
+    if args.command == "sources":
+        profile = "minimind-mini" if args.profile == "zero" else "minimind-full"
+        paths = resolve_minimind_training_sources(args.root, profile)
+        print(paths["base"])
+        print(paths["sft"])
+    elif args.command == "bind":
+        bind_workflow(args.work, args.profile, args.tag, args.checkpoints, resume=args.resume)
+    elif args.command == "verify-prepared":
+        report = verified_prepared(args.output, args.source, args.tokenizer_dir, binding=args.binding)
+        if args.tokenizer_dir:
+            print(json.dumps(report["coverage"]["train"], ensure_ascii=False))
+    else:
+        checkpoint = final_checkpoint(args.checkpoints, args.stage, args.tag, args.tokenizer,
+                                      parent_id=args.parent_id, data_dir=args.data_dir)
+        if checkpoint is not None:
+            print(f"{checkpoint.step}\t{checkpoint.checkpoint_id}\t{checkpoint.directory}")
+
+
+if __name__ == "__main__":
+    main()
