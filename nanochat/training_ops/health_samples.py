@@ -198,7 +198,7 @@ class HealthSample:
         self._summary("final_hidden", _prefix(args[0], self.config.sample_tokens))
         x = _prefix(output, self.config.sample_tokens)[..., :self.model.config.vocab_size]
         # Match GPT._project_logits including the padded vocabulary crop.
-        if self.model.config.text_profile not in ("qwen4", "minimind3"):
+        if self.model.config.text_profile != "qwen4":
             x = 15 * torch.tanh(x.float() / 15)
         self._summary(key, x)
         p = _float(x).softmax(-1)

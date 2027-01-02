@@ -326,7 +326,7 @@ class ModelStats:
             transformer_matrices += sum(p.numel() for p in self.stream_readout.parameters())
         if self.mtp_layer is not None:
             transformer_matrices += sum(p.numel() for p in self.mtp_layer.parameters())
-        scalars = 0 if self.config.text_profile in ("plain", "minimind3") else (
+        scalars = 0 if self.config.text_profile == "plain" else (
             self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel()
             + self.smear_lambda.numel() + self.backout_lambda.numel())
         if self.final_norm is not None:

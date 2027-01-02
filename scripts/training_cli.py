@@ -244,7 +244,12 @@ def base_parser():
 
 
 def sft_parser():
+    from nanochat.attention.fla_train import add_posttrain_backend_argument
+
     parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model", allow_abbrev=False)
+    add_posttrain_backend_argument(parser)
+    parser.add_argument("--fp8", action=argparse.BooleanOptionalAction, default=None,
+                        help="experimental FP8 GEMMs on single-GPU BF16 CUDA (off for new runs)")
     parser.add_argument("--resume", action="store_true", help="Recover exactly one verified SFT run")
     parser.add_argument("--run-id", help="Select a specific SFT run when using --resume")
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")

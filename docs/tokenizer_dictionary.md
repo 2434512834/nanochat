@@ -2,28 +2,11 @@
 
 辅助词典存放在 [`rust/tokenizer_dictionary/`](../rust/tokenizer_dictionary/README.md)。
 
-在 WSL 的项目根目录运行以下命令。候选与对照各使用 100 万主语料字符、相同的采样种子和预训练/SFT 配额，目标词表均为 6400。
-
-```bash
-.venv/bin/python -m scripts.experiment_config minimind3_64m_zero_native_dictionary --train-tokenizer
-.venv/bin/python -m scripts.experiment_config minimind3_64m_zero_native_dictionary_control --train-tokenizer
-
-d=data-local/minimind3_64m_zero
-.venv/bin/python -m scripts.minimind_tokenizer_audit \
-  --tokenizer-dir "$d/tokenizer_dictionary_8105_1m" \
-  --baseline-tokenizer-dir "$d/tokenizer_dictionary_control_1m" \
-  --baseline-tokenizer-dir "$d/tokenizer_v2" \
-  --baseline-tokenizer-dir "$d/tokenizer_dictionary_1m" \
-  --validation-data "$d/tokenizer-parquet" \
-  --official-tokenizer "$d/official-tokenizer.json" \
-  --output outputs/tokenizer_dictionary_8105_audit.json
-```
-
-训练脚本默认启用辅助词典。直接调用 `scripts.tok_train` 时，通过 `--no-auxiliary-dictionary` 关闭，通过 `--dictionary-char-budget` 调整预算。YAML 的 `tokenizer` 映射也支持 `auxiliary_dictionary` 和 `dictionary_char_budget`。实验目录中相同身份的训练产物可复用，改用新配置时通过 `--output-dir` 选择新目录。评估脚本要求输出文件名尚未使用。
+训练脚本默认启用辅助词典。直接调用 `scripts.tok_train` 时，通过 `--no-auxiliary-dictionary` 关闭，通过 `--dictionary-char-budget` 调整预算。YAML 的 `tokenizer` 映射也支持 `auxiliary_dictionary` 和 `dictionary_char_budget`。实验目录中相同身份的训练产物可复用，改用新配置时通过 `--output-dir` 选择新目录。
 
 主语料沿用原采样器和预算。补充语料在主语料之后单独送入 RustBPE，默认至多 18000 字符，同时受实际主语料字符数 1% 的上限约束。每个去重条目最多作为一个独立样本参与一次。字典包含《通用规范汉字表》一至三级全部 8105 字和 4566 个过滤后的高频双字词。较小预算下优先加入符号、数字和规范汉字，剩余预算按 Jieba 原始词频顺序加入双字词。导入和加载都根据 `no_jieba_excluded_words.txt` 过滤双字词。现有预分词正则已保留连续数字、中英文文字段，并在标点和换行处分隔，词典只影响训练时的合并频次。
 
-双字词默认关闭。通过 `--auxiliary-two-character-words` 或在 YAML 中设置 `auxiliary_two_character_words: true` 可开启。实验配置 `minimind3_64m_zero_native_dictionary_jieba` 显式开启双字词，使用 200 万主语料字符和独立产物目录。下方结果对应此前只使用规范汉字的实验。
+双字词默认关闭。通过 `--auxiliary-two-character-words` 或在 YAML 中设置 `auxiliary_two_character_words: true` 可开启。下方结果对应此前只使用规范汉字的实验。
 
 训练清单保存词典文件哈希、预算、实际比例和逐类覆盖率。审计报告对所有词表列出仍需多个 Token 的条目及其 Token 数。字节 BPE 需要从基础字节学习足够的合并才能把一个多字节字符编码为单 Token。字表里低频或未见于主语料的字只有一次补充观测，可能在固定词表预算下输给更高频的合并。多位数字还会与其他共享数字前缀的合并竞争。ASCII 单字符由基础字节直接覆盖。
 

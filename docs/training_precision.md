@@ -19,7 +19,7 @@ BASE 默认关闭两类可学习缩放。`--learned-qk-norm` 只启用 Dense Q/K
 
 缩放权重初始化为 1。常规 RMSNorm 使用逐通道权重，Dense Q/K 使用两组长度为 head_dim 的权重，在 RoPE 前应用。RMS 统计用 FP32，输出转回激活 dtype。新缩放权重使用独立的无权重衰减 AdamW 参数组。四流门控沿用自身的可学习缩放，其他注意力变体沿用各自的内部归一化。[Qwen3 参考实现](https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/qwen3/modeling_qwen3.py)
 
-开关和 epsilon 随模型配置存入 checkpoint，SFT、推理和精确恢复继承它们。常规 Dense 模型的 RMSNorm 缩放新增 `(2 × 层数 + 1) × 隐藏维度` 个参数，QK-Norm 缩放新增 `2 × 层数 × head_dim` 个参数。MiniMind-3 配方已有可学习 RMSNorm，默认行为沿用原配置。现有 FSDP2 块分片要求二维权重，开启此选项时无法使用该分片方式。
+开关和 epsilon 随模型配置存入 checkpoint，SFT、推理和精确恢复继承它们。常规 Dense 模型的 RMSNorm 缩放新增 `(2 × 层数 + 1) × 隐藏维度` 个参数，QK-Norm 缩放新增 `2 × 层数 × head_dim` 个参数。现有 FSDP2 块分片要求二维权重，开启此选项时无法使用该分片方式。
 
 ## 精度策略
 

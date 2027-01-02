@@ -54,14 +54,12 @@ def validate_rotary(c):
     width = c.n_embd // c.n_head
     p = c.position
     if p is not None:
-        if (c.text_profile not in ("native", "plain", "minimind3") or c.use_mla or c.attention_variant is not None
+        if (c.text_profile not in ("native", "plain") or c.use_mla or c.attention_variant is not None
                 or c.dsa_top_k is not None or c.qsa_budget is not None or c.mtp_attention):
             raise ValueError("Custom RoPE geometry works only with existing MHA/GQA attention")
         if not isinstance(p, RoPEConfig) or p.mode not in ("native", "hprope"):
             raise ValueError("Invalid position configuration")
-        if c.text_profile == "minimind3" and (p.mode != "native" or p.base != 1_000_000
-                or p.partial_rotary_factor != 1.0 or p.max_position_embeddings != 32768):
-            raise ValueError("minimind3 uses full native RoPE with base 1000000 and capacity 32768")
+
         if type(p.base) is not int or not 1 < p.base <= 2**53:
             raise ValueError("Expected a positive integer RoPE base greater than one")
         if p.mode == "hprope" and p.base <= ROPE_BASE:

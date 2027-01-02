@@ -311,6 +311,11 @@ def main() -> None:
         eval_settings = training_generation(args, "eval")
         rollout_policy = training_context(model.config, args.rollout_context_len)
         eval_policy = training_context(model.config, args.eval_context_len)
+        from nanochat.attention.fla_train import configure_posttrain_backend
+        with optimizer_restore_guard("RL full-sequence backend", checkpoint_id=meta["checkpoint_id"]):
+            args.full_sequence_backend = configure_posttrain_backend(
+                model, args.full_sequence_backend, saved=saved_config if resuming else None,
+            )
         rollout_paged_cache = resolve_training_cache(args, "rollout", model, meta, resuming=resuming)
         eval_paged_cache = resolve_training_cache(args, "eval", model, meta, resuming=resuming)
         user_config = vars(args).copy()
@@ -323,6 +328,7 @@ def main() -> None:
             "tf32_enabled": precision.tf32_enabled,
             "attention_backend": model.attention_backend,
             "fp8_recipe": None,
+            "full_sequence_backend": args.full_sequence_backend,
         }, world_size=ddp_world_size, label="RL runtime")
         if ddp:
             validate_rank_settings(args)

@@ -57,7 +57,10 @@ def enable_exact_short_backward(model, *, connect_zero_gradients=False):
 
 
 def stage_parser(mode: str) -> argparse.ArgumentParser:
+    from nanochat.attention.fla_train import add_posttrain_backend_argument
+
     parser = argparse.ArgumentParser(description=f"Run nanochat {mode} from a verified checkpoint", allow_abbrev=False)
+    add_posttrain_backend_argument(parser)
     parser.add_argument("--cuda-graph", choices=("on", "off"), default="on")
     add_execution_mode(parser)
     if mode in ("cpt", "distill"):
@@ -340,6 +343,13 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
             raise ValueError("Resume checkpoint tokenizer differs from source")
     if extend and model.config != extended:
         raise ValueError("Resume checkpoint has a different context extension")
+    from nanochat.attention.fla_train import configure_posttrain_backend
+    with optimizer_restore_guard("Stage full-sequence backend",
+                                 checkpoint_id=resume_meta["checkpoint_id"] if resume_meta else None):
+        args.full_sequence_backend = configure_posttrain_backend(
+            model, args.full_sequence_backend,
+            saved=resume_meta["stage_training"]["settings"] if resume_meta else None,
+        )
     reference, reference_meta = None, None
     reference_backend = None
     extra_backends = []
@@ -367,6 +377,9 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         reference_backend = reference.attention_backend
         if mode in ("dpo", "rlvr") and reference_meta.get("checkpoint_id") != source.get("checkpoint_id"):
             raise ValueError("Reference checkpoint identity differs from the loaded stage parent")
+        if mode in ("dpo", "rlvr"):
+            with optimizer_restore_guard("Stage reference full-sequence backend"):
+                configure_posttrain_backend(reference, args.full_sequence_backend)
         same_tokenizer = tokenizer_sha256(reference_tokenizer) == tokenizer_sha256(tokenizer)
         if not same_tokenizer and not cross_tokenizer:
             raise ValueError("Teacher/reference and policy tokenizer fingerprints differ")

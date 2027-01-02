@@ -112,15 +112,23 @@ def _assert_identical(actual, reference):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="CUDA BF16 required")
-def test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed(tmp_path):
-    args, continuous, restarted = _prepare_run(tmp_path, False)
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed(tmp_path, fp8):
+    if fp8 and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 requires SM 8.9 or newer")
+    args, continuous, restarted = _prepare_run(tmp_path, False, width=128 if fp8 else 64)
     args = [arg for arg in args if not arg.startswith("--device-type=")]
     args += ["--device-type=cuda", "--compute-dtype=bfloat16", "--fp32-matmul-mode=strict"]
+    if fp8:
+        args.append("--fp8")
     result = _run(args, continuous)
     assert result.returncode == 0, result.stdout + result.stderr
     result = _run(args, restarted, crash=True)
     assert result.returncode == 75, result.stdout + result.stderr
-    args = [arg for arg in args if not arg.startswith("--model-step=")]
+    args = [arg for arg in args if not arg.startswith("--model-step=") and arg != "--fp8"]
+    if fp8:
+        conflict = _run([*args, "--resume", "--resume-step=1", "--no-fp8"], restarted)
+        assert conflict.returncode == 2 and "conflicts with the SFT checkpoint" in conflict.stderr
     result = _run([*args, "--resume", "--resume-step=1"], restarted)
     assert result.returncode == 0, result.stdout + result.stderr
     assert _updates(continuous) == _updates(restarted)
@@ -132,15 +140,18 @@ def test_bf16_sft_adamw_epsilon_is_checkpointed_and_replayed(tmp_path):
             continuous / checkpoints, step, torch.device("cpu"), load_optimizer=True)
         assert {group["eps"] for group in optimizer["param_groups"] if group["kind"] == "adamw"} == {1e-8}
         assert {group["eps"] for group in metadata["sft_resume"]["optimizer_groups"] if group["kind"] == "adamw"} == {1e-8}
+        assert metadata["precision_report"]["fp8_enabled"] is fp8
+        assert (metadata["precision_report"]["actual_linear_fp8_count"] > 0) is fp8
+        assert metadata["sft_resume"]["config"].get("fp8_recipe") == ("tensorwise" if fp8 else None)
         _assert_identical(candidate, reference)
         _assert_identical(optimizer, reference_optimizer)
 
 
-def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0, experts=0):
+def _prepare_run(tmp_path, dsa, splits=("train", "val"), *, attention_dropout=0.0, experts=0, width=64):
     tokenizer = make_tokenizer(merges=False)
     config = GPTConfig(
         sequence_len=64, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
-        n_head=1, n_kv_head=1, n_embd=64, ffn_hidden_dim=128,
+        n_head=1, n_kv_head=1, n_embd=width, ffn_hidden_dim=128,
         window_pattern="L", embedding_precision="C", compute_dtype="float32",
         attention_dropout=attention_dropout,
         dsa_top_k=128 if dsa else None, dsa_score_gap=4 if dsa else None,

@@ -27,7 +27,7 @@ import random
 from pathlib import Path
 from collections import Counter
 from bisect import bisect_right
-from nanochat.training import configure_training_environment
+from nanochat.training import FP8_RECIPE, configure_training_environment
 
 # Set cuBLAS options before importing torch during a direct launch.
 if __name__ == "__main__":
@@ -41,6 +41,7 @@ import numpy as np
 from torch._dynamo.callback import on_compile_end, on_compile_start
 from nanochat.gpt_compile import compile_gpt, compiler_activity
 from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, model_execution, resolve_execution_args
+from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
 from nanochat.common import (print0, DummyWandb, get_base_dir,
                              resolve_precision_policy)
 from nanochat.tokenizer import get_token_bytes
@@ -400,6 +401,27 @@ def main() -> None:
         args.strict_fp32 = precision.strict_fp32
         args.fp32_matmul_mode = precision.fp32_matmul_mode
     print0(f"COMPUTE_DTYPE: {precision.dtype} ({precision.reason})")
+    saved_sft_state = meta.get("sft_resume") if resuming else None
+    if resuming and (not isinstance(saved_sft_state, dict) or
+                     not isinstance(saved_sft_state.get("config"), dict)):
+        raise ValueError("SFT checkpoint is missing effective resume configuration")
+    saved_sft_config = saved_sft_state["config"] if resuming else {}
+    from nanochat.attention.fla_train import configure_posttrain_backend
+    with optimizer_restore_guard("SFT full-sequence backend", checkpoint_id=meta["checkpoint_id"]):
+        args.full_sequence_backend = configure_posttrain_backend(
+            model, args.full_sequence_backend, saved=saved_sft_config if resuming else None,
+        )
+    saved_fp8_recipe = saved_sft_config.get("fp8_recipe")
+    if saved_fp8_recipe not in (None, FP8_RECIPE):
+        parser.error("SFT checkpoint uses an unsupported FP8 recipe")
+    if args.fp8 is None:
+        args.fp8 = saved_fp8_recipe is not None
+    fp8_recipe = FP8_RECIPE if args.fp8 else None
+    if resuming and fp8_recipe != saved_fp8_recipe:
+        parser.error("--fp8/--no-fp8 conflicts with the SFT checkpoint")
+    if args.fp8 and (device_type != "cuda" or ddp_world_size != 1 or precision.dtype != torch.bfloat16):
+        parser.error("--fp8 requires single-GPU CUDA with bfloat16 compute")
+    fp8_preflight = enable_fp8(model, device, fp8_recipe, print0) if fp8_recipe else None
     lr_source = meta if resuming else meta.get("base_optimizer", meta)
     pretrain_user_config = lr_source.get("user_config", {})
     adamw_parent = not resuming and pretrain_user_config.get("matrix_optimizer", "muon") == "adamw"
@@ -411,7 +433,8 @@ def main() -> None:
         "strict_fp32": precision.strict_fp32,
         "tf32_enabled": precision.tf32_enabled,
         "attention_backend": model.attention_backend,
-        "fp8_recipe": None,
+        "fp8_recipe": fp8_recipe,
+        "full_sequence_backend": args.full_sequence_backend,
     }, world_size=ddp_world_size, label="SFT runtime")
     if device_type == "cuda":
         gpu_peaks = nominal_peaks(gpu_device_name, precision.dtype)
@@ -446,11 +469,6 @@ def main() -> None:
     mark_startup_phase("model_and_checkpoint")
 
     # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
-    saved_sft_state = meta.get("sft_resume") if resuming else None
-    if resuming and (not isinstance(saved_sft_state, dict) or
-                     not isinstance(saved_sft_state.get("config"), dict)):
-        raise ValueError("SFT checkpoint is missing effective resume configuration")
-    saved_sft_config = saved_sft_state["config"] if resuming else {}
     if resuming and saved_sft_config.get("lr_policy") != SFT_LR_POLICY:
         parser.error("SFT checkpoint uses a removed learning-rate schedule")
     if resuming and saved_sft_config.get("strict_replay", False) is not strict_replay:
@@ -1047,6 +1065,10 @@ def main() -> None:
     resume_config["compute_dtype"] = str(precision.dtype)
     resume_config["strict_fp32"] = precision.strict_fp32
     resume_config["tf32_enabled"] = precision.tf32_enabled
+    if fp8_recipe:
+        resume_config["fp8_recipe"] = fp8_recipe
+    if args.full_sequence_backend:
+        resume_config["full_sequence_backend"] = args.full_sequence_backend
     data_budget_policy = (
         saved_sft_config.get("data_budget_policy")
         if resuming else STEP_DATA_POLICY if args.num_iterations > 0 else ADMITTED_DATA_POLICY
@@ -1360,7 +1382,11 @@ def main() -> None:
                 raise ValueError("SFT optimizer group policy differs from the checkpoint")
         print0(f"Restored SFT optimizer from committed step {args.resume_step}")
     from nanochat.training_ops.precision_report import training_precision_report, validate_precision_report
-    precision_report = training_precision_report(precision, orig_model, optimizer)
+    current_precision_report = partial(
+        training_precision_report, precision, orig_model, optimizer,
+        fp8_recipe=fp8_recipe, fp8_preflight=fp8_preflight,
+    )
+    precision_report = current_precision_report()
     if resuming:
         validate_precision_report(meta.get("precision_report"), precision_report)
     print0("SFT precision report: " + json.dumps(precision_report, sort_keys=True))
@@ -1975,7 +2001,7 @@ def main() -> None:
                 "model_config": asdict(model.config),
                 "chat_protocol": chat_protocol_record(),
                 "precision_policy": precision.as_dict(),
-                "precision_report": training_precision_report(precision, orig_model, optimizer),
+                "precision_report": current_precision_report(),
                 "hardware_peaks": gpu_peaks,
                 "model_init_seed": meta.get("model_init_seed", pretrain_user_config.get("model_seed")),
                 "source_checkpoint_id": meta.get("checkpoint_id"),
@@ -2064,10 +2090,11 @@ def main() -> None:
             raise RuntimeError(f"Cannot publish SFT final evaluation report: {error_status[0]}")
 
 
-    def evaluate_at_boundary(evaluate, *, terminal, phase, preserve_report=False, **kwargs):
+    def evaluate_at_boundary(evaluate, *, terminal, phase, preserve_report=False, model_evaluation=False, **kwargs):
         """Record a failed terminal quality attempt and keep its training checkpoint."""
         try:
-            return evaluate(**kwargs)
+            with disable_fp8(orig_model) if model_evaluation and fp8_recipe else nullcontext():
+                return evaluate(**kwargs)
         except Exception as error:
             if terminal:
                 problem = f"{phase}: {type(error).__name__}: {error}"
@@ -2232,7 +2259,7 @@ def main() -> None:
             model.eval()
             val_loader = build_val_loader()
             val_metrics = evaluate_at_boundary(
-                evaluate_sft_metrics, terminal=final_eval_due, phase="validation",
+                evaluate_sft_metrics, terminal=final_eval_due, phase="validation", model_evaluation=True,
                 model=sft_eval_model, batches=val_loader, steps=val_eval_steps,
                 token_bytes=token_bytes, assistant_end_id=assistant_end_id,
                 control_codes=control_by_split.get("val"),
@@ -2350,6 +2377,7 @@ def main() -> None:
                 max_problems = None if limit < 0 else limit  # -1 means no limit
                 acc = evaluate_at_boundary(
                                     run_chat_eval, terminal=final_eval_due, phase=f"ChatCORE {task_name}",
+                                    model_evaluation=True,
                                     task_name=task_name, model=orig_model, tokenizer=tokenizer, engine=engine,
                                     batch_size=args.device_batch_size, max_problems=max_problems,
                                     num_samples=chatcore_settings.num_samples,
@@ -2378,7 +2406,7 @@ def main() -> None:
 
         stop_status = stop_status or stop_reason()
         if final_eval_due and stop_status is None:
-            test_result = (evaluate_at_boundary(run_final_test, terminal=True, phase="test")
+            test_result = (evaluate_at_boundary(run_final_test, terminal=True, phase="test", model_evaluation=True)
                            if test_eval_steps and final_qualified else None)
             stop_status = stop_reason()
             if stop_status is None:

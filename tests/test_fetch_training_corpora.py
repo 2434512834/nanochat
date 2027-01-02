@@ -110,10 +110,7 @@ def test_inventory_metadata(tmp_path, job, patch, monkeypatch):
         hub.validate(tmp_path, [{**job, **patch}])
 
 
-def test_author_pin_and_symlink_guard(tmp_path, job):
-    name, relative = next(iter(hub.FILES[hub.MINI].items()))
-    with pytest.raises(ValueError, match="author hash"):
-        hub.validate(tmp_path, [dict(job, repo=hub.MINI, name=name, relative=relative)])
+def test_symlink_guard(tmp_path, job):
     path = tmp_path / job["relative"]
     path.parent.mkdir(parents=True)
     hub.partial(path).symlink_to(tmp_path / "unrelated")

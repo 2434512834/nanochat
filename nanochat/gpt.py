@@ -291,7 +291,7 @@ class GPT(ModelStats, nn.Module):
         self.lm_head.fp32_backward = True
         self.final_norm = (LearnedRMSNorm(config.n_embd, config.rms_norm_eps)
                            if config.uses_learned_rms_norm else None)
-        if config.text_profile in ("plain", "minimind3"):
+        if config.text_profile == "plain":
             self.ngram = self.backout_layer = None
         else:
             self._build_native_mixing(config)
@@ -319,8 +319,6 @@ class GPT(ModelStats, nn.Module):
 
     def enable_conditional_embedding(self):
         """Attach once before optimizer construction, including a fresh SFT from BASE."""
-        if self.config.text_profile == "minimind3":
-            raise ValueError("minimind3 does not support conditional embeddings")
         if self.control_embedding is not None:
             return
         from dataclasses import replace
@@ -414,16 +412,6 @@ class GPT(ModelStats, nn.Module):
         """
 
         self._revision.invalidate()
-        if self.config.text_profile == "minimind3":
-            for module in self.modules():
-                if isinstance(module, LearnedRMSNorm):
-                    module.reset_parameters()
-                elif isinstance(module, (Linear, nn.Embedding)) and not isinstance(module, TiedOutput):
-                    nn.init.normal_(module.weight, std=0.02)
-            self.init_rotary_embeddings()
-            if self.config.embedding_precision != "C":
-                self.transformer.wte.to(dtype=self.compute_dtype)
-            return
         if self.ngram is not None:
             torch.nn.init.zeros_(self.ngram.weight)
         if self.control_embedding is not None:
@@ -657,7 +645,7 @@ class GPT(ModelStats, nn.Module):
 
     @property
     def rotary_dtype(self):
-        return torch.float32 if self.config.text_profile == "minimind3" else self.compute_dtype
+        return self.compute_dtype
 
     def _compute_window_sizes(self, config):
         return attention_window_sizes(config)
@@ -694,7 +682,7 @@ class GPT(ModelStats, nn.Module):
             embedding_params.append(self.ngram.weight)
         lm_head_params = list(self.lm_head.parameters())
         resid_params, x0_params, smear_params = [], [], []
-        if self.config.text_profile not in ("plain", "minimind3"):
+        if self.config.text_profile != "plain":
             resid_params = [self.resid_lambdas]
             x0_params = [self.x0_lambdas]
             smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
@@ -794,7 +782,7 @@ class GPT(ModelStats, nn.Module):
     def _project_logits(self, states):
         """Project selected hidden states with the selected profile's logit rule."""
         logits = self.lm_head(states)[..., :self.config.vocab_size]
-        if self.config.text_profile in ("qwen4", "minimind3"):
+        if self.config.text_profile == "qwen4":
             return logits
         softcap = 15
         logits = logits.float()
@@ -802,7 +790,7 @@ class GPT(ModelStats, nn.Module):
 
     def _projected_ce(self, states, targets, reduction):
         return _supervised_cross_entropy(self._project_logits(states), targets, reduction,
-                                         softcapped=self.config.text_profile not in ("qwen4", "minimind3"))
+                                         softcapped=self.config.text_profile != "qwen4")
 
     def _sparse_supervised_loss(self, states, targets, reduction, capacity, targets_verified=False):
         """Use a fixed projection capacity and fall back to dense when needed.
@@ -1039,7 +1027,7 @@ class GPT(ModelStats, nn.Module):
         if self.control_embedding is not None:
             x = inject_control(x, self.control_embedding, control_level, cached=kv_cache is not None)
         normalize = getattr(self, "compiled_norm", norm) if self.training and kv_cache is None else norm
-        if self.config.text_profile not in ("qwen4", "minimind3"):
+        if self.config.text_profile != "qwen4":
             x = normalize(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)

@@ -41,7 +41,7 @@ def architecture_options(parser):
                         help="Native dense MHA/GQA sigmoid gate before output projection")
     parser.add_argument("--depth-init", choices=("legacy", "scaled", "identity"), default="legacy",
                         help="Initialization only, never overwrite a loaded residual coefficient.")
-    parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro", "minimind3"),
+    parser.add_argument("--text-profile", choices=("native", "plain", "qwen4", "kimi-pro"),
                         default="native", help="Select the text model's normalization, RoPE, and residual rules")
     for name, help_text in (
         ("smear", "Mix in the previous token embedding"),
@@ -181,13 +181,11 @@ def validate_extensions(c):
         raise ValueError("learned_rms_norm must be boolean")
     if c.learned_qk_norm is not None and type(c.learned_qk_norm) is not bool:
         raise ValueError("learned_qk_norm must be boolean or null")
-    if c.text_profile == "minimind3" and c.learned_qk_norm is False:
-        raise ValueError("minimind3 requires learned Q/K normalization")
     if (type(c.rms_norm_eps) not in (int, float)
             or not float.fromhex("0x1p-126") <= c.rms_norm_eps <= float.fromhex("0x1.fffffep127")):
         raise ValueError("rms_norm_eps must be a positive normal FP32 value")
     if not (c.uses_learned_rms_norm or c.uses_learned_qk_norm) and c.rms_norm_eps != DEFAULTS["rms_norm_eps"]:
-        raise ValueError("rms_norm_eps requires learned_rms_norm, learned_qk_norm, or the minimind3 profile")
+        raise ValueError("rms_norm_eps requires learned_rms_norm or learned_qk_norm")
     if type(c.attention_output_gate) is not bool or c.attention_output_gate and (
             c.text_profile != "native" or c.experts
             or c.use_mla or c.dsa_top_k or c.qsa_budget or c.attention_variant):
@@ -223,18 +221,14 @@ def validate_extensions(c):
     if type(c.qsa_reference_graph) is not bool or (c.qsa_reference_graph and
             (c.resolved_attention_layout != "grouped-qsa" or c.qsa_budget is None)):
         raise ValueError("qsa_reference_graph requires grouped-qsa GDN+QSA")
-    if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro", "minimind3"):
+    if c.text_profile not in ("native", "plain", "qwen4", "kimi-pro"):
         raise ValueError("Invalid text_profile")
-    if c.text_profile in ("plain", "minimind3") and (
+    if c.text_profile == "plain" and (
             c.use_mla or c.dsa_top_k is not None or c.qsa_budget is not None or c.attention_variant is not None
             or c.experts or c.ngram_buckets or c.mtp_attention
             or c.residual_mode != "standard" or c.residual_span or c.gated_residual
             or c.ffn_activation not in ("swiglu", "relu2") or c.backout_mode != "midpoint"):
         raise ValueError(f"{c.text_profile} requires dense text MHA/GQA, standard residuals and SwiGLU or ReLU2")
-    if c.text_profile == "minimind3" and (
-            not c.tie_word_embeddings or c.ffn_activation != "swiglu" or c.attention_dropout or c.conditional_embedding
-            or c.window_pattern.upper() != "L" or c.attention_output_gate):
-        raise ValueError("minimind3 requires tied embeddings, SwiGLU, full causal attention and zero dropout")
     if type(c.qwen_gated_streams) is not bool:
         raise ValueError("qwen_gated_streams must be boolean")
     if c.qwen_gated_streams and (c.text_profile != "qwen4" or c.residual_mode != "standard" or c.residual_span):

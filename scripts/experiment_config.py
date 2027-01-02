@@ -79,8 +79,6 @@ def train_tokenizer(resolved):
             *(["--auxiliary-two-character-words"] if fit.get("auxiliary_two_character_words", False) else []),
             *(["--dictionary-char-budget", str(fit["dictionary_char_budget"])]
               if "dictionary_char_budget" in fit else []),
-            *(["--sample-xlsx-reference", str(ROOT / fit["sample_xlsx_reference"])]
-              if fit.get("sample_xlsx_reference") else []),
         ])
 
 

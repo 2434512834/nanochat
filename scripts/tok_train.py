@@ -436,8 +436,6 @@ def main(argv=None):
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
     parser.add_argument("--skip-evaluation", action="store_true",
                         help="Skip post-training tokenizer regression tests")
-    parser.add_argument("--sample-xlsx-reference", type=Path,
-                        help="Run the 1,000-row MiniMind Excel comparison after training")
     parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
     parser.add_argument("--data-isolation-report", type=Path, help="Require a byte-bound Train admission proof")
     parser.add_argument("--retrain", action="store_true", help="Require a new --output-dir")
@@ -466,8 +464,6 @@ def main(argv=None):
         parser.error("--retrain requires a new --output-dir")
     if args.retrain and args.verify_sampled_stream:
         parser.error("--retrain and --verify-sampled-stream cannot be used together")
-    if args.sample_xlsx_reference and len(args.dataset_path or []) != 1:
-        parser.error("--sample-xlsx-reference requires one MiniMind Parquet dataset path")
     if os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1" and not args.data_isolation_report:
         parser.error("Strict tokenizer training requires --data-isolation-report")
 
@@ -476,14 +472,7 @@ def main(argv=None):
     print(f"doc_cap: {args.doc_cap:,}")
     print(f"vocab_size: {args.vocab_size:,}")
     try:
-        result = _train_or_reuse(args, directory, reserved_count=reserved_count)
-        if result == 0 and args.sample_xlsx_reference:
-            from scripts.export_tokenizer_sample_xlsx import export_sample
-
-            report = directory / "sample_xlsx"
-            if not report.exists():
-                export_sample(Path(args.dataset_path[0]), directory, args.sample_xlsx_reference, report)
-        return result
+        return _train_or_reuse(args, directory, reserved_count=reserved_count)
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
 

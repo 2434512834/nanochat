@@ -8,6 +8,7 @@ import sys
 
 def rl_parser() -> argparse.ArgumentParser:
     """Build the GSM8K policy-gradient CLI without launching a training run."""
+    from nanochat.attention.fla_train import add_posttrain_backend_argument
     from nanochat.flash_attention import add_attention_backend_argument
     from nanochat.gpu_profiles import cli
     from nanochat.gpu_profiles.execution_mode import add_execution_mode
@@ -20,6 +21,7 @@ def rl_parser() -> argparse.ArgumentParser:
         description="Reinforcement learning on GSM8K", allow_abbrev="--require-explicit-source" not in sys.argv[1:]
     )
     add_attention_backend_argument(parser, training=True)
+    add_posttrain_backend_argument(parser)
     cli.add_gpu_model(parser)
     # Logging
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")

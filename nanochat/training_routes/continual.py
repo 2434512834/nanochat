@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 
 from nanochat.checkpoint_execution import continual_resume_config
+from nanochat.gpu_profiles.fp8 import disable_fp8
 from .admission import SplitGuard, parse_training_row
 from .decay import scaled_lr
 from .encoding import encode_row
@@ -78,7 +79,8 @@ def evaluating(model):
     training = model.training
     model.eval()
     try:
-        yield
+        with disable_fp8(model):
+            yield
     finally:
         model.train(training)
 

@@ -17,7 +17,7 @@ def fused_ce_request(option=None):
 
 
 def fused_softcap_available(config):
-    return getattr(config, "text_profile", "native") not in ("qwen4", "minimind3") and find_spec("triton") is not None
+    return getattr(config, "text_profile", "native") != "qwen4" and find_spec("triton") is not None
 
 
 def default_fused_softcap(config):

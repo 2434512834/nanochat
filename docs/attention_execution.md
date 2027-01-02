@@ -46,6 +46,20 @@ QSA 和 DSA 的默认后端为 Compact。QSA Triton、DSA Indexed 和 FlashInfer
 显式固定的 SDPA 内核与实际观测不一致时，基准报错。`--profile-inference` 会分别记录 Prefill 和 Decode，
 两段采样都在计时之外。吞吐和峰值显存以同权重、同形状、同掩码及同块预算对照。
 
+## 后训练 GDN/KDA 的 FLA 实验
+
+SFT、GSM8K RL、RLVR、DPO、CPT 和 Distill 可在原训练命令上加
+`--compute-dtype=bfloat16 --full-sequence-backend=fla`。需要在 WSL/Linux 项目环境安装
+`fla-core==0.6.2`，并使用支持原生 BF16 的 CUDA 设备。适用的 GDN/KDA 层每 token 更新一次、
+使用非 grouped-value 布局且头宽不超过 256。严格确定性模式不可启用 FLA。
+
+新阶段默认使用仓库内的递推，续训则继承同阶段 checkpoint 的后端设置。
+DPO 和 RLVR 对同一父模型的参考评分使用相同的递推策略。
+
+CUDA 上无 KV cache 且序列长度至少 8 时调用 FLA。打包输入按文档偏移量重置状态。
+短序列和带 KV cache 的生成使用仓库内的递推。
+`python -m pytest -q tests/test_posttrain_fla.py` 可检查 CUDA 内核、数值、文档隔离和断点恢复。
+
 ## BASE 整模型执行模式
 
 | 模式 | 启动参数 | 整模型 Compile | 外层 CUDA Graph |

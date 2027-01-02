@@ -122,7 +122,7 @@ class AttentionBase(nn.Module):
         dropout_p = self.attention_dropout if self.training and kv_cache is None else 0.0
         B, T, _ = x.shape
         scale_kwargs = {}
-        if (type(self) is CausalSelfAttention and not self.minimind3 and self.training and kv_cache is None
+        if (type(self) is CausalSelfAttention and self.training and kv_cache is None
                 and self.n_head != self.n_kv_head and x.is_cuda and x.dtype == torch.bfloat16
                 and document_mask is None and _observe_qk is None
                 and (window_size[0] < 0 or window_size[0] >= T - 1)
@@ -196,7 +196,6 @@ class CausalSelfAttention(AttentionBase):
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_head * self.head_dim, self.n_embd, bias=False)
-        self.minimind3 = config.text_profile == "minimind3"
         # A specialized project() may implement its own Q/K normalization.
         learned_qk = config.uses_learned_qk_norm and type(self).project is CausalSelfAttention.project
         self.q_norm = LearnedRMSNorm(self.head_dim, config.rms_norm_eps) if learned_qk else None
@@ -243,10 +242,6 @@ class CausalSelfAttention(AttentionBase):
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
-        if self.minimind3:
-            q = apply_rotary_emb(self.q_norm(q).float(), cos, sin).to(q.dtype)
-            k = apply_rotary_emb(self.k_norm(k).float(), cos, sin).to(k.dtype)
-            return q, k, v
         if self.q_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
         rotary = getattr(self, "rotary_dim", self.head_dim)

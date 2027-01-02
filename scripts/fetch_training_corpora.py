@@ -15,7 +15,6 @@ from data.parquet.quality import sha256_file
 
 
 HUB = "https://www.modelscope.cn/api/v1/datasets/"
-MINI = "gongjy/minimind_dataset"
 TINY = "caiwangzsnm/tinybrain-dataset"
 WIKI = "AI-ModelScope/wikipedia-cn-20230720-filtered"
 COIG = "m-a-p/COIG-CQIA"
@@ -23,9 +22,6 @@ KD = "OmniData/KdConv"
 
 # Each remote path has exactly one destination. Do not include both COIG-full and its components.
 FILES = {
-    MINI: {"pretrain_t2t_mini.jsonl": "base/minimind/pretrain_t2t_mini.jsonl",
-           "sft_t2t_mini.jsonl": "sft/minimind/sft_t2t_mini.jsonl",
-           "dpo.jsonl": "dpo/minimind/dpo.jsonl", "agent_rl.jsonl": "agent_rl/minimind/agent_rl.jsonl"},
     TINY: {"pretrain_nano.parquet": "base/tinybrain/pretrain_nano.parquet"},
     WIKI: {"wikipedia-cn-20230720-filtered.jsonl": "base/wiki/wikipedia-cn-20230720-filtered.jsonl"},
     COIG: {"COIG-CQIA-full.jsonl": "sft/coig/COIG-CQIA-full.jsonl"},
@@ -33,42 +29,13 @@ FILES = {
          f"{'knowledge' if name.startswith('kb_') else 'sft'}/kdconv/{domain}/{name}.json"
          for domain in ("film", "music", "travel") for name in ("train", "dev", "test", f"kb_{domain}")},
 }
-# Lock the author-published MiniMind files independently of ModelScope metadata.
-PINS = {
-    "agent_rl.jsonl": "cb96bcc8096aecc5eccaab858f75d5ace1dc22da2302c2230457e29744a761ab",
-    "dpo.jsonl": "ee934a8a455ccc99d1334d63e1254dd1d64f497fd067cfcbb71e3043f5b46768",
-    "pretrain_t2t_mini.jsonl": "6dd6716c84ab36897bdbfc7f88e04f4441c48c1ab7ecee88ce0b0e7d4685560c",
-    "sft_t2t_mini.jsonl": "abb1e76b2056e14728beb78db96b7b3c491a0bef1ed3e34a9b381b28f29fa518",
-    "pretrain_t2t.jsonl": "31efc9a6fa7430769c0e78cde1c8ec0273ac7bbad20614c0ee58bccef327cc9d",
-    "sft_t2t.jsonl": "b5dab3d590b3b4ae3bfeec891ba0c76b0de5acbec4f4b078dcd3912eb1735c79",
-    "rlaif.jsonl": "8c6634db971fa34b0217f7db4f7c30684f57d20bbb771eb717f1b5aeacb089ba",
-    "agent_rl_math.jsonl": "5f2f6f8e90d8d5c698561b7540ec8b4bc8cb0a568e329cd4e7fc4d378ccd60cb",
-}
-
-SIZES = {
-    "pretrain_t2t_mini.jsonl": 1_241_043_656, "sft_t2t_mini.jsonl": 1_739_201_170,
-    "pretrain_t2t.jsonl": 8_275_074_893, "sft_t2t.jsonl": 14_096_018_369,
-    "dpo.jsonl": 53_653_322, "rlaif.jsonl": 23_754_740,
-    "agent_rl.jsonl": 82_036_930, "agent_rl_math.jsonl": 18_372_683,
-}
-PROFILES = ("legacy", "minimind-mini", "minimind-full")
+PROFILES = ("legacy",)
 
 
 def inventory(profile):
-    if profile == "legacy":
-        return FILES
-    if profile == "minimind-mini":
-        return {MINI: {name: dest for name, dest in FILES[MINI].items() if name.endswith("_mini.jsonl")}}
-    if profile == "minimind-full":
-        return {MINI: {
-            "pretrain_t2t.jsonl": "base/minimind/pretrain_t2t.jsonl",
-            "sft_t2t.jsonl": "sft/minimind/sft_t2t.jsonl",
-            "dpo.jsonl": FILES[MINI]["dpo.jsonl"],
-            "rlaif.jsonl": "rlaif/minimind/rlaif.jsonl",
-            "agent_rl.jsonl": FILES[MINI]["agent_rl.jsonl"],
-            "agent_rl_math.jsonl": "agent_rl/minimind/agent_rl_math.jsonl",
-        }}
-    raise ValueError(f"Unknown corpus profile: {profile}")
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown corpus profile: {profile}")
+    return FILES
 
 
 def plan(profile="legacy"):
@@ -96,12 +63,8 @@ def validate(root, jobs, profile="legacy"):
         if (not re.fullmatch("[a-f0-9]{40}", job["revision"]) or
                 not re.fullmatch("[a-f0-9]{64}", job["sha256"]) or
                 type(job["size"]) is not int or job["size"] <= 0
-                or (key[0] != MINI and job["size"] >= 3_000_000_000)):
+                or job["size"] >= 3_000_000_000):
             raise ValueError(f"invalid source metadata for {key}")
-        if key[0] == MINI and job["sha256"] != PINS[key[1]]:
-            raise ValueError(f"MiniMind author hash differs for {key[1]}")
-        if key[0] == MINI and job["size"] != SIZES[key[1]]:
-            raise ValueError(f"MiniMind author file size differs for {key[1]}")
         dest = root / job["relative"]
         part = partial(dest)
         if dest.resolve() != dest or part.is_symlink():
@@ -119,44 +82,6 @@ def partial(path):
 def verify(path, job):
     if path.stat().st_size != job["size"] or sha256_file(path) != job["sha256"]:
         raise ValueError(f"size or SHA256 mismatch for {job['relative']}")
-
-
-def resolve_minimind_training_sources(root, profile, *, include_rlaif=False):
-    """Verify and select the requested training inputs in the flat or download layout."""
-    if profile not in ("minimind-mini", "minimind-full"):
-        raise ValueError(f"Unknown MiniMind training corpus profile: {profile}")
-    root = Path(root).resolve(strict=True)
-    files = {name: path for name, path in inventory(profile)[MINI].items()
-             if path.startswith(("base/", "sft/"))}
-    if include_rlaif:
-        files["rlaif.jsonl"] = inventory("minimind-full")[MINI]["rlaif.jsonl"]
-    manifest = root / "sources.json"
-    if manifest.is_symlink():
-        raise ValueError("unexpected inventory link")
-    entries = json.loads(manifest.read_bytes()) if manifest.exists() else []
-    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
-        raise ValueError("invalid MiniMind source manifest")
-    selected = {}
-    for name, layered in files.items():
-        entries_for_name = [entry for entry in entries if entry.get("repo") == MINI and entry.get("name") == name]
-        if len(entries_for_name) > 1:
-            raise ValueError(f"duplicate MiniMind source manifest entry for {name}")
-        entry = entries_for_name[0] if entries_for_name else {}
-        preferred = entry.get("relative", layered)
-        if entry and (preferred not in (name, layered) or entry.get("size") != SIZES[name]
-                      or entry.get("sha256") != PINS[name]
-                      or not re.fullmatch(r"[a-f0-9]{40}", str(entry.get("revision")))):
-            raise ValueError(f"invalid MiniMind source manifest entry for {name}")
-        candidates = [root / relative for relative in (name, layered)
-                      if (root / relative).exists() or (root / relative).is_symlink()]
-        if not candidates:
-            raise FileNotFoundError(f"Missing MiniMind training input {name} under {root}")
-        for path in candidates:
-            if path.resolve() != path or not path.is_file():
-                raise ValueError(f"MiniMind training input must be a regular file: {path}")
-            verify(path, {"size": SIZES[name], "sha256": PINS[name], "relative": str(path)})
-        selected[layered.split("/", 1)[0]] = root / preferred if root / preferred in candidates else candidates[0]
-    return selected
 
 
 def receive(job, part):

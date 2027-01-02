@@ -49,14 +49,13 @@ jobs:
             tests/test_attention_sink_probe.py tests/test_bench_attention_cache.py tests/test_cpt_routes.py \
             tests/test_checkpoint_manager.py tests/test_checkpoint_selection.py tests/test_dataloader_resume.py \
             tests/test_kv_cache_gpt.py tests/test_gqa_fp64_reference.py tests/test_lora.py \
-            tests/test_quantization_native.py tests/test_continual.py tests/test_review_candidates.py \
+            tests/test_quantization_native.py tests/test_continual.py \
             tests/test_catalog_specialists.py tests/test_validation_runner.py tests/test_training_resource_ops.py \
             tests/test_data_lifecycle_isolation.py tests/test_lifecycle_review.py \
             tests/regression data/tests data/data_auditor/tests
-      - name: Verify offline LM Evaluation Harness and Hugging Face scoring
+      - name: Verify LM Evaluation Harness import
         run: |
           .venv/bin/python -c "from lm_eval.models.huggingface import HFLM"
-          .venv/bin/python -m pytest -q tests/test_minimind_eval.py
       - name: Verify CPU compiled embedding
         run: .venv/bin/python -m pytest -q tests/test_phase5_embedding.py
       - name: Verify CPU training, recovery and inference
