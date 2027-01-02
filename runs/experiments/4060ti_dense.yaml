@@ -1,0 +1,31 @@
+version: 1
+name: dense_4060ti
+
+# Architecture migrated from configs/training/4060ti_dense.yaml.
+model:
+  depth: 2
+  aspect_ratio: 128
+  head_dim: 64
+  attention: gqa-2
+  attention_backend: fa2
+  ffn_activation: relu2
+  max_seq_len: 2048
+  window_pattern: L
+  compute_dtype: bfloat16
+
+tokenizer_dir: outputs/4060ti_dense_acceptance/full/tokenizer
+expected_vocab_size: 32768
+runtime: {device: gpu, family: consumer, gpus: 1}
+
+stages:
+  - id: base
+    type: base
+    data: data-local/4060ti-dense/lccc_base
+    args:
+      num_iterations: 4
+      device_batch_size: 1
+      total_batch_size: 2048
+      eval_every: 4
+      eval_tokens: 4096
+      core_metric_every: -1
+      sample_every: -1

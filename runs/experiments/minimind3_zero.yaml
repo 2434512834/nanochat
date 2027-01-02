@@ -1,0 +1,84 @@
+version: 1
+name: minimind3_zero
+
+# Historical 64M dimensions with the existing nanochat plain architecture.
+model:
+  text_profile: plain
+  depth: 8
+  aspect_ratio: 96
+  head_dim: 96
+  attention: gqa-4
+  attention_backend: sdpa
+  ffn_hidden_dim: 2432
+  ffn_activation: swiglu
+  max_seq_len: 768
+  window_pattern: L
+  learned_rms_norm: true
+  learned_qk_norm: true
+  rms_norm_eps: 1.0e-6
+  position: {base: 1000000, max_position_embeddings: 32768}
+  tie_word_embeddings: true
+  embedding_precision: C
+  compute_dtype: bfloat16
+
+tokenizer_dir: data-local/minimind3_64m_zero/tokenizer_v2
+expected_vocab_size: 6400
+runtime: {device: gpu, family: consumer, gpus: 1}
+
+stages:
+  - id: prepare-base
+    type: normalize
+    source: data-local/minimind3_64m_zero/base/minimind/pretrain_t2t_mini.jsonl
+    output_dir: data-local/processed/minimind3-zero-base
+    dataset: minimind3_zero_base
+    adapter: minimind-pretrain
+  - id: prepare-sft
+    type: normalize
+    source: data-local/minimind3_64m_zero/sft/minimind/sft_t2t_mini.jsonl
+    output_dir: data-local/processed/minimind3-zero-sft
+    dataset: minimind3_zero_sft
+    adapter: minimind-sft
+  - id: base
+    type: base
+    data: data-local/processed/minimind3-zero-base/parquet/base
+    args:
+      num_iterations: 536
+      device_batch_size: 16
+      total_batch_size: 196608
+      matrix_optimizer: muon
+      matrix_lr: 0.02
+      embedding_lr: 5.0e-4
+      unembedding_lr: 5.0e-4
+      weight_decay: 0.01
+      max_grad_norm: 1.0
+      warmup_steps: 0
+      warmdown_ratio: 1.0
+      final_lr_frac: 0.1
+      eval_every: 250
+      eval_tokens: 12288
+      core_metric_every: -1
+      sample_every: -1
+      save_every: 100
+  - id: sft
+    type: sft
+    data: data-local/processed/minimind3-zero-sft/parquet/sft
+    init_from: base
+    args:
+      num_iterations: 5877
+      max_seq_len: 768
+      device_batch_size: 16
+      total_batch_size: 12288
+      compute_dtype: bfloat16
+      attention_backend: sdpa
+      load_optimizer: 0
+      matrix_lr: 4.0e-4
+      embedding_lr: 1.0e-5
+      unembedding_lr: 1.0e-5
+      adamw_weight_decay: 0.01
+      max_grad_norm: 1.0
+      warmup_steps: 0
+      warmdown_ratio: 1.0
+      final_lr_frac: 0.1
+      eval_every: 500
+      eval_tokens: 24576
+      save_every: 500
