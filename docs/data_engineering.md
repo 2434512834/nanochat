@@ -66,11 +66,6 @@ python -m scripts.bench_data_context \
   --background-parquet "$data/train/gutenberg-100.parquet" \
   --held-out-parquet "$data/val/gutenberg-10.parquet" \
   --memorize-work "$work/retrieval-fixed"
-for mode in off miss hit resume verify; do
-  python -m scripts.accept_real_cpt_cache \
-    --data "$data" --tokenizer "$work/tokenizer" \
-    --work outputs/cpt-cache-accept --mode "$mode"
-done
 python -m scripts.bench_bf16_gradient_reference
 python -m pytest -q tests/test_prepare_gutenberg_long.py \
   tests/test_bench_data_context.py \

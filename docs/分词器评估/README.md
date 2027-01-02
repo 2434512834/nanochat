@@ -1,6 +1,6 @@
 # 分词器评估
 
-每次新训练通过自动评估后，报告存放在本目录下的独立子目录中。训练命令的 `evaluation_archive` 字段给出从仓库根目录出发的相对路径。
+本目录的子目录存放历史分词器评估报告。当前训练命令将 `training_manifest.json` 写入分词器输出目录。
 
 - `training_manifest.json` 记录训练配置、采样来源和词表诊断。
 - `tokenizer_benchmark.json` 记录样本压缩率和编码吞吐。

@@ -1,5 +1,4 @@
 from argparse import Namespace
-import json
 import random
 
 import pyarrow as pa
@@ -10,7 +9,6 @@ import torch
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.model_config import bind_model_config
-from scripts.accept_real_cpt_cache import main as verify_real_cpt_cache
 from scripts.accept_real_long_context import _coverage
 from scripts.bench_data_context import _cases, _input, real_recall_probe, recall_probe
 from scripts.train_retrieval_curriculum import _training_pool, pair_hash, pair_partitions
@@ -158,22 +156,3 @@ def test_successful_source_coverage_counts_reused_offsets_across_epochs():
     assert coverage["valid_targets"] == 16
     assert coverage["epochs"] == [1, 2]
     assert [r["longest_contiguous_supervised_tokens"] for r in rows] == [8, 6]
-
-
-def test_real_cpt_cache_restores_the_next_unconsumed_batch(tmp_path):
-    dataset = tmp_path / "data"
-    for split, text in (("train", "a fast river. " * 15), ("val", "an open hill. " * 15)):
-        (dataset / split).mkdir(parents=True)
-        pq.write_table(pa.table({"text": [text]}), dataset / split / "source.parquet")
-    tokenizer = tmp_path / "tokenizer"
-    make_tokenizer(merges=False).save(tokenizer)
-    work = tmp_path / "acceptance"
-    for mode in ("off", "miss", "hit", "resume", "verify"):
-        verify_real_cpt_cache(["--work", str(work), "--length", "64", "--data", str(dataset),
-                               "--tokenizer", str(tokenizer), "--mode", mode])
-    result = json.loads((work / "result.json").read_bytes())
-    assert result["passed"] is True
-    assert result["modes"]["off"]["batches"][0]["packed_refs"][0]["document_offset"] == 1
-    assert result["modes"]["resume"]["batches"][0]["packed_refs"][0]["document_offset"] == 65
-    assert result["modes"]["miss"]["cache"]["encoded_count"] == 1
-    assert result["modes"]["hit"]["cache"]["encoded_count"] == 0

@@ -41,8 +41,6 @@ SAMPLING_POLICY_VERSION = 2
 SAMPLED_TEXT_STREAM_PREFIX = b"nanochat-sampled-text-v1\x00"
 TOKENIZER_OUTPUTS = (TOKENIZER_SNAPSHOT_FILENAME, "token_bytes.pt")
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EVALUATION_ARCHIVE = Path("docs") / "分词器评估"
-EVALUATION_REPORTS = ("tokenizer_benchmark.json", "tokenizer_evaluation.json")
 LENGTH_CUTOFFS = (16, 64, 256, 1024, 4096)
 LENGTH_LABELS = ("1-15", "16-63", "64-255", "256-1023", "1024-4095", "4096+")
 HAN_CHARACTER = regex.compile(r"\p{Han}")
@@ -398,29 +396,13 @@ def _matching_manifest(directory, policy, identity):
     return manifest
 
 
-def run_post_training_evaluation(stage, directory, snapshot_sha256):
-    from eval.tok_benchmark import main as benchmark
-    from eval.tok_eval import main as evaluate
-
+def run_tokenizer_regression_tests():
     subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "tests/test_tokenizer.py",
-         "tests/test_tokenizer_lifecycle.py", "tests/test_bench_tokenizer_zh_modes.py"],
+         "tests/test_tokenizer_lifecycle.py"],
         cwd=REPO_ROOT,
         check=True,
     )
-    artifact = ["--tokenizer-dir", str(stage), "--tokenizer-sha256", snapshot_sha256]
-    benchmark_path, evaluation_path = (stage / name for name in EVALUATION_REPORTS)
-    benchmark([*artifact, "--output", str(benchmark_path)])
-    evaluate([*artifact, "--only-ours", "--splits", "--output", str(evaluation_path)])
-
-    # Record the published location rather than the temporary directory used for evaluation.
-    performance = json.loads(benchmark_path.read_text(encoding="utf-8"))
-    evaluation = json.loads(evaluation_path.read_text(encoding="utf-8"))
-    for metadata in (performance["tokenizer"], evaluation["tokenizers"]["ours"]):
-        metadata["tokenizer_dir"] = str(directory)
-        metadata["tokenizer_snapshot"] = str(directory / TOKENIZER_SNAPSHOT_FILENAME)
-    for path, report in ((benchmark_path, performance), (evaluation_path, evaluation)):
-        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv=None):
@@ -453,7 +435,7 @@ def main(argv=None):
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
     parser.add_argument("--skip-evaluation", action="store_true",
-                        help="Skip post-training regression tests and evaluation reports")
+                        help="Skip post-training tokenizer regression tests")
     parser.add_argument("--sample-xlsx-reference", type=Path,
                         help="Run the 1,000-row MiniMind Excel comparison after training")
     parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
@@ -625,7 +607,6 @@ def _train_or_reuse(args, directory, *, reserved_count):
         }
     directory.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
-    archive = None
     try:
         tokenizer.save(stage)
         with (stage / "token_bytes.pt").open("wb") as stream:
@@ -649,24 +630,16 @@ def _train_or_reuse(args, directory, *, reserved_count):
         )
         RustBPETokenizer.from_directory(stage)
         if not args.skip_evaluation:
-            run_post_training_evaluation(stage, directory, manifest["tokenizer_snapshot_sha256"])
-            archive_root = REPO_ROOT / EVALUATION_ARCHIVE
-            archive_root.mkdir(parents=True, exist_ok=True)
-            archive = Path(tempfile.mkdtemp(prefix=f"{identity[:12]}-", dir=archive_root))
-            for name in ("training_manifest.json", *EVALUATION_REPORTS):
-                shutil.copyfile(stage / name, archive / name)
+            run_tokenizer_regression_tests()
         if directory.exists():
             raise FileExistsError(directory)
         os.rename(stage, directory)
     except BaseException:
         shutil.rmtree(stage)
-        if archive is not None:
-            shutil.rmtree(archive)
         raise
     tokenizer = RustBPETokenizer.from_directory(directory)
     print(json.dumps({"status": "trained", "directory": str(directory), "identity_sha256": identity,
                       "sampled": sampled, "vocabulary_diagnostics": diagnostics,
-                      "evaluation_archive": archive.relative_to(REPO_ROOT).as_posix() if archive else None,
                       **tokenizer_artifact_info(tokenizer)}, ensure_ascii=False))
     return 0
 

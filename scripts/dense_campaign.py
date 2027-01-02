@@ -112,8 +112,6 @@ def run(args):
             raise ValueError("Trained vocabulary differs from the configured size")
         tokenizer_sha = tokenizer_sha256(actual)
         env["NANOCHAT_TOKENIZER_SHA256"] = tokenizer_sha
-        call("eval.tok_eval", "--only-ours", "--splits", "val", "--dataset-path", dataset,
-             "--tokenizer-dir", tokenizer, "--tokenizer-sha256", tokenizer_sha)
         if policy:
             call("scripts.pretraining_audit", "--dataset", dataset, "--tokenizer", tokenizer,
                  "--context", context, "--check-lccc-splits", "--output", root / "pretraining-audit.json")

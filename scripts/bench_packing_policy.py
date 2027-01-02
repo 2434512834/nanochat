@@ -10,7 +10,7 @@ from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bo
 from nanochat.tokenizer import RustBPETokenizer
 
 
-def pass_once(tokenizer, data, cache, policy, sequence_len, buffer_size):
+def pass_once(tokenizer, data, policy, sequence_len, buffer_size):
     start = perf_counter()
     totals = dict(batches=0, source_body_tokens_accepted=0, document_body_tokens=0,
                   supervised_tokens=0, padding_tokens=0, documents_started=0)
@@ -18,7 +18,6 @@ def pass_once(tokenizer, data, cache, policy, sequence_len, buffer_size):
         tokenizer, 1, sequence_len, "train", device="cpu", data_dir=data,
         tokenizer_batch_size=buffer_size, buffer_size=buffer_size,
         packing_policy=policy, independent_documents=True, finite=True,
-        tokenized_cache_dir=cache,
     )
     try:
         for _, targets, state, _ in loader:
@@ -40,7 +39,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-path", type=Path, required=True)
     parser.add_argument("--tokenizer-dir", type=Path, required=True)
-    parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sequence-len", type=int, default=128)
     parser.add_argument("--buffer-size", type=int, default=64)
@@ -51,12 +49,12 @@ def main(argv=None):
     tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
     report = dict(dataset_path=str(args.dataset_path.resolve()),
                   sequence_len=args.sequence_len, buffer_size=args.buffer_size,
-                  repeats=args.repeats, mode="finite CPU packing with warm persistent token cache",
+                  repeats=args.repeats, mode="finite CPU packing",
                   policies={})
     for policy in ("fifo_bestfit", "obfd"):
-        warm = pass_once(tokenizer, args.dataset_path, args.cache_dir, policy,
+        warm = pass_once(tokenizer, args.dataset_path, policy,
                          args.sequence_len, args.buffer_size)
-        runs = [pass_once(tokenizer, args.dataset_path, args.cache_dir, policy,
+        runs = [pass_once(tokenizer, args.dataset_path, policy,
                           args.sequence_len, args.buffer_size) for _ in range(args.repeats)]
         identities = {(run["source_body_tokens_accepted"], run["document_body_tokens"],
                        run["supervised_tokens"], run["documents_started"]) for run in [warm, *runs]}

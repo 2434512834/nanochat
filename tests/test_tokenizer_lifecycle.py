@@ -13,8 +13,6 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from eval.tok_eval import main as evaluate
-from eval.tokenizer_metrics import GOLD_DEFAULT, boundaries, document_metrics, gold
 from nanochat.checkpoint_manager import build_model, save_checkpoint
 from nanochat.engine import Engine
 from nanochat.gpt import GPT, GPTConfig
@@ -51,9 +49,11 @@ def test_ids_workers_checkpoint_and_inference(tmp_path, monkeypatch):
     torch.set_num_threads(1)
     original = RustBPETokenizer.train_from_iterator(iter(CONTROLLED), 384)
     original = original.with_instruction_tokens()
-    labels, _ = gold(GOLD_DEFAULT)
-    samples = [row["text"] for row in labels["samples"]]
-    samples += ["", "亲爱的 <|assistant_start|>！", "12345\t𠮷\r\n👩\u200d💻"]
+    samples = [
+        "中华人民共和国的首都是北京。",
+        "研究人員正在測試繁體中文分詞。",
+        "", "亲爱的 <|assistant_start|>！", "12345\t𠮷\r\n👩\u200d💻",
+    ]
     assert not any(text and text in row for text in samples for row in CONTROLLED)
     ids = [original.encode(text) for text in samples]
     original.save(tmp_path / "native")
@@ -215,27 +215,3 @@ def test_invalid_training_sources_and_sizes(tmp_path):
     with pytest.raises(SystemExit):
         train(["--dataset-path", str(root), "--output-dir", str(directory)])
     assert not directory.exists()
-
-
-def test_only_ours_evaluation_counts_all_batches_and_supports_empty_inputs(tmp_path, monkeypatch, capsys):
-    original = RustBPETokenizer.train_from_iterator(CONTROLLED, 384)
-    directory, data, report = (tmp_path / name for name in ("tokenizer", "data", "report.json"))
-    original.save(directory)
-    rows = ["你好  ", "", "第二个段落"]
-    make_split(data, "train", rows)
-    make_split(data, "val", ["", ""])
-    monkeypatch.setattr(RustBPETokenizer, "from_pretrained",
-                        lambda *_: pytest.fail("offline evaluation tried to load an external tokenizer"))
-    monkeypatch.setenv("NANOCHAT_TOKENIZER_DIR", str(tmp_path / "unrelated"))
-    assert evaluate(["--only-ours", "--dataset-path", str(data), "--tokenizer-dir", str(directory),
-                     "--tokenizer-sha256", tokenizer_sha256(original), "--output", str(report)]) == 0
-    rendered = capsys.readouterr().out
-    assert "Bytes/token" in rendered and "dataset-train" in rendered and "Chinese gold" in rendered
-    selected = json.loads(report.read_text())["tokenizers"]["ours"]
-    assert selected["tokenizer_mode"] == "bpe"
-    assert selected["documents"]["dataset-train"]["documents"] == 3
-    assert selected["documents"]["dataset-train"]["tokens"] == sum(len(original.encode(t)) for t in rows)
-    assert selected["documents"]["dataset-val"]["utf8_bytes_per_token"] is None
-    assert selected["chinese"]["roundtrip_success_rate"] == 1.0
-    assert document_metrics(original, [])["roundtrip_success_rate"] is None
-    assert boundaries(original, [])["roundtrip_success_rate"] is None
