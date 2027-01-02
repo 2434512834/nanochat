@@ -53,35 +53,46 @@ def iter_records(path: str | Path, options: Mapping[str, Any] | None = None) -> 
     path = Path(path)
     options = dict(options or {})
     source_format = detect_format(path, options.get("format"))
-    if source_format == "txt" and options.get("text_mode") == "full":
-        options["text_mode"] = "file"
     fields = text_fields(options)
     require_object = source_format in ("json", "jsonl") and ("text_field" in options or "text_columns" in options)
     record_type = options.get("record_type", "text")
     if record_type not in ("text", "dialogue_turns"):
         raise ValueError("record_type must be text or dialogue_turns")
 
+    with closing(iter_raw_records(path, options)) as items:
+        for item in items:
+            if item.error:
+                yield item
+                continue
+            raw = item.raw
+            if source_format == "txt" and options.get("text_mode", "line") == "line":
+                raw = raw.rstrip("\r\n")
+            try:
+                if require_object and not isinstance(raw, Mapping):
+                    raise ValueError("Expected a JSON object with the configured text fields")
+                text, turns = _normalize_record(raw, fields, record_type)
+            except ValueError as exc:
+                yield DatasetRecord(path, item.position, item.raw, error=str(exc))
+            else:
+                yield DatasetRecord(path, item.position, item.raw, text=text, turns=turns)
+
+
+def iter_raw_records(path: str | Path, options: Mapping[str, Any] | None = None) -> Iterator[DatasetRecord]:
+    """Decode formats and report source positions without mapping business fields."""
+    path = Path(path)
+    options = dict(options or {})
+    source_format = detect_format(path, options.get("format"))
+    if source_format == "txt" and options.get("text_mode") == "full":
+        options["text_mode"] = "file"
     try:
         with closing(_read_file(path, source_format, options)) as items:
             for item in items:
-                if item.error is not None:
-                    fatal = item.position is None or source_format == "parquet"
-                    if (source_format == "json" and options.get("json_layout") != "lines"
-                            and item.error not in ("JSON record contains a duplicate object key", JSON_RECORD_TOO_DEEP)):
-                        fatal = True
-                    yield DatasetRecord(path, item.position, item.raw, error=item.error, fatal=fatal)
-                    continue
-                raw = item.raw
-                if source_format == "txt" and options.get("text_mode", "line") == "line":
-                    raw = raw.rstrip("\r\n")
-                try:
-                    if require_object and not isinstance(raw, Mapping):
-                        raise ValueError("Expected a JSON object with the configured text fields")
-                    text, turns = _normalize_record(raw, fields, record_type)
-                except ValueError as exc:
-                    yield DatasetRecord(path, item.position, item.raw, error=str(exc))
-                else:
-                    yield DatasetRecord(path, item.position, item.raw, text=text, turns=turns)
+                fatal = bool(item.error) and (
+                    item.position is None or source_format == "parquet"
+                    or (source_format == "json" and options.get("json_layout") != "lines"
+                        and item.error not in ("JSON record contains a duplicate object key", JSON_RECORD_TOO_DEEP))
+                )
+                yield DatasetRecord(path, item.position, item.raw, error=item.error, fatal=fatal)
     except (OSError, UnicodeError) as exc:
         yield DatasetRecord(path, None, error=f"Could not read dataset file: {exc}", fatal=True)
 
