@@ -9,7 +9,7 @@ from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_che
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.local_recipe import build, replay
 from nanochat.supervised_loss import coefficients_for_window, resolve_region_weights
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from scripts.audit_supervision import audit
 
 

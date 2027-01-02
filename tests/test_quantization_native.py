@@ -17,7 +17,7 @@ from nanochat.quantization.codec import encode, decode, activation, NF4, pack4, 
 from nanochat.quantization.linear import Packed, convert, selection
 from nanochat.quantization.cache import PackedCache
 from nanochat.quantization.qat import STE, FakeLinear
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 C = Policy(enabled=True, method="rtn")
 

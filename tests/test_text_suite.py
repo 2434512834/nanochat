@@ -345,7 +345,7 @@ def test_perf_regression():
 def test_bounded_bucket_padding():
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.engine import Engine
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     tok = make_tokenizer()
     cfg = GPTConfig(

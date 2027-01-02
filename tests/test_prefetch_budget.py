@@ -77,7 +77,7 @@ def test_base_under_full_shared_budget(tmp_path, monkeypatch):
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit as online
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     monkeypatch.setattr(prefetch_budget.Budget, "directory", tmp_path/"leases")
     monkeypatch.setattr(prefetch_budget, "limits", lambda: (MiB, MiB))

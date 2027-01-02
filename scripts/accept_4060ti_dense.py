@@ -293,8 +293,7 @@ def run(args):
         raise SystemExit("GPU or data preflight failed. See status.json.")
 
     def tokenizer():
-        from nanochat.tokenizer import get_tokenizer, tokenizer_artifact_info
-        from nanochat.tokenizer_config import TokenizerTrainingConfig
+        from nanochat.tokenizer import TokenizerTrainingConfig, get_tokenizer, tokenizer_artifact_info
 
         policy = TokenizerTrainingConfig.from_mapping(config["tokenizer"])
         directory = root / "tokenizer"

@@ -13,7 +13,7 @@ import pytest
 
 from nanochat.campaign import Campaign
 from nanochat.checkpoint_manager import tokenizer_sha256
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from data.verifiable_tasks import write_dataset
 
 

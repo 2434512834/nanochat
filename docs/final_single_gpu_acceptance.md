@@ -71,7 +71,7 @@ NANOCHAT_OFFLINE=1 HF_HUB_OFFLINE=1 WANDB_MODE=disabled OMP_NUM_THREADS=1 \
   --device cuda --compute-dtype bfloat16 --compat off --steps 100 --interrupt-step 50
 
 "$p" -m pytest -q tests/test_final_single_gpu_acceptance.py \
-  tests/test_accept_lccc_resume_contract.py tests/test_cloud_torch24_compat.py \
+  tests/test_accept_lccc_resume.py tests/test_cloud_torch24_compat.py \
   tests/test_eval_base_split.py tests/test_bench_data_context.py
 
 "$p" -m pytest --collect-only -q

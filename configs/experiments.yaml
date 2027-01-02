@@ -7,7 +7,7 @@ models:
     # The profile provides pre-RMSNorm, pre-RoPE learned Q/K norm and final RMSNorm.
     text_profile: minimind3
     sequence_len: 768
-    vocab_size: 6400
+    vocab_size: &minimind3_vocab_size 6400
     n_layer: 8
     n_embd: 768
     n_head: 8
@@ -55,7 +55,7 @@ tokenizers:
     artifact: data-local/minimind3_64m_zero/official-tokenizer.json
     type: bpe
     pre_tokenizer: ByteLevel
-    vocab_size: 6400
+    vocab_size: *minimind3_vocab_size
     bos_token_id: 1
     eos_token_id: 2
     pad_token_id: 0
@@ -64,11 +64,12 @@ tokenizers:
   minimind3_zero_native:
     artifact: data-local/minimind3_64m_zero/tokenizer/tokenizer.json
     chat_template: nanochat
-    vocab_size: 6400
+    vocab_size: *minimind3_vocab_size
     fit:
       dataset: minimind3_mini
       seed: 42
       doc_cap: 10000
+      # Keep the sampling budget used to build this experiment's existing vocabulary.
       max_chars: 100000000
       quota_field: source_id
       quotas: {pretrain: 0.5, sft: 0.5}

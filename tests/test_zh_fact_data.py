@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 
 import pytest
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from zh_test_helpers import last_reply, read_training_rows
 
 from data.zh_skills.fact_binding import SKILLS, TASK, group

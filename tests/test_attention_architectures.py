@@ -16,7 +16,7 @@ from nanochat.mla import MultiHeadLatentAttention
 from nanochat.model_config import bind_model_config, parse_model_config
 from scripts.model_scale import preview_model
 from scripts.training_cli import base_parser
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def _preview(name, vocab_size=32):

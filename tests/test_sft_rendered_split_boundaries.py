@@ -6,7 +6,7 @@ from data.session_identity import session_hash
 from scripts.chat_sft_core import ConversationPacker
 from scripts.sft_admission import reject_rendered_overlap, verify_lccc_rendered_overlap
 from tasks.lccc import classify_lccc_turns, render_lccc_conversation
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 @pytest.fixture

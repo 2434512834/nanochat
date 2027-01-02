@@ -10,7 +10,35 @@ from time import perf_counter
 import pyarrow.parquet as pq
 
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS, tokenizer_sha256
-from scripts.bench_tokenizer_zh import PROBES, text_metrics
+
+
+PROBES = {
+    "chinese": ["今天天气不错，我们去江边散步吧。", "请帮我把下面这段话改得简短一些。", "青山遮不住，毕竟东流去。"],
+    "mixed": ["请在 CPU 上跑 Python 3.12，路径是 /tmp/模型_v2。", "Don't stop！测试 API、C++ 和 GPT-4。", "上海Shanghai站开往 Beijing 的 G12"],
+    "digits": ["00002468013579", "１２３４５６７８９０", "٣١٤١٥٩٢٦٥٣", "2026-12-24 08:01:05，价格 ¥1,234.50，误差±0.01%"],
+    "punctuation": ["“真的吗？！”《春天》……——【注】", "¡Hola!?!:;\"'[](){}<>\\|/@#%", "中文，。！？、；：「」…—~"],
+    "unicode": ["𠮷野家，龘，㐀，禰󠄀", "e\u0301|é|हिन्दी|العربية", "👩🏽‍💻👨‍👩‍👧‍👦🇨🇳🏳️‍🌈", "\x00\t\r\n \u3000\u200b\ufeff", "\ufffd"],
+    "literal_controls": [f"中A7{symbol}。B" for symbol in SPECIAL_TOKEN_IDS],
+    "empty": [""],
+}
+
+
+def text_metrics(tok, texts):
+    ids = tok.encode(texts, num_threads=1)
+    reserved = set(SPECIAL_TOKEN_IDS.values())
+    for text, row in zip(texts, ids, strict=True):
+        if (reserved.intersection(row) or tok.encode(text) != row or tok.decode(row) != text
+                or "".join(tok.decode_stream(row)) != text
+                or b"".join(tok.decode_single_token_bytes(i) for i in row) != text.encode("utf-8")):
+            raise ValueError("Ordinary token, batch, stream or byte round-trip mismatch")
+    size = sum(len(text.encode("utf-8")) for text in texts)
+    tokens = sum(map(len, ids))
+    chars = sum(map(len, texts))
+    return dict(documents=len(texts), round_trips=len(ids), utf8_bytes=size, codepoints=chars,
+                tokens=tokens, tokens_per_doc=tokens / len(texts),
+                tokens_per_codepoint=tokens / chars if chars else None,
+                bytes_per_token=size / tokens if tokens else None,
+                token_reduction_vs_bytes=1 - tokens / size if size else None)
 
 
 def validation_texts(root):

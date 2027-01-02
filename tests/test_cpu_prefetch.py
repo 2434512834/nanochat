@@ -9,7 +9,7 @@ import torch
 
 from nanochat import prefetch
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit as online
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def test_ring_wraparound_and_rank_budget():

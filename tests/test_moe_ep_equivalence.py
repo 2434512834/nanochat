@@ -16,7 +16,7 @@ from nanochat.model_config import bind_model_config
 from nanochat.training_config import base_batch_lr_scale
 from nanochat.training_routes.experts import SparseExperts, finish_routing
 from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def independent_route(layer, inputs, report=False):

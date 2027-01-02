@@ -14,7 +14,7 @@ from scripts.accept_real_cpt_cache import main as verify_real_cpt_cache
 from scripts.accept_real_long_context import _coverage
 from scripts.bench_data_context import _cases, _input, real_recall_probe, recall_probe
 from scripts.train_retrieval_curriculum import _training_pool, pair_hash, pair_partitions
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 class Recorder:

@@ -17,7 +17,7 @@ from nanochat.checkpoint_manager import (
     CheckpointError, find_last_step, load_checkpoint_with_tokenizer, load_optimizer_checkpoint, save_checkpoint,
 )
 from nanochat.gpt import GPT, GPTConfig
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 _RUN_SFT = """

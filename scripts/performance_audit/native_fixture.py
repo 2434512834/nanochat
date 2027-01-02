@@ -40,7 +40,7 @@ def main():
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
-        from tokenizer_test_helpers import make_tokenizer
+        from training_fixtures import make_tokenizer
     except ImportError as error:
         parser.error(f"add tests to PYTHONPATH to reuse the verified repository fixture ({error})")
     args.directory.mkdir(parents=True, exist_ok=False)

@@ -14,7 +14,7 @@ import pytest
 import torch.distributed as dist
 
 from nanochat import dataloader
-from tokenizer_test_helpers import SyntheticTokenizer
+from training_fixtures import SyntheticTokenizer
 
 
 def _gloo_config_worker(rank, init_file, data_dir, result_dir, case):

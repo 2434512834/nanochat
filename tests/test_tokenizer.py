@@ -1,5 +1,5 @@
 """
-Test the tokenizer: BPE round-trips, special tokens, and conversation rendering.
+Test BPE round-trips, Chinese text, tokenizer snapshots, and conversation rendering.
 Trains a tiny throwaway tokenizer in-process so the test is hermetic
 (no dependency on ~/.cache/nanochat).
 
@@ -9,17 +9,22 @@ python -m pytest tests/test_tokenizer.py -v
 import hashlib
 import json
 import pickle
+from dataclasses import asdict
 
 import pytest
 import tiktoken
 import torch
 
-from nanochat.context_policy import ContextPolicy, render_completion_prompt
 from nanochat import tokenizer as tokenizer_module
+from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer, save_checkpoint
+from nanochat.context_policy import ContextPolicy, render_completion_prompt
+from nanochat.gpt import GPT
 from nanochat.tokenizer import (
-    RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes, render_complete_assistant_prefix,
+    RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN, get_token_bytes, get_tokenizer,
+    get_tokenizer_dir, render_complete_assistant_prefix,
 )
 from tasks.lccc import render_lccc_conversation
+from test_checkpoint_manager import small_config
 
 # a small corpus is enough to exercise the BPE machinery
 CORPUS = [
@@ -243,7 +248,7 @@ def test_snapshot_rejects_unsupported_version(tokenizer, field, version):
 
 
 def test_snapshot_publish_is_immutable_and_interruption_leaves_no_partial_file(tokenizer, tmp_path, monkeypatch):
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     tokenizer.save(tmp_path)
     original = tokenizer.to_snapshot_bytes()
@@ -651,3 +656,82 @@ def test_cli_next_turn_preserves_generated_special_tokens(tokenizer):
     actual = tokenizer.render_next_turn("And now?", history_tokens=history)
     assert actual[:len(history)] == history
     assert actual[len(history):] == tokenizer.render_next_turn("And now?")[1:]
+
+
+# Chinese text and tokenizer snapshot compatibility
+
+
+CHINESE_EXAMPLES = (
+    "我爱吃苹果", "中华人民共和国", "人工智能正在改变世界", "我在北京大学学习",
+    "机器学习和深度学习", "自然语言处理", "今天的天气很好。",
+    "我爱吃苹果，苹果很好吃。", "我正在使用Python编程", "模型的词表大小为32768",
+    "你好，世界！🌍",
+)
+
+
+@pytest.fixture(scope="module")
+def chinese_tokenizer():
+    corpus = (["我爱吃苹果", "苹果很好吃", "我在北京大学学习", "人工智能正在改变世界"] * 100
+              + list(CHINESE_EXAMPLES) * 20 + ["Python代码 32768\r\nEmoji🌍 \ufffd", "\ufffd"] * 20)
+    return RustBPETokenizer.train_from_iterator(iter(corpus), 1024)
+
+
+@pytest.mark.parametrize("text", CHINESE_EXAMPLES + ("", "def f(x):\n  return 3", "A  B\r\nC\t", "\ufffd"))
+def test_boundaries_batch_snapshot_and_lossless_roundtrip(chinese_tokenizer, text, tmp_path):
+    tok = chinese_tokenizer
+    ids = tok.encode(text)
+    assert tok.encode([text], num_threads=2) == [ids]
+    assert tok.decode(ids) == "".join(tok.decode_stream(ids)) == text
+    assert b"".join(tok.decode_single_token_bytes(i) for i in ids) == text.encode()
+    tok.save(tmp_path)
+    restored = RustBPETokenizer.from_directory(tmp_path)
+    assert restored.encode(text) == ids
+    assert restored.to_snapshot_bytes() == tok.to_snapshot_bytes()
+
+
+def test_unseen_character_falls_back_to_bytes(chinese_tokenizer):
+    tok = chinese_tokenizer
+    unseen = "\ue000"
+    assert tok.encode(unseen) == list(unseen.encode("utf-8"))
+    assert tok.decode(tok.encode(unseen)) == unseen
+
+
+def test_byte_visualization_distinguishes_real_replacement(chinese_tokenizer):
+    tok = chinese_tokenizer
+    incomplete = tok.enc._mergeable_ranks[b"\xe4"]
+    assert tok.id_to_token(incomplete) == "\\xe4"
+    assert "\\xe4" in tok.visualize_tokenization([incomplete], [1])
+    replacement = tok.enc._mergeable_ranks.get("\ufffd".encode())
+    assert replacement is not None
+    assert tok.id_to_token(replacement) == "\ufffd"
+    assert "\ufffd" in tok.visualize_tokenization([replacement], [0])
+
+
+def test_explicit_tokenizer_directory_and_sha_binding(chinese_tokenizer, tmp_path, monkeypatch):
+    directory = tmp_path / "new-vocab"
+    chinese_tokenizer.save(directory)
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path / "old-base"))
+    monkeypatch.setenv("NANOCHAT_TOKENIZER_DIR", str(directory))
+    assert get_tokenizer_dir() == directory.resolve()
+    assert get_tokenizer().encode(CHINESE_EXAMPLES[0]) == chinese_tokenizer.encode(CHINESE_EXAMPLES[0])
+    monkeypatch.setenv("NANOCHAT_TOKENIZER_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="fingerprint"):
+        get_tokenizer()
+
+
+def test_new_chinese_snapshot_stays_bound_to_checkpoint(chinese_tokenizer, tmp_path):
+    config = small_config(chinese_tokenizer)
+    model = GPT(config)
+    model.init_weights()
+    save_checkpoint(tmp_path, 1, model.state_dict(), None,
+                    {"model_config": asdict(config)}, tokenizer=chinese_tokenizer)
+    _, _, metadata, loaded = load_checkpoint_with_tokenizer(tmp_path, 1, torch.device("cpu"))
+    assert metadata["tokenizer"]["sha256"] == hashlib.sha256(chinese_tokenizer.to_snapshot_bytes()).hexdigest()
+    assert loaded.to_snapshot_bytes() == chinese_tokenizer.to_snapshot_bytes()
+    assert loaded.encode(CHINESE_EXAMPLES[0]) == chinese_tokenizer.encode(CHINESE_EXAMPLES[0])
+
+
+def test_chinese_tokenizer_pickles_for_dataloader_workers(chinese_tokenizer):
+    restored = pickle.loads(pickle.dumps(chinese_tokenizer))
+    assert restored.to_snapshot_bytes() == chinese_tokenizer.to_snapshot_bytes()
+    assert restored.encode(list(CHINESE_EXAMPLES)) == chinese_tokenizer.encode(list(CHINESE_EXAMPLES))

@@ -8,7 +8,7 @@ from experiments.instruction_comparison.evaluation import answer_overlap, tokeni
 from experiments.instruction_comparison.training import WindowSampler, batch_slots, encode
 from nanochat.reasoning.instruction_normalization import ARM_WEIGHTS, TASKS, supervision_rows
 from nanochat.supervised_loss import task_ce_sums, task_window_coefficients
-from tests.tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def test_report_distinguishes_seen_targets_and_inherited_vocab():

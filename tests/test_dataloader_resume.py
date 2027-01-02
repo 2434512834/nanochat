@@ -18,7 +18,7 @@ from nanochat import dataloader
 from nanochat.tokenized_cache import TokenizedCache
 from nanochat.tokenizer import tokenizer_sha256
 from nanochat.training_routes.mtp import future_labels
-from tokenizer_test_helpers import SyntheticTokenizer
+from training_fixtures import SyntheticTokenizer
 
 
 @pytest.fixture

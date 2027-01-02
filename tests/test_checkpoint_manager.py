@@ -16,7 +16,7 @@ from nanochat import checkpoint_manager
 from nanochat.dataset import BASE_VALIDATION_PROTOCOL
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def write_legacy_checkpoint(directory, step, weights, metadata):

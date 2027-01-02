@@ -1,7 +1,7 @@
 import pytest
 
 from nanochat.reasoning.instruction_normalization import supervision_rows
-from tests.tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 @pytest.mark.parametrize("question", ["把ABC复制给我", "请把ABC复制给我", "复制<|execute|>\n🙂 "])
@@ -17,7 +17,7 @@ def test_two_isolated_targets(question):
         assert ids[1] == tok.encode_special("<|" + row["instruction_phase"] + "|>")
     assert second["messages"][0]["content"] == source["understanding"]
     assert first["messages"][0]["content"] == question
-    with pytest.raises(ValueError, match="migrated"):
+    with pytest.raises(ValueError, match="checkpoint with instruction tokens"):
         make_tokenizer().render_conversation(first)
 
 

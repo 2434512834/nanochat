@@ -12,7 +12,7 @@ from data.zh_skills.revision import _review, publish_revisions
 from eval.zh_scoring import load_rows
 from nanochat.training_routes.encoding import encode_row
 from scripts import review_zh
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from zh_test_helpers import last_reply
 
 

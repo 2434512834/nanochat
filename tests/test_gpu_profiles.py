@@ -171,7 +171,7 @@ def test_4060_sft_resume_still_uses_the_saved_fa2_backend(tmp_path, monkeypatch)
     from nanochat.chat_protocol import SFT_RESUME_VERSION, chat_protocol_record, chat_resume_binding
     from nanochat.checkpoint_manager import build_model, save_checkpoint, tokenizer_sha256
     from nanochat.model_config import bind_model_config
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     tokenizer = make_tokenizer()
     config = GPTConfig(n_layer=1, n_head=1, n_kv_head=1, n_embd=32,
@@ -208,7 +208,7 @@ def test_native_cpt_uses_and_checkpoints_implicit_4060_backend(tmp_path, monkeyp
     from nanochat.checkpoint_manager import build_model, save_checkpoint
     from nanochat.model_config import bind_model_config
     from scripts import stage_train
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     tokenizer = make_tokenizer()
     config = GPTConfig(n_layer=1, n_head=1, n_kv_head=1, n_embd=32,

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from eval.capability_evaluation import compare, evaluate, score_text
 from nanochat.agent.inference import ModelResponder
 from nanochat.training_ops.learning import diagnose
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def test_malformed_json_wrong_type_and_numeric_boundary():

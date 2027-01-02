@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 from nanochat.checkpoint_manager import load_checkpoint_with_tokenizer
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 _RUN_BASE = """

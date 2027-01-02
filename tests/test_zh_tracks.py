@@ -12,7 +12,7 @@ from nanochat.rewards import score, validate
 from nanochat.training_routes.admission import parse_training_row
 from scripts.zh_curriculum import freeze, select_tracks
 from scripts.zh_post import compile_post
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from zh_test_helpers import read_training_rows
 
 

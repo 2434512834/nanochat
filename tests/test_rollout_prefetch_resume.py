@@ -5,7 +5,7 @@ import pytest
 
 from nanochat.rollout import sample_group, stream_groups
 from nanochat.training_routes.stage_options import rollout_resume_settings
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def test_depth_changes_keep_all_non_scheduler_settings():

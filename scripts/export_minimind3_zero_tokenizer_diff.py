@@ -80,9 +80,10 @@ def export(corpus, tokenizer_dir, official_path, output):
         raise ValueError("MiniMind tokenizer differs from the pinned official release")
     native = RustBPETokenizer.from_directory(tokenizer_dir)
     official = Tokenizer.from_file(str(official_path))
-    if native.get_vocab_size() != 6400 or official.get_vocab_size() != 6400:
-        raise ValueError("Expected two 6400-entry tokenizers")
-    native_bytes = {index: native.decode_single_token_bytes(index) for index in range(6400)}
+    vocab_size = official.get_vocab_size()
+    if native.get_vocab_size() != vocab_size:
+        raise ValueError(f"Expected native vocabulary to match the pinned official size of {vocab_size}")
+    native_bytes = {index: native.decode_single_token_bytes(index) for index in range(vocab_size)}
     reference_bytes = official_token_bytes(official_path, official)
     native_ids = {value: index for index, value in native_bytes.items()}
     comparable = {index: native_ids.get(value, -1) for index, value in reference_bytes.items()}

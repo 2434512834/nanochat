@@ -18,7 +18,7 @@ import torch.multiprocessing as mp
 
 from nanochat import checkpoint_manager
 from nanochat.gpt import GPTConfig
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, optimizer_fixture
 
 

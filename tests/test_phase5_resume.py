@@ -14,7 +14,7 @@ import torch
 from nanochat import checkpoint_manager as cm, dataloader
 from nanochat.checkpoint_retention import plan_checkpoint_retention
 from test_checkpoint_manager import base_resume_metadata, checkpoint_weights_fixture, optimizer_fixture, small_config
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 def _feed(root, tokenizer, state=None, *, finite=False):

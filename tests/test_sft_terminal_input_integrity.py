@@ -7,7 +7,7 @@ import pytest
 
 from nanochat.checkpoint_manager import find_last_step, load_checkpoint_with_tokenizer
 import test_sft_trajectory as trajectory
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 
 
 _MUTATE_INPUT = """

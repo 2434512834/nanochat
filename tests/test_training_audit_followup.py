@@ -137,7 +137,7 @@ def test_sft_report_requires_data_counts_qualification_and_configured_suites():
 def test_indexed_answer_region_marks_only_aligned_assistant_content(kind, content, answer, verifiable):
     from nanochat.reasoning.protocol import REGION_IDS
     from scripts.chat_sft_core import mark_verifiable_answer
-    from tokenizer_test_helpers import make_tokenizer
+    from training_fixtures import make_tokenizer
 
     tokenizer = make_tokenizer(merges=False)
     end = tokenizer.encode_special("<|assistant_end|>")

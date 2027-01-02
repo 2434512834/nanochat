@@ -69,8 +69,7 @@ def run(args):
 
     from nanochat.campaign import Campaign
     from nanochat.run_identity import source_fingerprint
-    from nanochat.tokenizer import get_tokenizer, tokenizer_sha256
-    from nanochat.tokenizer_config import TokenizerTrainingConfig
+    from nanochat.tokenizer import TokenizerTrainingConfig, get_tokenizer, tokenizer_sha256
     from scripts.dense_budget import capacity
 
     suite, policy = sealed_inputs(args.suite, args.quality_policy, args.split_audit)

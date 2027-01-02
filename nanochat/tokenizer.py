@@ -13,6 +13,7 @@ import re
 import stat
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from importlib.metadata import version
 from io import BytesIO
@@ -22,6 +23,7 @@ from tempfile import NamedTemporaryFile
 
 
 from nanochat import chat_protocol
+from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
 SPECIAL_TOKEN_IDS = {
     "<|bos|>": 256,
@@ -111,6 +113,53 @@ MAX_PATTERN_BYTES = 4096
 _MAX_MANIFEST_BYTES = 4 * 1024**2
 _TIKTOKEN_VERSION = "0.11.0"  # Tested encoder version pinned in uv.lock.
 TOKENIZER_MODES = ("bpe",)
+
+
+def read_tokenizer_config(path):
+    import yaml
+
+    try:
+        document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise ValueError(f"Invalid tokenizer YAML in {path}: {error}") from error
+    if not isinstance(document, dict) or "tokenizer" not in document:
+        raise ValueError(f"Missing tokenizer mapping in {path}")
+    return document["tokenizer"]
+
+
+@dataclass(frozen=True)
+class TokenizerTrainingConfig:
+    """Defaults and validation shared by tokenizer training entry points."""
+
+    mode: str = "bpe"
+    vocab_size: int = DEFAULT_VOCAB_SIZE
+    max_chars: int = 2_000_000_000
+    doc_cap: int = 10_000
+    seed: int = 42
+
+    def __post_init__(self):
+        if self.mode not in TOKENIZER_MODES:
+            raise ValueError(f"Invalid tokenizer mode {self.mode!r}; choose bpe")
+        minimum = _BYTE_VOCAB_SIZE + len(SPECIAL_TOKEN_IDS)
+        if type(self.vocab_size) is not int or self.vocab_size < minimum:
+            raise ValueError(f"Tokenizer vocabulary size must be an integer of at least {minimum}")
+        if any(type(value) is not int or value < 1 for value in (self.max_chars, self.doc_cap)):
+            raise ValueError("Tokenizer max_chars and doc_cap must be positive integers")
+        if type(self.seed) is not int:
+            raise ValueError("Tokenizer seed must be an integer")
+
+    @classmethod
+    def from_mapping(cls, values):
+        if not isinstance(values, dict):
+            raise ValueError("tokenizer must contain a YAML mapping")
+        unknown = values.keys() - cls.__dataclass_fields__.keys()
+        if unknown:
+            raise ValueError(f"Unknown tokenizer settings {sorted(map(str, unknown))}")
+        return cls(**values)
+
+    @classmethod
+    def from_yaml(cls, path):
+        return cls.from_mapping(read_tokenizer_config(path))
 
 
 def tokenizer_behavior(mode):
@@ -294,7 +343,7 @@ class RustBPETokenizer:
         return type(self)(enc, _BOS_TOKEN, versions=self.get_encoding_versions())
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size, *, mode=None):
+    def train_from_iterator(cls, text_iterator, vocab_size=DEFAULT_VOCAB_SIZE, *, mode=None):
         if mode is not None and mode not in TOKENIZER_MODES:
             raise ValueError(f"Invalid tokenizer mode {mode!r}.")
         special_tokens = dict(SPECIAL_TOKEN_IDS)

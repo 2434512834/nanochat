@@ -25,12 +25,10 @@ from nanochat.dataset import DATASET_SPLITS, _dataset_directories, _parquet_file
 from nanochat.tokenizer import (
     CHAT_TOKENS,
     ISN_TOKENS, MULTIMODAL_TOKENS, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKENS,
-    TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
-    get_token_bytes, get_tokenizer_dir, legacy_special_token_layout, read_tokenizer_manifest,
+    TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME, TokenizerTrainingConfig, _BYTE_VOCAB_SIZE,
+    get_token_bytes, get_tokenizer_dir, legacy_special_token_layout, read_tokenizer_config, read_tokenizer_manifest,
     tokenizer_artifact_info, tokenizer_behavior,
 )
-from nanochat.tokenizer_config import TokenizerTrainingConfig, read_tokenizer_config
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
 
 
 MANIFEST_VERSION = 2
@@ -398,16 +396,21 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="YAML run configuration containing a tokenizer mapping")
     parser.add_argument("--dataset-root-id", action="append",
                         help="Portable logical root ID, repeated in --dataset-path order")
-    parser.add_argument("--max-chars", type=int, help="Maximum training characters (default: 2B)")
-    parser.add_argument("--doc-cap", type=int, help="Maximum characters per document (default: 10,000)")
-    parser.add_argument("--vocab-size", type=int, help=f"Vocabulary size (default: {DEFAULT_VOCAB_SIZE})")
+    parser.add_argument("--max-chars", type=int,
+                        help=f"Maximum training characters (default: {TokenizerTrainingConfig.max_chars:,})")
+    parser.add_argument("--doc-cap", type=int,
+                        help=f"Maximum characters per document (default: {TokenizerTrainingConfig.doc_cap:,})")
+    parser.add_argument("--vocab-size", type=int,
+                        help=f"Vocabulary size (default: {TokenizerTrainingConfig.vocab_size:,})")
     parser.add_argument("--chat-tokens", action="store_true", help="Reserve markers for the extended chat protocol")
     parser.add_argument("--instruction-tokens", action="store_true",
                         help="Reserve two logical IDs for ISN in a new tokenizer")
     parser.add_argument("--multimodal-tokens", action="store_true",
                         help="Reserve seven vision and audio markers in a new tokenizer")
-    parser.add_argument("--mode", choices=TOKENIZER_MODES, help="Tokenizer mode (default: bpe)")
-    parser.add_argument("--seed", type=int, help="Seed for shuffling and choosing document windows (default: 42)")
+    parser.add_argument("--mode", choices=TOKENIZER_MODES,
+                        help=f"Tokenizer mode (default: {TokenizerTrainingConfig.mode})")
+    parser.add_argument("--seed", type=int,
+                        help=f"Seed for shuffling and choosing document windows (default: {TokenizerTrainingConfig.seed})")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
     parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
@@ -425,7 +428,7 @@ def main(argv=None):
         reserved_count = (len(ISN_TOKENS) if args.instruction_tokens else 0)
         reserved_count += len(MULTIMODAL_TOKENS) if args.multimodal_tokens else 0
         reserved_count += len(CHAT_TOKENS) if args.chat_tokens else 0
-        min_vocab_size = 256 + len(SPECIAL_TOKENS) + reserved_count
+        min_vocab_size = _BYTE_VOCAB_SIZE + len(SPECIAL_TOKENS) + reserved_count
         if config.vocab_size < min_vocab_size:
             raise ValueError(f"Tokenizer vocabulary size must be at least {min_vocab_size} with the selected markers")
     except (OSError, ValueError) as error:

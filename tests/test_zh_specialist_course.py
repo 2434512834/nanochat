@@ -15,7 +15,7 @@ from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.local_recipe import replay
 from nanochat.training_routes.admission import parse_training_row, reward_question_key, rlvr_messages
 from scripts import sft_cycle, zh_curriculum
-from tokenizer_test_helpers import make_tokenizer
+from training_fixtures import make_tokenizer
 from zh_test_helpers import read_training_rows
 
 
