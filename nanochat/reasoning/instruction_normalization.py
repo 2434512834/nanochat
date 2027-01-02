@@ -8,7 +8,7 @@ def phase_id(tokenizer, phase):
     if phase not in ("understand", "execute"):
         raise ValueError("Expected understand or execute instruction_phase")
     if not set(ISN_TOKENS) <= tokenizer.get_special_tokens():
-        raise ValueError("ISN needs a checkpoint migrated to tokenizer registry v2")
+        raise ValueError("ISN needs a checkpoint with instruction tokens")
     return tokenizer.encode_special(f"<|{phase}|>")
 
 

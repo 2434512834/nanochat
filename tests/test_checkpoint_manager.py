@@ -307,9 +307,9 @@ def test_checkpoints_share_snapshot_and_transfer_between_stages(tmp_path, monkey
     snapshot_path = base / "tokenizers" / f"{digest}.json"
     assert list((base / "tokenizers").glob("*.json")) == [snapshot_path]
     snapshot = json.loads(snapshot_path.read_bytes())
-    assert snapshot["format_version"] == 2
+    assert snapshot["format_version"] == 3
     assert snapshot["encoding_behavior_version"] == 2
-    assert snapshot["special_token_registry_version"] == 1
+    assert "special_token_registry_version" not in snapshot
     assert snapshot["bos_token_id"] == 256
 
     def unexpected_global_tokenizer():

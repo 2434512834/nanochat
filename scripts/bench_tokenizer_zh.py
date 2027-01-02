@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 from data.parquet.quality import sha256_file as digest
 from eval.tokenizer_metrics import underfill_reason
 from nanochat.tokenizer import (
-    RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN, TOKENIZER_MODES, tokenizer_behavior,
+    RustBPETokenizer, SPECIAL_TOKEN_IDS, SPLIT_PATTERN, TOKENIZER_MODES, tokenizer_behavior,
 )
 from scripts.tok_train import SAMPLED_TEXT_STREAM_PREFIX
 from tasks.lccc import classify_lccc_turns
@@ -29,7 +29,7 @@ PROBES = {
     "digits": ["00002468013579", "１２３４５６７８９０", "٣١٤١٥٩٢٦٥٣", "2026-12-24 08:01:05，价格 ¥1,234.50，误差±0.01%"],
     "punctuation": ["“真的吗？！”《春天》……——【注】", "¡Hola!?!:;\"'[](){}<>\\|/@#%", "中文，。！？、；：「」…—~"],
     "unicode": ["𠮷野家，龘，㐀，禰󠄀", "e\u0301|é|हिन्दी|العربية", "👩🏽‍💻👨‍👩‍👧‍👦🇨🇳🏳️‍🌈", "\x00\t\r\n \u3000\u200b\ufeff", "\ufffd"],
-    "literal_controls": [f"中A7{symbol}。B" for symbol in SPECIAL_TOKEN_IDS_V1],
+    "literal_controls": [f"中A7{symbol}。B" for symbol in SPECIAL_TOKEN_IDS],
     "empty": [""],
 }
 
@@ -81,7 +81,7 @@ def sample(path, count, train_keys=None):
 
 def text_metrics(tok, texts):
     ids = tok.encode(texts, num_threads=1)
-    reserved = set(SPECIAL_TOKEN_IDS_V1.values())
+    reserved = set(SPECIAL_TOKEN_IDS.values())
     for text, row in zip(texts, ids, strict=True):
         if (reserved.intersection(row) or tok.encode(text) != row or tok.decode(row) != text
                 or "".join(tok.decode_stream(row)) != text
@@ -99,7 +99,7 @@ def text_metrics(tok, texts):
 
 def chat_metrics(tok, chats):
     total = supervised = turns = 0
-    special = SPECIAL_TOKEN_IDS_V1
+    special = SPECIAL_TOKEN_IDS
     for chat in chats:
         ids, mask = tok.render_conversation(chat)
         reference, expected = [special["<|bos|>"]], [0]
@@ -120,7 +120,7 @@ def chat_metrics(tok, chats):
 
 
 def verify(tok, texts, chats):
-    if any(tok.encode_special(k) != v for k, v in SPECIAL_TOKEN_IDS_V1.items()):
+    if any(tok.encode_special(k) != v for k, v in SPECIAL_TOKEN_IDS.items()):
         raise ValueError("Special token identity changed")
     probes = {label: text_metrics(tok, examples) for label, examples in PROBES.items()}
     multi = [c for c in chats if len(c["messages"]) >= 4]

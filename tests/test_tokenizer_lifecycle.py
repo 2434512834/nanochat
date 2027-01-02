@@ -188,7 +188,6 @@ def test_multimodal_markers_reserve_vocab_slots_and_round_trip(tmp_path, instruc
         args.append("--instruction-tokens")
     assert train(args) == 0
     tokenizer = RustBPETokenizer.from_directory(output)
-    assert tokenizer.registry_version == (4 if instruction_tokens else 3)
     assert tokenizer.get_vocab_size() == 280
     for token_id, marker in enumerate(MULTIMODAL_TOKENS, start=273):
         assert tokenizer.encode_special(marker) == token_id

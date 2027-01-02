@@ -7,7 +7,7 @@ import pytest
 from data.corpus_tags import classify
 from data.parquet.convert_to_parquet import convert_datasets
 from data.parquet.quality import normalized_hash, verify_manifest
-from nanochat.tokenizer import SPECIAL_TOKEN_IDS_V1
+from nanochat.tokenizer import SPECIAL_TOKEN_IDS
 from scripts.check_clean_dialogues import check
 from scripts.clean_dialogues import _assess, publish
 from scripts.pretraining_audit import reconcile
@@ -93,7 +93,7 @@ def test_training_filters_respect_turn_boundaries_and_visible_text(turns, reason
     assert _assess(text, turns, "", normalized_hash(text), {}, {})["reason"] == ""
 
 
-@pytest.mark.parametrize("marker", [*SPECIAL_TOKEN_IDS_V1, "<|system_start|>", "<|system_end|>"])
+@pytest.mark.parametrize("marker", [*SPECIAL_TOKEN_IDS, "<|system_start|>", "<|system_end|>"])
 def test_reserved_markers_inside_replies_are_isolated(marker):
     parts = ["问题", f"答复{marker}结尾"]
     text = "\n".join(parts)

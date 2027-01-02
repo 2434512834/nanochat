@@ -29,6 +29,7 @@ _DESCRIPTOR = {
     "supervise": ["assistant_text", "python_expression_and_markers", "assistant_end"],
     "ignore": ["bos", "user_turn", "assistant_start", "python_output_and_markers"],
     "extended_chat": {
+        # Historical descriptor entry retained for the checkpoint protocol fingerprint.
         "registry_versions": [5, 6, 7, 8],
         "system": "Dedicated start and end markers, all ignored",
         "tool_call": "Agent action envelope JSON as ordinary text between supervised call markers",
@@ -163,7 +164,10 @@ def _parse_tool_call(text):
 
 
 def supports_extended_chat(tokenizer):
-    return getattr(tokenizer, "registry_version", None) in _DESCRIPTOR["extended_chat"]["registry_versions"]
+    from nanochat.tokenizer import CHAT_TOKENS
+
+    get_special_tokens = getattr(tokenizer, "get_special_tokens", None)
+    return get_special_tokens is not None and set(CHAT_TOKENS).issubset(get_special_tokens())
 
 
 def read_tool_call(tokenizer, tokens):

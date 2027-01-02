@@ -30,7 +30,7 @@ def main(argv=None):
             p.add_argument("--seed",type=int,default=745)
             p.add_argument("--context",type=int,default=96)
             p.add_argument("--compute-dtype", choices=("float32", "bfloat16"), default="float32")
-            p.add_argument("--parent",type=Path,help="Common registry-v2 native checkpoint directory")
+            p.add_argument("--parent",type=Path,help="Common native checkpoint directory with instruction tokens")
             p.add_argument("--parent-step",type=int)
         if name in ("train","all","evaluate"):
             p.add_argument("--steps",type=int,required=True,help="Final scheduled update, unchanged on resume")

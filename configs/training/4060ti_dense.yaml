@@ -2,7 +2,6 @@ data:
   source_dir: data-local/raw/LCCC-base-split
   parquet_output_dir: data-local/4060ti-dense
 tokenizer:
-  mode: bpe
   vocab_size: 32768
   max_chars: 12000000
   doc_cap: 10000

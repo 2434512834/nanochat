@@ -128,7 +128,6 @@ def test_base_rejects_bad_schedule_before_allocating_model(
     import nanochat.tokenizer as tokenizer_module
 
     class MinimalTokenizer:
-        registry_version = None
         pretokenizer = None
 
         def to_snapshot_bytes(self):

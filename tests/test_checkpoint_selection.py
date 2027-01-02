@@ -11,7 +11,7 @@ import tiktoken
 from nanochat import checkpoint_manager as checkpoints
 from nanochat.checkpoint_selection import resolve_checkpoint
 from nanochat.inference import load_inference_model
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN, _FIXED_ENCODING_NAME
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS, SPLIT_PATTERN, _FIXED_ENCODING_NAME
 from test_checkpoint_manager import (base_resume_metadata, checkpoint_weights_fixture, make_tokenizer,
                                      optimizer_fixture, save, sft_resume_metadata, small_config)
 
@@ -302,12 +302,12 @@ def test_convert_model_uses_formal_selection_and_loads_export(tmp_path, monkeypa
 
 @pytest.mark.parametrize("vocab_size", [303, 13000, 32768])
 def test_training_result_only_prints_step_for_padded_and_unpadded_vocab(tmp_path, vocab_size):
-    first_merge = 256 + len(SPECIAL_TOKEN_IDS_V1)
+    first_merge = 256 + len(SPECIAL_TOKEN_IDS)
     ranks = {bytes([b]): b for b in range(256)}
     merges = islice(product(range(256), repeat=2), vocab_size - first_merge)
     ranks.update({bytes(pair): index for index, pair in enumerate(merges, start=first_merge)})
     tokenizer = RustBPETokenizer(tiktoken.Encoding(_FIXED_ENCODING_NAME, pat_str=SPLIT_PATTERN,
-                                                  mergeable_ranks=ranks, special_tokens=SPECIAL_TOKEN_IDS_V1),
+                                                  mergeable_ranks=ranks, special_tokens=SPECIAL_TOKEN_IDS),
                                  "<|bos|>")
     assert tokenizer.get_vocab_size() == vocab_size
     publish_base(tmp_path / "base_checkpoints" / "tiny", tokenizer=tokenizer)

@@ -9,7 +9,7 @@ from time import perf_counter
 
 import pyarrow.parquet as pq
 
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, tokenizer_sha256
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS, tokenizer_sha256
 from scripts.bench_tokenizer_zh import PROBES, text_metrics
 
 
@@ -26,7 +26,7 @@ def audit(dataset, directory):
     if tokenizer.get_vocab_size() != 16384:
         raise ValueError("Run 5 requires a vocabulary of 16384")
     actual_special = {name: tokenizer.encode_special(name) for name in sorted(tokenizer.get_special_tokens())}
-    if actual_special != SPECIAL_TOKEN_IDS_V1:
+    if actual_special != SPECIAL_TOKEN_IDS:
         raise ValueError("Unexpected special token mapping")
     texts = list(islice(validation_texts(dataset), 4000))
     if len(texts) != 4000:

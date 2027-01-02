@@ -2,13 +2,13 @@
 
 import tiktoken
 
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS_V1, SPLIT_PATTERN, _FIXED_ENCODING_NAME
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKEN_IDS, SPLIT_PATTERN, _FIXED_ENCODING_NAME
 
 
 def make_tokenizer(change=None, *, merges=True):
     ranks = {bytes([byte]): byte for byte in range(256)}
     if merges:
-        first = len(ranks) + len(SPECIAL_TOKEN_IDS_V1)
+        first = len(ranks) + len(SPECIAL_TOKEN_IDS)
         ranks.update({b"aa": first, b"bb": first + 1})
     pattern = SPLIT_PATTERN
     if change == "rank":
@@ -17,7 +17,7 @@ def make_tokenizer(change=None, *, merges=True):
         pattern = r"(?s).+"
     return RustBPETokenizer(tiktoken.Encoding(
         _FIXED_ENCODING_NAME, pat_str=pattern, mergeable_ranks=ranks,
-        special_tokens=SPECIAL_TOKEN_IDS_V1,
+        special_tokens=SPECIAL_TOKEN_IDS,
     ), "<|bos|>")
 
 

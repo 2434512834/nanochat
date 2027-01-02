@@ -85,8 +85,8 @@ def test_decode_stream_buffers_incomplete_utf8(tokenizer):
 
 @pytest.mark.parametrize(
     ("corpus", "target_vocab_size", "actual_vocab_size"),
-    [(CORPUS, 265, 265), (CORPUS, 280, 280), (["x"], 300, 265)],
-    ids=["minimum", "learned-merges", "short-corpus"],
+    [(CORPUS, 265, 265), (CORPUS, 280, 280), (["x"], 300, 265), (["x"], 262_145, 265)],
+    ids=["minimum", "learned-merges", "short-corpus", "large-target"],
 )
 def test_special_tokens(corpus, target_vocab_size, actual_vocab_size, tmp_path):
     tokenizer = RustBPETokenizer.train_from_iterator(iter(corpus), target_vocab_size)

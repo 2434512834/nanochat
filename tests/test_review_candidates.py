@@ -11,7 +11,7 @@ from data.review_candidates import Reject, convert, prompts
 from nanochat.chat_protocol import render_supervised_conversation
 from nanochat.local_recipe import replay
 from nanochat.reasoning.protocol import MODE_INSTRUCTIONS, REGION_IDS
-from nanochat.tokenizer import SPECIAL_TOKEN_IDS_V1
+from nanochat.tokenizer import SPECIAL_TOKEN_IDS
 from nanochat.training_ops.quality_index import QualityIndex
 from nanochat.training_ops.quality_rules import configuration
 from scripts.convert_candidates import _group, _index_questions, export, freeze, main, scan
@@ -29,7 +29,7 @@ class Tokenizer:
         return bytes([token])
 
     def encode_special(self, name):
-        return SPECIAL_TOKEN_IDS_V1[name]
+        return SPECIAL_TOKEN_IDS[name]
 
     def get_bos_token_id(self):
         return self.encode_special("<|bos|>")
@@ -287,7 +287,7 @@ def test_near_question_and_shared_followup_protect_dev():
 def test_scan_retains_legacy_special_mapping_and_rejects_wrong_vocab(tmp_path):
     source, index, config = _inputs(tmp_path)
     legacy = Tokenizer()
-    legacy.encode_special = lambda name: 12991 + list(SPECIAL_TOKEN_IDS_V1).index(name)
+    legacy.encode_special = lambda name: 12991 + list(SPECIAL_TOKEN_IDS).index(name)
     report = scan(source, index, config, legacy, tmp_path / "legacy")
     assert report["special_tokens"]["<|bos|>"] == 12991
     config["vocab_size"] = 13000

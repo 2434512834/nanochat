@@ -26,7 +26,7 @@ from nanochat.tokenizer import (
     CHAT_TOKENS,
     ISN_TOKENS, MULTIMODAL_TOKENS, RustBPETokenizer, SPLIT_PATTERN, SPECIAL_TOKENS,
     TOKENIZER_MODES, TOKENIZER_SNAPSHOT_FILENAME,
-    get_token_bytes, get_tokenizer_dir, read_tokenizer_manifest,
+    get_token_bytes, get_tokenizer_dir, legacy_special_token_layout, read_tokenizer_manifest,
     tokenizer_artifact_info, tokenizer_behavior,
 )
 from nanochat.tokenizer_config import TokenizerTrainingConfig, read_tokenizer_config
@@ -354,12 +354,21 @@ def _matching_manifest(directory, policy, identity):
     except FileNotFoundError as error:
         raise ValueError(f"Tokenizer directory already exists without a reusable matching manifest: {directory}") from error
     recorded_policy = manifest.get("sampling_policy")
-    # A matching older manifest binds the same raw pattern, versions and dictionary.
-    legacy = isinstance(recorded_policy, dict) and "tokenizer_behavior" not in recorded_policy
-    expected_policy = {key: value for key, value in policy.items() if key != "tokenizer_behavior"} if legacy else policy
-    expected_identity = canonical_sha256(expected_policy) if legacy else identity
+    # Compare older manifests by their actual token layout while verifying the original hash.
+    if not isinstance(recorded_policy, dict):
+        raise ValueError(f"Invalid tokenizer sampling policy: {directory}")
+    expected_policy = dict(policy)
+    comparable_policy = dict(recorded_policy)
+    if "tokenizer_behavior" not in recorded_policy:
+        expected_policy.pop("tokenizer_behavior")
+    legacy_field = "special_token_registry_version"
+    if legacy_field in comparable_policy and "appended_special_tokens" not in comparable_policy:
+        comparable_policy["appended_special_tokens"] = list(
+            legacy_special_token_layout(comparable_policy.pop(legacy_field))
+        )
+    expected_identity = identity if recorded_policy == policy else canonical_sha256(recorded_policy)
     if (manifest.get("schema_version") != MANIFEST_VERSION
-            or manifest.get("identity_sha256") != expected_identity or recorded_policy != expected_policy):
+            or manifest.get("identity_sha256") != expected_identity or comparable_policy != expected_policy):
         raise ValueError(f"Tokenizer directory belongs to different source or settings: {directory}; use a new --output-dir")
     if manifest.get("encoding_versions") != {
         name: policy[name] for name in ("rustbpe", "tiktoken") if name in policy
@@ -463,9 +472,11 @@ def _train_or_reuse(args, directory, *, reserved_count):
         "quota_field": args.quota_field, "quota_budgets": budgets,
         "vocab_size": args.vocab_size, "pattern": SPLIT_PATTERN,
         "tokenizer_behavior": tokenizer_behavior(args.mode),
-        "special_token_registry_version": (
-            1 + int(args.instruction_tokens) + 2 * int(args.multimodal_tokens) + 4 * int(args.chat_tokens)
-        ),
+        "appended_special_tokens": [
+            *(ISN_TOKENS if args.instruction_tokens else ()),
+            *(MULTIMODAL_TOKENS if args.multimodal_tokens else ()),
+            *(CHAT_TOKENS if args.chat_tokens else ()),
+        ],
         "python_implementation": platform.python_implementation(),
         "python_version": platform.python_version(), "pyarrow": version("pyarrow"),
         **encoding_versions,

@@ -61,7 +61,6 @@ def main(argv=None):
                                 "vocabulary_fill_rate": tok.get_vocab_size() / size,
                                 "underfill_reason": underfill_reason() if tok.get_vocab_size() < size else None,
                                 "mode": "bpe", "snapshot_sha256": tokenizer_sha256(tok),
-                                "special_token_registry_version": tok.registry_version,
                                 "training_seconds": fit,
                                 "first_gold_example": {"text": first["text"], "gold_words": first["words"],
                                                        "token_display": first["token_display"], "token_ids": first["token_ids"]},

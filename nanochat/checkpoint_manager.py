@@ -36,7 +36,7 @@ from nanochat.base_rng import validate_base_rng
 from nanochat.gpt import GPT
 from nanochat.model_config import MODEL_CONFIG_BINDING_FIELDS, bind_model_config, parse_model_config
 from nanochat.tokenizer import (
-    MAX_TOKENIZER_VOCAB_SIZE, RustBPETokenizer, SPLIT_PATTERN, read_tokenizer_snapshot,
+    RustBPETokenizer, SPLIT_PATTERN, read_tokenizer_snapshot,
     tokenizer_artifact_info, tokenizer_sha256,
 )
 from nanochat.common import setup_default_logging
@@ -836,7 +836,7 @@ def load_checkpoint_with_tokenizer(checkpoint_dir, step, device, load_optimizer=
     tokenizer._artifact_path = _tokenizer_snapshot_path(directory, step, meta_data["tokenizer"])
     target_size = meta_data["tokenizer"].get("target_vocab_size")
     if target_size is not None:
-        if type(target_size) is not int or not tokenizer.get_vocab_size() <= target_size <= MAX_TOKENIZER_VOCAB_SIZE:
+        if type(target_size) is not int or target_size < tokenizer.get_vocab_size():
             raise _checkpoint_error(directory, step, "invalid tokenizer target vocabulary size")
         tokenizer._target_vocab_size = target_size
     model_data = _read_model_state(directory, step, meta_data, device, mmap=mmap, verify_replay=load_optimizer)

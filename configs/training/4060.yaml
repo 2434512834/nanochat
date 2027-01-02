@@ -1,5 +1,4 @@
 tokenizer:
-  mode: bpe
   vocab_size: 13000
   max_chars: 2000000
   doc_cap: 10000

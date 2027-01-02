@@ -11,7 +11,7 @@ from scripts.migrate_instruction_vocab import migrate
 from tests.tokenizer_test_helpers import make_tokenizer
 
 
-def test_append_only_registry():
+def test_append_only_special_tokens():
     old = make_tokenizer()
     new = old.with_instruction_tokens()
     for tok in (old, new):
@@ -21,10 +21,16 @@ def test_append_only_registry():
     for i, name in enumerate(ISN_TOKENS, old.get_vocab_size()):
         assert new.encode_special(name) == i and new.decode([i]) == name
         assert i not in new.encode(name)
-    bad = json.loads(new.to_snapshot_bytes())
-    bad["special_token_registry_version"] = 1
-    with pytest.raises(ValueError, match="registry"):
-        RustBPETokenizer.from_snapshot_bytes(json.dumps(bad).encode())
+    snapshot = json.loads(new.to_snapshot_bytes())
+    snapshot["format_version"] = 2
+    snapshot["special_token_registry_version"] = 2
+    legacy = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    loaded = RustBPETokenizer.from_snapshot_bytes(legacy)
+    assert loaded.to_snapshot_bytes() == legacy
+    assert loaded.get_special_tokens() == new.get_special_tokens()
+    snapshot["special_token_registry_version"] = 1
+    with pytest.raises(ValueError, match="legacy layout"):
+        RustBPETokenizer.from_snapshot_bytes(json.dumps(snapshot).encode())
 
 
 @pytest.mark.parametrize("cross_padding_boundary", [False, True])
@@ -60,10 +66,10 @@ def test_model_only_branch(tmp_path, cross_padding_boundary):
         migrate(src, 12, dst)
 
 
-def test_new_training_manifest_uses_v2(tmp_path):
+def test_new_training_manifest_records_appended_tokens(tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from scripts.tok_train import main
+    from scripts.tok_train import canonical_sha256, main
     data, dest = tmp_path / "data", tmp_path / "tokenizer"
     for split in ("train","val"):
         (data / split).mkdir(parents=True)
@@ -71,6 +77,14 @@ def test_new_training_manifest_uses_v2(tmp_path):
     args = ["--dataset-path", str(data), "--output-dir", str(dest), "--vocab-size", "288",
             "--max-chars", "45", "--doc-cap", "45", "--instruction-tokens"]
     assert main(args) == main(args) == 0
-    manifest = json.loads((dest/"training_manifest.json").read_text())
-    assert manifest["sampling_policy"]["special_token_registry_version"] == 2
-    assert RustBPETokenizer.from_directory(dest).registry_version == 2
+    manifest_path = dest / "training_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert "special_token_registry_version" not in manifest["sampling_policy"]
+    assert manifest["sampling_policy"]["appended_special_tokens"] == list(ISN_TOKENS)
+    assert set(ISN_TOKENS) <= RustBPETokenizer.from_directory(dest).get_special_tokens()
+    policy = manifest["sampling_policy"]
+    del policy["appended_special_tokens"]
+    policy["special_token_registry_version"] = 2
+    manifest["identity_sha256"] = canonical_sha256(policy)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert main(args) == 0
