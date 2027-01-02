@@ -175,6 +175,8 @@ def stage_settings(args):
     }
     # Extra teachers are bound by resolved checkpoint identities and numeric weights.
     settings.pop("extra_teacher", None)
+    if settings.get("full_sequence_backend") is None:
+        settings.pop("full_sequence_backend", None)
     if settings.get("execution_mode") is None:
         settings.pop("execution_mode", None)
     if settings.get("selection_manifest") is None:

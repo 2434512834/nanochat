@@ -404,14 +404,6 @@ def main() -> None:
     adamw_parent = not resuming and pretrain_user_config.get("matrix_optimizer", "muon") == "adamw"
     if adamw_parent and args.load_optimizer:
         parser.error("AdamW Base can seed mixed-optimizer SFT with --load-optimizer=0")
-    validate_runtime_signature({
-        "conditional_embedding": args.conditional_embedding,
-        "compute_dtype": str(precision.dtype),
-        "strict_fp32": precision.strict_fp32,
-        "tf32_enabled": precision.tf32_enabled,
-        "attention_backend": model.attention_backend,
-        "fp8_recipe": None,
-    }, world_size=ddp_world_size, label="SFT runtime")
     if device_type == "cuda":
         gpu_peaks = nominal_peaks(gpu_device_name, precision.dtype)
         gpu_peak_flops = gpu_peaks["peak_flops_per_sec"]
@@ -450,6 +442,21 @@ def main() -> None:
                      not isinstance(saved_sft_state.get("config"), dict)):
         raise ValueError("SFT checkpoint is missing effective resume configuration")
     saved_sft_config = saved_sft_state["config"] if resuming else {}
+    from nanochat.attention.fla_train import configure_posttrain_backend
+    with optimizer_restore_guard("SFT full-sequence backend", checkpoint_id=meta["checkpoint_id"]):
+        args.full_sequence_backend = configure_posttrain_backend(
+            model, args.full_sequence_backend, saved=saved_sft_config if resuming else None,
+        )
+    user_config["full_sequence_backend"] = args.full_sequence_backend
+    validate_runtime_signature({
+        "conditional_embedding": args.conditional_embedding,
+        "compute_dtype": str(precision.dtype),
+        "strict_fp32": precision.strict_fp32,
+        "tf32_enabled": precision.tf32_enabled,
+        "attention_backend": model.attention_backend,
+        "fp8_recipe": None,
+        "full_sequence_backend": args.full_sequence_backend,
+    }, world_size=ddp_world_size, label="SFT runtime")
     if resuming and saved_sft_config.get("lr_policy") != SFT_LR_POLICY:
         parser.error("SFT checkpoint uses a removed learning-rate schedule")
     if resuming and saved_sft_config.get("strict_replay", False) is not strict_replay:
@@ -1058,6 +1065,8 @@ def main() -> None:
     resume_meta = dict(saved_sft_state, config=saved_sft_config) if resuming else None
     resume_config["device_type"] = device_type
     resume_config["actual_attention_backend"] = orig_model.attention_backend
+    if args.full_sequence_backend:
+        resume_config["full_sequence_backend"] = args.full_sequence_backend
     if strict_replay:
         resume_config["strict_replay"] = True
 

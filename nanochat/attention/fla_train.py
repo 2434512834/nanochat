@@ -1,7 +1,59 @@
 """Optional full-sequence training operators from fla-core 0.6.2."""
+from importlib.metadata import version
+
 import torch
 
 from .fa2_train import packed_offsets
+
+
+def add_posttrain_backend_argument(parser):
+    parser.add_argument("--full-sequence-backend", choices=("standard", "fla"),
+                        help="Use experimental FLA for eligible uncached CUDA BF16 GDN/KDA. "
+                             "Resume inherits the stage checkpoint's setting.")
+
+
+def configure_posttrain_backend(model, requested, *, saved=None):
+    """Install the recurrent kernel choice before the first post-training forward."""
+    if saved is not None:
+        previous = saved.get("full_sequence_backend") or "standard"
+        if requested is not None and requested != previous:
+            raise ValueError("--full-sequence-backend conflicts with the checkpoint training policy")
+        requested = previous
+    if requested in (None, "standard"):
+        return None  # Preserve the existing resume contract for standard execution.
+    if requested != "fla":
+        raise ValueError(f"Unsupported post-training full-sequence backend {requested!r}")
+
+    from .gdn import GatedDeltaNet
+
+    layers = [block.attn for block in model.transformer.h if isinstance(block.attn, GatedDeltaNet)]
+    if not layers or any(layer.updates != 1 or layer.grouped_values or layer.dim > 256 for layer in layers):
+        raise ValueError("Post-training FLA requires GDN/KDA with one update, ungrouped values and head width <= 256")
+    device = model.get_device()
+    if (device.type != "cuda" or model.compute_dtype != torch.bfloat16
+            or torch.cuda.get_device_capability(device) < (8, 0)):
+        raise ValueError("Post-training FLA requires CUDA with native BF16")
+    if torch.are_deterministic_algorithms_enabled():
+        raise ValueError("Post-training FLA is unavailable with strict deterministic algorithms")
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+        from fla.ops.gated_delta_product import chunk_gated_delta_product
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        from fla.ops.kda import chunk_kda
+
+        if version("fla-core") != "0.6.2" or not all(map(callable, (
+            causal_conv1d, rms_norm_gated, chunk_gated_delta_product, chunk_gated_delta_rule, chunk_kda,
+        ))):
+            raise ImportError("expected the operators from fla-core 0.6.2")
+    except ImportError as error:
+        raise ValueError(f"Install fla-core==0.6.2 for post-training FLA ({error})") from error
+    for layer in layers:
+        layer.full_sequence_backend = "fla"
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"Post-training FLA configured for {len(layers)} GDN/KDA layers. "
+              "Sequences shorter than 8 tokens and KV-cache calls use the standard recurrence.", flush=True)
+    return "fla"
 
 
 def fla_delta(raw, log_decay, beta, taps, keep=None, *, offsets=None, output_gate=None, save_product=False,

@@ -21,6 +21,21 @@ FA3 在 Ampere 上仅供显式实验，常规基线仍是 FA2。
 FA4 仅供 Hopper/Blackwell 显式实验，不进入 SM80 默认配置，
 且目前没有 KV Cache 接口。
 
+## 后训练 GDN/KDA 的 FLA 实验
+
+在 WSL/Linux 项目环境安装 `uv pip install --python .venv/bin/python fla-core==0.6.2`。
+SFT、GSM8K RL、RLVR、DPO、CPT 和 Distill 可在原训练命令上加
+`--compute-dtype=bfloat16 --full-sequence-backend=fla`。要求 CUDA 原生 BF16、
+每 token 一次更新、非 grouped-value 的 GDN/KDA，且头宽不超过 256。
+
+新阶段默认使用仓库内的递推。恢复同一阶段时可省略 `--full-sequence-backend`，
+入口会读取保存的设置并拒绝冲突的覆盖。DPO 和 RLVR 使用同一父模型做参考评分时，
+评分使用同一递推策略。CPT 和 Distill 的独立教师维持原执行策略。
+
+CUDA 无缓存、序列长度至少 8 时调用 FLA；打包输入使用文档偏移量重置状态。
+更短的序列和带 KV cache 的生成继续走仓库内的递推。
+可以运行 `python -m pytest -q tests/test_posttrain_fla.py` 检查内核、数值和恢复。
+
 ## BASE 整模型执行模式
 
 | 模式 | 启动参数 | 整模型 Compile | 外层 CUDA Graph |
