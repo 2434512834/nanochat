@@ -281,7 +281,8 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed + group.rank)
     device = group.device
-    precision = resolve_precision_policy(device, args.compute_dtype)
+    requested_precision = args.compute_dtype
+    precision = resolve_precision_policy(device, requested_precision or "auto")
     from nanochat.gpu_profiles import detect, attention as gpu_attention
     gpu_profile = detect.select(args, device, parser)
     # The source is inspected for identity and configuration during a resume.
@@ -317,7 +318,15 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         del model
         model, resumed_tokenizer, resume_meta = build_model(
             args.output_dir, args.resume_step, device, "train", **ep_args, **backend_selection,
-            attention_backend=requested_backend, precision_policy=precision, preserve_stage_backend=True,
+            attention_backend=requested_backend,
+            precision_policy=precision if requested_precision is not None else None,
+            preserve_stage_backend=True,
+        )
+        effective_policy = resume_meta["effective_precision_policy"]
+        precision = resolve_precision_policy(
+            device, effective_policy["compute_dtype"],
+            strict_fp32=effective_policy["strict_fp32"],
+            fp32_matmul_mode=effective_policy["fp32_matmul_mode"],
         )
         saved_attention = resume_meta["stage_resume"]["contract"]["attention"]
         if requested_backend is None:
@@ -378,6 +387,7 @@ def train_stage(mode, parser, args, group, resources, *, selected_run=None):
         else:
             capacity = min(capacity, reference.config.sequence_len)
     apply_precision_policy(precision)
+    args.compute_dtype = precision.dtype_name
     limit = capacity if args.max_seq_len is None else args.max_seq_len
     if extend and limit != args.extend_context_to:
         parser.error("Teacher context is shorter than the requested CPT extension")

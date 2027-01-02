@@ -1,6 +1,7 @@
 """Device-bound precision and backend selection."""
 
 from copy import deepcopy
+import sys
 
 import pytest
 import torch
@@ -9,6 +10,8 @@ from nanochat.common import apply_precision_policy, resolve_precision_policy
 from nanochat.fp8 import Float8Linear, preflight_float8_training
 from nanochat.gpt import GPT, GPTConfig
 from scripts.training_cli import base_parser, sft_parser
+from scripts.stage_train import stage_parser
+from nanochat.training_routes.stage_options import parse_routes
 
 
 def tiny_model(dtype="float32"):
@@ -28,6 +31,30 @@ def test_cpu_auto_policy_ignores_cuda_availability(monkeypatch):
     assert policy.dtype == torch.float32
     assert policy.as_dict()["compute_dtype"] == "float32"
     assert policy.tf32_enabled is False
+
+
+@pytest.mark.parametrize("mode", ("rlvr", "dpo", "cpt", "distill"))
+@pytest.mark.parametrize("requested", (None, "auto", "bfloat16", "float32"))
+def test_generic_stage_precision_argument(monkeypatch, mode, requested):
+    argv = ["stage_train", "--source-dir", "source", "--source-step", "0",
+            "--output-dir", "output", "--train", "train.jsonl",
+            "--validation", "valid.jsonl", "--steps", "1"]
+    if requested is not None:
+        argv += ["--compute-dtype", requested]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = parse_routes(stage_parser(mode), mode)
+    assert args.compute_dtype == requested
+
+
+@pytest.mark.parametrize(("capability", "expected"), [((8, 9), torch.bfloat16),
+                                                        ((7, 5), torch.float32)])
+def test_generic_stage_auto_precision_on_cuda(monkeypatch, capability, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+    assert resolve_precision_policy("cuda:0", "auto").dtype == expected
+    assert resolve_precision_policy("cuda:0", "float32").dtype == torch.float32
+    if expected == torch.bfloat16:
+        assert resolve_precision_policy("cuda:0", "bfloat16").dtype == torch.bfloat16
 
 
 def test_removed_float16_precision_is_rejected(monkeypatch):
