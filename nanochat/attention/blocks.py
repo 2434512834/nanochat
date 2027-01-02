@@ -1,10 +1,7 @@
-"""Portable references for causal block routing and hierarchical attention.
-
-The masks implement each mechanism's sparse support over the projected queries.
-These references run on CPU and CUDA with standard KV.
-"""
+"""Causal block routing and hierarchical attention with standard KV."""
 
 import math
+from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -13,6 +10,9 @@ from torch.nn import functional as F
 from .dense import Linear
 from .reference import ReferenceAttention
 from .selection import stable_indices
+
+
+TRITON_AVAILABLE = find_spec("triton") is not None
 
 
 def _complete_ends(positions, width):
@@ -102,7 +102,59 @@ def _attention(q, k, v, visible, bias=None):
     return _read(_probabilities(scores, visible), v)
 
 
-class MoBA(ReferenceAttention):
+def _causal_rows(q, k):
+    return torch.arange(k.size(1) - q.size(1), k.size(1), device=q.device)
+
+
+def _causal_mask(q, k):
+    columns = torch.arange(k.size(1), device=q.device)
+    return (columns <= _causal_rows(q, k)[:, None]).expand(q.size(0), -1, -1)
+
+
+def _indexed_supported(q, k, slots):
+    # The indexed kernel is useful when whole-sequence reads are substantially
+    # sparser than a dense matmul. Small chunks and wide routes use the reference.
+    return (TRITON_AVAILABLE and q.is_cuda and torch.version.hip is None and q.dtype in (torch.float32, torch.bfloat16)
+            and q.size(1) >= 1024 and 0 < slots <= min(256, k.size(1) // 8)
+            and q.size(3) <= 256 and q.size(2) <= 16 * k.size(2)
+            and max(q.numel(), k.numel(), q.size(0) * q.size(1) * q.size(2) * slots) < 2**31
+            and not (torch.is_grad_enabled() and torch.are_deterministic_algorithms_enabled())
+            and torch.cuda.get_device_capability(q.device)[0] >= 8)
+
+
+def _block_indices(scores, allowed, ends, count, width):
+    chosen, live = _select(scores, allowed, count)
+    chosen, live = chosen.transpose(1, 2), live.transpose(1, 2)
+    selected_ends = ends[:, None, None].expand(*chosen.shape[:-1], -1).gather(-1, chosen)
+    offsets = torch.arange(1 - width, 1, device=ends.device, dtype=torch.int32)
+    ids = selected_ends.to(torch.int32)[..., None] + offsets
+    return ids.flatten(-2), live[..., None].expand_as(ids).flatten(-2)
+
+
+def _indexed_read(q, k, v, ids, live, visible):
+    from .qsa_triton import triton_attention
+
+    if visible is not None:
+        support = visible[:, :, None].expand(-1, -1, ids.size(2), -1)
+        live = live & support.gather(-1, ids.clamp(0, k.size(1) - 1).long())
+    bias = torch.zeros_like(ids, dtype=torch.float32).masked_fill_(~live, -torch.inf)
+    return triton_attention(q, k, v, ids, bias).float()
+
+
+class BlockSparseAttention(ReferenceAttention):
+    def attention_layout(self, x, offset, document_mask):
+        if document_mask is not None:
+            return super().attention_layout(x, offset, document_mask)
+        # An unpacked causal prefix needs no quadratic visibility tensor.
+        return torch.arange(offset + x.size(1), device=x.device).expand(x.size(0), -1), None
+
+    def visible_ends(self, q, k, visible, ends):
+        if visible is not None:
+            return _end_visible(visible, ends)
+        return ends[:, None] <= _causal_rows(q, k)[:, None]
+
+
+class MoBA(BlockSparseAttention):
     """Route by mean keys and reserve the current block (arXiv:2502.13189)."""
 
     def attend(self, x, q, k, v, positions, visible):
@@ -110,18 +162,30 @@ class MoBA(ReferenceAttention):
         ends = _complete_ends(positions, width)
         tokens, _ = _block_tokens(k, positions, ends, width)
         means = tokens.float().mean(dim=2)
-        key_ends = _block_end_per_key(positions, width)
         end_positions = positions.gather(1, ends.clamp_max(k.size(1) - 1))
 
         rows = positions[:, -q.size(1):]
+        within = rows.remainder(width)
+        prior = end_positions[:, None] < (rows - within)[..., None]
+        allowed = prior & self.visible_ends(q, k, visible, ends)
+        scores = _scores(q, means)
+        if _indexed_supported(q, k, (min(self.budget - 1, ends.size(1)) + 1) * width):
+            ids, live = _block_indices(scores, allowed, ends, self.budget - 1, width)
+            offsets = torch.arange(width, device=q.device, dtype=torch.int32)
+            current = (_causal_rows(q, k) - within).to(torch.int32)[..., None] + offsets
+            current = current[:, :, None].expand(-1, -1, q.size(2), -1)
+            current_live = (offsets <= within[..., None])[:, :, None].expand_as(current)
+            return _indexed_read(q, k, v, torch.cat((ids, current), -1),
+                                 torch.cat((live, current_live), -1), visible)
+        if visible is None:
+            visible = _causal_mask(q, k)
         current = _own_block(positions, rows, width)
-        prior = (end_positions[:, None] < rows[..., None] - rows.remainder(width)[..., None])
-        allowed = prior & _end_visible(visible, ends)
-        route = _selected_tokens(_scores(q, means), allowed, ends, key_ends, self.budget - 1)
+        key_ends = _block_end_per_key(positions, width)
+        route = _selected_tokens(scores, allowed, ends, key_ends, self.budget - 1)
         return _attention(q, k, v, visible[:, None] & (current[:, None] | route))
 
 
-class NativeSparseAttention(ReferenceAttention):
+class NativeSparseAttention(BlockSparseAttention):
     """Gate separate compressed, selected and local reads (arXiv:2502.11089)."""
 
     def __init__(self, config, layer_idx):
@@ -137,7 +201,6 @@ class NativeSparseAttention(ReferenceAttention):
         # NSA permits matching compression and selection strides. That form
         # gives each completed block a directly reusable compression score.
         ends = _complete_ends(positions, self.block_size)
-        key_ends = _block_end_per_key(positions, self.block_size)
         k_blocks, _ = _block_tokens(k, positions, ends, self.block_size)
         v_blocks, _ = _block_tokens(v, positions, ends, self.block_size)
         compressed_k = F.silu(self.compress_k(k_blocks.transpose(2, 3).flatten(3)))
@@ -145,16 +208,28 @@ class NativeSparseAttention(ReferenceAttention):
         local_k, local_v = self.local_k(k), self.local_v(v)
         gates = self.branch_gate(x).view(*x.shape[:2], self.n_head, 3).float().sigmoid()
 
-        rows = positions[:, -q.size(1):]
-        allowed = _end_visible(visible, ends)
+        allowed = self.visible_ends(q, k, visible, ends)
         probabilities = _probabilities(_scores(q, compressed_k), allowed[:, None])
         compression = _read(probabilities, compressed_v)
         groups = probabilities.unflatten(1, (k.size(2), -1)).sum(dim=2)
-        route = _selected_tokens(groups, allowed, ends, key_ends, self.budget)
-        route = route.repeat_interleave(q.size(2) // k.size(2), dim=1)
-        selection = _attention(q, k, v, visible[:, None] & route)
-        nearby = positions[:, None] >= rows[..., None] - self.local_window
-        local = _attention(q, local_k, local_v, (visible & nearby)[:, None])
+        slots = min(self.budget, ends.size(1)) * self.block_size
+        if slots and _indexed_supported(q, k, max(slots, self.local_window + 1)):
+            ids, live = _block_indices(groups, allowed, ends, self.budget, self.block_size)
+            selection = _indexed_read(q, k, v, ids, live, visible)
+            offsets = torch.arange(-self.local_window, 1, device=q.device, dtype=torch.int32)
+            local_ids = _causal_rows(q, k).to(torch.int32)[:, None] + offsets
+            local_ids = local_ids[None, :, None].expand(q.size(0), -1, -1, -1)
+            local = _indexed_read(q, local_k, local_v, local_ids, local_ids >= 0, visible)
+        else:
+            if visible is None:
+                visible = _causal_mask(q, k)
+            key_ends = _block_end_per_key(positions, self.block_size)
+            route = _selected_tokens(groups, allowed, ends, key_ends, self.budget)
+            route = route.repeat_interleave(q.size(2) // k.size(2), dim=1)
+            selection = _attention(q, k, v, visible[:, None] & route)
+            rows = positions[:, -q.size(1):]
+            nearby = positions[:, None] >= rows[..., None] - self.local_window
+            local = _attention(q, local_k, local_v, (visible & nearby)[:, None])
         gc, gs, gl = gates.split(1, dim=-1)
         return gc * compression + gs * selection + gl * local
 

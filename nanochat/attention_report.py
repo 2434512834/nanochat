@@ -7,7 +7,27 @@ from collections import Counter
 
 import torch
 
-from nanochat.attention.config import BLOCKS, LINEAR, LINEAR_HYBRIDS, QSA_DEFAULTS
+from nanochat.attention.config import (
+    ATTENTION_STATUS, BLOCKS, DSA_BACKEND_STATUS, LINEAR, LINEAR_HYBRIDS, QSA_BACKEND_STATUS, QSA_DEFAULTS,
+)
+
+
+SDPA_OPERATORS = {
+    "aten::_scaled_dot_product_attention_math": "sdpa-math",
+    "aten::_scaled_dot_product_flash_attention": "sdpa-flash",
+    "aten::_scaled_dot_product_flash_attention_for_cpu": "sdpa-cpu-flash",
+    "aten::_scaled_dot_product_efficient_attention": "sdpa-efficient",
+    "aten::_scaled_dot_product_cudnn_attention": "sdpa-cudnn",
+}
+
+
+def _is_backward_event(event):
+    parent = event.cpu_parent
+    while parent is not None:
+        if parent.name.startswith("autograd::engine::evaluate_function:"):
+            return True
+        parent = parent.cpu_parent
+    return False
 
 
 def qsa_execution(model):
@@ -17,7 +37,7 @@ def qsa_execution(model):
 
 
 def profile_attention_call(model, run, *, requested, document_mask=False, logical_forward_flops=None):
-    """Observe one untimed forward; tags distinguish live operators from configuration."""
+    """Observe an untimed call in the caller's training or inference context."""
     layers = [block.attn for block in model.transformer.h]
     markers = {f"nanochat.attention.{i}": i for i in range(len(layers))}
     scopes, handles = {}, []
@@ -40,30 +60,51 @@ def profile_attention_call(model, run, *, requested, document_mask=False, logica
         for name, index in markers.items():
             handles.append(layers[index].register_forward_pre_hook(enter(index, name)))
             handles.append(layers[index].register_forward_hook(exit_layer(index), always_call=True))
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if model.get_device().type == "cuda":
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        with torch.profiler.profile(activities=activities,
                                     with_flops=logical_forward_flops is not None) as trace:
             run()
     finally:
         for handle in handles:
             handle.remove()
     operators = [Counter() for _ in layers]
+    indexed_layers = set()
     matmul_flops = Counter()
+    backward_operators = Counter()
     for event in trace.events():
         op = event.name
-        if op in ("aten::mm", "aten::addmm", "aten::bmm", "aten::baddbmm") and event.flops:
+        if "scaled_dot_product" in op and "backward" in op:
+            backward_operators[op] += 1
+        if (logical_forward_flops is not None and event.flops
+                and op in ("aten::mm", "aten::addmm", "aten::bmm", "aten::baddbmm")
+                and not _is_backward_event(event)):
             matmul_flops[op] += event.flops
-        if not ("scaled_dot_product" in op or "flash_attn" in op or "Triton" in op or "triton" in op
+        indexed = [kernel.name for kernel in event.kernels if "_qsa_indexed" in kernel.name]
+        if indexed and _is_backward_event(event):
+            backward_operators.update(indexed)
+        if not (indexed or "scaled_dot_product" in op or "flash_attn" in op or "triton" in op.lower()
                 or op in ("aten::bmm", "aten::topk", "aten::sort", "aten::gather", "aten::einsum")):
             continue
         parent = event.cpu_parent
         while parent is not None and parent.name not in markers:
             parent = parent.cpu_parent
         if parent is not None:
-            operators[markers[parent.name]][op] += 1
+            layer = markers[parent.name]
+            operators[layer][op] += 1
+            if indexed:
+                indexed_layers.add(layer)
+    observed = [{SDPA_OPERATORS[operator] for operator in layer if operator in SDPA_OPERATORS}
+                for layer in operators]
+    for layer in indexed_layers:
+        observed[layer].add("triton-indexed")
     result = dict(requested=requested, resolved=model.attention_backend,
+                observed_backends=sorted(set().union(*observed)), backward_operators=dict(backward_operators),
                 document_mask=document_mask, dtype=str(model.compute_dtype),
                 qsa_tie_policy=model.config.qsa_tie_policy if model.config.qsa_budget is not None else None,
                 layers=[dict(layer=i, implementation=type(layer).__name__, operators=dict(operators[i]),
+                             observed_backends=sorted(observed[i]),
                              recurrent=getattr(layer, "last_gdn_backend", None),
                              qsa=getattr(layer, "last_qsa_backend", None),
                              configured_full_sequence=getattr(layer, "full_sequence_backend", None))
@@ -73,7 +114,7 @@ def profile_attention_call(model, run, *, requested, document_mask=False, logica
         result["profiler_matmuls"] = dict(operators=dict(matmul_flops), covered_flops=covered,
                                           logical_forward_flops=logical_forward_flops,
                                           covered_minus_logical_flops=covered - logical_forward_flops,
-                                          scope="aten_matmul_events_with_flops")
+                                          scope="aten_forward_matmul_events_with_flops")
     return result
 
 
@@ -99,7 +140,8 @@ def package_version(package):
         return None
 
 
-def configure_training_attention(model, device, requested, batch_size, independent, directory, rank):
+def configure_training_attention(model, device, requested, batch_size, independent, directory, rank,
+                                 *, attention_name=None, dsa_backend=None):
     config = model.config
     path = directory / "attention_preflight" / f"rank{rank}-{uuid4().hex}.json"
     report = dict(
@@ -113,6 +155,11 @@ def configure_training_attention(model, device, requested, batch_size, independe
         attention_dropout=config.attention_dropout,
         stage="设备检测", checks=[],
     )
+    if attention_name is not None:
+        report.update(architecture=attention_name,
+                      architecture_status=ATTENTION_STATUS.get(attention_name, "pending_acceptance"))
+    if dsa_backend is not None:
+        report["dsa"] = dict(backend=dsa_backend, backend_status=DSA_BACKEND_STATUS[dsa_backend])
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def save():
@@ -136,7 +183,9 @@ def configure_training_attention(model, device, requested, batch_size, independe
                                      "zero_length_offset": True, "document_isolation_checked": True})
         training = ("fa2-varlen" if selected == "fa2" else "sdpa") if independent else selected
         variant = getattr(config, "attention_variant", None)
-        if variant in (*LINEAR, *BLOCKS):
+        if variant in ("moba", "nsa") and device.type == "cuda":
+            training = "indexed-triton-or-reference"
+        elif variant in (*LINEAR, *BLOCKS):
             training = "torch+sdpa" if variant in LINEAR_HYBRIDS else "torch"
         elif variant == "gdn":
             training = "torch-recurrent"
@@ -157,6 +206,7 @@ def configure_training_attention(model, device, requested, batch_size, independe
         ]
         if getattr(config, "qsa_budget", None) is not None:
             report["qsa"] = {key: getattr(config, key) for key in QSA_DEFAULTS}
+            report["qsa"]["backend_status"] = QSA_BACKEND_STATUS[config.qsa_attention_backend]
             report["qsa"]["tie_policy"] = config.qsa_tie_policy
             report["qsa"]["prefix_consistency_eligible"] = config.qsa_tie_policy == "stable"
             report["triton_version"] = package_version("triton")

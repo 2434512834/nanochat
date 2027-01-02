@@ -1,4 +1,4 @@
-"""Opt-in indexed QSA. Each program owns one query and its group of Q heads.
+"""Indexed sparse readout. Each program owns one query and a set of Q heads.
 
 Like sparse_cuda._mqa and indexed_train._indexed, gather directly in registers
 and scatter repeated KV gradients in FP32. Unlike those kernels, keep a running
@@ -32,13 +32,15 @@ def _product(x, y):
 def _qsa_indexed(Q, K, V, Ids, Bias, Y, Saved, Stats, DY, DQ, DK, DV, DB,
                  T, S, N, stride_k, stride_v,
                  HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
+                 PROGRAMS_PER_KV: tl.constexpr, ROUTES: tl.constexpr,
                  BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
                  BLOCK: tl.constexpr, BACK: tl.constexpr):
-    row, kv = tl.program_id(0), tl.program_id(1)
+    row, program = tl.program_id(0), tl.program_id(1)
+    kv = program // PROGRAMS_PER_KV
     batch = (row // T).to(tl.int64)
     h = tl.arange(0, BM)
     d = tl.arange(0, BD)
-    head = (row * HK + kv) * G + h
+    head = (row * HK * PROGRAMS_PER_KV + program) * G + h
     qptr = head[:, None] * D + d[None, :]
     qmask = (h[:, None] < G) & (d[None, :] < D)
     q = tl.load(Q + qptr, qmask, 0.)
@@ -63,7 +65,7 @@ def _qsa_indexed(Q, K, V, Ids, Bias, Y, Saved, Stats, DY, DQ, DK, DV, DB,
         else:
             slot = j
             offset = 0
-        loc = row * N + slot
+        loc = (row * ROUTES + (program if ROUTES > 1 else 0)) * N + slot
         idx = tl.load(Ids + loc, j < count, 0) + offset
         bias = tl.load(Bias + loc, j < count, -float("inf")).to(tl.float32)
         # A masked slot can address an unwritten or poisoned KV page.
@@ -79,7 +81,7 @@ def _qsa_indexed(Q, K, V, Ids, Bias, Y, Saved, Stats, DY, DQ, DK, DV, DB,
             dp = _product(dy, tl.trans(v))
             ds = tl.where(inv[:, None] < 0., 0., p * (dp - delta[:, None]))
             if DB is not None:
-                # Sum over KV heads and, for block inputs, all four tokens.
+                # A shared route also accumulates contributions across programs.
                 tl.atomic_add(DB + loc, tl.sum(ds, 0), live, sem="relaxed")
             ds *= D ** -0.5
             acc += _product(ds, k)
@@ -120,18 +122,22 @@ class _QSA(torch.autograd.Function):
     def forward(ctx, q, k, v, ids, bias, block, save):
         b, t, h, d = q.shape
         hk = k.size(2)
-        group = h // hk
-        args = (t, k.size(1), ids.size(2), k.stride(0), v.stride(0), hk, group, d,
+        routes = ids.size(2) if ids.ndim == 4 else 1
+        programs = max(hk, routes)
+        group = h // programs
+        args = (t, k.size(1), ids.size(-1), k.stride(0), v.stride(0), hk, group, d,
+                programs // hk, routes,
                 group if group <= 2 else 16, 32 if d <= 128 else 16,
                 max(16, triton.next_power_of_2(d)), block)
         y = torch.empty_like(q)
         stats = q.new_empty((b, t, h, 2), dtype=torch.float32) if save else None
         saved = torch.empty_like(q, dtype=torch.float32) if save and q.dtype != torch.float32 else None
         with torch.cuda.device(q.device):
-            _qsa_indexed[(b*t, hk)](q, k, v, ids, bias, y, saved, stats,
+            _qsa_indexed[(b*t, programs)](q, k, v, ids, bias, y, saved, stats,
                                     None, None, None, None, None, *args, False)
         if save:
             ctx.args = args
+            ctx.grid = b*t, programs
             ctx.save_for_backward(q, k, v, ids, bias, y if saved is None else saved, stats)
         return y
 
@@ -146,7 +152,7 @@ class _QSA(torch.autograd.Function):
         dv = v.new_zeros(v.shape, dtype=torch.float32)
         db = torch.zeros_like(bias, dtype=torch.float32) if ctx.needs_input_grad[4] else None
         with torch.cuda.device(q.device):
-            _qsa_indexed[(q.size(0)*q.size(1), k.size(2))](
+            _qsa_indexed[ctx.grid](
                 q, k, v, ids, bias, None, saved, stats, dy.contiguous(), dq, dk, dv, db, *ctx.args, True)
         return (dq, dk.to(k.dtype), dv.to(v.dtype), None,
                 db.to(bias.dtype) if db is not None else None, None, None)
@@ -158,7 +164,7 @@ def _kv_layout(x):
 
 
 def triton_attention(q, k, v, ids, bias, *, block=False):
-    """Attend to compact QSA slots. The selector supplies valid, in-range live IDs."""
+    """Attend to compact slots shared globally, per KV group, or per query head."""
     if (not q.is_cuda or torch.version.hip is not None or torch.cuda.get_device_capability(q.device)[0] < 8
             or any(x.device != q.device for x in (k, v, ids, bias))):
         raise ValueError("Triton QSA requires NVIDIA SM80+ CUDA tensors on one device")
@@ -166,12 +172,13 @@ def triton_attention(q, k, v, ids, bias, *, block=False):
             or k.dtype != q.dtype or v.dtype != q.dtype or bias.dtype not in (q.dtype, torch.float32)
             or ids.dtype not in (torch.int32, torch.int64)):
         raise ValueError("Triton QSA requires matching FP32/BF16 QKV, float bias and integer IDs")
-    if (q.ndim != 4 or k.ndim != 4 or ids.ndim != 3 or v.shape != k.shape
+    if (q.ndim != 4 or k.ndim != 4 or ids.ndim not in (3, 4) or v.shape != k.shape
             or ids.shape != bias.shape or ids.shape[:2] != q.shape[:2]
+            or (ids.ndim == 4 and ids.size(2) not in (1, k.size(2), q.size(2)))
             or k.size(0) != q.size(0) or k.size(3) != q.size(3)
             or any(not 0 < x.numel() < 2**31 for x in (q, k, ids))
             or q.size(3) > 256 or q.size(2) % k.size(2) or q.size(2) > 16 * k.size(2)
-            or (block and ids.size(2) < 3)):
+            or (block and (ids.ndim != 3 or ids.size(-1) < 3))):
         raise ValueError("Unsupported Triton QSA shape (D <= 256, 1..16 queries per KV head)")
     save = torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v, bias))
     if save and torch.are_deterministic_algorithms_enabled():

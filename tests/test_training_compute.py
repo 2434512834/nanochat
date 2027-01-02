@@ -128,7 +128,8 @@ def test_profiler_cross_checks_supported_matmul_events():
                           text_profile="plain", compute_dtype="float32", window_pattern="L"))
     model.init_weights()
     model.configure_attention_backend("cpu", "sdpa")
-    report = profile_attention_call(model, lambda: torch.ones(2, 3) @ torch.ones(3, 4),
+    x, y = torch.ones(2, 3, requires_grad=True), torch.ones(3, 4, requires_grad=True)
+    report = profile_attention_call(model, lambda: (x @ y).sum().backward(),
                                     requested="sdpa", logical_forward_flops=48)["profiler_matmuls"]
     assert report["operators"] == {"aten::mm": 48}
     assert report["covered_minus_logical_flops"] == 0

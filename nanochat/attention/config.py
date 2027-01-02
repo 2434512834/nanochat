@@ -1,8 +1,11 @@
 """Attention choices, head counts, and layer layouts for the experiment runs."""
 
-QSA_TRAIN_BACKENDS = ("reference", "compact", "triton")
-QSA_INFERENCE_BACKENDS = (*QSA_TRAIN_BACKENDS, "flashinfer")
-DSA_TRAIN_BACKENDS = ("compact", "indexed")
+QSA_BACKEND_STATUS = {"reference": "reference", "compact": "default", "triton": "experimental",
+                      "flashinfer": "experimental_unverified"}
+DSA_BACKEND_STATUS = {"compact": "default", "indexed": "experimental"}
+QSA_INFERENCE_BACKENDS = tuple(QSA_BACKEND_STATUS)
+QSA_TRAIN_BACKENDS = tuple(name for name in QSA_INFERENCE_BACKENDS if name != "flashinfer")
+DSA_TRAIN_BACKENDS = tuple(DSA_BACKEND_STATUS)
 QSA_INDEX_BACKENDS = ("legacy", "tiled", "triton")
 QSA_DEFAULTS = dict(qsa_attention_backend="compact", qsa_index_backend="legacy",
                     qsa_index_tile=512, qsa_streaming_topk=False, qsa_selected_backward=False,
@@ -102,6 +105,16 @@ BUDGETED = ("csa2", "gated-dsa+indexcache", "kda+dsa", "gdp+sparse-mqa",
 LATENT = ("kda+mla",)
 LOCAL = ("swa-gqa", "gdn+swa", "mamba+swa", "rg-lru+swa")
 REFERENCE = (*LINEAR, *BLOCKS, *PATTERNS, *SHARED_KV, "differential", "tpa")
+GATED_READOUT_VARIANTS = ("kda+dsa", "kda+gated-mla")
+CONFIGURABLE_READOUT_VARIANTS = (*GATED_READOUT_VARIANTS, "kda+mla", "kda+mha", "gdn+swa", "gdn+gated-full")
+
+# Release status for the architecture choice. Kernel eligibility stays in the runtime.
+ATTENTION_STATUS = {
+    **dict.fromkeys(ATTENTION_CHOICES, "pending_acceptance"),
+    **dict.fromkeys(REFERENCE, "experimental"),
+    **dict.fromkeys(("mha", "mqa", *GQA_KV_HEADS), "mainline"),
+    **dict.fromkeys(("moba", "nsa", "kda+mha"), "validated_on_sm89"),
+}
 MIN_LAYERS = {
     **dict.fromkeys((*REFERENCE, "gdn", "kda", "gdp", "delta-product", "swa-gqa"), 1),
     **dict.fromkeys((*LINEAR_HYBRIDS, "gemma-kv"), 4),

@@ -30,9 +30,10 @@ from nanochat.training_config import base_batch_lr_scale
 from scripts.bench_full_sequence import assert_finite_close, compare_gradients, gradient
 
 
-SDPA = dict(math=SDPBackend.MATH, flash=SDPBackend.FLASH_ATTENTION,
-            efficient=SDPBackend.EFFICIENT_ATTENTION, cudnn=SDPBackend.CUDNN_ATTENTION)
-DENSE = ("math", "auto", "flash", "efficient", "cudnn", "fa2-torch", "fa2", "fa3")
+SDPA = {"math": "sdpa-math", "auto": "sdpa-auto", "flash": "sdpa-flash",
+        "efficient": "sdpa-efficient", "cudnn": "sdpa-auto"}
+EXTERNAL_DENSE = ("fa2-torch", "fa2", "fa3")
+DENSE = (*SDPA, *EXTERNAL_DENSE)
 RECURRENT = ("scan", "chunk", "torch", "fla")
 
 
@@ -53,8 +54,8 @@ def build(args, length, reference=False):
     model.init_weights()
     baseline = args.reference_backend or ("math" if variant in (None, "kda+mha") else "scan")
     backend = baseline if reference else args.backend
-    model.configure_attention_backend("cuda", backend if backend in ("fa2", "fa3", "fa2-torch")
-                                      else "sdpa")
+    model.configure_attention_backend("cuda", backend if backend in EXTERNAL_DENSE else SDPA.get(backend, "sdpa"),
+                                      packed=args.documents)
     layers = model.transformer.h
     counts = {cls.__name__: sum(type(block.attn) is cls for block in layers)
               for cls in (CausalSelfAttention, KimiDeltaAttention, GatedDeltaNet)}
@@ -90,7 +91,8 @@ def build(args, length, reference=False):
         if args.compile_model:
             from nanochat.gpt_compile import compile_gpt
             model = compile_gpt(model, dynamic=False)
-    return model, config, counts, sdpa_kernel(SDPA[backend]) if backend in SDPA else nullcontext()
+    context = sdpa_kernel(SDPBackend.CUDNN_ATTENTION) if backend == "cudnn" else nullcontext()
+    return model, config, counts, context
 
 
 def runtime_metadata():
@@ -191,6 +193,11 @@ def checked_kernels(model, options, profiler=None):
                    (expected == "chunk_kda" and "ChunkKDA" in name) or
                    (expected != "chunk_kda" and "ChunkGatedDeltaRule" in name) for name in operators):
             raise RuntimeError(f"Profiler did not observe {expected}")
+    expected_dense = {"math": "math", "flash": "flash_attention", "efficient": "efficient_attention",
+                      "cudnn": "cudnn_attention"}.get(options.backend)
+    if operators and expected_dense and not (options.graph or options.compile_model):
+        if f"aten::_scaled_dot_product_{expected_dense}" not in operators:
+            raise RuntimeError(f"Profiler did not observe PyTorch SDPA {options.backend}")
     return dict(dense_backend=model.attention_backend, recurrent=recurrent, attention_operators=[
         name for name in operators if any(key in name.lower() for key in
                                           ("kda", "delta", "flash", "efficient_attention", "cudnn_attention",
@@ -455,9 +462,9 @@ def main():
         parser.error("CUDA graph requires continuous input in this experiment")
     if args.graph and not args.numerics and args.warmup * args.accum < 4:
         parser.error("Warm up at least four CUDA graph microsteps before timing")
-    backend_choices = DENSE if args.arch in ("mha", "kda+mha") else RECURRENT
+    backend_choices = {"mha": DENSE, "kda+mha": SDPA}.get(args.arch, RECURRENT)
     if args.backend not in backend_choices or (args.reference_backend and args.reference_backend not in backend_choices):
-        parser.error("Backend and architecture do not match")
+        parser.error(f"{args.arch} supports backends: {', '.join(backend_choices)}")
     if args.reference_backend and not args.numerics:
         parser.error("--reference-backend is available only with --numerics")
     if (args.kda_pack_qkv or args.kda_chunk_size != 64) and not (

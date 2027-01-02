@@ -1,7 +1,10 @@
 import argparse
 import math
 
-from nanochat.attention.config import QSA_TRAIN_BACKENDS, QSA_DEFAULTS, QSA_INDEX_BACKENDS, validate_qsa_options
+from nanochat.attention.config import (
+    CONFIGURABLE_READOUT_VARIANTS, GATED_READOUT_VARIANTS, QSA_TRAIN_BACKENDS, QSA_DEFAULTS,
+    QSA_INDEX_BACKENDS, validate_qsa_options,
+)
 from .rotary import parse_position, validate_rotary
 
 NATIVE_MIXING_OPTIONS = ("smear", "backout", "residual_lambda")
@@ -83,9 +86,9 @@ def architecture_options(parser):
     parser.add_argument("--qsa-kv-heads", type=int)
     parser.add_argument("--qsa-attention-backend", choices=QSA_TRAIN_BACKENDS,
                         default=QSA_DEFAULTS["qsa_attention_backend"],
-                        help="QSA training: reference, compact (default), or Triton. FlashInfer is inference only.")
+                        help="QSA training: reference, compact (default), or experimental Triton readout")
     parser.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS, default="legacy",
-                        help="triton fuses score reduction, visibility and stable Top-K after the dot products")
+                        help="legacy (default), or experimental tiled and Triton Top-K paths")
     parser.add_argument("--qsa-index-tile", type=int, default=512, help="Number of index groups per key tile")
     parser.add_argument("--qsa-streaming-topk", action="store_true", help="Merge stable Top-K across key tiles")
     parser.add_argument("--qsa-selected-backward", action="store_true", help="Differentiate selected scores only")
@@ -202,12 +205,18 @@ def validate_extensions(c):
         raise ValueError("Invalid attention_last_readout")
     if type(c.attention_readout_stride) is not int or c.attention_readout_stride < 1:
         raise ValueError("attention_readout_stride must be a positive integer")
-    if c.attention_readout_stride != 4 and not (c.qsa_budget is not None or c.attention_variant in
-            ("kda+dsa", "kda+gated-mla", "kda+mla", "kda+mha", "gdn+swa", "gdn+gated-full")):
+    if c.qsa_budget is not None and c.attention_readout_stride > c.n_layer:
+        raise ValueError("GDN+QSA requires attention_readout_stride <= n_layer to install a QSA layer")
+    if c.attention_readout_stride != 4 and not (c.qsa_budget is not None
+                                               or c.attention_variant in CONFIGURABLE_READOUT_VARIANTS):
         raise ValueError("attention_readout_stride requires a recurrent/readout composition")
+    if (c.attention_variant in CONFIGURABLE_READOUT_VARIANTS and c.attention_readout_stride > c.n_layer
+            and not (c.attention_variant in GATED_READOUT_VARIANTS and c.resolved_attention_last_readout)):
+        raise ValueError(f"{c.attention_variant} needs a readout layer: reduce attention_readout_stride "
+                         "or select a final readout where supported")
     if c.resolved_attention_layout == "grouped-qsa" and c.qsa_budget is None:
         raise ValueError("grouped-qsa layout requires GDN+QSA")
-    if c.attention_last_readout not in ("auto", "periodic") and c.attention_variant not in ("kda+dsa", "kda+gated-mla"):
+    if c.attention_last_readout not in ("auto", "periodic") and c.attention_variant not in GATED_READOUT_VARIANTS:
         raise ValueError("attention_last_readout requires KDA with gated readout")
     if c.qsa_tie_policy not in ("stable", "upstream") or (c.qsa_tie_policy == "upstream" and c.qsa_budget is None):
         raise ValueError("upstream QSA tie ordering requires GDN+QSA")

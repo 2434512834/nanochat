@@ -171,8 +171,11 @@ def test_shared_kv_direct_forward_keeps_gradients(name):
 @pytest.mark.parametrize("name,backend", [("gla", "torch"), ("nsa", "torch"), ("mamba+swa", "torch+sdpa")])
 def test_reference_preflight_distinguishes_policy_from_execution(name, backend, tmp_path):
     model = GPT(_config(name))
-    report = configure_training_attention(model, torch.device("cpu"), "auto", 1, True, tmp_path, 0)
+    report = configure_training_attention(model, torch.device("cpu"), "auto", 1, True, tmp_path, 0,
+                                          attention_name=name)
     assert report["selected"] == "sdpa" and report["training_backend"] == backend
+    assert report["architecture"] == name
+    assert report["architecture_status"] == ("validated_on_sm89" if name == "nsa" else "experimental")
     assert report["attention_layers"] == [type(b.attn).__name__ for b in model.transformer.h]
 
 

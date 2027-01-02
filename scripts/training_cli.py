@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from nanochat.attention.config import (
-    ATTENTION_CHOICES, DSA_TRAIN_BACKENDS, DEFAULT_TRAIN_ATTENTION as DEFAULT_TRAIN_ATTENTION,
+    ATTENTION_CHOICES, ATTENTION_STATUS, DSA_TRAIN_BACKENDS, DEFAULT_TRAIN_ATTENTION as DEFAULT_TRAIN_ATTENTION,
     GQA_KV_HEADS as GQA_KV_HEADS, VENDORS,
 )
 from nanochat.dataset import add_dataset_path_argument
@@ -97,9 +97,9 @@ def base_parser():
     parser.add_argument("--fa2-deterministic", action=argparse.BooleanOptionalAction,
                         help="Require deterministic backward on full FA2")
     parser.add_argument("--full-sequence-backend", choices=FULL_SEQUENCE_BACKENDS,
-                        help="Select standard or whole-sequence execution. Fresh continuous BF16 "
-                             "native hybrid runs on one RTX 4060 use torch or FLA automatically. "
-                        "FLA requires fla-core. Resume inherits the checkpoint policy.")
+                        help="Select standard or whole-sequence execution. Eligible fresh native BF16 "
+                             "runs on one RTX 4060 default to torch. FLA is explicit and requires fla-core. "
+                             "Resume inherits the checkpoint policy.")
     parser.add_argument("--dsa-backend", choices=DSA_TRAIN_BACKENDS,
                         help="DSA training: compact gather (default) or experimental indexed CUDA kernel")
     add_dataset_path_argument(parser)
@@ -154,8 +154,9 @@ def base_parser():
     parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
     parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
     parser.add_argument("--attention", choices=ATTENTION_CHOICES,
-                        help=f"Default {DEFAULT_TRAIN_ATTENTION}, inherit on resume. Experimental references: "
-                        + ", ".join(f"{key} ({name})" for key, name in VENDORS.items()))
+                        help=f"Default {DEFAULT_TRAIN_ATTENTION}, inherit on resume. "
+                        + ", ".join(f"{key} [{ATTENTION_STATUS[key]}] {VENDORS.get(key, '')}".rstrip()
+                                    for key in ATTENTION_CHOICES))
     parser.add_argument("--sparse-budget", type=int,
                         help="Selected tokens, blocks or compressed entries by attention family (default 128)")
     parser.add_argument("--qsa-budget", type=int, help="GDN+QSA completed-block token budget (multiple of 4, default 128)")

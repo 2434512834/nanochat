@@ -8,7 +8,9 @@ from pathlib import Path
 
 import torch
 
-from nanochat.attention.config import ATTENTION_CHOICES, ATTENTION_KV_HEADS, BLOCKS, BUDGETED, VARIANTS, VENDORS
+from nanochat.attention.config import (
+    ATTENTION_CHOICES, ATTENTION_KV_HEADS, ATTENTION_STATUS, BLOCKS, BUDGETED, VARIANTS, VENDORS,
+)
 from nanochat.engine import KVCache
 from nanochat.attention_report import profile_attention_call
 from nanochat.model_stats import LOGICAL_FLOPS_ESTIMATE
@@ -16,6 +18,8 @@ from nanochat.gpt import GPT, GPTConfig
 
 
 EXTRA_CASES = ("dsa-mla", "swa-full-gqa", "gated-full-gqa", "mla+gated-dsa+indexcache")
+PINNED_SDPA = {"sdpa-math": "sdpa-math", "sdpa-flash": "sdpa-flash",
+               "sdpa-fa2": "sdpa-flash", "sdpa-efficient": "sdpa-efficient"}
 
 
 def measure(fn, repeats, *, prepare=None, units=1):
@@ -82,7 +86,8 @@ def build_case(name, length, dtype="bfloat16"):
     model.configure_attention_backend("cuda", "sdpa")
     for block in model.transformer.h:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=0.02)
-    row = dict(name=name, length=length, query_heads=cfg.n_head, configured_kv_heads=cfg.n_kv_head,
+    row = dict(name=name, architecture_status=ATTENTION_STATUS.get(name, "pending_acceptance"),
+               length=length, query_heads=cfg.n_head, configured_kv_heads=cfg.n_kv_head,
                windows=model.window_sizes, block_size=cfg.attention_block_size, model_seed=2026,
                sparse_budget=cfg.sparse_budget if variant in BUDGETED else None,
                attention_layers=[type(block.attn).__name__ for block in model.transformer.h],
@@ -100,24 +105,33 @@ def build_case(name, length, dtype="bfloat16"):
     return model, tokens, train, row
 
 
+def _profile(model, call, requested, **kwargs):
+    execution = profile_attention_call(model, call, requested=requested, **kwargs)
+    expected = PINNED_SDPA.get(requested)
+    if expected and execution["observed_backends"] != [expected]:
+        raise RuntimeError(f"Requested {requested}, observed {execution['observed_backends']}")
+    return execution
+
+
 def run(name, length, repeats, *, prefill_chunk_size=None, inference_batch_size=1,
-        dtype="bfloat16", inference_only=False):
+        dtype="bfloat16", inference_only=False, attention_backend="sdpa", profile_inference=False):
     batch = inference_batch_size
     chunk = length if prefill_chunk_size is None else prefill_chunk_size
     if any(type(x) is not int or x < 1 for x in (batch, chunk, length, repeats)):
         raise ValueError("length, repeats, prefill_chunk_size and inference_batch_size must be positive integers")
     model, tokens, train, row = build_case(name, length, dtype)
+    if attention_backend != "sdpa":
+        model.configure_attention_backend(model.get_device(), attention_backend)
     row.update(inference_batch_size=batch, prefill_chunk_size=min(length, chunk), dtype=dtype,
                training_batch_size=2, training_timing_scope="synthetic_forward_backward",
                attention_backend=model.attention_backend,
                decode_compute_estimate=model.compute_estimate_report(length, decode=True))
     if not inference_only:
-        with torch.no_grad():
-            logical_flops = row["logical_compute_estimate"]["estimated_flops"]
-            row["training_execution"] = profile_attention_call(
-                model, lambda: model(tokens[:, :length], targets=tokens[:, 1:length+1]), requested="sdpa",
-                logical_forward_flops=None if logical_flops is None else logical_flops // 3,
-            )
+        logical_flops = row["logical_compute_estimate"]["estimated_flops"]
+        row["training_execution"] = _profile(
+            model, train, attention_backend, logical_forward_flops=None if logical_flops is None else logical_flops // 3,
+        )
+        model.zero_grad(set_to_none=True)
         row["train"] = measure(train, repeats)
         row["train_tps"] = 2000 * length / row["train"]["ms"]
         model.zero_grad(set_to_none=True)
@@ -148,6 +162,9 @@ def run(name, length, repeats, *, prefill_chunk_size=None, inference_batch_size=
         row["prefill"] = measure(prefill, repeats)
         # Rebuild the prompt outside decode timing instead of keeping a second cache.
         row["decode"] = measure(decode, repeats, prepare=prefill, units=16)
+        if profile_inference:
+            row["prefill_execution"] = _profile(model, prefill, attention_backend)
+            row["decode_execution"] = _profile(model, decode, attention_backend)
         row["prefill_tps"] = 1000 * batch * length / row["prefill"]["ms"]
         row["decode_tps"] = 1000 * batch / row["decode"]["ms"]
     return row
@@ -162,6 +179,9 @@ def main():
     parser.add_argument("--inference-batch-size", type=int, default=1, help="Requests per batch, training stays at 2")
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--inference-only", action="store_true", help="Skip full-sequence forward/backward")
+    parser.add_argument("--attention-backend", choices=("sdpa", "sdpa-auto", *PINNED_SDPA), default="sdpa",
+                        help="PyTorch attention backend for dense layers (default: legacy sdpa)")
+    parser.add_argument("--profile-inference", action="store_true", help="Trace prefill and decode independently")
     parser.add_argument("--out", type=Path, default=Path("attention_gpu.json"))
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -173,7 +193,8 @@ def main():
             torch.cuda.empty_cache()
             row = run(name, length, args.repeats, prefill_chunk_size=args.prefill_chunk_size,
                       inference_batch_size=args.inference_batch_size, dtype=args.dtype,
-                      inference_only=args.inference_only)
+                      inference_only=args.inference_only, attention_backend=args.attention_backend,
+                      profile_inference=args.profile_inference)
             report["rows"].append(row)
             args.out.write_text(json.dumps(report, indent=2))
             if args.inference_only:

@@ -357,7 +357,12 @@ class GPT(ModelStats, nn.Module):
         if type(fa2_single_split) is not bool or (fa2_single_split and requested != "fa2"):
             raise ValueError("Single-split KV requires explicit fa2")
         head_dim = self.config.attention_head_dim
-        if any(getattr(self.config, name, None) for name in ("dsa_top_k", "qsa_budget", "attention_variant")):
+        if self.config.attention_variant == "kda+mha":
+            if requested in (None, "auto"):
+                requested = "sdpa"
+            elif not any(requested == backend.name for backend in NATIVE_SDPA):
+                raise ValueError("KDA+MHA requires a PyTorch SDPA backend for its MHA layers")
+        elif any(getattr(self.config, name, None) for name in ("dsa_top_k", "qsa_budget", "attention_variant")):
             if requested not in (None, "auto", "sdpa"):
                 raise ValueError("This attention variant requires --attention-backend auto or sdpa")
             requested = "sdpa"

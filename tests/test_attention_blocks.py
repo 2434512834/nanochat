@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from nanochat.attention import blocks
 from nanochat.attention.blocks import (
     DeepSeekV4Attention,
     HierarchicalAttention,
@@ -89,6 +90,50 @@ def test_nsa_combines_three_independently_normalized_reads():
     )).dot(gate_logits.sigmoid())
     result = model.attend(x, q, k, v, positions, visible)
     torch.testing.assert_close(result[0, -1, :, 0], expected.expand(4))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability()[0] < 8, reason="Indexed readout requires NVIDIA SM80+")
+@pytest.mark.parametrize("architecture", [MoBA, NativeSparseAttention])
+@pytest.mark.parametrize("packed", [False, True])
+def test_indexed_block_readout_matches_dense_outputs_and_gradients(monkeypatch, architecture, packed):
+    torch.manual_seed(49)
+    length = 1025
+    layer = architecture(_config(), 0).cuda()
+    batch, heads, kv_heads, dim = 2, 4, 2, 8
+    x = torch.randn(batch, length, heads * dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q, k, v = (torch.randn(batch, length, h, dim, device="cuda", dtype=x.dtype, requires_grad=True)
+               for h in (heads, kv_heads, kv_heads))
+    columns = torch.arange(length, device="cuda")
+    documents = None
+    if packed:
+        breaks = torch.tensor([[7], [49]], device="cuda")
+        segments = (columns >= breaks).int() + (columns >= breaks + 53).int()
+        documents = columns, segments, -1
+    positions, visible = layer.attention_layout(x, 0, documents)
+    args = x, q, k, v, positions, visible
+    leaves = (q, k, v) if architecture is MoBA else (x, q, k, v, *(
+        projection.weight for projection in (layer.compress_k, layer.compress_v, layer.local_k,
+                                              layer.local_v, layer.branch_gate)))
+    original = blocks._indexed_read
+    calls = []
+
+    def read(*read_args):
+        calls.append(read_args[3].size(2))
+        return original(*read_args)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(blocks, "_indexed_read", read)
+        actual = layer.attend(*args)
+        dy = torch.randn_like(actual)
+        gradients = torch.autograd.grad(actual, leaves, dy)
+    assert calls == ([heads] if architecture is MoBA else [kv_heads, 1])
+    monkeypatch.setattr(blocks, "_indexed_supported", lambda *args: False)
+    expected = layer.attend(*args)
+    reference = torch.autograd.grad(expected, leaves, dy)
+    for got, want in zip((actual, *gradients), (expected, *reference), strict=True):
+        assert got.isfinite().all()
+        assert (got.float() - want.float()).norm() <= 0.015 * want.float().norm()
 
 
 @torch.inference_mode()

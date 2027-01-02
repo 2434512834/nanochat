@@ -16,10 +16,35 @@ CUDA 训练默认使用 BF16。需要数值诊断时显式使用 `--compute-dtyp
 并将内核的 softmax 缩放设为 ln(2)。该变换保留原有的分数公式。
 `sdpa-flash` 仍使用普通缩放。严格比较的构建步骤见[开发指南](../CONTRIBUTING.md#fa2-梯度验收)。
 
+`kda+mha` 的 MHA 层支持原生 PyTorch SDPA 后端。`scripts.bench_kda_mha` 将 `math`、`flash`、
+`efficient` 分别绑定到对应的 SDPA 后端，并在 eager profiler 模式下校验实际算子。
+KDA 层的整序列后端独立配置。显式 Flash SDPA 要求连续因果输入，文档打包可使用 `sdpa-math`。
+
 A100 和 A800 共用 `a100a800` SM80 配置，BF16 默认选择外部 FA2。
 FA3 在 Ampere 上仅供显式实验，常规基线仍是 FA2。
 FA4 仅供 Hopper/Blackwell 显式实验，不进入 SM80 默认配置，
 且目前没有 KV Cache 接口。
+
+## 主线与实验分支
+
+BASE 默认架构是 `gqa-2`。`--attention` 帮助和预检报告显示架构的验收状态。
+架构状态属于报告元数据。训练和恢复仍按模型配置与后端能力分派。
+
+| 状态 | 适用架构 |
+| --- | --- |
+| `mainline` | MHA、MQA、GQA-2、GQA-4，使用现有设备策略选择 SDPA 或经配置的 GPU 后端 |
+| `validated_on_sm89` | MoBA、NSA 的受限 Triton 路径，以及 KDA+MHA 的 FLA 与 Flash SDPA 组合，在 RTX 4060 Ti 已测形状下通过 |
+| `experimental` | MSA、LongNet、BigBird、GLA、RetNet、Mamba 等参考架构，可通过原名称显式选择 |
+| `pending_acceptance` | 其他已注册、尚待专项性能验收的架构 |
+
+QSA 和 DSA 的默认后端为 Compact。QSA Triton、DSA Indexed 和 FlashInfer 的实验状态独立于架构，
+具体见[稀疏后端说明](sparse_attention_backends.md)。
+
+验收报告分别记录冒烟覆盖、前反向数值对照、实际算子、性能 A/B 和硬件范围。
+`scripts.bench_attention` 的 `training_execution` 使用实际前反向采样。
+`requested` 记录用户请求，`resolved` 记录模型配置，`observed_backends` 记录 profiler 捕获的算子。
+显式固定的 SDPA 内核与实际观测不一致时，基准报错。`--profile-inference` 会分别记录 Prefill 和 Decode，
+两段采样都在计时之外。吞吐和峰值显存以同权重、同形状、同掩码及同块预算对照。
 
 ## BASE 整模型执行模式
 

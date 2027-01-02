@@ -1123,7 +1123,7 @@ def main() -> None:
     configure_training_layers(model, args)
     attention_report = configure_training_attention(
         model, device, requested_backend, args.device_batch_size, args.independent_documents,
-        Path(checkpoint_dir), ddp_rank,
+        Path(checkpoint_dir), ddp_rank, attention_name=args.attention, dsa_backend=args.dsa_backend,
     )
     backend = attention_report["selected"]
     if cpu_execution is not None:

@@ -32,7 +32,8 @@ def add_inference_weight_arguments(parser):
     parser.add_argument("--moe-skip-empty", action="store_true",
                         help="Skip local unrouted experts during inference without gradients")
     qsa = parser.add_argument_group("QSA inference execution", "Omitted options inherit the checkpoint.")
-    qsa.add_argument("--qsa-attention-backend", choices=QSA_INFERENCE_BACKENDS)
+    qsa.add_argument("--qsa-attention-backend", choices=QSA_INFERENCE_BACKENDS,
+                     help="Override the saved QSA backend. Triton and FlashInfer are experimental.")
     qsa.add_argument("--qsa-index-backend", choices=QSA_INDEX_BACKENDS)
     qsa.add_argument("--qsa-index-tile", type=int)
     for name, default in QSA_DEFAULTS.items():

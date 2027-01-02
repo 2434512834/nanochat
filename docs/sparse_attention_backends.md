@@ -8,10 +8,10 @@ QSA 与 DSA 使用独立参数选择后端。未指定时，新 QSA 训练选用
 | --- | --- | --- | --- |
 | QSA | `--qsa-attention-backend=reference` | Reference | 正确性参考 |
 | QSA | `--qsa-attention-backend=compact` | Compact | 通用后备实现，新的默认值 |
-| QSA | `--qsa-attention-backend=triton` | Triton | CUDA 训练实现，要求安装 Triton |
+| QSA | `--qsa-attention-backend=triton` | Triton | 低显存实验分支，要求安装 Triton |
 | DSA | `--dsa-backend=compact` | Compact | 通用选中键 gather，新的默认值 |
-| DSA | `--dsa-backend=indexed` | Indexed | 受硬件、形状和执行模式限制的 CUDA BF16 候选实现 |
-| QSA 推理 | `--qsa-attention-backend=flashinfer` | FlashInfer | 显式启用的推理后端，不支持训练 |
+| DSA | `--dsa-backend=indexed` | Indexed | CUDA BF16 实验分支，受硬件、形状和执行模式限制 |
+| QSA 推理 | `--qsa-attention-backend=flashinfer` | FlashInfer | 待正向验收的推理实验分支 |
 
 训练 CLI 只接受 Reference、Compact 和 Triton。Chat CLI、HTTP 服务和推理 benchmark
 可显式选择 FlashInfer。该后端要求 CUDA、BF16、eval、关闭梯度及允许非确定性算子。
@@ -20,6 +20,23 @@ QSA 与 DSA 使用独立参数选择后端。未指定时，新 QSA 训练选用
 QSA checkpoint 必须显式保存 `qsa_attention_backend`。缺少该字段或使用废弃名称时，
 加载会报错。DSA BASE 续训从 `training_policy.dsa_backend` 读取后端，只认可
 `compact` 和 `indexed`。整序列策略单独保存在 `full_sequence_backend`。
+GDN+QSA 的 `attention_readout_stride` 不能超过模型深度，确保模型至少构建一个 QSA 层。
+
+## MoBA 与 NSA 的索引读出
+
+MoBA 按查询头选择历史块，再将当前块的因果前缀纳入一次 softmax。NSA 按 KV 组共享选块，
+其压缩、选块和局部窗口仍分别归一化。Triton 读出在前向只读取选中的 KV，在反向对共享 KV
+以 FP32 累积梯度。路由分数仍在查询和压缩块之间计算。文档打包沿用现有文档掩码，
+连续序列的索引读出直接按位置约束因果边界。
+
+NVIDIA SM80+ 的 BF16 或 FP32 路径在查询至少 1,024 token、每个查询的槽位至多 256 且
+不超过 KV 长度八分之一时自动选用 Triton。CPU、短分块、单 token 解码、较宽选块及确定性训练
+使用参考路径。训练入口默认块预算为 128。需要实测稀疏读出时，可在固定模型的对照实验中
+使用 `--sparse-budget 4`，块大小默认 16。块预算改变模型可见的上下文，基准两边须采用相同值。
+
+实现参考 [Moonshot MoBA](https://github.com/MoonshotAI/MoBA/blob/master/moba/moba_efficient.py)、
+[DeepSeek NSA](https://arxiv.org/abs/2502.11089) 和
+[Tilde Research 的 NSA 内核](https://github.com/tilde-research/nsa-release)。
 
 ## 训练、推理和缓存开关
 

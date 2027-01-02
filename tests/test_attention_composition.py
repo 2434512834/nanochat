@@ -44,6 +44,32 @@ def test_grouped_qsa_without_named_text_profile():
     assert parse_model_config(bind_model_config(config), require_digest=True) == config
 
 
+@pytest.mark.parametrize("stride", [5, 8])
+def test_qsa_stride_cannot_skip_all_layers(stride):
+    config = GPTConfig(n_embd=32, n_head=4, n_kv_head=4, n_layer=4, qsa_budget=4,
+                       attention_readout_stride=stride, qsa_attention_backend="triton")
+    with pytest.raises(ValueError, match="to install a QSA layer"):
+        GPT(config)
+
+
+@pytest.mark.parametrize("variant", ["kda+mha", "gdn+swa", "kda+dsa"])
+def test_hybrid_stride_cannot_silently_remove_readout(variant):
+    options = dict(sparse_budget=4) if variant == "kda+dsa" else {}
+    config = GPTConfig(n_embd=32, n_head=4, n_kv_head=4, n_layer=4, attention_variant=variant,
+                       attention_readout_stride=8, **options)
+    with pytest.raises(ValueError, match="needs a readout layer"):
+        GPT(config)
+
+
+def test_explicit_final_readout_can_complete_a_shallow_schedule():
+    config = GPTConfig(n_embd=32, n_head=4, n_kv_head=4, n_layer=4, attention_variant="kda+dsa",
+                       attention_readout_stride=8, attention_last_readout="readout", sparse_budget=4)
+    model = GPT(config)
+    assert [type(block.attn).__name__ for block in model.transformer.h] == [
+        "KimiDeltaAttention", "KimiDeltaAttention", "KimiDeltaAttention", "GatedDSA",
+    ]
+
+
 def test_kda_last_readout_without_named_text_profile():
     config = GPTConfig(n_embd=32, n_head=4, n_kv_head=4, n_layer=5,
                        attention_variant="kda+dsa", sparse_budget=4,

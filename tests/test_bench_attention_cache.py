@@ -145,3 +145,11 @@ def test_chunked_inference_benchmark(monkeypatch, batch, chunk, widths):
 def test_invalid_chunked_benchmark_args(kwargs):
     with pytest.raises(ValueError, match="positive"):
         bench.run("gdn", 16, 1, **kwargs)
+
+
+def test_pinned_flash_profile_rejects_math_observation(monkeypatch):
+    monkeypatch.setattr(bench, "profile_attention_call", lambda *args, **kwargs: {
+        "resolved": "sdpa-flash", "observed_backends": ["sdpa-math"],
+    })
+    with pytest.raises(RuntimeError, match="Requested sdpa-flash, observed.*sdpa-math"):
+        bench._profile(None, None, "sdpa-flash")

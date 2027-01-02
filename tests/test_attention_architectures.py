@@ -7,10 +7,11 @@ from nanochat import checkpoint_manager
 from nanochat.attention.gdn import GatedDeltaNet
 from nanochat.attention.hybrids import GatedMLA, KimiDeltaAttention
 from nanochat.attention_common import CausalSelfAttention
+from nanochat.attention_report import profile_attention_call
 from nanochat.continuous_batch import ContinuousBatch
 from nanochat.engine import Engine, KVCache
 from nanochat.experiments.attention_gate import GatedSelfAttention
-from nanochat.gpt import GPT
+from nanochat.gpt import GPT, GPTConfig
 from nanochat.mla import MultiHeadLatentAttention
 from nanochat.model_config import bind_model_config, parse_model_config
 from scripts.model_scale import preview_model
@@ -82,6 +83,58 @@ def test_swa_variant_rejects_conflicting_window_pattern_and_backend():
     with pytest.raises(ValueError, match="requires --attention-backend auto or sdpa"):
         model.configure_attention_backend(model.get_device(), "fa2")
     assert model.attention_backend == "sdpa"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability()[0] < 8, reason="Flash SDPA requires NVIDIA SM80+")
+def test_kda_mha_explicit_flash_backend_reaches_mha_forward_and_backward():
+    config = replace(_preview("kda+mha").config, compute_dtype="bfloat16", n_embd=256)
+    model = GPT(config).cuda()
+    model.init_weights()
+    inputs = torch.arange(config.sequence_len, device="cuda").unsqueeze(0)
+    assert model.configure_attention_backend("cuda", "sdpa-flash") == "sdpa-flash"
+    execution = profile_attention_call(model, lambda: model(inputs, targets=inputs).backward(),
+                                       requested="sdpa-flash")
+    assert execution["observed_backends"] == ["sdpa-flash"]
+    assert execution["layers"][-1]["observed_backends"] == ["sdpa-flash"]
+    assert "aten::_scaled_dot_product_flash_attention_backward" in execution["backward_operators"]
+    with pytest.raises(ValueError, match="requires a PyTorch SDPA backend"):
+        model.configure_attention_backend("cuda", "fa3")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability()[0] < 8, reason="Indexed readout requires NVIDIA SM80+")
+@pytest.mark.parametrize("variant", ["moba", "nsa"])
+def test_indexed_prefill_cache_matches_full_sequence_after_reference_decode(monkeypatch, variant):
+    from nanochat.attention import blocks
+
+    torch.manual_seed(114)
+    length = 1025
+    config = GPTConfig(n_layer=2, n_embd=256, n_head=4, n_kv_head=2, sequence_len=length, vocab_size=64,
+                       attention_variant=variant, sparse_budget=4, short_window=31, compute_dtype="bfloat16")
+    model = GPT(config).cuda().eval()
+    model.init_weights()
+    for block in model.transformer.h:
+        torch.nn.init.normal_(block.attn.c_proj.weight, std=.02)
+    model.configure_attention_backend("cuda", "sdpa")
+    tokens = torch.randint(config.vocab_size, (2, length), device="cuda")
+    cache = KVCache(2, 2, length, config.attention_head_dim, config.n_layer,
+                    tokens.device, model.compute_dtype, **model.kv_cache_options())
+    indexed_read = blocks._indexed_read
+    queries = set()
+
+    def record(q, *args):
+        queries.add(q.size(1))
+        return indexed_read(q, *args)
+
+    monkeypatch.setattr(blocks, "_indexed_read", record)
+    with torch.inference_mode():
+        model(tokens[:, :-1], kv_cache=cache, logits_mode="none")
+        cached = model(tokens[:, -1:], kv_cache=cache, logits_mode="last").float()
+        full = model(tokens, logits_mode="last").float()
+    assert queries == {length - 1, length}
+    assert cache.get_pos() == length
+    assert (cached - full).norm() <= 0.01 * full.norm()
 
 
 @torch.inference_mode()

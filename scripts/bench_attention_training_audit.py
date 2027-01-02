@@ -75,7 +75,7 @@ def safe_result(row):
 def run(name, optimized, warmup, steps, *, dense_backend=None):
     gc.collect()
     torch.cuda.empty_cache()
-    model, tokens, _, base = build_case(name, 2048)
+    model, tokens, train, base = build_case(name, 2048)
     name = base["name"]
     backend = "sdpa"
     if name in ("mha", "gqa-2", "gqa-4", "mla"):
@@ -88,10 +88,8 @@ def run(name, optimized, warmup, steps, *, dense_backend=None):
             block.attn.full_sequence_backend = backend
             block.attn.local_4060_kernels = True
 
-    with torch.no_grad():
-        execution = profile_attention_call(
-            model, lambda: model(tokens[:, :2048], targets=tokens[:, 1:2049]), requested=backend,
-        )
+    execution = profile_attention_call(model, train, requested=backend)
+    model.zero_grad(set_to_none=True)
     def make_optimizer():
         return mixed_optimizer(model, lr=3e-4)
 
