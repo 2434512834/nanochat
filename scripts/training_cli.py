@@ -14,7 +14,8 @@ from nanochat.flash_attention import add_attention_backend_argument
 from nanochat.model_config import FFN_ACTIVATIONS
 from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, TRAINING_FLOPS_ESTIMATES
 from nanochat.ffn import DEFAULT_FFN_EXPANSION, parse_expansion
-from nanochat.training_config import BASE_DEFAULT_DATA_RATIO, FP8_RECIPE
+from nanochat.training.batch import BASE_DEFAULT_DATA_RATIO
+from nanochat.training import FP8_RECIPE
 from nanochat.training_generation import add_training_generation
 from nanochat.gpu_profiles.execution_mode import add_execution_mode
 from nanochat.training_routes.architecture import architecture_options

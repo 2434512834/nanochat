@@ -12,7 +12,7 @@ from nanochat.task_cache_integrity import file_sha256 as sha256
 from nanochat.training_routes.admission import parse_training_row
 
 ROOT = Path(__file__).resolve().parents[2]
-PROFILES = ROOT / "configs/validation/profiles.json"
+PROFILES = ROOT / "configs/eval/validation/profiles.json"
 STATUSES = {"PASS", "FAIL", "SKIP", "PARTIAL", "NOT VERIFIED", "BLOCKED", "PENDING INTEGRATION"}
 SCHEMA = "validation-v1"
 

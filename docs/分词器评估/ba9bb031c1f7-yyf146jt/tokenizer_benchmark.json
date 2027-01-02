@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "tokenizer_snapshot_sha256": "3766bcae51fda14648863061e8c8ba728564532f810ac0571d46cb96d7527780",
+  "sample_sha256": "9f868d6d57cd3371435b1adf3b4b2a5662da32984691f3a64b95a57bdad623e3",
+  "vocab_size": 6400,
+  "context_tokens": 2048,
+  "compression": {
+    "chinese": {
+      "samples": 2,
+      "characters": 48,
+      "utf8_bytes": 144,
+      "tokens": 29,
+      "tokens_per_character": 0.6041666666666666,
+      "bytes_per_token": 4.9655172413793105,
+      "context_character_estimate": 3389.793103448276,
+      "sample_tokens_per_character_p50": 0.6086956521739131,
+      "sample_tokens_per_character_p90": 0.6086956521739131
+    },
+    "dates": {
+      "samples": 1,
+      "characters": 43,
+      "utf8_bytes": 59,
+      "tokens": 30,
+      "tokens_per_character": 0.6976744186046512,
+      "bytes_per_token": 1.9666666666666666,
+      "context_character_estimate": 2935.4666666666667,
+      "sample_tokens_per_character_p50": 0.6976744186046512,
+      "sample_tokens_per_character_p90": 0.6976744186046512
+    },
+    "digits": {
+      "samples": 2,
+      "characters": 84,
+      "utf8_bytes": 126,
+      "tokens": 58,
+      "tokens_per_character": 0.6904761904761905,
+      "bytes_per_token": 2.1724137931034484,
+      "context_character_estimate": 2966.0689655172414,
+      "sample_tokens_per_character_p50": 0.7209302325581395,
+      "sample_tokens_per_character_p90": 0.7209302325581395
+    },
+    "formula": {
+      "samples": 1,
+      "characters": 32,
+      "utf8_bytes": 52,
+      "tokens": 41,
+      "tokens_per_character": 1.28125,
+      "bytes_per_token": 1.2682926829268293,
+      "context_character_estimate": 1598.439024390244,
+      "sample_tokens_per_character_p50": 1.28125,
+      "sample_tokens_per_character_p90": 1.28125
+    },
+    "mixed": {
+      "samples": 1,
+      "characters": 39,
+      "utf8_bytes": 71,
+      "tokens": 24,
+      "tokens_per_character": 0.6153846153846154,
+      "bytes_per_token": 2.9583333333333335,
+      "context_character_estimate": 3328.0,
+      "sample_tokens_per_character_p50": 0.6153846153846154,
+      "sample_tokens_per_character_p90": 0.6153846153846154
+    },
+    "rare_cjk": {
+      "samples": 1,
+      "characters": 19,
+      "utf8_bytes": 57,
+      "tokens": 24,
+      "tokens_per_character": 1.263157894736842,
+      "bytes_per_token": 2.375,
+      "context_character_estimate": 1621.3333333333333,
+      "sample_tokens_per_character_p50": 1.263157894736842,
+      "sample_tokens_per_character_p90": 1.263157894736842
+    }
+  },
+  "encoding_rates": [
+    {
+      "batch_size": 16,
+      "threads": 1,
+      "characters_per_second": 3910284.7875334085,
+      "tokens_per_second": 3039693.0801203097,
+      "first_wall_seconds": 8.770200000185469e-05,
+      "subsequent_median_wall_seconds": 6.472999999118656e-05,
+      "median_cpu_seconds": 6.799999999884676e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    },
+    {
+      "batch_size": 16,
+      "threads": 4,
+      "characters_per_second": 4220686.140163889,
+      "tokens_per_second": 3280986.207070797,
+      "first_wall_seconds": 6.278600000086954e-05,
+      "subsequent_median_wall_seconds": 6.41814999937651e-05,
+      "median_cpu_seconds": 6.310000000020466e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    },
+    {
+      "batch_size": 16,
+      "threads": 8,
+      "characters_per_second": 4116121.2167063593,
+      "tokens_per_second": 3199701.776005698,
+      "first_wall_seconds": 6.438099998717917e-05,
+      "subsequent_median_wall_seconds": 6.806900000810856e-05,
+      "median_cpu_seconds": 6.470000000113885e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    },
+    {
+      "batch_size": 256,
+      "threads": 1,
+      "characters_per_second": 4476426.965138884,
+      "tokens_per_second": 3479788.5087494724,
+      "first_wall_seconds": 5.979700000580124e-05,
+      "subsequent_median_wall_seconds": 5.8102500020140724e-05,
+      "median_cpu_seconds": 5.9499999998990916e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    },
+    {
+      "batch_size": 256,
+      "threads": 4,
+      "characters_per_second": 4387780.446030915,
+      "tokens_per_second": 3410878.3844617675,
+      "first_wall_seconds": 5.949799998461458e-05,
+      "subsequent_median_wall_seconds": 6.542799999920135e-05,
+      "median_cpu_seconds": 6.0700000000579735e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    },
+    {
+      "batch_size": 256,
+      "threads": 8,
+      "characters_per_second": 4624378.325467643,
+      "tokens_per_second": 3594799.7548918286,
+      "first_wall_seconds": 5.979700000580124e-05,
+      "subsequent_median_wall_seconds": 5.70560000170417e-05,
+      "median_cpu_seconds": 5.759999999987997e-05,
+      "process_peak_rss_kib_upper_bound": 932328
+    }
+  ],
+  "scope": "in-memory CPU encoding; excludes Parquet IO, packing and model training",
+  "sample_provenance": "builtin_probe_v1",
+  "tokenizer": {
+    "tokenizer_dir": "/mnt/d/Python/nanochat/data-local/minimind3_64m_zero/tokenizer_dictionary_control_1m",
+    "tokenizer_snapshot": "/mnt/d/Python/nanochat/data-local/minimind3_64m_zero/tokenizer_dictionary_control_1m/tokenizer.json",
+    "tokenizer_mode": "bpe",
+    "pretokenizer": null,
+    "target_vocab_size": 6400,
+    "actual_vocab_size": 6400,
+    "tokenizer_sha256": "3766bcae51fda14648863061e8c8ba728564532f810ac0571d46cb96d7527780"
+  }
+}

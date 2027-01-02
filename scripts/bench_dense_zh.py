@@ -26,7 +26,7 @@ from nanochat.corpus.fixed_batches import digest, pack
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.hardware_metrics import gpu_samples
 from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
-from nanochat.training_config import base_batch_lr_scale
+from nanochat.training.batch import base_batch_lr_scale
 from nanochat.training_routes.decay import experimental_lr_multiplier
 
 BACKENDS = {"math": "MATH", "flash": "FLASH_ATTENTION", "efficient": "EFFICIENT_ATTENTION",

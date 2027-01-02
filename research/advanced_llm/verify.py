@@ -67,7 +67,7 @@ def verify():
             for k in ("training", "data", "evaluation"):
                 check(identity["config"][k] == ref["config"][k], (name, k))
             check(
-                load(ROOT.parents[1] / "configs" / "advanced_llm" / (name + ".json")) == identity["config"],
+                load(ROOT.parents[1] / "configs" / "experiments" / "advanced_llm" / (name + ".json")) == identity["config"],
                 name,
             )
         prompts = lambda k: [

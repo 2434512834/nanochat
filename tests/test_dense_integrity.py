@@ -73,7 +73,7 @@ def test_bad_step_counts_cannot_reduce_disk_reservation(base, sft):
 
 
 def test_dense_defaults_and_short_run():
-    from nanochat.training_config import head_layout
+    from nanochat.model_config import head_layout
     config = yaml.safe_load(Path("configs/training/4060.yaml").read_bytes())
     model = config["model"]
     assert config["tokenizer"]["vocab_size"] == 13000

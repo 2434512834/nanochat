@@ -12,7 +12,7 @@ from advanced_llm.config import Evaluation, Training, load, validate
 from advanced_llm.model import build
 
 
-CONFIGS = Path(__file__).resolve().parents[1] / "configs/advanced_llm"
+CONFIGS = Path(__file__).resolve().parents[1] / "configs/experiments/advanced_llm"
 
 
 def _recipe(index):

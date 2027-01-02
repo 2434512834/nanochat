@@ -20,7 +20,7 @@ from eval.fixed_scoring import sha256_file
 from nanochat.reasoning.protocol import REGION_NAMES
 from nanochat.run_identity import _write_json_atomic
 from nanochat.tokenizer import RustBPETokenizer
-from nanochat.training_config import head_layout
+from nanochat.model_config import head_layout
 from experiments.arithmetic.common.dataset import attempt_events
 from experiments.arithmetic.common.model import require_device
 from scripts.reasoning_run import (

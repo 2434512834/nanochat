@@ -7,7 +7,7 @@ from math import prod
 
 from nanochat.ffn import get_ffn_activation
 from nanochat.model_config import GPTConfig, bind_model_config, ffn_width
-from nanochat.training_config import accumulation_plan
+from nanochat.training.batch import accumulation_plan
 from nanochat.training_routes.rotary import rotary_limits
 
 from .collectives import communication_plan

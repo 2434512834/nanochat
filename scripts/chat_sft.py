@@ -65,7 +65,8 @@ from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.control import CONTROL_POLICY, control_codes, packed_control_levels
 import torch.distributed as dist
 from scripts.training_cli import cli_supplied as _cli_supplied, sft_parser
-from nanochat.training_config import accumulation_plan, validate_distributed_launch, validate_sft_context_length
+from nanochat.training.batch import accumulation_plan
+from nanochat.training import validate_distributed_launch
 from scripts.training_cli import training_attention, training_device, training_engine_for
 from nanochat.engine import Engine
 from nanochat.training_generation import resolve_training_cache, training_context, training_generation
@@ -91,7 +92,7 @@ from scripts.chat_sft_core import (
     render_sft_example, split_task_holdout, supervision_labels, validate_resume_metadata,
     validation_capacity,
 )
-from nanochat.training.sft_validation import read_final_report, validate_sft_final_eval_report
+from nanochat.training.sft_validation import read_final_report, validate_sft_final_eval_report, validate_sft_context_length
 from scripts.chat_sft_offline import require_sft_offline_resources
 from nanochat import local_recipe
 from nanochat.data_profile import parse_data_profile

@@ -120,7 +120,7 @@ def test_other_grids_keep_their_configuration_and_old_grid_cannot_opt_in_on_resu
 
 
 def test_attention_comparison_enables_training_data_verification():
-    config = Path(__file__).resolve().parents[1] / "configs/attention/attention_comparison.json"
+    config = Path(__file__).resolve().parents[1] / "configs/model/attention/attention_comparison.json"
     spec = json.loads(config.read_bytes())
     assert spec["verify_training_data"] is True
     assert next(plan(spec, ablation=True))[0] == "baseline"

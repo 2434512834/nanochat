@@ -22,8 +22,8 @@ from scripts.training_cli import base_parser
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = ROOT / "configs/attention/model_attention_profiles.json"
-GRID = ROOT / "configs/attention/attention_comparison.json"
+PROFILE = ROOT / "configs/model/attention/model_attention_profiles.json"
+GRID = ROOT / "configs/model/attention/attention_comparison.json"
 
 
 def catalog(supplement=False):

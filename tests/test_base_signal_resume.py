@@ -275,7 +275,7 @@ def test_base_sigterm_saves_one_boundary_then_resumes_same_two_step_plan(tmp_pat
     assert first_metadata["training_schedule"]["lr_update_endpoint"] is True
     from scripts.model_scale import preview_model
     from scripts.training_cli import base_parser
-    from nanochat.training_config import BASE_REFERENCE_BATCH_SIZE
+    from nanochat.training.batch import BASE_REFERENCE_BATCH_SIZE
 
     reference_args = base_parser().parse_args(args)
     reference_args.depth = 12
@@ -471,7 +471,7 @@ def _periodic_args(data, *, validate, steps, save_every):
 def test_logical_flops_budget_prices_length_tail_and_resumes(tmp_path):
     from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE, LOGICAL_FLOPS_ESTIMATE
     from nanochat.tokenizer import get_tokenizer
-    from nanochat.training_config import TrainingComputePlan
+    from nanochat.training.compute import TrainingComputePlan
     from scripts.model_scale import preview_model
     from scripts.training_cli import base_parser
 

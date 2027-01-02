@@ -21,7 +21,7 @@ L 窗口、BF16、SDPA、单卡单进程、每设备批量 1。入口通过 `hea
 
 `scripts.dense_campaign` 的内置 Campaign 流程覆盖 BASE 和 SFT。其预检调用了本分支已不存在的
 `resolve_isolated_attention_backend`。新入口使用当前版本的 resolver 和真实训练 kernel
-probe。现有 `configs/training/4060.yaml` 和 `configs/training/resources/4060.json` 分别是旧 Campaign
+probe。现有 `configs/training/4060.yaml` 和 `configs/experiments/catalog.yaml#4060` 分别是旧 Campaign
 配置及资源描述，本次不依赖其架构字段。
 
 ## 风险和验收方法

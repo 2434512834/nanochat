@@ -405,7 +405,7 @@ def _training_data_contract(meta, options, workers):
 def _verify_planned_trial(row, meta, options):
     """Bind any new or reused BASE trial to the resolved model and horizon."""
     from nanochat.model_config import bind_model_config, parse_model_config
-    from nanochat.training_config import TrainingComputePlan, flops_budget_steps
+    from nanochat.training.compute import TrainingComputePlan, flops_budget_steps
     from scripts.model_scale import preview_model
 
     schedule = meta["training_schedule"]

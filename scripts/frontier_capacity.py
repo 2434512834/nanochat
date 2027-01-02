@@ -91,7 +91,7 @@ def _measure(scale, variant, options, parser, local_tokens, tokens):
 
 
 def report(options):
-    from nanochat.training_config import accumulation_plan
+    from nanochat.training.batch import accumulation_plan
     from scripts.training_cli import base_parser
     local, _, accumulation = accumulation_plan(
         options.batch_tokens, options.microbatch, options.context, options.replicas)

@@ -1,0 +1,559 @@
+# Select an experiment by name with python -m scripts.experiment_config.
+version: 1
+
+models:
+  minimind3_64m:
+    # GPTConfig fields. Eight query heads and four KV heads, both of width 96.
+    # The profile provides pre-RMSNorm, pre-RoPE learned Q/K norm and final RMSNorm.
+    text_profile: minimind3
+    sequence_len: 768
+    vocab_size: &minimind3_vocab_size 6400
+    n_layer: 8
+    n_embd: 768
+    n_head: 8
+    n_kv_head: 4
+    ffn_hidden_dim: 2432
+    ffn_activation: swiglu
+    window_pattern: L
+    learned_rms_norm: true
+    learned_qk_norm: true
+    rms_norm_eps: 1.0e-6
+    residual_mode: standard
+    position:
+      mode: native
+      base: 1000000
+      max_position_embeddings: 32768
+      partial_rotary_factor: 1.0
+    rope_factor: 1.0
+    tie_word_embeddings: true
+    embedding_precision: C
+    attention_dropout: 0.0
+    compute_dtype: bfloat16
+    smear: false
+    backout: false
+    residual_lambda: false
+    attention_output_gate: false
+    conditional_embedding: false
+    mtp_attention: false
+    ngram_buckets: 0
+    experts: 0
+
+datasets:
+  minimind3_mini:
+    source: gongjy/minimind_dataset
+    profile: minimind-mini
+    root: data-local/minimind3_64m_zero
+    files:
+      pretrain: base/minimind/pretrain_t2t_mini.jsonl
+      sft: sft/minimind/sft_t2t_mini.jsonl
+    tokenizer_parquet: tokenizer-parquet
+
+tokenizers:
+  minimind3_official:
+    source: jingyaogong/minimind-3
+    revision: f92512d4cd6142fa9acc0d6022375049a8974bf6
+    artifact: &minimind3_official_artifact data-local/minimind3_64m_zero/official-tokenizer.json
+    type: bpe
+    pre_tokenizer: ByteLevel
+    vocab_size: *minimind3_vocab_size
+    bos_token_id: 1
+    eos_token_id: 2
+    pad_token_id: 0
+    unk_token_id: 0
+    chat_template: minimind
+  minimind3_zero_native_legacy:
+    artifact: data-local/minimind3_64m_zero/tokenizer/tokenizer.json
+    chat_template: nanochat
+    vocab_size: *minimind3_vocab_size
+  minimind3_zero_native:
+    artifact: data-local/minimind3_64m_zero/tokenizer_v2/tokenizer.json
+    chat_template: nanochat
+    vocab_size: *minimind3_vocab_size
+    fit: &minimind3_native_fit
+      dataset: minimind3_mini
+      seed: 42
+      doc_cap: 10000
+      # Keep the sampling budget used to build this experiment's existing vocabulary.
+      max_chars: 100000000
+      quota_field: source_id
+      quotas: {pretrain: 0.5, sft: 0.5}
+      dataset_root_id: minimind3-zero
+      auxiliary_dictionary: false
+      sample_xlsx_reference: *minimind3_official_artifact
+  minimind3_zero_native_dictionary:
+    artifact: data-local/minimind3_64m_zero/tokenizer_dictionary_8105_1m/tokenizer.json
+    chat_template: nanochat
+    vocab_size: *minimind3_vocab_size
+    fit: &minimind3_dictionary_fit
+      <<: *minimind3_native_fit
+      max_chars: 1000000
+      auxiliary_dictionary: true
+      auxiliary_two_character_words: false
+      dictionary_char_budget: 9000
+      sample_xlsx_reference: null
+  minimind3_zero_native_dictionary_control:
+    artifact: data-local/minimind3_64m_zero/tokenizer_dictionary_control_1m/tokenizer.json
+    chat_template: nanochat
+    vocab_size: *minimind3_vocab_size
+    fit:
+      <<: *minimind3_dictionary_fit
+      auxiliary_dictionary: false
+  minimind3_zero_native_dictionary_jieba:
+    artifact: data-local/minimind3_64m_zero/tokenizer_dictionary_jieba_filtered_2m/tokenizer.json
+    chat_template: nanochat
+    vocab_size: *minimind3_vocab_size
+    fit:
+      <<: *minimind3_dictionary_fit
+      max_chars: 2000000
+      auxiliary_two_character_words: true
+      dictionary_char_budget: 18000
+
+training:
+  minimind3_zero_quick:
+    seed: 42
+    optimizer:
+      name: adamw
+      betas: [0.9, 0.999]
+      eps: 1.0e-8
+      weight_decay: 0.01
+      max_grad_norm: 1.0
+    scheduler:
+      name: cosine_decay
+      warmup_ratio: 0.0
+    stages:
+      pretrain:
+        init_source: random
+        epochs: 1
+        device_batch_size: 32
+        gradient_accumulation: 8
+        max_seq_len: 768
+        learning_rate: 5.0e-4
+        final_learning_rate: 5.0e-5
+      sft:
+        init_source: pretrain
+        epochs: 1
+        device_batch_size: 16
+        gradient_accumulation: 1
+        max_seq_len: 768
+        learning_rate: 1.0e-5
+        final_learning_rate: 1.0e-6
+
+  minimind3_zero_muon_local_2h:
+    seed: 42
+    optimizer:
+      name: muon_adamw
+      betas: [0.9, 0.999]
+      eps: 1.0e-8
+      weight_decay: 0.01
+      max_grad_norm: 1.0
+    scheduler:
+      name: cosine_decay
+      warmup_ratio: 0.0
+    stages:
+      pretrain:
+        init_source: random
+        epochs: 1
+        max_seconds: 3600
+        device_batch_size: 32
+        device_chunk_size: 16
+        gradient_accumulation: 8
+        max_seq_len: 768
+        learning_rate: 5.0e-4
+        final_learning_rate: 5.0e-5
+        muon_learning_rate: 0.02
+      sft:
+        init_source: pretrain
+        epochs: 1
+        max_seconds: 3300
+        device_batch_size: 16
+        gradient_accumulation: 1
+        max_seq_len: 768
+        learning_rate: 1.0e-5
+        final_learning_rate: 1.0e-6
+        muon_learning_rate: 4.0e-4
+
+experiments:
+  minimind3_64m_zero_muon_local_2h:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_official
+    training: minimind3_zero_muon_local_2h
+    expected_parameters: 63912192
+  minimind3_64m_zero:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_official
+    training: minimind3_zero_quick
+    expected_parameters: 63912192
+    reference:
+      gpu: RTX 3090
+      world_size: 1
+      estimated_hours:
+        pretrain: 1.21
+        sft: 1.10
+        total: 2.31
+  minimind3_64m_zero_native_bpe:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_zero_native
+    training: minimind3_zero_quick
+    expected_parameters: 63912192
+  minimind3_64m_zero_native_dictionary:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_zero_native_dictionary
+    training: minimind3_zero_quick
+    expected_parameters: 63912192
+  minimind3_64m_zero_native_dictionary_control:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_zero_native_dictionary_control
+    training: minimind3_zero_quick
+    expected_parameters: 63912192
+  minimind3_64m_zero_native_dictionary_jieba:
+    model: minimind3_64m
+    dataset: minimind3_mini
+    tokenizer: minimind3_zero_native_dictionary_jieba
+    training: minimind3_zero_quick
+    expected_parameters: 63912192
+
+tokenizer_audits:
+  minimind3_zero:
+    dataset: minimind3_mini
+    candidate: minimind3_zero_native_legacy
+    reference: minimind3_official
+    workbook: data-local/minimind3_64m_zero/minimind3_64m_zero_tokenizer_diff.xlsx
+
+# Named profiles for quantization, inference and training preflight.
+quantization:
+  awq_int4:
+    calibration_method: mse
+    enabled: true
+    method: awq
+    weight_dtype: int4
+  bf16_baseline:
+    compute_dtype: bfloat16
+  fp32_baseline: {}
+  fp8_reference:
+    enabled: true
+    method: rtn
+    weight_dtype: e4m3
+  fp8_training:
+    compute_dtype: bfloat16
+    enabled: true
+    granularity: tensor
+    method: qat
+    qat_enabled: true
+    weight_dtype: e4m3
+  gptq_int4:
+    enabled: true
+    method: gptq
+    weight_dtype: int4
+  int4_fused:
+    backend: fused
+    enabled: true
+    method: rtn
+    weight_dtype: int4
+  int4_qat:
+    compute_dtype: bfloat16
+    enabled: true
+    fake_from: 2
+    freeze_from: 4
+    method: qat
+    qat_enabled: true
+    weight_dtype: int4
+  int4_weight_only:
+    enabled: true
+    method: rtn
+    weight_dtype: int4
+  int8_native:
+    activation_dtype: int8
+    backend: native
+    enabled: true
+    granularity: channel
+    method: rtn
+  int8_qat:
+    compute_dtype: bfloat16
+    enabled: true
+    fake_from: 2
+    freeze_from: 4
+    method: qat
+    qat_enabled: true
+  int8_weight_only:
+    enabled: true
+    method: rtn
+  kv_cache_int8:
+    enabled: true
+    kv_cache_dtype: int8
+    method: rtn
+  mixed_precision:
+    enabled: true
+    excluded_modules:
+    - '*.attn.c_k'
+    method: rtn
+    overrides:
+      transformer.h.0.attn.c_q: int8
+    weight_dtype: int4
+  nf4:
+    enabled: true
+    method: rtn
+    weight_dtype: nf4
+  smoothquant_int8:
+    activation_dtype: int8
+    enabled: true
+    granularity: channel
+    method: smoothquant
+  w4a16:
+    enabled: true
+    method: rtn
+    weight_dtype: int4
+    compute_dtype: bfloat16
+  w8a16:
+    enabled: true
+    method: rtn
+    compute_dtype: bfloat16
+inference:
+  cpu:
+    version: 1
+    device: cpu
+    model:
+      source: fixtures/source
+      step: 256
+      dtype: float32
+    pool_bytes: 8388608
+    gate:
+      max_slowdown: 0.05
+      max_peak_growth: 0.05
+      max_cv: 0.1
+    warmup: 2
+    repeats: 5
+  cuda:
+    version: 1
+    device: cuda
+    model:
+      source: fixtures/source
+      step: 256
+      dtype: float32
+      strict_fp32: true
+    pool_bytes: 8388608
+    gate:
+      max_slowdown: 0.05
+      max_peak_growth: 0.05
+      max_cv: 0.1
+    warmup: 2
+    repeats: 5
+  standard:
+    version: 1
+    device: cuda
+    model:
+      source: fixtures/source
+      step: 256
+      dtype: float32
+      strict_fp32: true
+    pool_bytes: 8388608
+    gate:
+      max_slowdown: 0.05
+      max_peak_growth: 0.05
+      max_cv: 0.1
+    warmup: 1
+    repeats: 2
+resources:
+  '3090':
+    device: cuda
+    gpu_profile: '3090'
+    dtype: bfloat16
+    attention_backend: fa2
+    model_config:
+      n_layer: 6
+      n_embd: 768
+      n_head: 12
+      n_kv_head: 2
+      sequence_len: 2048
+      vocab_size: 32768
+      window_pattern: L
+      embedding_precision: C
+      ffn_activation: swiglu
+    micro_batch: 1
+    sequence_len: 2048
+    world_size: 1
+    global_batch_tokens: 2048
+    schedule:
+      seed: 42
+      save_every: 5
+      eval_every: 10
+      accumulation_steps: 1
+    resource_limit:
+      vram_bytes: 25769803776
+      reserve_vram_bytes: 2147483648
+      min_cpu_free_bytes: 1073741824
+    checkpoint:
+      kind: latest
+      persistent: true
+      check_finite: true
+      reserve_bytes: 268435456
+      future_versions: 5
+    training_budget:
+      planned_steps: 20
+      planned_input_tokens: 40960
+      max_steps: 20
+      max_input_tokens: 40960
+      max_supervised_tokens: 40960
+      max_hours: 3
+      max_gpu_hours: 3
+      expected_step_seconds: 10
+      save_reserve_seconds: 60
+      validation_reserve_seconds: 60
+      warmup_steps: 3
+      window_size: 64
+  '4060':
+    device: cuda
+    gpu_profile: '4060'
+    dtype: bfloat16
+    attention_backend: fa2
+    model_config:
+      n_layer: 2
+      n_embd: 256
+      n_head: 4
+      n_kv_head: 2
+      sequence_len: 2048
+      vocab_size: 32768
+      window_pattern: L
+      embedding_precision: C
+      ffn_activation: swiglu
+    micro_batch: 1
+    sequence_len: 2048
+    world_size: 1
+    global_batch_tokens: 2048
+    schedule:
+      seed: 42
+      save_every: 5
+      eval_every: 10
+      accumulation_steps: 1
+    resource_limit:
+      vram_bytes: 17179869184
+      reserve_vram_bytes: 2147483648
+      min_cpu_free_bytes: 1073741824
+    checkpoint:
+      kind: latest
+      persistent: true
+      check_finite: true
+      reserve_bytes: 268435456
+      future_versions: 5
+    training_budget:
+      planned_steps: 20
+      planned_input_tokens: 40960
+      max_steps: 20
+      max_input_tokens: 40960
+      max_supervised_tokens: 40960
+      max_hours: 3
+      max_gpu_hours: 3
+      expected_step_seconds: 10
+      save_reserve_seconds: 60
+      validation_reserve_seconds: 60
+      warmup_steps: 3
+      window_size: 64
+  a100:
+    base: sm80
+    gpu_profile: a100
+    training_budget:
+      max_hours: 12
+      max_gpu_hours: 12
+  a800:
+    base: sm80
+    gpu_profile: a800
+    resource_limit:
+      historical_peak_bytes: 40662728704
+      historical_tokens_per_second: 3758.631
+      supervised_fraction: 0.9681807019630286
+    training_budget:
+      max_hours: 7
+      max_gpu_hours: 7
+  cpu:
+    device: cpu
+    dtype: float32
+    attention_backend: sdpa
+    model_config:
+      n_layer: 2
+      n_embd: 64
+      n_head: 4
+      n_kv_head: 2
+      sequence_len: 128
+      vocab_size: 13000
+      window_pattern: L
+      embedding_precision: C
+      ffn_activation: swiglu
+    micro_batch: 2
+    sequence_len: 128
+    world_size: 1
+    global_batch_tokens: 512
+    schedule:
+      seed: 42
+      save_every: 2
+      eval_every: 2
+      accumulation_steps: 2
+    resource_limit:
+      min_cpu_free_bytes: 1073741824
+    checkpoint:
+      kind: latest
+      persistent: false
+      check_finite: true
+      reserve_bytes: 268435456
+      future_versions: 3
+    training_budget:
+      planned_steps: 4
+      planned_input_tokens: 2048
+      max_steps: 4
+      max_input_tokens: 2048
+      max_supervised_tokens: 2048
+      max_hours: 1
+      expected_step_seconds: 10
+      save_reserve_seconds: 60
+      validation_reserve_seconds: 60
+      warmup_steps: 1
+      window_size: 64
+  sm80:
+    device: cuda
+    dtype: bfloat16
+    attention_backend: fa2
+    model_config:
+      n_layer: 32
+      n_embd: 2048
+      n_head: 16
+      n_kv_head: 16
+      sequence_len: 2048
+      vocab_size: 32768
+      window_pattern: L
+      embedding_precision: C
+      ffn_activation: swiglu
+      dsa_top_k: 128
+      dsa_score_gap: 4
+    micro_batch: 1
+    sequence_len: 2048
+    world_size: 1
+    global_batch_tokens: 262144
+    schedule:
+      seed: 42
+      save_every: 500
+      eval_every: 500
+      accumulation_steps: 128
+    resource_limit:
+      vram_bytes: 85899345920
+      reserve_vram_bytes: 6442450944
+      min_cpu_free_bytes: 12884901888
+    checkpoint:
+      kind: latest
+      persistent: true
+      check_finite: true
+      reserve_bytes: 4294967296
+      future_versions: 264
+    training_budget:
+      planned_steps: 131072
+      planned_input_tokens: 34359738368
+      max_steps: 131072
+      max_input_tokens: 34359738368
+      max_supervised_tokens: 34359738368
+      expected_step_seconds: 90
+      save_reserve_seconds: 300
+      validation_reserve_seconds: 300
+      warmup_steps: 3
+      window_size: 64

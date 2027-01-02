@@ -193,8 +193,8 @@ def main(argv=None):
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--tokenizer-sha256", help="Independently trusted snapshot SHA-256")
     parser.add_argument("--only-ours", action="store_true", help="Measure the selected native tokenizer")
-    parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=("train", "val"),
-                        help="Dataset splits to read in full (default: train val)")
+    parser.add_argument("--splits", nargs="*", choices=("train", "val", "test"), default=("train", "val"),
+                        help="Dataset splits to read in full (default: train val); pass without values for probes only")
     parser.add_argument("--gold", type=Path, default=GOLD_DEFAULT)
     parser.add_argument("--output", type=Path, help="Write a new JSON report")
     args = parser.parse_args(argv)

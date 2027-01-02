@@ -214,7 +214,7 @@ def train_trial(args, case):
 
     from nanochat.common import apply_precision_policy, resolve_precision_policy
     from nanochat.gpt_compile import compile_gpt, compile_isolated
-    from nanochat.training_config import base_batch_lr_scale
+    from nanochat.training.batch import base_batch_lr_scale
     from nanochat.training_routes.decay import base_muon_momentum
     from nanochat.training_routes.lr_schedule import optimizer_lr_multiplier
 

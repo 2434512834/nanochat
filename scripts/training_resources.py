@@ -7,19 +7,27 @@ import json
 import math
 from pathlib import Path
 
+from nanochat.config_catalog import read_yaml_profile
 from nanochat.gpu_profiles import detect
 from nanochat.training_ops.resources import oom_advice, read_budget, resource_preflight
 from nanochat.training_routes.admission import parse_training_row
 
 
 def _read_profile(path):
-    options = parse_training_row(path.read_bytes())
+    filename, separator, _ = str(path).partition("#")
+    options = (read_yaml_profile(path, "resources") if separator
+               else parse_training_row(Path(filename).read_bytes()))
     if "base" not in options:
         return options
     base = options.pop("base")
-    if not isinstance(base, str) or Path(base).name != base or not base.endswith(".json"):
-        raise ValueError("base must name a JSON profile beside this file")
-    shared = parse_training_row(path.with_name(base).read_bytes())
+    if not isinstance(base, str) or Path(base).name != base:
+        raise ValueError("base must be a profile name")
+    if separator:
+        shared = read_yaml_profile(f"{filename}#{base}", "resources")
+    else:
+        if not base.endswith(".json"):
+            raise ValueError("base must name a JSON profile beside this file")
+        shared = parse_training_row(Path(filename).with_name(base).read_bytes())
     if "base" in shared:
         raise ValueError("resource profiles support one level of overrides")
     for key, value in options.items():

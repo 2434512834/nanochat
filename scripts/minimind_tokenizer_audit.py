@@ -7,6 +7,7 @@ from pathlib import Path
 
 from nanochat.dataset import parquets_iter_batched
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, tokenizer_sha256
+from nanochat.tokenizer_dictionary import dictionary_coverage, load_dictionary
 from data.parquet.quality import sha256_file
 from scripts.minimind_eval import BASELINE, BASELINE_FILES, BASELINE_REVISION
 
@@ -46,6 +47,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer-dir", type=Path, required=True)
+    parser.add_argument("--baseline-tokenizer-dir", type=Path, action="append", default=[],
+                        help="Additional native 6400-entry tokenizer to compare on the same rows (repeatable)")
     parser.add_argument("--validation-data", type=Path, required=True)
     parser.add_argument("--official-tokenizer", type=Path, required=True,
                         help="tokenizer.json from the pinned MiniMind release")
@@ -67,15 +70,37 @@ def main():
     validation = (("heldout_base", text) for batch in parquets_iter_batched("val", data_dir=args.validation_data)
                   for text in batch)
     rows = ((group, text) for group, samples in PROBES.items() for text in samples)
-    result = measure(ours, official, (*rows, *islice(validation, args.validation_rows)))
+    samples = (*rows, *islice(validation, args.validation_rows))
+    result = measure(ours, official, samples)
+    categories, dictionary_files = load_dictionary(include_two_character_words=True)
+    coverage = {
+        "candidate": dictionary_coverage(categories, ours.encode, ours.decode),
+        "minimind": dictionary_coverage(
+            categories, lambda text: official.encode(text, add_special_tokens=False).ids,
+            lambda ids: official.decode(ids, skip_special_tokens=False),
+        ),
+    }
+    baselines = []
+    for directory in args.baseline_tokenizer_dir:
+        baseline = RustBPETokenizer.from_directory(directory)
+        if baseline.get_vocab_size() != 6400:
+            raise ValueError(f"Expected a 6400-entry baseline tokenizer: {directory}")
+        digest = tokenizer_sha256(baseline)
+        baselines.append(dict(directory=str(directory), sha256=digest, results=measure(baseline, official, samples)))
+        coverage[digest] = dictionary_coverage(categories, baseline.encode, baseline.decode)
     checks = dict(vocab_size=6400, nanochat_sha256=tokenizer_sha256(ours), official_model=BASELINE,
-                  official_revision=BASELINE_REVISION, special_tokens=specials, results=result)
+                  official_revision=BASELINE_REVISION, special_tokens=specials, results=result,
+                  baselines=baselines, dictionary_files=dictionary_files, dictionary_coverage=coverage)
     with args.output.open("x", encoding="utf8") as stream:
         json.dump(checks, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
-    print(json.dumps(checks, ensure_ascii=False))
-    if not result["heldout_base"]["rows"] or any(r["nanochat_roundtrip_errors"] for r in result.values()):
-        raise ValueError("Native tokenizer fidelity audit failed")
+    print(json.dumps({"output": str(args.output), "results": result}, ensure_ascii=False))
+    comparisons = [result, *(baseline["results"] for baseline in baselines)]
+    if (not result["heldout_base"]["rows"]
+            or any(row[key] for comparison in comparisons for row in comparison.values()
+                   for key in ("nanochat_roundtrip_errors", "minimind_roundtrip_errors"))
+            or any(row["roundtrip_errors"] for report in coverage.values() for row in report.values())):
+        raise ValueError("Tokenizer fidelity audit failed")
 
 
 if __name__ == "__main__":

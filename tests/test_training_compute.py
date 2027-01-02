@@ -7,7 +7,7 @@ from nanochat.model_stats import (
     LOGICAL_FLOPS_ESTIMATE,
     lm_head_projection_positions,
 )
-from nanochat.training_config import TrainingComputePlan
+from nanochat.training.compute import TrainingComputePlan
 
 
 def make_model(**overrides):

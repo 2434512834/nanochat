@@ -23,7 +23,7 @@ def pinned(path, value, resume):
 
 def args_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", type=Path, default=Path("configs/alignment/safety.json"))
+    p.add_argument("--config", type=Path, default=Path("configs/training/alignment/safety.json"))
     p.add_argument("--enable", action="store_true")
     p.add_argument(
         "--method",

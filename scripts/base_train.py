@@ -37,7 +37,7 @@ from nanochat.gpt_compile import compile_gpt, compiler_activity
 from nanochat.gpu_profiles.execution_mode import COMPILE_OPTIONS, resolve_execution_args
 from nanochat.base_rng import capture_base_rng, restore_base_rng
 from nanochat.gpu_profiles.fp8 import disable_fp8, enable as enable_fp8
-from nanochat.model_config import bind_model_config
+from nanochat.model_config import bind_model_config, head_layout
 from nanochat.model_stats import TRAINING_FLOPS_ESTIMATES
 from nanochat import prefetch
 from nanochat.dataloader import (
@@ -67,10 +67,9 @@ from nanochat.checkpoint_manager import (
 )
 from eval.loss_eval import evaluate_bpb
 from nanochat.training_stats import CompileTimer, TrainingStepWindow, report_phase_timings, training_snapshot
-from nanochat.training_config import (
-    FP8_RECIPE, TrainingComputePlan, base_batch_lr_scale, head_layout,
-    validate_distributed_launch,
-)
+from nanochat.training import FP8_RECIPE, validate_distributed_launch
+from nanochat.training.compute import TrainingComputePlan
+from nanochat.training.batch import base_batch_lr_scale
 from scripts.training_cli import training_attention, training_device, training_engine_for
 from nanochat.cooperative_stop import (
     StopSignals, checkpoint_timer_due_on_primary, stop_flags,

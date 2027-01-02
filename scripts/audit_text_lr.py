@@ -5,7 +5,7 @@ from contextlib import redirect_stdout
 from copy import copy
 import sys
 
-from nanochat.training_config import base_batch_lr_scale, BASE_DEFAULT_DATA_RATIO
+from nanochat.training.batch import base_batch_lr_scale, BASE_DEFAULT_DATA_RATIO
 from nanochat.training_routes.decay import is_matrix_group, safe_matrix_decay
 from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from scripts.model_scale import preview_model, build_model_meta, estimate, get_scaling_params

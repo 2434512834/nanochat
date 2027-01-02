@@ -13,7 +13,7 @@ from .capability_scoring import review_report, score, training_overlap
 from .reports import ROOT, atomic, digest, encode, read, save
 
 
-EXPERIMENTS = ROOT / "configs/validation/experiments.json"
+EXPERIMENTS = ROOT / "configs/eval/validation/experiments.json"
 
 
 def _jsonl(path, rows):

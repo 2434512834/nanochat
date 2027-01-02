@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 from nanochat.common import saved_fp32_matmul_mode
 from nanochat.flash_attention import ATTENTION_BACKENDS
-from nanochat.training_config import FP8_RECIPE
+from nanochat.training import FP8_RECIPE
 from scripts.optimization_experiments import base_cli_preflight_args
 
 

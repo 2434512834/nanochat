@@ -107,7 +107,7 @@ def configure_base(config, microbatch, backend, previous):
 def compile_window(window):
     from scripts.training_cli import base_parser
     from scripts import mid_train, sft_cycle, training_cycle
-    from nanochat.training_config import accumulation_plan
+    from nanochat.training.batch import accumulation_plan
     config = window.config
     template = config["template"]
     cycle = config["cycle"]

@@ -20,7 +20,7 @@ from nanochat.gpt import GPT
 from nanochat.hardware_metrics import nominal_peaks, training_memory_components
 from nanochat.model_config import GPTConfig, ffn_width
 from nanochat.offline import offline_enabled
-from nanochat.training_config import accumulation_plan
+from nanochat.training.batch import accumulation_plan
 from nanochat.training_ops.resource_budget import (
     TrainingBudget, budget_config, forecast, read_budget,
 )

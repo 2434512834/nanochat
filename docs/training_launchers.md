@@ -8,7 +8,9 @@
 | `runs/a800.sh` | A800 系列 |
 | `runs/consumer.sh` | RTX 3090、4090、4060、4060 Ti、5090 等消费级显卡 |
 
-三个入口共用 `scripts/run_training.py`。`runs/` 只放硬件启动器，训练配方和资源预检参数分别放在 `configs/training/` 和 `configs/training/resources/`。共享 SM80 配方由 A100、A800 的资源预检使用，两者各自覆盖设备类型和预算。语料与评估输入分别放在 `data/` 和 `eval/fixtures/`。运行结果可放在 Git 忽略的 `outputs/`。
+三个入口共用 `scripts/run_training.py`。`runs/` 放硬件启动器，训练配方位于 `configs/training/`。资源预检、量化和文本推理的预设集中在 `configs/experiments/catalog.yaml`。A100、A800 共用 SM80 配方，各自覆盖设备类型和预算。语料与评估输入分别放在 `data/` 和 `eval/fixtures/`。运行结果可放在 Git 忽略的 `outputs/`。
+
+命令行用 `路径#预设名` 选择预设。资源预检用 `--config 'configs/experiments/catalog.yaml#a100'`，量化可用 `--config 'configs/experiments/catalog.yaml#int4_qat'`，文本推理可用 `--config 'configs/experiments/catalog.yaml#cpu'`。
 
 在 CPU 上使用 `python -m nanochat train cpu base --threads 4 -- TRAINER_FLAGS`。H100 使用 `python -m nanochat train gpu h100 base -- TRAINER_FLAGS`，其他 CUDA 设备可用 `gpu auto`。GPU `--dry-run` 会打印设备、实际传给训练器的命令和解析参数。Checkpoint 元数据记录训练器确认的有效参数及来源。
 

@@ -18,7 +18,7 @@ from advanced_llm.model import build
 from nanochat.continuous_batch import _gather_cache
 from nanochat.engine import KVCache
 
-CONFIGS = Path(__file__).resolve().parents[1] / "configs/advanced_llm"
+CONFIGS = Path(__file__).resolve().parents[1] / "configs/experiments/advanced_llm"
 
 
 def inputs(root):

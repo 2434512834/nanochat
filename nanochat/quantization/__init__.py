@@ -1,9 +1,10 @@
 """Explicit native text quantization contracts."""
 
 from dataclasses import dataclass, asdict, field
-from pathlib import Path
 import torch
 import yaml
+
+from nanochat.config_catalog import read_yaml_profile
 
 FORMATS = {"int4": 4, "int8": 8, "nf4": 4, "mx_fp4": 4, "e4m3": 8, "e5m2": 8}
 REGISTRY = dict(
@@ -167,7 +168,7 @@ class QuantizationConfig:
                     raise ValueError("Duplicate quantization field")
                 return mapping
 
-        data = yaml.load(Path(path).read_text(encoding="utf8"), Loader=UniqueLoader)
+        data = read_yaml_profile(path, "quantization", loader=UniqueLoader)
         if not isinstance(data, dict) or data.keys() - cls.__dataclass_fields__.keys():
             raise ValueError("Unknown quantization fields")
         return cls(**data)

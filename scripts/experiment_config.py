@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
+from nanochat.config_catalog import DEFAULT_CATALOG
 from nanochat.model_config import GPTConfig, validate_model_config
 
 
@@ -74,13 +75,19 @@ def train_tokenizer(resolved):
             "--seed", str(fit["seed"]),
             "--doc-cap", str(fit["doc_cap"]), "--max-chars", str(fit["max_chars"]),
             "--quota-field", fit["quota_field"], "--quotas-json", str(quotas),
+            *([] if fit.get("auxiliary_dictionary", True) else ["--no-auxiliary-dictionary"]),
+            *(["--auxiliary-two-character-words"] if fit.get("auxiliary_two_character_words", False) else []),
+            *(["--dictionary-char-budget", str(fit["dictionary_char_budget"])]
+              if "dictionary_char_budget" in fit else []),
+            *(["--sample-xlsx-reference", str(ROOT / fit["sample_xlsx_reference"])]
+              if fit.get("sample_xlsx_reference") else []),
         ])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment")
-    parser.add_argument("--config", type=Path, default=ROOT / "configs" / "experiments.yaml")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CATALOG)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-model", action="store_true", help="Build on the meta device and check model geometry")
     action.add_argument("--train-tokenizer", action="store_true", help="Fit or reuse the registered local tokenizer")

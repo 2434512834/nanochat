@@ -7,9 +7,9 @@ from nanochat.ffn import DEFAULT_FFN_ACTIVATION, resolve_ffn_width
 
 from nanochat.attention.config import ATTENTION_KV_HEADS, BUDGETED, DEFAULT_TRAIN_ATTENTION, QSA_DEFAULTS, VARIANTS
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.model_config import bind_model_config
+from nanochat.model_config import bind_model_config, head_layout
 from nanochat.model_stats import LEGACY_FLOPS_ESTIMATE
-from nanochat.training_config import TrainingComputePlan, head_layout
+from nanochat.training.compute import TrainingComputePlan
 from nanochat.training_routes.architecture import DEFAULTS, resolve_expert_options
 from nanochat.training_routes.experts import expert_widths
 
@@ -96,7 +96,7 @@ def resolve_training_batch(m, *, args, parser, build_reference, world_size, gpu_
     """Resolve scaling targets and update args.device_batch_size before allocating weights."""
     from nanochat.common import print0
     from nanochat.gpu_profiles import memory
-    from nanochat.training_config import (
+    from nanochat.training.batch import (
         BASE_DEFAULT_DATA_RATIO, BASE_REFERENCE_BATCH_SIZE, accumulation_plan, align_base_batch_size,
     )
 

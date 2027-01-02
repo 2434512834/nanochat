@@ -16,13 +16,13 @@ from nanochat.attention.config import (
 from nanochat.ffn import (
     DEFAULT_FFN_ACTIVATION, FFN_ACTIVATIONS as FFN_ACTIVATIONS, get_ffn_activation, resolve_ffn_width,
 )
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.architecture import (
     DEFAULTS, NATIVE_MIXING_OPTIONS, NATIVE_MIXING_PROFILES, validate_extensions,
 )
 from nanochat.training_routes.rotary import RoPEConfig, ROPE_BASE as ROPE_BASE
 
 
+DEFAULT_VOCAB_SIZE = 32_768
 MODEL_CONFIG_SCHEMA_VERSION = 3
 MODEL_ARCHITECTURE = "nanochat_dense_gpt"
 MODEL_CONFIG_BINDING_FIELDS = frozenset(("model_config_schema_version", "architecture", "model_config_sha256"))
@@ -353,3 +353,25 @@ def load_model_config_json(path):
     if isinstance(document, dict) and not ({"model_config"} | MODEL_CONFIG_BINDING_FIELDS).intersection(document):
         document = {"model_config": document}
     return parse_model_config(document)
+
+
+def head_layout(depth: int, aspect_ratio: int, head_dim: int, kv_heads: int | None):
+    """Return the aligned model width and valid query/KV head counts."""
+    for name, value in (("depth", depth), ("aspect_ratio", aspect_ratio), ("head_dim", head_dim)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if head_dim % 2:
+        raise ValueError("head_dim must be even for rotary embeddings")
+    base_dim = depth * aspect_ratio
+    num_heads = (base_dim + head_dim - 1) // head_dim
+    model_dim = num_heads * head_dim
+    if model_dim < 24:
+        raise ValueError("model width must be at least 24 for Smear")
+    num_kv_heads = num_heads if kv_heads is None else kv_heads
+    if (type(num_kv_heads) is not int or num_kv_heads <= 0
+            or num_kv_heads > num_heads or num_heads % num_kv_heads):
+        raise ValueError(
+            f"{num_kv_heads} KV heads must divide {num_heads} query heads; "
+            "select MHA or adjust depth, aspect ratio, or head dimension"
+        )
+    return model_dim, num_heads, num_kv_heads

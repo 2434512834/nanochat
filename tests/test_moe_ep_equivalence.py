@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 from nanochat import checkpoint_manager as checkpoints
 from nanochat.gpt import GPT, GPTConfig, MLP
 from nanochat.model_config import bind_model_config
-from nanochat.training_config import base_batch_lr_scale
+from nanochat.training.batch import base_batch_lr_scale
 from nanochat.training_routes.experts import SparseExperts, finish_routing
 from nanochat.training_routes.parallel import checkpoint_weights, partition_experts
 from training_fixtures import make_tokenizer

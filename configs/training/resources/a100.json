@@ -1,8 +1,0 @@
-{
-  "base": "sm80.json",
-  "gpu_profile": "a100",
-  "training_budget": {
-    "max_hours": 12,
-    "max_gpu_hours": 12
-  }
-}

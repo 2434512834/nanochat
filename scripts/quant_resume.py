@@ -8,6 +8,7 @@ import subprocess
 import sys
 import torch
 from nanochat.checkpoint_manager import load_optimizer_checkpoint
+from nanochat.config_catalog import DEFAULT_CATALOG
 from scripts.agent_resume_check import compare
 from nanochat.agent.inference import offline
 
@@ -79,7 +80,7 @@ def worker(a):
     )
     flags = []
     if a.recipe != "bf16_baseline":
-        flags = ["--quant-config", f"configs/quantization/{a.recipe}.yaml"]
+        flags = ["--quant-config", f"{DEFAULT_CATALOG}#{a.recipe}"]
     if a.resume:
         flags.extend(["--resume-step", str(a.resume)])
     sys.argv = [

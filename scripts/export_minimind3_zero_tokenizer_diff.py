@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
@@ -43,8 +44,8 @@ def official_token_bytes(path, official):
 def new_sheet(book, name, headers, widths):
     sheet = book.create_sheet(name)
     sheet.freeze_panes = "B2"
-    for letter, width in zip("ABCDEFGHI", widths, strict=False):
-        sheet.column_dimensions[letter].width = width
+    for column, width in enumerate(widths, 1):
+        sheet.column_dimensions[get_column_letter(column)].width = width
     cells = []
     for label in headers:
         cell = WriteOnlyCell(sheet, label)

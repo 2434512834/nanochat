@@ -12,6 +12,7 @@ import pickle
 from dataclasses import asdict
 
 import pytest
+import regex
 import tiktoken
 import torch
 
@@ -45,6 +46,19 @@ FIXED_SPECIAL_IDS = {
     "<|output_start|>": 263,
     "<|output_end|>": 264,
 }
+
+
+@pytest.mark.parametrize(("text", "pieces"), [
+    ("100公里", ["100", "公里"]),
+    ("2026年", ["2026", "年"]),
+    ("25.6℃", ["25", ".", "6", "℃"]),
+    ("想过，如果", ["想过", "，", "如果"]),
+    ("系统？\n我", ["系统", "？", "\n", "我"]),
+    ("你好，world!", ["你好", "，", "world", "!"]),
+    ("I'm Cafe\u0301", ["I", "'m", " Cafe\u0301"]),
+])
+def test_pretokenization_boundaries(text, pieces):
+    assert regex.findall(SPLIT_PATTERN, text) == pieces
 
 
 @pytest.fixture(scope="module")
@@ -179,7 +193,7 @@ def test_batch_dispatch_preserves_ids_and_boundaries(tokenizer, monkeypatch, siz
 
 
 def test_regex_boundaries_survive_saving_for_inference(tmp_path):
-    pieces = ["DIDN", "'T", " ", "１", "２", " cafe\u0301", "\r\n\n", "!?\r\n"]
+    pieces = ["DIDN", "'T", " １２", " cafe\u0301", "\r\n\n", "!?", "\r\n"]
     text = "".join(pieces)
     tokenizer = RustBPETokenizer.train_from_iterator(iter([text] * 8), 256 + len(SPECIAL_TOKENS) + 64)
     tokenizer.save(tmp_path)

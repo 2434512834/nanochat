@@ -1,4 +1,0 @@
-calibration_method: mse
-enabled: true
-method: awq
-weight_dtype: int4

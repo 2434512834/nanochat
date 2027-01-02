@@ -11,7 +11,7 @@ from nanochat import checkpoint_manager
 from nanochat.gpt import GPT
 from nanochat.inference import load_inference_model
 from nanochat.model_config import bind_model_config
-from nanochat.training_config import accumulation_plan
+from nanochat.training.batch import accumulation_plan
 from nanochat.training_routes.pipeline_audit import audit_stage_splits
 from scripts import stage_train, training_cycle
 from scripts.post_train import read_rows

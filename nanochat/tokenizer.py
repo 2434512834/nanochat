@@ -23,7 +23,7 @@ from tempfile import NamedTemporaryFile
 
 
 from nanochat import chat_protocol
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
+from nanochat.model_config import DEFAULT_VOCAB_SIZE
 
 SPECIAL_TOKEN_IDS = {
     "<|bos|>": 256,
@@ -84,11 +84,23 @@ def _validate_text(text):
         raise ValueError("Tokenizer input contains a Unicode surrogate")
 
 
-SPLIT_PATTERN = (
+LEGACY_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
     r"|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+# Keep letter and number runs available for BPE merges. Punctuation cannot
+# consume letters or line breaks, apart from the explicit English contractions.
+SPLIT_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"| ?[\p{L}\p{M}]+"
+    r"| ?\p{N}+"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+"
     r"|\s*[\r\n]+"
     r"|\s+(?!\S)"
     r"|\s+"
@@ -136,6 +148,9 @@ class TokenizerTrainingConfig:
     max_chars: int = 2_000_000_000
     doc_cap: int = 10_000
     seed: int = 42
+    auxiliary_dictionary: bool = True
+    auxiliary_two_character_words: bool = False
+    dictionary_char_budget: int = 18000
 
     def __post_init__(self):
         if self.mode not in TOKENIZER_MODES:
@@ -147,6 +162,12 @@ class TokenizerTrainingConfig:
             raise ValueError("Tokenizer max_chars and doc_cap must be positive integers")
         if type(self.seed) is not int:
             raise ValueError("Tokenizer seed must be an integer")
+        if type(self.auxiliary_dictionary) is not bool:
+            raise ValueError("auxiliary_dictionary must be a boolean")
+        if type(self.auxiliary_two_character_words) is not bool:
+            raise ValueError("auxiliary_two_character_words must be a boolean")
+        if type(self.dictionary_char_budget) is not int or self.dictionary_char_budget < 1:
+            raise ValueError("dictionary_char_budget must be a positive integer")
 
     @classmethod
     def from_mapping(cls, values):
@@ -162,13 +183,13 @@ class TokenizerTrainingConfig:
         return cls.from_mapping(read_tokenizer_config(path))
 
 
-def tokenizer_behavior(mode):
+def tokenizer_behavior(mode, *, pattern=SPLIT_PATTERN):
     """Identify the versioned rules used for new tokenizer training."""
     if mode not in TOKENIZER_MODES:
         raise ValueError(f"Invalid tokenizer mode {mode!r}")
     return {
         "mode": mode, "encoding_behavior_version": ENCODING_BEHAVIOR_VERSION,
-        "pretokenizer": None, "split_pattern_sha256": hashlib.sha256(SPLIT_PATTERN.encode("utf-8")).hexdigest(),
+        "pretokenizer": None, "split_pattern_sha256": hashlib.sha256(pattern.encode("utf-8")).hexdigest(),
     }
 
 
@@ -428,7 +449,7 @@ class RustBPETokenizer:
                 if "appended_special_tokens" in policy:
                     raise ValueError("Tokenizer training manifest contains conflicting layout fields.")
                 appended = list(legacy_special_token_layout(policy[_LEGACY_LAYOUT_FIELD]))
-            if (("tokenizer_behavior" in policy and behavior != tokenizer_behavior("bpe"))
+            if (("tokenizer_behavior" in policy and behavior != tokenizer_behavior("bpe", pattern=self.enc._pat_str))
                     or policy.get("pattern") != self.enc._pat_str
                     or policy.get("tokenizer_mode") is not None
                     or appended != list(self._appended_special_tokens)
@@ -500,7 +521,7 @@ class RustBPETokenizer:
 
         pattern, bos_token = snapshot["pattern"], snapshot["bos_token"]
         _bounded_text(pattern, MAX_PATTERN_BYTES, "split pattern")
-        if pattern != SPLIT_PATTERN:
+        if pattern not in (SPLIT_PATTERN, LEGACY_SPLIT_PATTERN):
             raise UnapprovedTokenizerPattern("Unapproved tokenizer split pattern.")
         _bounded_text(bos_token, MAX_SPECIAL_NAME_BYTES, "BOS token name")
         merge_entries, special_entries = snapshot["mergeable_ranks"], snapshot["special_tokens"]

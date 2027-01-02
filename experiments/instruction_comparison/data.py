@@ -12,10 +12,9 @@ from nanochat.chat_protocol import chat_protocol_record
 from nanochat.checkpoint_manager import build_model, save_checkpoint, tokenizer_sha256
 from nanochat.common import resolve_precision_policy
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.model_config import bind_model_config
+from nanochat.model_config import DEFAULT_VOCAB_SIZE, bind_model_config
 from nanochat.reasoning.instruction_normalization import TASKS, phase_id, supervision_rows, validate_annotation
 from nanochat.tokenizer import RustBPETokenizer
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
 from nanochat.training_routes.admission import parse_training_row
 
 

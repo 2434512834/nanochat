@@ -121,7 +121,7 @@ def run(args):
 
     from nanochat.checkpoint_manager import (CHECKPOINT_FAMILIES, _verify_candidate_checkpoint,
                                              load_checkpoint_with_tokenizer, tokenizer_sha256)
-    from nanochat.training_config import head_layout
+    from nanochat.model_config import head_layout
     from scripts.mid_train import ORDER
 
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))

@@ -25,7 +25,8 @@ from nanochat.common import (COMPUTE_DTYPE, compute_dtype_from_name,
                              compute_dtype_name, resolve_precision_policy, saved_fp32_matmul_mode)
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_config import FP8_RECIPE, accumulation_plan
+from nanochat.training import FP8_RECIPE
+from nanochat.training.batch import accumulation_plan
 from scripts.training_cli import GQA_KV_HEADS, add_fp32_matmul_options
 
 

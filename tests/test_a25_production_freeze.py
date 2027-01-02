@@ -9,7 +9,7 @@ from nanochat.gpu_profiles.graph import graph_blocker
 from nanochat.gpu_profiles.execution import configure
 from nanochat.gpu_profiles.gpu_4060 import PROFILE
 from nanochat.gpu_profiles.policy import resolve
-from nanochat.training_config import DEFAULT_VOCAB_SIZE
+from nanochat.model_config import DEFAULT_VOCAB_SIZE
 from scripts.model_scale import preview_model
 from scripts.training_cli import GQA_KV_HEADS, base_parser, sft_parser
 

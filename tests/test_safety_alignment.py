@@ -238,6 +238,6 @@ def test_default_off(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="disabled"):
             run(
                 SimpleNamespace(
-                    config=Path("configs/alignment/safety.json"), enable=False
+                    config=Path("configs/training/alignment/safety.json"), enable=False
                 )
             )

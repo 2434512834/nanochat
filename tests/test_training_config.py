@@ -2,10 +2,10 @@
 
 import pytest
 
-from nanochat.training_config import (
-    accumulation_plan, align_base_batch_size, head_layout, validate_distributed_launch,
-    validate_sft_context_length,
-)
+from nanochat.training.batch import accumulation_plan, align_base_batch_size
+from nanochat.model_config import head_layout
+from nanochat.training import validate_distributed_launch
+from nanochat.training.sft_validation import validate_sft_context_length
 from nanochat.training_routes.lr_schedule import get_lr_multiplier
 
 
@@ -59,7 +59,7 @@ def test_head_layout_rejects_incompatible_gqa_before_model_creation():
 
 
 def test_flops_budget_never_rounds_up():
-    from nanochat.training_config import flops_budget_steps
+    from nanochat.training.compute import flops_budget_steps
     assert flops_budget_steps(1080.0, 10, 10) == 10
     assert flops_budget_steps(1000.0, 10, 10) == 10
     assert flops_budget_steps(99.9, 10, 10) == 0

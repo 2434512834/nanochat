@@ -11,7 +11,7 @@ from eval.promotion import evaluate_dev, GateRejected
 from nanochat.flash_attention import ATTENTION_BACKENDS
 from nanochat.gpu_profiles import detect
 from nanochat.gpu_profiles.ampere_sm80 import DEFAULT_DSA_BACKEND, DSA_BACKENDS, SM80_DEVICES
-from nanochat.training_config import accumulation_plan
+from nanochat.training.batch import accumulation_plan
 from nanochat.training_routes.admission import parse_training_row
 from nanochat.training_routes.pipeline_audit import audit_stage_splits, stage_sources
 from nanochat.training_routes import session_audit

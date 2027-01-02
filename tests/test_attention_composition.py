@@ -13,7 +13,7 @@ from nanochat.model_config import bind_model_config, parse_model_config
     ("kda_gated_dsa.json", "kda+dsa"),
 ])
 def test_attention_composition_examples(filename, expected):
-    name, options = load_attention_composition("configs/attention/" + filename)
+    name, options = load_attention_composition("configs/model/attention/" + filename)
     assert name == expected
     assert options
 

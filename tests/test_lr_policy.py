@@ -15,7 +15,7 @@ import torch
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint_with_tokenizer
 from nanochat.gpt import GPT, GPTConfig
 from training_fixtures import make_tokenizer
-from nanochat.training_config import base_batch_lr_scale
+from nanochat.training.batch import base_batch_lr_scale
 from scripts.chat_sft_core import ConversationPacker
 from nanochat.training_routes.lr_schedule import get_lr_multiplier
 from scripts.sft_admission import combine_admission_plans, prepare_examples

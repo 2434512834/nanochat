@@ -131,7 +131,7 @@ def test_yaml_routing_manifest_and_immutable_publication(tmp_path, monkeypatch):
         train([*args, "--retrain", "--verify-sampled-stream"])
     with pytest.raises(SystemExit):
         train([*args, "--verify-sampled-stream"])
-    assert train([*args, "--retrain"]) == 0
+    assert train([*args, "--retrain", "--skip-evaluation"]) == 0
     assert train([*args, "--mode", "bpe", "--verify-sampled-stream"]) == 0
     without_mode = tmp_path / "without_mode.yaml"
     without_mode.write_text(config.read_text().replace("  mode: bpe\n", ""))
@@ -183,7 +183,7 @@ def test_multimodal_markers_reserve_vocab_slots_and_round_trip(tmp_path, instruc
     make_split(data, "train", CONTROLLED)
     output = tmp_path / "tokenizer"
     args = ["--dataset-path", str(data), "--output-dir", str(output),
-            "--vocab-size", "280", "--multimodal-tokens"]
+            "--vocab-size", "280", "--multimodal-tokens", "--skip-evaluation"]
     if instruction_tokens:
         args.append("--instruction-tokens")
     assert train(args) == 0

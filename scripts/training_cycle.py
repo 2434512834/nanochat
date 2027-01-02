@@ -107,7 +107,7 @@ def validate(spec):
             if local_recipe.read_recipe(path).get("format") == local_recipe.FORMAT:
                 raise ValueError("Use --sft-local-recipe for a finite local SFT epoch")
         if s["mode"] == "base":
-            from nanochat.training_config import accumulation_plan
+            from nanochat.training.batch import accumulation_plan
             from nanochat.training_routes.budgets import integer
             batch = integer(s, "total-batch-size")
             context = integer(s, "max-seq-len")

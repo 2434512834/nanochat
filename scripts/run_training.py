@@ -100,7 +100,7 @@ def trainer_args(mode, forwarded, devices, accumulation):
     if mode == "sft" and args.total_batch_size is not None and args.total_batch_size <= 0:
         raise ValueError("SFT --total-batch-size must be positive")
     if context is not None:
-        from nanochat.training_config import accumulation_plan
+        from nanochat.training.batch import accumulation_plan
 
         total = args.total_batch_size
         if total is None:

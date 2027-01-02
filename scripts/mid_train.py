@@ -51,7 +51,7 @@ def budget_summary(spec):
             micro = _integer(stage, "device-batch-size")
             context = _integer(stage, "max-seq-len")
             if batch and micro and context:
-                from nanochat.training_config import accumulation_plan
+                from nanochat.training.batch import accumulation_plan
                 _, _, accumulation = accumulation_plan(batch, micro, context, stage.get("processes", 1))
                 row.update(context=context, accumulation_steps=accumulation)
             if "local_recipe" in stage:

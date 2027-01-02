@@ -27,7 +27,7 @@ from nanochat.distributed.resources import adamw_sharded, estimate_memory
 from nanochat.distributed.topology import ParallelConfig, parse_document
 from scripts.distributed_plan import main, publish
 
-CONFIGS = Path(__file__).resolve().parents[1] / "configs/distributed"
+CONFIGS = Path(__file__).resolve().parents[1] / "configs/training/distributed"
 
 
 def config(name="dp"):
@@ -334,7 +334,7 @@ def test_inventory_vs_cpu_model_and_preflight(name, extra):
 # Recovery and checkpoint publication
 
 
-CONFIG = Path(__file__).resolve().parents[1] / "configs/distributed/dp.json"
+CONFIG = Path(__file__).resolve().parents[1] / "configs/training/distributed/dp.json"
 
 
 def digest(raw):

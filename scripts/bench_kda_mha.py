@@ -26,7 +26,7 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.gpu_profiles import loss, projection, rmsnorm
 from nanochat.gpu_profiles.graph import GraphedTrainStep
 from nanochat.tokenizer import RustBPETokenizer
-from nanochat.training_config import base_batch_lr_scale
+from nanochat.training.batch import base_batch_lr_scale
 from scripts.bench_full_sequence import assert_finite_close, compare_gradients, gradient
 
 

@@ -51,10 +51,9 @@ from nanochat.training_generation import (
 from nanochat.runtime_consistency import validate_runtime_signature
 from nanochat.gpu_profiles import detect, attention as gpu_attention
 from nanochat.gpu_profiles.execution_mode import model_execution, resolve_execution_args
-from nanochat.training import configure_training_precision
+from nanochat.training import configure_training_precision, validate_distributed_launch
 from nanochat.training_routes.advantages import group_advantages
 from scripts.optimization_profile import stage_budget
-from nanochat.training_config import validate_distributed_launch
 from scripts.training_cli import cli_supplied, training_attention, training_device, training_engine_for
 from scripts.chat_sft_core import split_task_holdout
 from nanochat.training_routes.experts import finish_routing

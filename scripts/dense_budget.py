@@ -9,7 +9,7 @@ import yaml
 
 from nanochat.ffn import resolve_ffn_width
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
+from nanochat.model_config import DEFAULT_VOCAB_SIZE, head_layout
 
 
 def capacity(config, base_steps, sft_steps, free_bytes):

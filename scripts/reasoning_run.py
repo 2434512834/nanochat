@@ -24,7 +24,7 @@ from nanochat.dataset import fingerprint_parquet_files, get_parquet_paths
 from nanochat.ffn import resolve_ffn_width
 from eval.fixed_scoring import compare_reports, sha256_file
 from nanochat.run_identity import _write_json_atomic
-from nanochat.training_config import DEFAULT_VOCAB_SIZE, head_layout
+from nanochat.model_config import DEFAULT_VOCAB_SIZE, head_layout
 from scripts.training_result import _completed_checkpoint
 
 

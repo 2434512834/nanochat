@@ -7,6 +7,8 @@ import os
 import platform
 import random
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -29,12 +31,18 @@ from nanochat.tokenizer import (
     get_token_bytes, get_tokenizer_dir, legacy_special_token_layout, read_tokenizer_config, read_tokenizer_manifest,
     tokenizer_artifact_info, tokenizer_behavior,
 )
+from nanochat.tokenizer_dictionary import (
+    MAX_CORPUS_SHARE_DENOMINATOR, dictionary_coverage, dictionary_supplement, load_dictionary,
+)
 
 
 MANIFEST_VERSION = 2
 SAMPLING_POLICY_VERSION = 2
 SAMPLED_TEXT_STREAM_PREFIX = b"nanochat-sampled-text-v1\x00"
 TOKENIZER_OUTPUTS = (TOKENIZER_SNAPSHOT_FILENAME, "token_bytes.pt")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EVALUATION_ARCHIVE = Path("docs") / "分词器评估"
+EVALUATION_REPORTS = ("tokenizer_benchmark.json", "tokenizer_evaluation.json")
 LENGTH_CUTOFFS = (16, 64, 256, 1024, 4096)
 LENGTH_LABELS = ("1-15", "16-63", "64-255", "256-1023", "1024-4095", "4096+")
 HAN_CHARACTER = regex.compile(r"\p{Han}")
@@ -390,10 +398,41 @@ def _matching_manifest(directory, policy, identity):
     return manifest
 
 
+def run_post_training_evaluation(stage, directory, snapshot_sha256):
+    from eval.tok_benchmark import main as benchmark
+    from eval.tok_eval import main as evaluate
+
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_tokenizer.py",
+         "tests/test_tokenizer_lifecycle.py", "tests/test_bench_tokenizer_zh_modes.py"],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    artifact = ["--tokenizer-dir", str(stage), "--tokenizer-sha256", snapshot_sha256]
+    benchmark_path, evaluation_path = (stage / name for name in EVALUATION_REPORTS)
+    benchmark([*artifact, "--output", str(benchmark_path)])
+    evaluate([*artifact, "--only-ours", "--splits", "--output", str(evaluation_path)])
+
+    # Record the published location rather than the temporary directory used for evaluation.
+    performance = json.loads(benchmark_path.read_text(encoding="utf-8"))
+    evaluation = json.loads(evaluation_path.read_text(encoding="utf-8"))
+    for metadata in (performance["tokenizer"], evaluation["tokenizers"]["ours"]):
+        metadata["tokenizer_dir"] = str(directory)
+        metadata["tokenizer_snapshot"] = str(directory / TOKENIZER_SNAPSHOT_FILENAME)
+    for path, report in ((benchmark_path, performance), (evaluation_path, evaluation)):
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_dataset_path_argument(parser)
     parser.add_argument("--config", type=Path, help="YAML run configuration containing a tokenizer mapping")
+    parser.add_argument("--auxiliary-dictionary", action=argparse.BooleanOptionalAction,
+                        help="Use the bundled auxiliary corpus (enabled by default)")
+    parser.add_argument("--auxiliary-two-character-words", action=argparse.BooleanOptionalAction,
+                        help="Include the Jieba double-character word list (disabled by default)")
+    parser.add_argument("--dictionary-char-budget", type=int,
+                        help="Maximum auxiliary characters, also capped at 1%% of sampled corpus characters")
     parser.add_argument("--dataset-root-id", action="append",
                         help="Portable logical root ID, repeated in --dataset-path order")
     parser.add_argument("--max-chars", type=int,
@@ -413,6 +452,10 @@ def main(argv=None):
                         help=f"Seed for shuffling and choosing document windows (default: {TokenizerTrainingConfig.seed})")
     parser.add_argument("--quota-field", choices=("source_id", "domain"), help="Stratify sampled characters by this column")
     parser.add_argument("--quotas-json", type=Path, help="JSON label-to-fraction map for --quota-field")
+    parser.add_argument("--skip-evaluation", action="store_true",
+                        help="Skip post-training regression tests and evaluation reports")
+    parser.add_argument("--sample-xlsx-reference", type=Path,
+                        help="Run the 1,000-row MiniMind Excel comparison after training")
     parser.add_argument("--output-dir", type=Path, help="Tokenizer directory (default: NANOCHAT_TOKENIZER_DIR or NANOCHAT_BASE_DIR/tokenizer)")
     parser.add_argument("--data-isolation-report", type=Path, help="Require a byte-bound Train admission proof")
     parser.add_argument("--retrain", action="store_true", help="Require a new --output-dir")
@@ -423,7 +466,8 @@ def main(argv=None):
         yaml_settings = read_tokenizer_config(args.config) if args.config else {}
         configured = TokenizerTrainingConfig.from_mapping(yaml_settings)
         values = {name: getattr(args, name) if getattr(args, name) is not None else getattr(configured, name)
-                  for name in ("vocab_size", "max_chars", "doc_cap", "seed")}
+                  for name in ("vocab_size", "max_chars", "doc_cap", "seed",
+                               "auxiliary_dictionary", "auxiliary_two_character_words", "dictionary_char_budget")}
         config = TokenizerTrainingConfig(mode=args.mode or configured.mode, **values)
         reserved_count = (len(ISN_TOKENS) if args.instruction_tokens else 0)
         reserved_count += len(MULTIMODAL_TOKENS) if args.multimodal_tokens else 0
@@ -440,6 +484,8 @@ def main(argv=None):
         parser.error("--retrain requires a new --output-dir")
     if args.retrain and args.verify_sampled_stream:
         parser.error("--retrain and --verify-sampled-stream cannot be used together")
+    if args.sample_xlsx_reference and len(args.dataset_path or []) != 1:
+        parser.error("--sample-xlsx-reference requires one MiniMind Parquet dataset path")
     if os.getenv("NANOCHAT_STRICT_DATA_ISOLATION") == "1" and not args.data_isolation_report:
         parser.error("Strict tokenizer training requires --data-isolation-report")
 
@@ -448,7 +494,14 @@ def main(argv=None):
     print(f"doc_cap: {args.doc_cap:,}")
     print(f"vocab_size: {args.vocab_size:,}")
     try:
-        return _train_or_reuse(args, directory, reserved_count=reserved_count)
+        result = _train_or_reuse(args, directory, reserved_count=reserved_count)
+        if result == 0 and args.sample_xlsx_reference:
+            from scripts.export_tokenizer_sample_xlsx import export_sample
+
+            report = directory / "sample_xlsx"
+            if not report.exists():
+                export_sample(Path(args.dataset_path[0]), directory, args.sample_xlsx_reference, report)
+        return result
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
 
@@ -467,9 +520,19 @@ def _train_or_reuse(args, directory, *, reserved_count):
         _check_shard_stamps(paths, stamps)
     budgets = quota_budgets(args.quotas_json, args.max_chars)
     encoding_versions = {name: version(name) for name in ("rustbpe", "tiktoken")}
+    categories, dictionary_policy = {}, {}
+    if args.auxiliary_dictionary:
+        categories, files = load_dictionary(include_two_character_words=args.auxiliary_two_character_words)
+        dictionary_policy = {
+            "files": files,
+            "character_budget": args.dictionary_char_budget,
+            "max_characters_per_corpus_character": 1 / MAX_CORPUS_SHARE_DENOMINATOR,
+            "sampling": "ordered_unique_entries_once",
+        }
     policy = {
         "sampling_policy_version": SAMPLING_POLICY_VERSION,
         **input_identity,
+        **({"auxiliary_dictionary": dictionary_policy} if dictionary_policy else {}),
         **({"data_isolation": admission} if admission is not None else {}),
         "max_chars": args.max_chars, "doc_cap": args.doc_cap, "seed": args.seed,
         "quota_field": args.quota_field, "quota_budgets": budgets,
@@ -515,7 +578,14 @@ def _train_or_reuse(args, directory, *, reserved_count):
     _require_nonempty_sample(stats)
     # Keep the first sampled window in the same stream without scanning or
     # tokenizing the corpus again just to reject empty training data.
-    tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts),
+    supplemental = []
+
+    def auxiliary_texts():
+        unique_entries = dict.fromkeys(chain.from_iterable(categories.values()))
+        supplemental.extend(dictionary_supplement(unique_entries, stats["characters"], args.dictionary_char_budget))
+        yield from supplemental
+
+    tokenizer = RustBPETokenizer.train_from_iterator(chain((first_text,), texts, auxiliary_texts()),
                                                      args.vocab_size - reserved_count,
                                                      mode=args.mode)
     if args.instruction_tokens:
@@ -542,8 +612,20 @@ def _train_or_reuse(args, directory, *, reserved_count):
         raise ValueError("Trained tokenizer failed its round-trip check")
     sampled = _sampled_report(stats)
     diagnostics = vocabulary_diagnostics(tokenizer, sampled, stats["han_unique"], args.vocab_size)
+    if categories:
+        coverage = dictionary_coverage(categories, tokenizer.encode, tokenizer.decode)
+        if any(row["roundtrip_errors"] for row in coverage.values()):
+            raise ValueError("Trained tokenizer failed an auxiliary dictionary round-trip check")
+        characters = sum(map(len, supplemental))
+        diagnostics["auxiliary_dictionary"] = {
+            "sampled_entries": len(supplemental),
+            "sampled_characters": characters,
+            "characters_per_corpus_character": characters / stats["characters"],
+            "coverage": coverage,
+        }
     directory.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
+    archive = None
     try:
         tokenizer.save(stage)
         with (stage / "token_bytes.pt").open("wb") as stream:
@@ -566,15 +648,25 @@ def _train_or_reuse(args, directory, *, reserved_count):
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
         )
         RustBPETokenizer.from_directory(stage)
+        if not args.skip_evaluation:
+            run_post_training_evaluation(stage, directory, manifest["tokenizer_snapshot_sha256"])
+            archive_root = REPO_ROOT / EVALUATION_ARCHIVE
+            archive_root.mkdir(parents=True, exist_ok=True)
+            archive = Path(tempfile.mkdtemp(prefix=f"{identity[:12]}-", dir=archive_root))
+            for name in ("training_manifest.json", *EVALUATION_REPORTS):
+                shutil.copyfile(stage / name, archive / name)
         if directory.exists():
             raise FileExistsError(directory)
         os.rename(stage, directory)
     except BaseException:
         shutil.rmtree(stage)
+        if archive is not None:
+            shutil.rmtree(archive)
         raise
     tokenizer = RustBPETokenizer.from_directory(directory)
     print(json.dumps({"status": "trained", "directory": str(directory), "identity_sha256": identity,
                       "sampled": sampled, "vocabulary_diagnostics": diagnostics,
+                      "evaluation_archive": archive.relative_to(REPO_ROOT).as_posix() if archive else None,
                       **tokenizer_artifact_info(tokenizer)}, ensure_ascii=False))
     return 0
 

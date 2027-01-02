@@ -1,0 +1,152 @@
+{
+  "schema_version": 2,
+  "identity_sha256": "edb2fc56b585a0c79cd34d9ff410fb21ee6292900c030278c1a6ea3689519394",
+  "sampling_policy": {
+    "sampling_policy_version": 2,
+    "ordered_root_ids": [
+      "minimind3-zero"
+    ],
+    "ordered_shards_sha256": "b2f592f7fd4df1f2096459a9345d39f7e74d8556cd66e7ff9594c6657ce9af46",
+    "shard_set_sha256": "b2f592f7fd4df1f2096459a9345d39f7e74d8556cd66e7ff9594c6657ce9af46",
+    "source_labels_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "max_chars": 100000000,
+    "doc_cap": 10000,
+    "seed": 42,
+    "quota_field": "source_id",
+    "quota_budgets": {
+      "pretrain": 50000000,
+      "sft": 50000000
+    },
+    "vocab_size": 6400,
+    "pattern": "(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?[\\p{L}\\p{M}]+| ?\\p{N}+| ?[^\\s\\p{L}\\p{M}\\p{N}]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "tokenizer_behavior": {
+      "mode": "bpe",
+      "encoding_behavior_version": 2,
+      "pretokenizer": null,
+      "split_pattern_sha256": "804249c7b0b581d24e867b7470bef21a4056839798892753d6cb15429a9de7bc"
+    },
+    "appended_special_tokens": [],
+    "python_implementation": "CPython",
+    "python_version": "3.10.20",
+    "pyarrow": "21.0.0",
+    "rustbpe": "0.1.0",
+    "tiktoken": "0.11.0"
+  },
+  "sampled_text_stream_sha256": "b9290cc4e31cac82f5d7b78e0d6c48874313f330f16d45b6cdb14299eb3bc099",
+  "actual_vocab_size": 6400,
+  "encoding_versions": {
+    "rustbpe": "0.1.0",
+    "tiktoken": "0.11.0"
+  },
+  "tokenizer_snapshot_sha256": "c93f8ade272eee32738e88ee2f50c7fe3d758876cc3dd26f1d258f22a23e58cf",
+  "outputs": {
+    "tokenizer.json": {
+      "size": 107933,
+      "sha256": "c93f8ade272eee32738e88ee2f50c7fe3d758876cc3dd26f1d258f22a23e58cf"
+    },
+    "token_bytes.pt": {
+      "size": 27177,
+      "sha256": "df5f4968497a4c51a3756f5c673e5fb6d85235c2400f26f092734225244a99e7"
+    }
+  },
+  "sampled": {
+    "characters": 100000000,
+    "documents": 210526,
+    "utf8_bytes": 243873195,
+    "examined_rows": 1038325,
+    "skipped_empty": 0,
+    "whitespace_only_document": 0,
+    "whitespace_only_window": 0,
+    "unicode_analysis_seconds": 9.781418024997976,
+    "by_source": {
+      "sft": 50000000,
+      "pretrain": 50000000
+    },
+    "by_domain": {
+      "unlabeled": 100000000
+    },
+    "by_quota": {
+      "sft": 50000000,
+      "pretrain": 50000000
+    },
+    "by_language": {
+      "unlabeled": 100000000
+    },
+    "character_shares": {
+      "by_source": {
+        "sft": 0.5,
+        "pretrain": 0.5
+      },
+      "by_domain": {
+        "unlabeled": 1.0
+      },
+      "by_quota": {
+        "sft": 0.5,
+        "pretrain": 0.5
+      },
+      "by_language": {
+        "unlabeled": 1.0
+      }
+    },
+    "unlabeled_character_share": 1.0,
+    "unlabeled_unicode_categories": {
+      "Lo": 64822237,
+      "Zs": 4432882,
+      "Lu": 1340111,
+      "Po": 9106169,
+      "Cc": 1437647,
+      "Ps": 389209,
+      "Pe": 399510,
+      "Pd": 281106,
+      "Ll": 14665850,
+      "Nd": 2118184,
+      "Sc": 105178,
+      "Sm": 286283,
+      "Pi": 153172,
+      "Pf": 155329,
+      "Sk": 190093,
+      "Pc": 79346,
+      "So": 11974,
+      "Lm": 2044,
+      "No": 4122,
+      "Cf": 548,
+      "Nl": 81,
+      "Mn": 10599,
+      "Me": 121,
+      "Mc": 8169,
+      "Co": 30,
+      "Zl": 2,
+      "Cn": 3,
+      "Lt": 1
+    },
+    "selected_length_groups": {
+      "1-15": 19,
+      "16-63": 1635,
+      "64-255": 68062,
+      "256-1023": 129796,
+      "1024-4095": 10981,
+      "4096+": 33
+    },
+    "han_characters": 64660370,
+    "distinct_han_characters": 8278
+  },
+  "vocabulary_diagnostics": {
+    "target_vocab_size": 6400,
+    "actual_vocab_size": 6400,
+    "incomplete_utf8_tokens": 535,
+    "incomplete_utf8_fraction": 0.08371146925363793,
+    "token_byte_lengths": {
+      "1": 256,
+      "2": 665,
+      "3": 2006,
+      "4-7": 2587,
+      "8-15": 847,
+      "16-31": 27,
+      "32+": 3
+    },
+    "han_single_token_characters": 1642,
+    "han_single_token_coverage": 0.1983570910848031,
+    "small_corpus_large_vocab_warning": false
+  },
+  "training_seconds": 131.82200106999997
+}

@@ -1,3 +1,0 @@
-enabled: true
-method: gptq
-weight_dtype: int4

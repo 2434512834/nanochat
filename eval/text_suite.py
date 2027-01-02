@@ -11,7 +11,7 @@ import time
 import statistics
 from filelock import FileLock
 import torch
-import yaml
+from nanochat.config_catalog import read_yaml_profile
 from nanochat.agent.inference import offline
 from nanochat.checkpoint_manager import build_model
 from nanochat.common import resolve_precision_policy
@@ -31,7 +31,7 @@ def atomic(path, data):
 
 
 def config(path):
-    c = yaml.safe_load(Path(path).read_text(encoding="utf8"))
+    c = read_yaml_profile(path, "inference")
     if not isinstance(c, dict) or c.get("version") != 1:
         raise ValueError("Expected version 1")
     return c

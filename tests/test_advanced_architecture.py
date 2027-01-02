@@ -14,7 +14,7 @@ from nanochat.engine import Engine
 from nanochat.gpt import GPT
 from nanochat.tokenizer import RustBPETokenizer
 
-CONFIGS = Path(__file__).resolve().parents[1] / "configs/advanced_llm"
+CONFIGS = Path(__file__).resolve().parents[1] / "configs/experiments/advanced_llm"
 
 
 def small(index=1, **kwargs):

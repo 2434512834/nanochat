@@ -144,3 +144,13 @@ def read_final_report(path: Path, step: int, metadata: dict) -> dict | None:
     report = parse_training_row(path.read_bytes())
     validate_sft_final_eval_report(report, step, metadata["checkpoint_id"], metadata=metadata)
     return report
+
+
+def validate_sft_context_length(effective: int, checkpoint_capacity: int) -> None:
+    """A shorter SFT row fits an existing model's attention and RoPE capacity."""
+    if (type(effective) is not int or type(checkpoint_capacity) is not int
+            or not 1 <= effective <= checkpoint_capacity):
+        raise ValueError(
+            f"effective max_seq_len must be between 1 and checkpoint model context "
+            f"{checkpoint_capacity}, got {effective}"
+        )
